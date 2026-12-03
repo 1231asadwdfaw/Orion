@@ -2,7 +2,7 @@
 #define CLOUD_NEURAL_MLP_COMMON_GLSL
 
 // Shared FP16-packed 12 -> 32 (SiLU) -> 32 (+res, SiLU) -> 4 (softplus) MLP & 12-feature extractor.
-// Requires `nn` UBO (CloudFroxelNeuralWeights) and `cloud_nc_core.glsl` included prior.
+// Requires `nn` UBO (CloudFroxelNeuralWeights) and `cloud_neural_core.glsl` included prior.
 // ZERO local arrays (`funcArr=0`).
 
 vec4 silu4(vec4 z)

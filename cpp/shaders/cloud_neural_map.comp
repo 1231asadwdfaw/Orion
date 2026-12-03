@@ -14,7 +14,7 @@ layout(set = 0, binding = 0) uniform CameraProperties
 layout(rgba16f, set = 0, binding = 1) uniform writeonly image2D cloudMapOut;
 
 #include "wind_common.glsl"
-#include "cloud_nc_core.glsl"
+#include "cloud_neural_core.glsl"
 
 float cmapHash2(ivec2 p, uint seed)
 {

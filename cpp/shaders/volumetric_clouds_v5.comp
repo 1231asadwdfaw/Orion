@@ -33,7 +33,7 @@ layout(set = 0, binding = 34) uniform sampler3D froxelLight1;
 #include "sky_model_common.glsl"
 #include "sky_sun_common.glsl"
 #include "wind_common.glsl"
-#include "cloud_nc_core.glsl"
+#include "cloud_neural_core.glsl"
 
 const float V4_EMPTY = 1000000.0;
 

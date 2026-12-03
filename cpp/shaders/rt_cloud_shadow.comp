@@ -1,7 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// self-trained neural cloud CS_DensityShadowMap equivalent: soft cloud shadow map (256x256, +-512 blocks)
+// Self-trained neural cloud CS_DensityShadowMap equivalent: soft cloud shadow map (256x256, +-512 blocks)
 // using the exact same ncSampleDensity() & ncWindOffsetXZ() as volumetric_clouds_v5.comp.
 // ZERO local arrays (`funcArr=0`).
 
@@ -20,7 +20,7 @@ layout(rgba8, set = 0, binding = 4) uniform writeonly image2D cloudShadowOut;
 #include "sky_model_common.glsl"
 #include "sky_sun_common.glsl"
 #include "wind_common.glsl"
-#include "cloud_nc_core.glsl"
+#include "cloud_neural_core.glsl"
 
 const float CLOUD_SHADOW_EXTENT = 512.0;
 const int CLOUD_SHADOW_STEPS = 6;

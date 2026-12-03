@@ -5114,7 +5114,7 @@ namespace
                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr };
             vkUpdateDescriptorSets(g_device, 2u, writes, 0u, nullptr);
 
-            const std::vector<uint8_t> code = loadSpv("shaders/cloud_nc_map.comp.spv");
+            const std::vector<uint8_t> code = loadSpv("shaders/cloud_neural_map.comp.spv");
             VkShaderModule shader = createShaderModule(g_device, code);
 
             VkPipelineLayoutCreateInfo plInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -5313,7 +5313,7 @@ namespace
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &resTexInfo, nullptr, nullptr };
             vkUpdateDescriptorSets(g_device, 8u, writes, 0u, nullptr);
 
-            const std::vector<uint8_t> code = loadSpv("shaders/cloud_nc_ms_cache.comp.spv");
+            const std::vector<uint8_t> code = loadSpv("shaders/cloud_neural_ms_cache.comp.spv");
             VkShaderModule shader = createShaderModule(g_device, code);
 
             VkPushConstantRange pushRange{ VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(CloudClipmapPush) };

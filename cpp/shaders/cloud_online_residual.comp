@@ -39,7 +39,7 @@ layout(push_constant) uniform CloudResidualPush
 #include "sky_model_common.glsl"
 #include "sky_sun_common.glsl"
 #include "wind_common.glsl"
-#include "cloud_nc_core.glsl"
+#include "cloud_neural_core.glsl"
 #include "cloud_neural_mlp_common.glsl"
 
 uint pcgHash(inout uint state)
