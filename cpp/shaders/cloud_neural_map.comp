@@ -13,8 +13,19 @@ layout(set = 0, binding = 0) uniform CameraProperties
 
 layout(rgba16f, set = 0, binding = 1) uniform writeonly image2D cloudMapOut;
 
+layout(std140, set = 0, binding = 2) uniform CloudWeatherNeuralWeights
+{
+    uvec4 W0[64];
+    uvec4 b0[4];
+    uvec4 W1[128];
+    uvec4 b1[4];
+    uvec4 W2[12];
+    uvec4 b2;
+} wNn;
+
 #include "wind_common.glsl"
 #include "cloud_neural_core.glsl"
+#include "cloud_weather_mlp_common.glsl"
 
 float cmapHash2(ivec2 p, uint seed)
 {
@@ -42,26 +53,92 @@ float cmapVn2(vec2 x, int p, uint seed)
                mix(cmapHash2(ivec2(i0.x, i1.y), seed), cmapHash2(ivec2(i1.x, i1.y), seed), u.x), u.y);
 }
 
-float evalCloudCovAt(vec2 uv, NcCloudParams p, out float outCell1, out float outCell2)
+float cmapVn2Aniso(vec2 uv, ivec2 p, uint seed)
 {
-    vec2 warp = vec2(cmapVn2(uv * 3.0, 3, 19u) - 0.5, cmapVn2(uv * 3.0, 3, 47u) - 0.5) * 0.14;
-    vec2 wuv = uv + warp;
+    vec2 x = uv * vec2(p);
+    vec2 f = floor(x);
+    vec2 t = x - f;
+    vec2 u = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    ivec2 i = ivec2(f);
+    ivec2 i0 = ivec2(cmapWrapM(i.x, p.x), cmapWrapM(i.y, p.y));
+    ivec2 i1 = ivec2(cmapWrapM(i.x + 1, p.x), cmapWrapM(i.y + 1, p.y));
+    return mix(mix(cmapHash2(ivec2(i0.x, i0.y), seed), cmapHash2(ivec2(i1.x, i0.y), seed), u.x),
+               mix(cmapHash2(ivec2(i0.x, i1.y), seed), cmapHash2(ivec2(i1.x, i1.y), seed), u.x), u.y);
+}
 
-    // Seamless integer-period macro weather front
-    float front = cmapVn2(wuv * 3.0, 3, 71u) * 0.52
-                + cmapVn2(wuv * 6.0, 6, 83u) * 0.30
-                + cmapVn2(wuv * 12.0, 12, 97u) * 0.18;
+float evalCloudCovAt(vec2 uv, NcCloudParams p, bool applyNeural, out float outCell1, out float outCell2, out float outBuoy, out vec3 outNeuralRes)
+{
+    // Stage 1: macro meteorological front advection
+    vec2 warp1 = vec2(
+        cmapVn2(uv * 2.0, 2, 19u) * 0.65 + cmapVn2(uv * 4.0, 4, 31u) * 0.35 - 0.5,
+        cmapVn2(uv * 2.0, 2, 47u) * 0.65 + cmapVn2(uv * 4.0, 4, 59u) * 0.35 - 0.5) * 0.26;
+    vec2 wuv = uv + warp1;
 
-    // Mesoscale cellular break-up that carves real open blue-sky channels between cloud clusters
-    outCell1 = cmapVn2(wuv * 7.0, 7, 131u);
-    outCell2 = cmapVn2(wuv * 14.0, 14, 173u);
-    float breakup = smoothstep(0.24, 0.76, outCell1 * 0.62 + outCell2 * 0.38);
+    // Stage 2: mesoscale eddy tearing (carves organic coastal shelves, bays & trailing wisps)
+    vec2 warp2 = vec2(
+        cmapVn2(wuv * 5.0, 5, 103u) - 0.5,
+        cmapVn2(wuv * 5.0, 5, 113u) - 0.5) * 0.085;
+    vec2 wuv2 = wuv + warp2;
+
+    // Grand cohesive fronts + seamless wind-aligned sweeping cloud streets
+    float bandFbm = cmapVn2(wuv * 2.0, 2, 71u) * 0.44
+                  + cmapVn2(wuv * 4.0, 4, 83u) * 0.32
+                  + cmapVn2(wuv2 * 8.0, 8, 97u) * 0.16
+                  + cmapVn2(wuv2 * 16.0, 16, 127u) * 0.08;
+
+    vec2 wd = windDirXZ();
+    float wx = wd.x * wd.x;
+    float wy = wd.y * wd.y;
+    float wDiag = abs(wd.x * wd.y) * 2.0;
+    float streetX = cmapVn2Aniso(wuv, ivec2(2, 5), 61u) * 0.65 + cmapVn2Aniso(wuv2, ivec2(4, 10), 67u) * 0.35;
+    float streetY = cmapVn2Aniso(wuv, ivec2(5, 2), 73u) * 0.65 + cmapVn2Aniso(wuv2, ivec2(10, 4), 79u) * 0.35;
+    vec2 diagUv1 = vec2(wuv.x + wuv.y, wuv.y - wuv.x);
+    vec2 diagUv2 = vec2(wuv2.x + wuv2.y, wuv2.y - wuv2.x);
+    float streetD = cmapVn2Aniso(diagUv1, ivec2(3, 6), 89u) * 0.65 + cmapVn2Aniso(diagUv2, ivec2(6, 12), 101u) * 0.35;
+    float windStreets = (streetX * wx + streetY * wy + streetD * wDiag) / max(wx + wy + wDiag, 1.0e-4);
+
+    outCell1 = cmapVn2(wuv2 * 5.0, 5, 131u);
+    outCell2 = cmapVn2(wuv2 * 10.0, 10, 173u);
+    float islandFbm = outCell1 * 0.56 + outCell2 * 0.30 + cmapVn2(wuv2 * 20.0, 20, 199u) * 0.14;
+    outBuoy = clamp(cmapVn2(wuv * 3.0, 3, 211u) * 0.60 + cmapVn2(wuv2 * 7.0, 7, 257u) * 0.40, 0.0, 1.0);
+
+    float macroField = clamp(bandFbm * 0.44 + windStreets * 0.40 + islandFbm * 0.22 - 0.04, 0.0, 1.0);
+
+    vec4 reg = ncEvalSkyRegimeWeights(uv, p.morphMode);
+    float breakupCum = smoothstep(0.24, 0.78, islandFbm);
+    float breakupAlto = smoothstep(0.30, 0.78, outCell1 * 0.58 + outCell2 * 0.42);
+    float breakup = mix(breakupCum, breakupAlto, reg.w);
     float breakupMask = mix(1.0, breakup, clamp(p.clusterBreakup * 0.85, 0.0, 1.0));
+
+    float waveW = min(p.waveDeckStrength * ((p.morphMode == 4) ? 0.85 : 1.0), 2.0) * reg.z;
+    if(waveW > 0.01)
+    {
+        float waveStrip = 0.5 + 0.5 * sin((wuv.y * 10.0 + (outCell1 - 0.5) * 1.1) * 6.2831853);
+        float regWave = clamp(waveW * 0.65, 0.0, 0.65);
+        breakupMask = mix(breakupMask, clamp(breakupMask * mix(0.45, 1.22, waveStrip), 0.0, 1.0), regWave);
+    }
 
     float bias = (p.coverage - 0.46) * 1.05;
     float gapBias = (p.weatherScale - 1.0) * 0.14;
-    float rawCov = clamp(smoothstep(0.28 - bias + gapBias, 0.82 - bias * 0.45 + gapBias * 0.4, front), 0.0, 0.95);
-    return clamp(rawCov * mix(0.0, 1.18, breakupMask), 0.0, 0.92);
+    float rawCov = clamp(smoothstep(0.30 - bias + gapBias, 0.78 - bias * 0.45 + gapBias * 0.4, macroField), 0.0, 0.95);
+    float baseCov = clamp(rawCov * mix(0.0, 1.24, breakupMask), 0.0, 0.92);
+
+    outNeuralRes = vec3(0.0);
+    if(applyNeural)
+    {
+        const float TWO_PI = 6.28318530718;
+        vec4 in0 = vec4(sin(wuv.x * TWO_PI), cos(wuv.x * TWO_PI), sin(wuv.y * TWO_PI), cos(wuv.y * TWO_PI));
+        vec4 in1 = vec4(sin(wuv.x * 2.0 * TWO_PI), cos(wuv.y * 2.0 * TWO_PI), bandFbm, outCell1);
+        vec4 in2 = vec4(outCell2, baseCov, p.coverage, clamp(p.clusterBreakup * 0.667, 0.0, 1.0));
+        outNeuralRes = evalWeatherMLP3(in0, in1, in2, reg);
+        if(any(isnan(outNeuralRes)) || any(isinf(outNeuralRes)))
+        {
+            outNeuralRes = vec3(0.0);
+        }
+        float clearGate = smoothstep(0.06, 0.22, baseCov);
+        return clamp(baseCov + outNeuralRes.x * 0.22 * clearGate, 0.0, 0.94);
+    }
+    return baseCov;
 }
 
 void main()
@@ -78,19 +155,23 @@ void main()
 
     float cell1 = 0.0;
     float cell2 = 0.0;
-    float cov = evalCloudCovAt(uv, p, cell1, cell2);
+    float outBuoy = 0.0;
+    vec3 neuralRes = vec3(0.0);
+    float cov = evalCloudCovAt(uv, p, true, cell1, cell2, outBuoy, neuralRes);
 
     // Conservative 2D clear-sky safe-skip radius in weather-tile UV units
+    // (Conservative threshold accounts for +0.22 neural residual on neighbors: cov <= 0.03)
     float skipFrac = 0.0;
-    if(cov <= 0.04)
+    if(cov <= 0.03)
     {
         bool nearCloud = false;
         const float r1 = 0.011;
         for(int k = 0; k < 8; ++k)
         {
             float ang = float(k) * (NC_PI * 0.25);
-            float cA, cB;
-            if(evalCloudCovAt(uv + vec2(cos(ang), sin(ang)) * r1, p, cA, cB) > 0.04)
+            float cA, cB, cBuoy;
+            vec3 nDummy;
+            if(evalCloudCovAt(uv + vec2(cos(ang), sin(ang)) * r1, p, false, cA, cB, cBuoy, nDummy) > 0.02)
             {
                 nearCloud = true;
                 break;
@@ -103,8 +184,9 @@ void main()
             for(int k = 0; k < 8; ++k)
             {
                 float ang = float(k) * (NC_PI * 0.25);
-                float cA, cB;
-                if(evalCloudCovAt(uv + vec2(cos(ang), sin(ang)) * r2, p, cA, cB) > 0.04)
+                float cA, cB, cBuoy;
+                vec3 nDummy;
+                if(evalCloudCovAt(uv + vec2(cos(ang), sin(ang)) * r2, p, false, cA, cB, cBuoy, nDummy) > 0.02)
                 {
                     midCloud = true;
                     break;
@@ -121,8 +203,9 @@ void main()
                 for(int k = 0; k < 8; ++k)
                 {
                     float ang = float(k) * (NC_PI * 0.25);
-                    float cA, cB;
-                    if(evalCloudCovAt(uv + vec2(cos(ang), sin(ang)) * r3, p, cA, cB) > 0.04)
+                    float cA, cB, cBuoy;
+                    vec3 nDummy;
+                    if(evalCloudCovAt(uv + vec2(cos(ang), sin(ang)) * r3, p, false, cA, cB, cBuoy, nDummy) > 0.02)
                     {
                         farCloud = true;
                         break;
@@ -133,8 +216,25 @@ void main()
         }
     }
 
-    float towerBase = smoothstep(0.12, 0.88, cell1 * 0.70 + cell2 * 0.30);
-    float topMod = mix(0.46, 1.16, pow(max(towerBase, 1.0e-4), 1.0 / clamp(p.profileCurve, 0.40, 2.20)));
-    float ctype = clamp(p.cloudType * 0.75 + cov * 0.30, 0.0, 1.0);
+    float heightMix = smoothstep(0.14, 0.88, outBuoy * 0.68 + cov * 0.32);
+    float topMod = mix(0.38, 1.14, pow(max(heightMix, 1.0e-4), 1.0 / clamp(p.profileCurve, 0.55, 1.85)));
+    float ctype = clamp(p.cloudType * mix(0.42, 0.88, outBuoy) + cov * 0.22, 0.0, 1.0);
+    vec4 reg = ncEvalSkyRegimeWeights(uv, p.morphMode);
+    if(reg.y > 0.01)
+    {
+        ctype = mix(ctype, clamp(max(ctype, 0.68 + 0.32 * cov), 0.0, 1.0), reg.y);
+        topMod = mix(topMod, clamp(topMod * 1.18, 0.70, 1.26), 0.78 * reg.y);
+    }
+    if(reg.z > 0.01)
+    {
+        ctype = mix(ctype, max(ctype * 0.75, 0.45), 0.45 * reg.z);
+        topMod = mix(topMod, min(topMod, 0.86), 0.35 * reg.z);
+    }
+    if(reg.w > 0.01)
+    {
+        topMod = mix(topMod, max(topMod, 0.86), reg.w);
+    }
+    ctype = clamp(ctype + neuralRes.y * 0.25, 0.0, 1.0);
+    topMod = clamp(topMod + neuralRes.z * 0.25, 0.35, 1.30);
     imageStore(cloudMapOut, pixel, vec4(cov, ctype, topMod, skipFrac));
 }

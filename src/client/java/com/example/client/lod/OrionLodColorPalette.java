@@ -261,7 +261,6 @@ public final class OrionLodColorPalette {
                 sky = 232;
                 subR = 114; subG = 116; subB = 112;
             } else {
-                col = scaleRgb(col, 0.82f);
                 subR = 124; subG = 122; subB = 118;
             }
         }

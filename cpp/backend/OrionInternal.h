@@ -1024,6 +1024,8 @@ struct RRGuideRelaxPush
     float farCloudDistance;
     float fogMaxDistance;
     float fogLayers;
+    float fogLodStart;
+    float fogFarVisScale;
 };
 inline constexpr uint32_t SKY_SCATTER_RESOLUTION_X = 256u;
 inline constexpr uint32_t SKY_SCATTER_RESOLUTION_Y = 128u;
@@ -1476,6 +1478,8 @@ struct CloudCompositePush
     // （rr_ae_adapt.comp 写入 AeState），与 rr_display_post.comp 的曝光同口径。
     // 必须与 volumetric_cloud_composite.comp 的 CloudCompositePush 逐字节一致。
     float whiteScale;
+    float neuralSrStrength;
+    float srHistoryValid;
 };
 typedef sl::Result (*PFN_slInit)(const sl::Preferences&,uint64_t);
 typedef sl::Result (*PFN_slGetFeatureFunction)(
@@ -3240,6 +3244,8 @@ VkResult FGDeviceWaitIdle(
 float sparseSamplingRateEffective();
 bool cloudFarBandSplitActive();
 float cloudFarBandSplitDistance();
+float orionLodVanillaDistanceBlocks();
+float effectiveFogLodStartDistance();
 float effectiveFogFroxelMaxDistance();
 bool airVolumetricFogOrGodRayActive();
 float effectiveCloudFarFadeDistance();
@@ -3247,6 +3253,7 @@ void populateCloudParams(float* params);
 void populateSkyParams(float* params);
 void populateSkyModelParams(float* params);
 void populateAtmoParams(float* p0, float* p1, float* p2);
+void applyTimeOfDayAtmoProfile(float* p0, float* p1, float sunPhase01, float rainLevel, float dimensionCode);
 // 2026-11-16 月光两旋钮（x = 地板 y = 白天月亮亮度 z = 有效性标记 1）
 void populateMoonParams(float* params);
 // 2026-11-16 雾外观（x = 形态强度 y = 晨雾峰值倍率）
@@ -4118,6 +4125,8 @@ void createCloudV3Resources();
 void cloudV4DebugLog(const char* text);
 int cloudModelRequested();
 void createCloudV4Resources();
+void initCloudNeuralRtResources();
+void destroyCloudNeuralRtResources();
 void destroyCloudV4Resources();
 void destroyCloudV3Resources();
 void destroyCloudNoiseResources();
@@ -4172,6 +4181,7 @@ uint64_t cloudSpvStampAll();
 void hotReloadVolumetricCloudPipelines();
 void maybeHotReloadVolumetricCloudShaders();
 void recordVolumetricClouds(VkCommandBuffer cmd);
+void recordCloudPrepassForRt(VkCommandBuffer cmd);
 uint32_t volRestirEnabled();
 uint32_t volDiagMode();
 void createVolumeRestir3DImage(
@@ -5741,6 +5751,7 @@ extern std::atomic<float> g_planeCloudOctaves;
 extern std::atomic<float> g_planeCloudFadeDistance;
 extern std::atomic<float> g_planeCloudBrightness;
 extern std::atomic<uint32_t> g_cloudResFloorPercent;
+extern std::atomic<float> g_cloudNeuralSrStrength;
 extern std::atomic<float> g_cloudFarBandSplitDistance;
 extern std::atomic<float> g_cloudFogCoupling;
 extern std::atomic<float> g_fogNeuralMsStrength;
@@ -5750,6 +5761,14 @@ extern std::atomic<float> g_cloudAlpenglowContrast;
 extern std::atomic<float> g_cloudDriftSpeedMul;
 extern std::atomic<float> g_cloudConvectionSpeed;
 extern std::atomic<float> g_cirrusMorphMix;
+extern std::atomic<int> g_cloudMorphMode;
+extern std::atomic<float> g_cloudAnvilStrength;
+extern std::atomic<float> g_cloudWaveDeckStrength;
+extern std::atomic<float> g_cloudSh1Strength;
+extern std::atomic<float> g_cloudMieOpticsStrength;
+extern std::atomic<float> g_cloudCrepuscularStrength;
+extern std::atomic<float> g_cloudOrographicStrength;
+extern std::atomic<float> g_cloudTurbulenceBoil;
 extern std::atomic<uint32_t> g_cloudTemporalMode;
 extern std::atomic<float> g_cloudFarStepDensity;
 extern std::atomic<bool> g_cloudFadeFollowsRrMode;
@@ -6123,6 +6142,7 @@ void destroyDhLodRasterResources();
 bool orionBuiltinLodActive();
 void createOrionLodResources(uint32_t renderWidth, uint32_t renderHeight);
 void recordOrionLodPass(VkCommandBuffer cmd);
+void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth, uint32_t renderHeight);
 void destroyOrionLodResources();
 void clearOrionLodState();
 extern float g_dhFarFieldNear;

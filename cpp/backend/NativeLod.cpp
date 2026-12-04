@@ -251,6 +251,8 @@ static int32_t g_lodMaskCenterCz = 0;
 static bool g_lodMaskDirty = false;
 static bool g_lodMaskInitialized = false;
 static bool g_tlasMaskCenterInit = false;
+static size_t g_lastTlasSectionCount = 0u;
+static bool g_tlasAnyTransitioning = true;
 
 // Vulkan 资源
 static VkImage g_orionLodColorImage = VK_NULL_HANDLE;
@@ -672,6 +674,7 @@ static void ensureOrionLodRenderPassAndPipeline()
     deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     deps[0].dstSubpass = 0u;
     deps[0].srcStageMask = VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
     deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
@@ -1055,6 +1058,15 @@ bool orionBuiltinLodActive()
            g_orionLodPipeline != VK_NULL_HANDLE;
 }
 
+float orionLodVanillaDistanceBlocks()
+{
+    if (!orionBuiltinLodActive())
+    {
+        return 0.0f;
+    }
+    return static_cast<float>(std::max(g_lodVanillaRd.load(), 4)) * 16.0f;
+}
+
 void createOrionLodResources(uint32_t renderWidth, uint32_t renderHeight)
 {
     if (g_device == VK_NULL_HANDLE || g_physicalDevice == VK_NULL_HANDLE)
@@ -1344,59 +1356,71 @@ void recordOrionLodPass(VkCommandBuffer cmd)
     const int32_t maskCenterCz = static_cast<int32_t>(std::floor(camZ / 16.0));
     {
         std::lock_guard<std::mutex> ml(g_lodMaskMutex);
-        if (!g_tlasMaskCenterInit || std::abs(maskCenterCx - g_lodMaskCenterCx) > 32
-            || std::abs(maskCenterCz - g_lodMaskCenterCz) > 32)
+        const size_t tlasCount = g_sectionBLAS.size();
+        const bool needMaskScan = !g_tlasMaskCenterInit ||
+            maskCenterCx != g_lodMaskCenterCx || maskCenterCz != g_lodMaskCenterCz ||
+            tlasCount != g_lastTlasSectionCount || g_tlasAnyTransitioning ||
+            (g_lodRenderFrame & 3u) == 0u;
+        if (needMaskScan)
         {
-            g_tlasChunkAge.fill(0u);
-        }
-        g_tlasPresentScratch.fill(0u);
-        for (const auto& kv : g_sectionBLAS)
-        {
-            const RTSectionAS& sec = kv.second;
-            if (sec.blas == VK_NULL_HANDLE
-                || (sec.activeTriangleCount == 0u && sec.triangleCount == 0u)
-                || (sec.sectionKey & ~SPATIAL_SECTION_KEY_MASK) != 0ull
-                || sectionRoleOf(sec) != SECTION_ROLE_TERRAIN)
+            if (!g_tlasMaskCenterInit || std::abs(maskCenterCx - g_lodMaskCenterCx) > 32
+                || std::abs(maskCenterCz - g_lodMaskCenterCz) > 32)
             {
-                continue;
+                g_tlasChunkAge.fill(0u);
             }
-            const int32_t scx = sectionKeyColumnX(sec.sectionKey);
-            const int32_t scz = sectionKeyColumnZ(sec.sectionKey);
-            if (std::abs(scx - maskCenterCx) <= 63 && std::abs(scz - maskCenterCz) <= 63)
+            g_tlasPresentScratch.fill(0u);
+            for (const auto& kv : g_sectionBLAS)
             {
-                g_tlasPresentScratch[((scz & 127) << 7) | (scx & 127)] = 1u;
-            }
-        }
-
-        bool maskChanged = !g_lodMaskInitialized || !g_tlasMaskCenterInit
-            || maskCenterCx != g_lodMaskCenterCx || maskCenterCz != g_lodMaskCenterCz;
-        for (size_t i = 0u; i < ORION_LOD_MASK_BYTES; ++i)
-        {
-            if (g_tlasPresentScratch[i] != 0u)
-            {
-                if (g_tlasChunkAge[i] < 4u)
+                const RTSectionAS& sec = kv.second;
+                if (sec.blas == VK_NULL_HANDLE
+                    || (sec.activeTriangleCount == 0u && sec.triangleCount == 0u)
+                    || (sec.sectionKey & ~SPATIAL_SECTION_KEY_MASK) != 0ull
+                    || sectionRoleOf(sec) != SECTION_ROLE_TERRAIN)
                 {
-                    ++g_tlasChunkAge[i];
+                    continue;
+                }
+                const int32_t scx = sectionKeyColumnX(sec.sectionKey);
+                const int32_t scz = sectionKeyColumnZ(sec.sectionKey);
+                if (std::abs(scx - maskCenterCx) <= 63 && std::abs(scz - maskCenterCz) <= 63)
+                {
+                    g_tlasPresentScratch[((scz & 127) << 7) | (scx & 127)] = 1u;
                 }
             }
-            else
+
+            bool maskChanged = !g_lodMaskInitialized || !g_tlasMaskCenterInit
+                || maskCenterCx != g_lodMaskCenterCx || maskCenterCz != g_lodMaskCenterCz;
+            bool anyTransitioning = false;
+            for (size_t i = 0u; i < ORION_LOD_MASK_BYTES; ++i)
             {
-                g_tlasChunkAge[i] = 0u;
+                if (g_tlasPresentScratch[i] != 0u)
+                {
+                    if (g_tlasChunkAge[i] < 2u)
+                    {
+                        ++g_tlasChunkAge[i];
+                        anyTransitioning = true;
+                    }
+                }
+                else
+                {
+                    g_tlasChunkAge[i] = 0u;
+                }
+                const uint8_t nextVal = (g_tlasChunkAge[i] >= 2u) ? 1u : 0u;
+                if (g_lodMaskShadow[i] != nextVal)
+                {
+                    g_lodMaskShadow[i] = nextVal;
+                    maskChanged = true;
+                }
             }
-            const uint8_t nextVal = (g_tlasChunkAge[i] >= 4u) ? 1u : 0u;
-            if (g_lodMaskShadow[i] != nextVal)
+            g_lodMaskCenterCx = maskCenterCx;
+            g_lodMaskCenterCz = maskCenterCz;
+            g_tlasMaskCenterInit = true;
+            g_lodMaskInitialized = true;
+            g_lastTlasSectionCount = tlasCount;
+            g_tlasAnyTransitioning = anyTransitioning;
+            if (maskChanged)
             {
-                g_lodMaskShadow[i] = nextVal;
-                maskChanged = true;
+                g_lodMaskDirty = true;
             }
-        }
-        g_lodMaskCenterCx = maskCenterCx;
-        g_lodMaskCenterCz = maskCenterCz;
-        g_tlasMaskCenterInit = true;
-        g_lodMaskInitialized = true;
-        if (maskChanged)
-        {
-            g_lodMaskDirty = true;
         }
 
         void* maskMapped = g_orionLodMaskStagingMapped[ringIdx];
@@ -1463,16 +1487,66 @@ void recordOrionLodPass(VkCommandBuffer cmd)
         return std::clamp(raw, 0, static_cast<int32_t>(ORION_LOD_MAX_LEVELS - 1u));
     };
 
-    static std::unordered_map<ColumnKey, uint8_t, ColumnKeyHash> readyCache;
-    readyCache.clear();
-    readyCache.reserve(g_gpuColumns.size() * 2u + 64u);
+    struct ReadyEntry
+    {
+        ColumnKey key;
+        uint32_t gen;
+        uint8_t val;
+    };
+    static std::vector<ReadyEntry> readyTable;
+    static uint32_t readyGen = 0u;
+    const size_t neededReady = std::max<size_t>(32768u, g_gpuColumns.size() * 4u);
+    size_t readyCap = 32768u;
+    while (readyCap < neededReady) readyCap <<= 1u;
+    if (readyTable.size() != readyCap)
+    {
+        readyTable.assign(readyCap, ReadyEntry{});
+        readyGen = 1u;
+    }
+    else
+    {
+        ++readyGen;
+        if (readyGen == 0u)
+        {
+            std::fill(readyTable.begin(), readyTable.end(), ReadyEntry{});
+            readyGen = 1u;
+        }
+    }
+    const size_t readyMask = readyCap - 1u;
+    const uint32_t curReadyGen = readyGen;
+    auto readyFind = [&](const ColumnKey& k, uint8_t& outVal) -> bool {
+        size_t idx = ColumnKeyHash{}(k) & readyMask;
+        while (readyTable[idx].gen == curReadyGen)
+        {
+            if (readyTable[idx].key == k)
+            {
+                outVal = readyTable[idx].val;
+                return true;
+            }
+            idx = (idx + 1u) & readyMask;
+        }
+        return false;
+    };
+    auto readyInsert = [&](const ColumnKey& k, uint8_t v) {
+        size_t idx = ColumnKeyHash{}(k) & readyMask;
+        while (readyTable[idx].gen == curReadyGen)
+        {
+            if (readyTable[idx].key == k)
+            {
+                readyTable[idx].val = v;
+                return;
+            }
+            idx = (idx + 1u) & readyMask;
+        }
+        readyTable[idx] = ReadyEntry{k, curReadyGen, v};
+    };
 
     auto hasRenderableTree = [&](auto& selfRef, int32_t lod, int32_t cx, int32_t cz) -> bool {
         const ColumnKey key{lod, cx, cz};
-        auto cIt = readyCache.find(key);
-        if (cIt != readyCache.end())
+        uint8_t cachedVal = 0u;
+        if (readyFind(key, cachedVal))
         {
-            return cIt->second != 0u;
+            return cachedVal != 0u;
         }
         if (lod == 0 && innerFullSkipRadius > 0.0f)
         {
@@ -1485,13 +1559,13 @@ void recordOrionLodPass(VkCommandBuffer cmd)
             const float cFarDz = std::max(std::abs(cMinZ - static_cast<float>(camZ)), std::abs(cMaxZ - static_cast<float>(camZ)));
             if (cFarDx * cFarDx + cFarDz * cFarDz < innerFullSkipRadius * innerFullSkipRadius)
             {
-                readyCache.emplace(key, 1u);
+                readyInsert(key, 1u);
                 return true;
             }
         }
         if (g_gpuColumns.find(key) != g_gpuColumns.end())
         {
-            readyCache.emplace(key, 1u);
+            readyInsert(key, 1u);
             return true;
         }
         bool ok = false;
@@ -1502,7 +1576,7 @@ void recordOrionLodPass(VkCommandBuffer cmd)
               && selfRef(selfRef, lod - 1, cx * 2,     cz * 2 + 1)
               && selfRef(selfRef, lod - 1, cx * 2 + 1, cz * 2 + 1);
         }
-        readyCache.emplace(key, ok ? 1u : 0u);
+        readyInsert(key, ok ? 1u : 0u);
         return ok;
     };
 
@@ -1728,15 +1802,671 @@ void recordOrionLodPass(VkCommandBuffer cmd)
     vkCmdEndRenderPass(cmd);
 }
 
+namespace
+{
+constexpr uint32_t LOD_NN_MLP_PARAMS = 1216u;
+constexpr uint32_t LOD_NN_TOTAL_PARAMS = 1216u;
+constexpr VkDeviceSize LOD_NN_WEIGHTS_BYTES = static_cast<VkDeviceSize>(LOD_NN_TOTAL_PARAMS) * sizeof(float);
+constexpr VkDeviceSize LOD_NN_ADAM_BYTES = static_cast<VkDeviceSize>(LOD_NN_TOTAL_PARAMS) * 2ull * sizeof(float);
+constexpr VkDeviceSize LOD_NN_GRADS_BYTES = static_cast<VkDeviceSize>(LOD_NN_TOTAL_PARAMS) * sizeof(int32_t);
+constexpr VkDeviceSize LOD_NN_META_BYTES = 32ull;
+
+struct LodNnPushConstants
+{
+    uint32_t width;
+    uint32_t height;
+    uint32_t frameSeed;
+    uint32_t flags;
+    float jitterX;
+    float jitterY;
+    float strength;
+    float pad0;
+};
+static_assert(sizeof(LodNnPushConstants) == 32u, "LodNnPushConstants must be 32 bytes");
+
+struct LodNnMetaReadback
+{
+    uint32_t trainStep;
+    uint32_t validSamples;
+    int32_t lossSumFix;
+    uint32_t lastValidSamples;
+    float lastMeanLoss;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+static_assert(sizeof(LodNnMetaReadback) == 32u, "LodNnMetaReadback must be 32 bytes");
+
+std::atomic<int32_t> g_lodNeuralMode{2};
+std::atomic<bool> g_lodNeuralResetRequested{true};
+int32_t g_lodNeuralLastDimKind = -1;
+
+VkDescriptorSetLayout g_lodNnSetLayout = VK_NULL_HANDLE;
+VkDescriptorPool g_lodNnDescPool = VK_NULL_HANDLE;
+VkDescriptorSet g_lodNnDescSet = VK_NULL_HANDLE;
+VkPipelineLayout g_lodNnPipeLayout = VK_NULL_HANDLE;
+VkPipeline g_lodNnTrainPipeline = VK_NULL_HANDLE;
+VkPipeline g_lodNnAdamPipeline = VK_NULL_HANDLE;
+VkPipeline g_lodNnInferPipeline = VK_NULL_HANDLE;
+bool g_lodNnPipelinesFailed = false;
+
+VkBuffer g_lodNnWeightsBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_lodNnWeightsMemory = VK_NULL_HANDLE;
+VkBuffer g_lodNnInferWeightsBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_lodNnInferWeightsMemory = VK_NULL_HANDLE;
+VkBuffer g_lodNnAdamBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_lodNnAdamMemory = VK_NULL_HANDLE;
+VkBuffer g_lodNnGradsBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_lodNnGradsMemory = VK_NULL_HANDLE;
+VkBuffer g_lodNnMetaBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_lodNnMetaMemory = VK_NULL_HANDLE;
+
+VkBuffer g_lodNnInitStagingBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_lodNnInitStagingMemory = VK_NULL_HANDLE;
+VkBuffer g_lodNnReadbackBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_lodNnReadbackMemory = VK_NULL_HANDLE;
+void* g_lodNnReadbackMapped = nullptr;
+bool g_lodNnHasReadback = false;
+uint64_t g_lodNnLogCounter = 0u;
+uint32_t g_lodNnLastTrainStep = 0u;
+
+VkImage g_lodNnDummyR8uiImage = VK_NULL_HANDLE;
+VkDeviceMemory g_lodNnDummyR8uiMemory = VK_NULL_HANDLE;
+VkImageView g_lodNnDummyR8uiView = VK_NULL_HANDLE;
+
+VkImageView g_lodNnBoundRtOut = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundDepth = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundDiffAlb = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundNormRough = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundLodCol = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundLodNorm = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundLodDepth = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundSkyScat = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundSkyTrans = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundSkyAerial = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundSunFar = VK_NULL_HANDLE;
+VkBuffer g_lodNnBoundCamUbo = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundK2Gi = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundK2Dir = VK_NULL_HANDLE;
+VkBuffer g_lodNnBoundK1Landing = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundSparseMask = VK_NULL_HANDLE;
+VkImageView g_lodNnBoundSpecHitDist = VK_NULL_HANDLE;
+
+void destroyLodNnBuffer(VkBuffer& buf, VkDeviceMemory& mem)
+{
+    if (buf != VK_NULL_HANDLE) { vkDestroyBuffer(g_device, buf, nullptr); buf = VK_NULL_HANDLE; }
+    if (mem != VK_NULL_HANDLE) { vkFreeMemory(g_device, mem, nullptr); mem = VK_NULL_HANDLE; }
+}
+
+void destroyOrionLodNeuralResources()
+{
+    if (g_device != VK_NULL_HANDLE)
+    {
+        if (g_lodNnReadbackMapped != nullptr)
+        {
+            vkUnmapMemory(g_device, g_lodNnReadbackMemory);
+            g_lodNnReadbackMapped = nullptr;
+        }
+        destroyLodNnBuffer(g_lodNnReadbackBuffer, g_lodNnReadbackMemory);
+        destroyLodNnBuffer(g_lodNnInitStagingBuffer, g_lodNnInitStagingMemory);
+        destroyLodNnBuffer(g_lodNnWeightsBuffer, g_lodNnWeightsMemory);
+        destroyLodNnBuffer(g_lodNnInferWeightsBuffer, g_lodNnInferWeightsMemory);
+        destroyLodNnBuffer(g_lodNnAdamBuffer, g_lodNnAdamMemory);
+        destroyLodNnBuffer(g_lodNnGradsBuffer, g_lodNnGradsMemory);
+        destroyLodNnBuffer(g_lodNnMetaBuffer, g_lodNnMetaMemory);
+        destroyLodImage2D(g_lodNnDummyR8uiImage, g_lodNnDummyR8uiMemory, g_lodNnDummyR8uiView);
+
+        if (g_lodNnTrainPipeline != VK_NULL_HANDLE) { vkDestroyPipeline(g_device, g_lodNnTrainPipeline, nullptr); g_lodNnTrainPipeline = VK_NULL_HANDLE; }
+        if (g_lodNnAdamPipeline != VK_NULL_HANDLE)  { vkDestroyPipeline(g_device, g_lodNnAdamPipeline, nullptr);  g_lodNnAdamPipeline = VK_NULL_HANDLE; }
+        if (g_lodNnInferPipeline != VK_NULL_HANDLE) { vkDestroyPipeline(g_device, g_lodNnInferPipeline, nullptr); g_lodNnInferPipeline = VK_NULL_HANDLE; }
+        if (g_lodNnPipeLayout != VK_NULL_HANDLE)    { vkDestroyPipelineLayout(g_device, g_lodNnPipeLayout, nullptr); g_lodNnPipeLayout = VK_NULL_HANDLE; }
+        if (g_lodNnDescPool != VK_NULL_HANDLE)      { vkDestroyDescriptorPool(g_device, g_lodNnDescPool, nullptr); g_lodNnDescPool = VK_NULL_HANDLE; g_lodNnDescSet = VK_NULL_HANDLE; }
+        if (g_lodNnSetLayout != VK_NULL_HANDLE)     { vkDestroyDescriptorSetLayout(g_device, g_lodNnSetLayout, nullptr); g_lodNnSetLayout = VK_NULL_HANDLE; }
+    }
+    g_lodNnPipelinesFailed = false;
+    g_lodNnHasReadback = false;
+    g_lodNnLogCounter = 0u;
+    g_lodNnLastTrainStep = 0u;
+    g_lodNnBoundRtOut = VK_NULL_HANDLE;
+    g_lodNnBoundDepth = VK_NULL_HANDLE;
+    g_lodNnBoundDiffAlb = VK_NULL_HANDLE;
+    g_lodNnBoundNormRough = VK_NULL_HANDLE;
+    g_lodNnBoundLodCol = VK_NULL_HANDLE;
+    g_lodNnBoundLodNorm = VK_NULL_HANDLE;
+    g_lodNnBoundLodDepth = VK_NULL_HANDLE;
+    g_lodNnBoundSkyScat = VK_NULL_HANDLE;
+    g_lodNnBoundSkyTrans = VK_NULL_HANDLE;
+    g_lodNnBoundSkyAerial = VK_NULL_HANDLE;
+    g_lodNnBoundSunFar = VK_NULL_HANDLE;
+    g_lodNnBoundCamUbo = VK_NULL_HANDLE;
+    g_lodNnBoundK2Gi = VK_NULL_HANDLE;
+    g_lodNnBoundK2Dir = VK_NULL_HANDLE;
+    g_lodNnBoundK1Landing = VK_NULL_HANDLE;
+    g_lodNnBoundSparseMask = VK_NULL_HANDLE;
+    g_lodNnBoundSpecHitDist = VK_NULL_HANDLE;
+    g_lodNeuralResetRequested.store(true);
+}
+
+bool ensureOrionLodNeuralResources()
+{
+    if (g_lodNnPipelinesFailed)
+    {
+        return false;
+    }
+    if (g_lodNnTrainPipeline != VK_NULL_HANDLE && g_lodNnAdamPipeline != VK_NULL_HANDLE &&
+        g_lodNnInferPipeline != VK_NULL_HANDLE && g_lodNnWeightsBuffer != VK_NULL_HANDLE &&
+        g_lodNnInferWeightsBuffer != VK_NULL_HANDLE && g_lodNnDummyR8uiView != VK_NULL_HANDLE)
+    {
+        return true;
+    }
+
+    if (g_lodNnSetLayout == VK_NULL_HANDLE)
+    {
+        std::array<VkDescriptorSetLayoutBinding, 22> bindings{};
+        bindings[0] = {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        for (uint32_t i = 1u; i <= 7u; ++i)
+        {
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+        for (uint32_t i = 8u; i <= 11u; ++i)
+        {
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+        for (uint32_t i = 12u; i <= 16u; ++i)
+        {
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+        bindings[17] = {17u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[18] = {18u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[19] = {19u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[20] = {20u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[21] = {21u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.bindingCount = static_cast<uint32_t>(bindings.size());
+        li.pBindings = bindings.data();
+        check(vkCreateDescriptorSetLayout(g_device, &li, nullptr, &g_lodNnSetLayout),
+            "lod neural descriptor set layout failed");
+    }
+
+    if (g_lodNnDescPool == VK_NULL_HANDLE)
+    {
+        VkDescriptorPoolSize poolSizes[4]{
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 11u},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4u},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6u}
+        };
+        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pi.maxSets = 1u;
+        pi.poolSizeCount = 4u;
+        pi.pPoolSizes = poolSizes;
+        check(vkCreateDescriptorPool(g_device, &pi, nullptr, &g_lodNnDescPool),
+            "lod neural descriptor pool failed");
+
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = g_lodNnDescPool;
+        ai.descriptorSetCount = 1u;
+        ai.pSetLayouts = &g_lodNnSetLayout;
+        check(vkAllocateDescriptorSets(g_device, &ai, &g_lodNnDescSet),
+            "lod neural descriptor set alloc failed");
+    }
+
+    if (g_lodNnPipeLayout == VK_NULL_HANDLE)
+    {
+        VkPushConstantRange pcRange{VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(LodNnPushConstants)};
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pli.setLayoutCount = 1u;
+        pli.pSetLayouts = &g_lodNnSetLayout;
+        pli.pushConstantRangeCount = 1u;
+        pli.pPushConstantRanges = &pcRange;
+        check(vkCreatePipelineLayout(g_device, &pli, nullptr, &g_lodNnPipeLayout),
+            "lod neural pipeline layout failed");
+    }
+
+    auto makeCompPipe = [](const char* path, VkPipeline& outPipe) -> bool {
+        if (outPipe != VK_NULL_HANDLE) return true;
+        const std::vector<uint8_t> spv = loadSpv(path);
+        if (spv.empty())
+        {
+            RTLog(std::string("[ORION-LOD-NN] missing spv: ") + path);
+            return false;
+        }
+        VkShaderModule mod = createShaderModule(g_device, spv);
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = mod;
+        ci.stage.pName = "main";
+        ci.layout = g_lodNnPipeLayout;
+        VkResult res = vkCreateComputePipelines(g_device, VK_NULL_HANDLE, 1u, &ci, nullptr, &outPipe);
+        vkDestroyShaderModule(g_device, mod, nullptr);
+        if (res != VK_SUCCESS)
+        {
+            RTLog(std::string("[ORION-LOD-NN] pipeline create failed: ") + path);
+            return false;
+        }
+        return true;
+    };
+
+    if (!makeCompPipe("shaders/lod_neural_train.comp.spv", g_lodNnTrainPipeline) ||
+        !makeCompPipe("shaders/lod_neural_adam.comp.spv", g_lodNnAdamPipeline) ||
+        !makeCompPipe("shaders/lod_neural_infer.comp.spv", g_lodNnInferPipeline))
+    {
+        g_lodNnPipelinesFailed = true;
+        return false;
+    }
+
+    if (g_lodNnDummyR8uiImage == VK_NULL_HANDLE)
+    {
+        createLodImage2D(1u, 1u, VK_FORMAT_R8_UINT,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT,
+            g_lodNnDummyR8uiImage, g_lodNnDummyR8uiMemory, g_lodNnDummyR8uiView);
+
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = g_rtCommandPool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1u;
+        VkCommandBuffer initCmd = VK_NULL_HANDLE;
+        check(vkAllocateCommandBuffers(g_device, &cai, &initCmd), "lod nn dummy r8ui cmd alloc failed");
+
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(initCmd, &bi), "lod nn dummy r8ui cmd begin failed");
+
+        VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDst.image = g_lodNnDummyR8uiImage;
+        toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(initCmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 0u, nullptr, 0u, nullptr, 1u, &toDst);
+
+        VkClearColorValue zero{};
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        vkCmdClearColorImage(initCmd, g_lodNnDummyR8uiImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1u, &range);
+
+        VkImageMemoryBarrier toGen = toDst;
+        toGen.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toGen.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        toGen.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toGen.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(initCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0u, 0u, nullptr, 0u, nullptr, 1u, &toGen);
+
+        check(vkEndCommandBuffer(initCmd), "lod nn dummy r8ui cmd end failed");
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1u;
+        si.pCommandBuffers = &initCmd;
+        check(vkQueueSubmit(g_queue, 1u, &si, VK_NULL_HANDLE), "lod nn dummy r8ui submit failed");
+        check(vkQueueWaitIdle(g_queue), "lod nn dummy r8ui wait failed");
+        vkFreeCommandBuffers(g_device, g_rtCommandPool, 1u, &initCmd);
+    }
+
+    if (g_lodNnWeightsBuffer == VK_NULL_HANDLE)
+    {
+        createBuffer(g_device, g_physicalDevice, LOD_NN_WEIGHTS_BYTES,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, g_lodNnWeightsBuffer, g_lodNnWeightsMemory, false);
+        createBuffer(g_device, g_physicalDevice, LOD_NN_WEIGHTS_BYTES,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, g_lodNnInferWeightsBuffer, g_lodNnInferWeightsMemory, false);
+        createBuffer(g_device, g_physicalDevice, LOD_NN_ADAM_BYTES,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, g_lodNnAdamBuffer, g_lodNnAdamMemory, false);
+        createBuffer(g_device, g_physicalDevice, LOD_NN_GRADS_BYTES,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, g_lodNnGradsBuffer, g_lodNnGradsMemory, false);
+        createBuffer(g_device, g_physicalDevice, LOD_NN_META_BYTES,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, g_lodNnMetaBuffer, g_lodNnMetaMemory, false);
+
+        createBuffer(g_device, g_physicalDevice, LOD_NN_WEIGHTS_BYTES,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            g_lodNnInitStagingBuffer, g_lodNnInitStagingMemory, true);
+        void* initPtr = nullptr;
+        check(vkMapMemory(g_device, g_lodNnInitStagingMemory, 0u, LOD_NN_WEIGHTS_BYTES, 0u, &initPtr),
+            "lod neural init staging map failed");
+        std::memset(initPtr, 0, static_cast<size_t>(LOD_NN_WEIGHTS_BYTES));
+        float* wInit = static_cast<float*>(initPtr);
+        uint32_t rng = 0x9E3779B9u;
+        auto nextSigned = [&rng]() -> float {
+            rng = rng * 1664525u + 1013904223u;
+            return static_cast<float>((rng >> 8u) & 0xFFFFu) * (2.0f / 65535.0f) - 1.0f;
+        };
+        const float lim0 = std::sqrt(6.0f / (16.0f + 24.0f));
+        for (uint32_t i = 0u; i < 384u; ++i)
+        {
+            wInit[i] = nextSigned() * lim0;
+        }
+        const float lim1 = std::sqrt(6.0f / (24.0f + 24.0f));
+        for (uint32_t i = 408u; i < 984u; ++i)
+        {
+            wInit[i] = nextSigned() * lim1;
+        }
+        vkUnmapMemory(g_device, g_lodNnInitStagingMemory);
+
+        createBuffer(g_device, g_physicalDevice, LOD_NN_META_BYTES,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            g_lodNnReadbackBuffer, g_lodNnReadbackMemory, true);
+        check(vkMapMemory(g_device, g_lodNnReadbackMemory, 0u, LOD_NN_META_BYTES, 0u, &g_lodNnReadbackMapped),
+            "lod neural readback map failed");
+        std::memset(g_lodNnReadbackMapped, 0, static_cast<size_t>(LOD_NN_META_BYTES));
+        g_lodNeuralResetRequested.store(true);
+    }
+
+    return true;
+}
+} // namespace
+
+void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth, uint32_t renderHeight)
+{
+    const int32_t mode = g_lodNeuralMode.load();
+    if (cmd == VK_NULL_HANDLE || !orionBuiltinLodActive() ||
+        renderWidth == 0u || renderHeight == 0u ||
+        g_cameraUboBuffer == VK_NULL_HANDLE ||
+        g_rtOutputView == VK_NULL_HANDLE || g_rtOutputImage == VK_NULL_HANDLE ||
+        g_dlssDepthView == VK_NULL_HANDLE || g_dlssDepthImage == VK_NULL_HANDLE ||
+        g_rrDiffuseAlbedoView == VK_NULL_HANDLE || g_rrDiffuseAlbedoImage == VK_NULL_HANDLE ||
+        g_rrNormalRoughnessView == VK_NULL_HANDLE || g_rrNormalRoughnessImage == VK_NULL_HANDLE ||
+        g_rrSpecularHitDistanceView == VK_NULL_HANDLE || g_rrSpecularHitDistanceImage == VK_NULL_HANDLE ||
+        g_orionLodColorView == VK_NULL_HANDLE || g_orionLodColorImage == VK_NULL_HANDLE ||
+        g_orionLodNormalMatView == VK_NULL_HANDLE || g_orionLodNormalMatImage == VK_NULL_HANDLE ||
+        g_orionLodDepthOutView == VK_NULL_HANDLE || g_orionLodDepthOutImage == VK_NULL_HANDLE ||
+        g_skyAerialView == VK_NULL_HANDLE || g_hilLutSampler == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    if (!ensureOrionLodNeuralResources())
+    {
+        return;
+    }
+
+    const bool hasSkyScat = (g_skyScatteringView != VK_NULL_HANDLE);
+    const bool hasSkyTrans = (g_skyTransmittanceView != VK_NULL_HANDLE);
+    const bool hasSkyAerial = (g_skyAerialView != VK_NULL_HANDLE && g_skyAerialLayout == VK_IMAGE_LAYOUT_GENERAL);
+    const bool hasSunFar = (g_sunShadowFarView != VK_NULL_HANDLE && g_sunShadowFarSampler != VK_NULL_HANDLE &&
+                            g_sunShadowFarLayout != VK_IMAGE_LAYOUT_UNDEFINED);
+
+    const VkImageView skyScatView = hasSkyScat ? g_skyScatteringView : g_orionLodFallbackAtlasView;
+    const VkImageView skyTransView = hasSkyTrans ? g_skyTransmittanceView : g_orionLodFallbackAtlasView;
+    const VkImageView skyAerialView = g_skyAerialView;
+    const VkImageView sunFarView = hasSunFar ? g_sunShadowFarView : g_orionLodFallbackAtlasView;
+
+    const bool hasK1Landing = k1k2SplitEnabled() && g_k1LandingBuffer != VK_NULL_HANDLE;
+    const bool hasK2GiTrace = hasK1Landing && k2DirectIndirectSplitEnabled() &&
+                              g_k2GiTraceView != VK_NULL_HANDLE &&
+                              g_k2DirectView != VK_NULL_HANDLE &&
+                              g_cameraUboHost.giHalfParams[0] == 0.0f &&
+                              g_perfGiBounces.load(std::memory_order_relaxed) > 0u;
+    const bool checkSparseMask = hasK2GiTrace &&
+                                 g_sparseActiveMaskView != VK_NULL_HANDLE &&
+                                 g_sparseActiveMaskLayout == VK_IMAGE_LAYOUT_GENERAL &&
+                                 sparseRatePercent() > 0 && sparseRatePercent() < 100;
+
+    const VkImageView k2GiView = (g_k2GiTraceView != VK_NULL_HANDLE)
+                                     ? g_k2GiTraceView : g_rtOutputView;
+    const VkImageView k2DirView = (g_k2DirectView != VK_NULL_HANDLE)
+                                      ? g_k2DirectView : g_rtOutputView;
+    const VkBuffer k1LandingBuf = (g_k1LandingBuffer != VK_NULL_HANDLE) ? g_k1LandingBuffer : g_lodNnMetaBuffer;
+    const VkImageView sparseMaskView = (g_sparseActiveMaskView != VK_NULL_HANDLE && g_sparseActiveMaskLayout == VK_IMAGE_LAYOUT_GENERAL)
+                                           ? g_sparseActiveMaskView : g_lodNnDummyR8uiView;
+
+    if (g_lodNnBoundCamUbo != g_cameraUboBuffer ||
+        g_lodNnBoundRtOut != g_rtOutputView ||
+        g_lodNnBoundDepth != g_dlssDepthView ||
+        g_lodNnBoundDiffAlb != g_rrDiffuseAlbedoView ||
+        g_lodNnBoundNormRough != g_rrNormalRoughnessView ||
+        g_lodNnBoundLodCol != g_orionLodColorView ||
+        g_lodNnBoundLodNorm != g_orionLodNormalMatView ||
+        g_lodNnBoundLodDepth != g_orionLodDepthOutView ||
+        g_lodNnBoundSkyScat != skyScatView ||
+        g_lodNnBoundSkyTrans != skyTransView ||
+        g_lodNnBoundSkyAerial != skyAerialView ||
+        g_lodNnBoundSunFar != sunFarView ||
+        g_lodNnBoundK2Gi != k2GiView ||
+        g_lodNnBoundK2Dir != k2DirView ||
+        g_lodNnBoundK1Landing != k1LandingBuf ||
+        g_lodNnBoundSparseMask != sparseMaskView ||
+        g_lodNnBoundSpecHitDist != g_rrSpecularHitDistanceView)
+    {
+        if (g_lodNnBoundRtOut != VK_NULL_HANDLE)
+        {
+            FGDeviceWaitIdle(g_device);
+        }
+        VkDescriptorBufferInfo camInfo{g_cameraUboBuffer, 0u, sizeof(CameraUBO)};
+        VkDescriptorImageInfo imgInfos[7]{
+            {VK_NULL_HANDLE, g_rtOutputView, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, g_dlssDepthView, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, g_rrDiffuseAlbedoView, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, g_rrNormalRoughnessView, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, g_orionLodColorView, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, g_orionLodNormalMatView, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, g_orionLodDepthOutView, VK_IMAGE_LAYOUT_GENERAL}
+        };
+        VkDescriptorImageInfo sampInfos[4]{
+            {g_hilLutSampler, skyScatView, hasSkyScat ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {g_hilLutSampler, skyTransView, hasSkyTrans ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {g_hilLutSampler, skyAerialView, hasSkyAerial ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {hasSunFar ? g_sunShadowFarSampler : g_orionLodAtlasSampler, sunFarView,
+             hasSunFar ? g_sunShadowFarLayout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+        };
+        VkDescriptorBufferInfo ssboInfos[5]{
+            {g_lodNnWeightsBuffer, 0u, LOD_NN_WEIGHTS_BYTES},
+            {g_lodNnAdamBuffer, 0u, LOD_NN_ADAM_BYTES},
+            {g_lodNnGradsBuffer, 0u, LOD_NN_GRADS_BYTES},
+            {g_lodNnMetaBuffer, 0u, LOD_NN_META_BYTES},
+            {g_lodNnInferWeightsBuffer, 0u, LOD_NN_WEIGHTS_BYTES}
+        };
+        VkDescriptorImageInfo extraImgInfos[4]{
+            {VK_NULL_HANDLE, k2GiView, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, k2DirView, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, sparseMaskView, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, g_rrSpecularHitDistanceView, VK_IMAGE_LAYOUT_GENERAL}
+        };
+        VkDescriptorBufferInfo landingInfo{k1LandingBuf, 0u, VK_WHOLE_SIZE};
+
+        std::array<VkWriteDescriptorSet, 22> writes{};
+        writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_lodNnDescSet, 0u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &camInfo, nullptr};
+        for (uint32_t i = 0u; i < 7u; ++i)
+        {
+            writes[1u + i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_lodNnDescSet, 1u + i, 0u, 1u,
+                              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &imgInfos[i], nullptr, nullptr};
+        }
+        for (uint32_t i = 0u; i < 4u; ++i)
+        {
+            writes[8u + i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_lodNnDescSet, 8u + i, 0u, 1u,
+                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &sampInfos[i], nullptr, nullptr};
+        }
+        for (uint32_t i = 0u; i < 5u; ++i)
+        {
+            writes[12u + i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_lodNnDescSet, 12u + i, 0u, 1u,
+                               VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ssboInfos[i], nullptr};
+        }
+        writes[17] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_lodNnDescSet, 17u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &extraImgInfos[0], nullptr, nullptr};
+        writes[18] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_lodNnDescSet, 18u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &extraImgInfos[1], nullptr, nullptr};
+        writes[19] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_lodNnDescSet, 19u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &landingInfo, nullptr};
+        writes[20] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_lodNnDescSet, 20u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &extraImgInfos[2], nullptr, nullptr};
+        writes[21] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_lodNnDescSet, 21u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &extraImgInfos[3], nullptr, nullptr};
+        vkUpdateDescriptorSets(g_device, static_cast<uint32_t>(writes.size()), writes.data(), 0u, nullptr);
+
+        g_lodNnBoundCamUbo = g_cameraUboBuffer;
+        g_lodNnBoundRtOut = g_rtOutputView;
+        g_lodNnBoundDepth = g_dlssDepthView;
+        g_lodNnBoundDiffAlb = g_rrDiffuseAlbedoView;
+        g_lodNnBoundNormRough = g_rrNormalRoughnessView;
+        g_lodNnBoundLodCol = g_orionLodColorView;
+        g_lodNnBoundLodNorm = g_orionLodNormalMatView;
+        g_lodNnBoundLodDepth = g_orionLodDepthOutView;
+        g_lodNnBoundSkyScat = skyScatView;
+        g_lodNnBoundSkyTrans = skyTransView;
+        g_lodNnBoundSkyAerial = skyAerialView;
+        g_lodNnBoundSunFar = sunFarView;
+        g_lodNnBoundK2Gi = k2GiView;
+        g_lodNnBoundK2Dir = k2DirView;
+        g_lodNnBoundK1Landing = k1LandingBuf;
+        g_lodNnBoundSparseMask = sparseMaskView;
+        g_lodNnBoundSpecHitDist = g_rrSpecularHitDistanceView;
+    }
+
+    if (g_lodNeuralResetRequested.exchange(false))
+    {
+        g_lodNnLastTrainStep = 0u;
+        VkBufferCopy copyReg{0u, 0u, LOD_NN_WEIGHTS_BYTES};
+        vkCmdCopyBuffer(cmd, g_lodNnInitStagingBuffer, g_lodNnWeightsBuffer, 1u, &copyReg);
+        vkCmdCopyBuffer(cmd, g_lodNnInitStagingBuffer, g_lodNnInferWeightsBuffer, 1u, &copyReg);
+        vkCmdFillBuffer(cmd, g_lodNnAdamBuffer, 0u, LOD_NN_ADAM_BYTES, 0u);
+        vkCmdFillBuffer(cmd, g_lodNnGradsBuffer, 0u, LOD_NN_GRADS_BYTES, 0u);
+        vkCmdFillBuffer(cmd, g_lodNnMetaBuffer, 0u, LOD_NN_META_BYTES, 0u);
+
+        VkMemoryBarrier transferBar{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        transferBar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        transferBar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0u, 1u, &transferBar, 0u, nullptr, 0u, nullptr);
+    }
+
+    VkImageMemoryBarrier preBarriers[5]{};
+    auto setPre = [](VkImageMemoryBarrier& b, VkImage img, VkAccessFlags dst) {
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.dstAccessMask = dst;
+        b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    };
+    setPre(preBarriers[0], g_rtOutputImage, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    setPre(preBarriers[1], g_dlssDepthImage, VK_ACCESS_SHADER_READ_BIT);
+    setPre(preBarriers[2], g_rrDiffuseAlbedoImage, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    setPre(preBarriers[3], g_rrNormalRoughnessImage, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    setPre(preBarriers[4], g_rrSpecularHitDistanceImage, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    VkMemoryBarrier memPreBar{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    memPreBar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    memPreBar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0u, 1u, &memPreBar, 0u, nullptr, 5u, preBarriers);
+
+    uint32_t frameCount = 0u;
+    float jx = 0.0f;
+    float jy = 0.0f;
+    if (g_cameraUboMapped != nullptr)
+    {
+        const CameraUBO* ubo = static_cast<const CameraUBO*>(g_cameraUboMapped);
+        frameCount = ubo->frameCount;
+        GetDLSSFrameJitter(frameCount, jx, jy);
+    }
+
+    static constexpr float kModeStrengths[4] = {0.0f, 0.50f, 0.85f, 1.00f};
+    LodNnPushConstants pc{};
+    pc.width = renderWidth;
+    pc.height = renderHeight;
+    pc.frameSeed = frameCount;
+    pc.flags = (hasSkyScat ? 1u : 0u) | (hasSkyTrans ? 2u : 0u) | (hasSkyAerial ? 4u : 0u) | (hasSunFar ? 8u : 0u) |
+               (hasK1Landing ? 16u : 0u) | (hasK2GiTrace ? 32u : 0u) | (checkSparseMask ? 64u : 0u);
+    pc.jitterX = jx;
+    pc.jitterY = jy;
+    pc.strength = kModeStrengths[std::clamp(mode, 0, 3)];
+
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lodNnPipeLayout,
+        0u, 1u, &g_lodNnDescSet, 0u, nullptr);
+    vkCmdPushConstants(cmd, g_lodNnPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+
+    const bool runTrainThisFrame = (mode > 0) && (g_lodNnLastTrainStep < 120u || (frameCount & 1u) == 0u);
+    if (runTrainThisFrame)
+    {
+        // Pass 1: Self-Supervised Online Training (2,048 samples)
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lodNnTrainPipeline);
+        vkCmdDispatch(cmd, 32u, 1u, 1u);
+
+        VkMemoryBarrier ssboBar{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        ssboBar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        ssboBar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0u, 1u, &ssboBar, 0u, nullptr, 0u, nullptr);
+
+        // Pass 2: Sparse Adam Update + Gradient Clear
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lodNnAdamPipeline);
+        vkCmdDispatch(cmd, (LOD_NN_TOTAL_PARAMS + 255u) / 256u, 1u, 1u);
+
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0u, 1u, &ssboBar, 0u, nullptr, 0u, nullptr);
+    }
+
+    // Pass 3: True Light Color Restoration + Far-Field Differential Radiance Inference
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lodNnInferPipeline);
+    vkCmdDispatch(cmd, (renderWidth + 7u) / 8u, (renderHeight + 7u) / 8u, 1u);
+
+    VkImageMemoryBarrier postRtBarriers[4]{};
+    for (uint32_t i = 0u; i < 4u; ++i)
+    {
+        postRtBarriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        postRtBarriers[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        postRtBarriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        postRtBarriers[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        postRtBarriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        postRtBarriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        postRtBarriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        postRtBarriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    }
+    postRtBarriers[0].image = g_rtOutputImage;
+    postRtBarriers[1].image = g_rrDiffuseAlbedoImage;
+    postRtBarriers[2].image = g_rrNormalRoughnessImage;
+    postRtBarriers[3].image = g_rrSpecularHitDistanceImage;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0u, 0u, nullptr, 0u, nullptr, 4u, postRtBarriers);
+
+    if (mode > 0)
+    {
+        ++g_lodNnLogCounter;
+        if ((g_lodNnLogCounter % 300u) == 0u)
+        {
+            if (g_lodNnHasReadback && g_lodNnReadbackMapped != nullptr)
+            {
+                const LodNnMetaReadback* meta = static_cast<const LodNnMetaReadback*>(g_lodNnReadbackMapped);
+                g_lodNnLastTrainStep = meta->trainStep;
+                char logBuf[192];
+                std::snprintf(logBuf, sizeof(logBuf),
+                    "[ORION-LOD-NN] step=%u valid=%u/2048 meanLoss=%.4f strength=%.2f k2gi=%d",
+                    meta->trainStep, meta->lastValidSamples, meta->lastMeanLoss, pc.strength,
+                    hasK2GiTrace ? 1 : 0);
+                RTLog(std::string(logBuf));
+            }
+            VkBufferCopy rbCopy{0u, 0u, LOD_NN_META_BYTES};
+            vkCmdCopyBuffer(cmd, g_lodNnMetaBuffer, g_lodNnReadbackBuffer, 1u, &rbCopy);
+            g_lodNnHasReadback = true;
+        }
+    }
+}
+
 void clearOrionLodState()
 {
     g_lodEpoch.fetch_add(1u);
+    g_lodNeuralResetRequested.store(true);
     std::lock_guard<std::mutex> ql(g_lodQueueMutex);
     g_pendingQuadColumns.clear();
 }
 
 void destroyOrionLodResources()
 {
+    destroyOrionLodNeuralResources();
     if (g_device != VK_NULL_HANDLE)
     {
         destroyOrionLodRenderTargets();
@@ -1826,12 +2556,21 @@ extern "C" JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_configure
     const bool en = (enabled == JNI_TRUE);
     const int32_t clampedDist = std::clamp<int32_t>(maxDistanceChunks, 32, 256);
 
-    g_lodEnabled.store(en);
+    const bool prevEn = g_lodEnabled.exchange(en);
+    if (prevEn != en)
+    {
+        g_fogFroxelHistoryNeedsClear.store(true);
+    }
     g_lodMaxDistanceChunks.store(clampedDist);
     g_lodSeaLevel.store(seaLevel);
     g_lodMinY.store(minY);
     g_lodMaxY.store(maxY);
     g_lodDimKind.store(dimKind);
+    if (g_lodNeuralLastDimKind != dimKind)
+    {
+        g_lodNeuralLastDimKind = dimKind;
+        g_lodNeuralResetRequested.store(true);
+    }
 
     std::string dirStr;
     if (cacheDir != nullptr)
@@ -1957,6 +2696,12 @@ extern "C" JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_submitOri
 extern "C" JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_submitOrionLodTile(
     JNIEnv*, jclass, jint, jint, jint, jbyteArray, jboolean)
 {
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_setOrionLodNeuralMode(
+    JNIEnv*, jclass, jint mode)
+{
+    g_lodNeuralMode.store(std::clamp(static_cast<int32_t>(mode), 0, 3));
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_clearOrionLod(

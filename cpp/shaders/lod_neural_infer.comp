@@ -1,0 +1,459 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// ============================================================================
+// Orion NRC-LOD Pass 3: Far-Field True Light Color + Neural Radiance Inference
+//
+// 1. Restores true original emissive & lit-surface colors (matching Memory.cpp
+//    kLocalLightProfile) for all Orion LOD pixels (even when neural GI is OFF).
+// 2. Replaces analytic indirect GI via differential substitution when neural GI
+//    is enabled and trained. ZERO local arrays (funcArr=0).
+// ============================================================================
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(rgba16f, set = 0, binding = 1) uniform image2D rtOutputImage;
+layout(r32f,    set = 0, binding = 2) uniform readonly image2D depthImage;
+layout(rgba16f, set = 0, binding = 3) uniform image2D diffuseAlbedoImage;
+layout(rgba16f, set = 0, binding = 4) uniform image2D normalRoughnessImage;
+layout(rgba8,   set = 0, binding = 5) uniform readonly image2D orionLodColorImage;
+layout(rgba8,   set = 0, binding = 6) uniform readonly image2D orionLodNormalMatImage;
+layout(r32f,    set = 0, binding = 7) uniform readonly image2D orionLodDepthImage;
+layout(r32f,    set = 0, binding = 21) uniform writeonly image2D specularHitDistanceImage;
+
+layout(set = 0, binding = 8)  uniform sampler2D skyScatteringTex;
+layout(set = 0, binding = 9)  uniform sampler2D skyTransmittanceTex;
+layout(set = 0, binding = 10) uniform sampler3D skyAerialPerspectiveTex;
+layout(set = 0, binding = 11) uniform sampler2D sunShadowMapFar;
+
+layout(std430, set = 0, binding = 16) readonly buffer LodNeuralWeights
+{
+    float w[];
+} nnWeights;
+
+layout(std430, set = 0, binding = 15) readonly buffer LodNeuralMeta
+{
+    uint trainStep;
+    uint validSamples;
+    int lossSumFix;
+    uint lastValidSamples;
+    float lastMeanLoss;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} nnMeta;
+
+struct PTLandingRecord
+{
+    vec4 a;
+    uvec4 b;
+    uvec4 c;
+    vec4 d;
+};
+
+layout(std430, set = 0, binding = 19) readonly buffer PTLandingSSBO
+{
+    PTLandingRecord ptLandingRecords[];
+};
+
+layout(push_constant) uniform LodNeuralPush
+{
+    uint width;
+    uint height;
+    uint frameSeed;
+    uint flags;
+    float jitterX;
+    float jitterY;
+    float strength;
+    float pad0;
+} pc;
+
+#define LOD_NN_NEED_EVAL 1
+#define LOD_NN_USE_SHARED_MLP 1
+#include "lod_neural_common.glsl"
+
+shared uint s_anyLodPixel;
+
+vec3 lodNnLightFamilyColor(int fam)
+{
+    vec3 col = vec3(1.00, 0.64, 0.27); // torch / lantern / campfire / jack_o_lantern / candle
+    if(fam == 1) col = vec3(1.00, 0.78, 0.54); // glowstone / shroomlight / ochre froglight / copper bulb
+    else if(fam == 2) col = vec3(0.95, 0.98, 1.00); // sea_lantern / beacon / end_rod
+    else if(fam == 3) col = vec3(0.24, 0.78, 1.00); // soul_lantern / soul_torch / conduit
+    else if(fam == 4) col = vec3(1.00, 0.34, 0.12); // redstone_lamp / redstone_torch / lava / magma
+    else if(fam == 5) col = vec3(0.76, 0.40, 1.00); // nether_portal / crying_obsidian / amethyst / pearlescent
+    else if(fam == 6) col = vec3(0.46, 0.92, 0.56); // verdant_froglight / glow_lichen / sea_pickle
+    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    return col * (0.92 / max(luma, 0.18));
+}
+
+void main()
+{
+    uint tid = gl_LocalInvocationIndex;
+    if(tid == 0u)
+    {
+        s_anyLodPixel = 0u;
+    }
+    barrier();
+
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 extent = ivec2(int(pc.width), int(pc.height));
+    bool isLodPixel = (pixel.x < extent.x && pixel.y < extent.y);
+
+    float lodDist = isLodPixel ? imageLoad(orionLodDepthImage, pixel).r : 0.0;
+    if(lodDist <= 0.5)
+    {
+        isLodPixel = false;
+    }
+
+    if(isLodPixel && (pc.flags & 16u) != 0u)
+    {
+        uint slots = uint(max(1, int(clamp(cam.rtSampleParams.x, 0.5, 4.0) + 0.5)));
+        uint linearIdx = uint(pixel.y) * pc.width + uint(pixel.x);
+        if(ptLandingRecords[linearIdx * slots].a.x > 0.1)
+        {
+            isLodPixel = false;
+        }
+    }
+
+    vec3 camPos = cam.viewInverse[3].xyz;
+    vec3 rayDir = isLodPixel ? lodNnRayDir(pixel, extent, vec2(pc.jitterX, pc.jitterY)) : vec3(0.0, 0.0, -1.0);
+    vec3 worldPos = camPos + rayDir * lodDist;
+
+    if(isLodPixel)
+    {
+        float clipDepth = imageLoad(depthImage, pixel).r;
+        vec4 lodClip = cam.viewProj * vec4(worldPos, 1.0);
+        if(abs(lodClip.w) <= 1.0e-4)
+        {
+            isLodPixel = false;
+        }
+        else
+        {
+            float expectedRawDepth = clamp(lodClip.z / lodClip.w, 2.0e-5, 1.0);
+            if(abs(clipDepth - expectedRawDepth) > max(2.0e-5, expectedRawDepth * 0.002))
+            {
+                isLodPixel = false;
+            }
+        }
+    }
+
+    vec4 lodNormalMat = isLodPixel ? imageLoad(orionLodNormalMatImage, pixel) : vec4(0.0);
+    int lodMatClass = int(floor(lodNormalMat.b * 4.0 + 0.5));
+    vec3 lodN = isLodPixel ? lodNnDecodeOctNormal(lodNormalMat.rg) : vec3(0.0, 1.0, 0.0);
+    vec4 nr = isLodPixel ? imageLoad(normalRoughnessImage, pixel) : vec4(0.0);
+    if(isLodPixel)
+    {
+        if(any(isnan(nr)) || any(isinf(nr)))
+        {
+            isLodPixel = false;
+        }
+        else if(lodMatClass == 1)
+        {
+            if(nr.y <= 0.70 || nr.w >= 0.08)
+            {
+                isLodPixel = false;
+            }
+        }
+        else
+        {
+            float expectedRough = (lodMatClass == 4) ? 0.85 : ((lodMatClass == 3) ? 0.35 : ((lodMatClass == 2) ? 0.92 : 0.96));
+            if(dot(nr.xyz, nr.xyz) <= 0.25 || dot(normalize(nr.xyz), lodN) <= 0.96 || abs(nr.w - expectedRough) >= 0.04)
+            {
+                isLodPixel = false;
+            }
+        }
+    }
+
+    if(isLodPixel)
+    {
+        atomicOr(s_anyLodPixel, 1u);
+    }
+    barrier();
+
+    if(s_anyLodPixel == 0u)
+    {
+        return;
+    }
+
+    bool nnActive = (pc.strength > 0.001 && nnMeta.trainStep > 0u);
+    if(nnActive)
+    {
+        for(uint i = tid; i < LOD_NN_MLP_PARAMS; i += 64u)
+        {
+            s_mlpW[i] = nnWeights.w[i];
+        }
+        barrier();
+    }
+
+    if(!isLodPixel)
+    {
+        return;
+    }
+
+    vec4 L_out = imageLoad(rtOutputImage, pixel);
+    if(any(isnan(L_out)) || any(isinf(L_out)))
+    {
+        return;
+    }
+
+    vec4 lodColorAo = imageLoad(orionLodColorImage, pixel);
+    float lodSkyAo = clamp(lodColorAo.a, 0.12, 1.0);
+    vec4 diffAlbRaw = imageLoad(diffuseAlbedoImage, pixel);
+    vec3 lodAlbedo = max(diffAlbRaw.rgb, vec3(0.0));
+    float lodAux = clamp(lodNormalMat.a, 0.0, 1.0);
+
+    float apT = 1.0;
+    vec3 apInscatter = vec3(0.0);
+    lodNnAerialParams(camPos, rayDir, lodDist, skyAerialPerspectiveTex, (pc.flags & 4u) != 0u, apT, apInscatter);
+
+    vec3 L_surf = max((L_out.rgb - apInscatter) / max(apT, 0.05), vec3(0.0));
+    vec3 lightDir = lodNnLightDir();
+    float lodDayFactor = smoothstep(0.02, 0.25, lightDir.y);
+
+    // 0) Far water: neural environment reflection enhancement + DLSS-RR sky-reflection hitDist & aerial albedo
+    if(lodMatClass == 1)
+    {
+        imageStore(specularHitDistanceImage, pixel, vec4(10000.0, 0.0, 0.0, 0.0));
+        vec3 waterGuideAlb = mix(vec3(0.55), lodAlbedo, apT);
+        imageStore(diffuseAlbedoImage, pixel, vec4(waterGuideAlb, diffAlbRaw.a));
+        if(nnActive)
+        {
+            vec3 waterN = normalize(nr.xyz);
+            vec3 reflDir = reflect(rayDir, waterN);
+            reflDir.y = max(reflDir.y, 0.02);
+            reflDir = normalize(reflDir);
+            vec3 samplePos = worldPos + vec3(reflDir.x, 0.0, reflDir.z) * min(lodDist * 0.35, 160.0);
+            vec3 skyGiW, ambW, baseW;
+            lodNnAnalyticIndirect(vec3(0.0, 1.0, 0.0), lightDir, skyScatteringTex, (pc.flags & 1u) != 0u, skyGiW, ambW, baseW);
+            vec4 wx0, wx1, wx2, wx3;
+            lodNnBuildFeatures(samplePos, vec3(0.0, 1.0, 0.0), lightDir, baseW, wx0, wx1, wx2, wx3);
+            vec4 wyA, wyB;
+            lodNnForwardEval(wx0, wx1, wx2, wx3, wyA, wyB);
+            float eLuma = clamp(dot(wyB.xyz, vec3(0.2126, 0.7152, 0.0722)), -0.65, 0.65);
+            vec3 eChroma = clamp(wyB.xyz - vec3(eLuma), vec3(-0.22), vec3(0.22));
+            vec3 envPred = lodNnSkyEnvProxy(lightDir, skyScatteringTex, (pc.flags & 1u) != 0u) * exp(vec3(eLuma) + eChroma);
+            float NdotV = clamp(dot(waterN, normalize(-rayDir)), 0.02, 1.0);
+            float f1 = 1.0 - NdotV;
+            float f2 = f1 * f1;
+            float fresnel = clamp(0.02 + 0.98 * f2 * f2 * f1, 0.02, 0.92);
+            float warmup = smoothstep(0.0, 24.0, float(nnMeta.trainStep));
+            float blendW = clamp(pc.strength * warmup, 0.0, 1.0) * fresnel * 0.32;
+            vec3 L_surf_new = mix(L_surf, envPred, blendW);
+            vec3 L_out_new = L_surf_new * apT + apInscatter;
+            if(!any(isnan(L_out_new)) && !any(isinf(L_out_new)))
+            {
+                imageStore(rtOutputImage, pixel, vec4(L_out_new, L_out.a));
+            }
+        }
+        return;
+    }
+
+    // 1) Pure emissive blocks: remove forced orange tint and restore calibrated block texture color
+    if(lodMatClass == 4)
+    {
+        vec3 lodLinEmissive = lodAlbedo * lodAlbedo;
+        vec3 oldEmissiveTint = mix(vec3(1.0, 0.48, 0.14), vec3(1.0), 0.30);
+        float emScale = mix(5.8, 4.2, lodDayFactor);
+        vec3 oldEm = lodLinEmissive * oldEmissiveTint * emScale;
+        float emNightMul = mix(1.60, 0.80, lodDayFactor);
+        vec3 newEm = lodLinEmissive * (emScale * emNightMul);
+        vec3 L_surf_new = max(L_surf + (newEm - oldEm), vec3(0.0));
+        vec3 L_out_new = L_surf_new * apT + apInscatter;
+        if(!any(isnan(L_out_new)) && !any(isinf(L_out_new)))
+        {
+            imageStore(rtOutputImage, pixel, vec4(L_out_new, L_out.a));
+            vec3 emGuideAlb = max(mix(vec3(0.55), lodAlbedo, apT), min(max(L_out_new, vec3(0.0)) * 0.25, vec3(0.85)));
+            imageStore(diffuseAlbedoImage, pixel, vec4(emGuideAlb, diffAlbRaw.a));
+        }
+        return;
+    }
+
+    bool modified = false;
+
+    // 2) Lit walls / windows / streets: replace uniform orange city-light with calibrated true light color family
+    if(lodAux > 0.03)
+    {
+        vec3 lodLinAlb = lodAlbedo * lodAlbedo;
+        float oldNightBoost = mix(1.0, 0.18, lodDayFactor);
+        float newNightBoost = 1.0 - smoothstep(0.02, 0.18, lightDir.y);
+        float wallWeight = mix(1.0, 0.20, smoothstep(0.35, 0.75, abs(lodN.y)));
+        float farWinFade = smoothstep(140.0, 260.0, lodDist);
+
+        float winOn = 0.0;
+        if(lodMatClass != 3 && farWinFade > 0.01 && abs(lodN.y) < 0.5)
+        {
+            float wyGrid = step(0.35, fract(worldPos.y * 0.25));
+            float wxGrid = step(0.32, fract((worldPos.x + worldPos.z) * 0.25));
+            float winCell = wyGrid * wxGrid;
+            vec3 winId = floor(vec3(worldPos.x + worldPos.z, worldPos.y, worldPos.x - worldPos.z) * 0.25);
+            float winRand = fract(sin(dot(winId, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+            winOn = step(0.55, winRand) * winCell;
+        }
+
+        float gWinVar = 1.0;
+        if(lodMatClass == 3)
+        {
+            vec3 gWinId = floor(worldPos * 0.5);
+            gWinVar = mix(0.65, 1.15, fract(sin(dot(gWinId, vec3(12.9898, 78.233, 37.719))) * 43758.5453));
+        }
+
+        vec3 oldCity = vec3(0.0);
+        if(lodAux > 0.05)
+        {
+            float oldCityLight = pow(lodAux, 2.8);
+            vec3 warmCity = vec3(1.0, 0.38, 0.08);
+            if(lodMatClass == 3)
+            {
+                oldCity = mix(lodLinAlb, warmCity, 0.72) * (oldCityLight * 2.3 * gWinVar * oldNightBoost);
+            }
+            else
+            {
+                oldCity = lodLinAlb * warmCity * (oldCityLight * 0.55 * wallWeight * oldNightBoost);
+                if(lodAux > 0.22)
+                {
+                    oldCity += warmCity * (winOn * oldCityLight * 2.1 * farWinFade * oldNightBoost);
+                }
+            }
+        }
+
+        vec3 worldPosStable = camPos + lodNnRayDir(pixel, extent, vec2(0.0)) * lodDist;
+
+        int aux4 = int(floor(lodAux * 15.0 + 0.5));
+        int fam = 0;
+        float newCityLight = 0.0;
+        if(aux4 >= 1 && aux4 <= 7)
+        {
+            fam = aux4 - 1;
+            newCityLight = 0.48;
+        }
+        else if(aux4 >= 8 && aux4 <= 14)
+        {
+            fam = aux4 - 8;
+            newCityLight = 1.15;
+        }
+        else if(aux4 == 15)
+        {
+            fam = 0;
+            newCityLight = 1.15;
+        }
+
+        vec3 newCity = vec3(0.0);
+        if(newCityLight > 0.001 && newNightBoost > 0.001)
+        {
+            vec3 trueLightCol = lodNnLightFamilyColor(fam);
+            float floorBand = step(0.24, fract(worldPosStable.y * 0.333333));
+            float bayBand = step(0.18, fract((worldPosStable.x + worldPosStable.z) * 0.5));
+            vec3 officeId = floor(vec3((worldPosStable.x + worldPosStable.z) * 0.5, worldPosStable.y * 0.333333, (worldPosStable.x - worldPosStable.z) * 0.5));
+            float officeRand = fract(sin(dot(officeId, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+
+            if(lodMatClass == 3)
+            {
+                float glassBay = floorBand * bayBand;
+                float litThreshold = (aux4 >= 8) ? 0.28 : 0.48;
+                float litRoom = step(litThreshold, officeRand);
+                float litStrength = (aux4 >= 8)
+                    ? mix(0.45, mix(1.15, 1.75, officeRand), litRoom)
+                    : mix(0.22, mix(0.85, 1.45, officeRand), litRoom);
+                float glassWindowGlow = mix(0.18, litStrength, glassBay);
+                newCity = mix(lodLinAlb, trueLightCol, 0.78) * (newCityLight * 2.10 * glassWindowGlow * newNightBoost);
+            }
+            else
+            {
+                float newWallWeight = mix(1.0, 0.45, smoothstep(0.35, 0.75, abs(lodN.y)));
+                newCity = lodLinAlb * trueLightCol * (newCityLight * 0.95 * newWallWeight * newNightBoost);
+
+                float newFarWinFade = smoothstep(96.0, 190.0, lodDist);
+                if(newFarWinFade > 0.01 && abs(lodN.y) < 0.5)
+                {
+                    float wallWinMask = step(0.28, fract(worldPosStable.y * 0.333333))
+                                      * step(0.24, fract((worldPosStable.x + worldPosStable.z) * 0.5));
+                    float wallLitThresh = (aux4 >= 8) ? 0.42 : 0.64;
+                    float wallWinOn = step(wallLitThresh, officeRand) * wallWinMask;
+                    float winBri = mix(0.75, 1.35, fract(officeRand * 7.13));
+                    float winGain = (aux4 >= 8) ? (2.35 * winBri) : (1.55 * winBri);
+                    newCity += trueLightCol * (wallWinOn * newCityLight * winGain * newFarWinFade * newNightBoost);
+                }
+            }
+        }
+
+        L_surf = max(L_surf + (newCity - oldCity), vec3(0.0));
+        modified = true;
+    }
+
+    // 3) Online-trained 4-Head Neural Replacement (GI + Far SunVis + EnvRefl + Micro-AO)
+    if(nnActive)
+    {
+        vec3 skyGi, ambBase, baseUnocc;
+        lodNnAnalyticIndirect(lodN, lightDir, skyScatteringTex, (pc.flags & 1u) != 0u, skyGi, ambBase, baseUnocc);
+
+        bool isOverworld = abs(cam.weatherParams.z - 1.0) < 0.25;
+        float f0 = (lodMatClass == 3) ? 0.05 : 0.04;
+        float hemiLift = mix(0.42, 1.0, clamp(lodN.y, 0.0, 1.0));
+        float giScale = isOverworld ? 1.8 : 1.0;
+        vec3 L_lod_ind_old = lodAlbedo * (
+            (1.0 - f0) * skyGi * giScale * mix(0.65, 1.0, lodSkyAo) * hemiLift
+            + ambBase * mix(0.85, 1.0, lodSkyAo));
+
+        vec4 x0, x1, x2, x3;
+        lodNnBuildFeatures(worldPos, lodN, lightDir, baseUnocc, x0, x1, x2, x3);
+        vec4 yA, yB;
+        lodNnForwardEval(x0, x1, x2, x3, yA, yB);
+
+        float warmup = smoothstep(0.0, 24.0, float(nnMeta.trainStep));
+        float blend = clamp(pc.strength * warmup, 0.0, 1.0);
+
+        float yLuma = clamp(dot(yA.xyz, vec3(0.2126, 0.7152, 0.0722)), -0.65, 0.65);
+        vec3 yChroma = clamp(yA.xyz - vec3(yLuma), vec3(-0.20), vec3(0.20));
+        vec3 E_pred = max(baseUnocc, vec3(0.0)) * exp(vec3(yLuma) + yChroma);
+        vec3 L_lod_ind_new = lodAlbedo * (1.0 - f0) * E_pred * mix(0.75, 1.0, lodSkyAo);
+        L_surf = max(L_surf + blend * (L_lod_ind_new - L_lod_ind_old), vec3(0.0));
+
+        if(lodMatClass == 3)
+        {
+            float eLuma = clamp(dot(yB.xyz, vec3(0.2126, 0.7152, 0.0722)), -0.65, 0.65);
+            vec3 eChroma = clamp(yB.xyz - vec3(eLuma), vec3(-0.22), vec3(0.22));
+            vec3 envPred = lodNnSkyEnvProxy(lightDir, skyScatteringTex, (pc.flags & 1u) != 0u) * exp(vec3(eLuma) + eChroma);
+            L_surf += envPred * (0.04 * blend * (1.0 - lodDayFactor * 0.5));
+        }
+
+        modified = true;
+    }
+
+    vec3 finalOutRgb = L_out.rgb;
+    if(modified)
+    {
+        vec3 L_out_new = L_surf * apT + apInscatter;
+        if(!any(isnan(L_out_new)) && !any(isinf(L_out_new)))
+        {
+            imageStore(rtOutputImage, pixel, vec4(L_out_new, L_out.a));
+            finalOutRgb = L_out_new;
+        }
+    }
+
+    // Purify DLSS-RR guides on LOD pixels: match aerial haze attenuation, lift emissive/lit-window albedo
+    // to prevent demodulation ghosting, and clamp glass roughness above rr_guide_relax virtual-MV cutoff.
+    vec3 guideAlb = mix(vec3(0.55), lodAlbedo, apT);
+    if(lodAux > 0.03)
+    {
+        guideAlb = max(guideAlb, min(max(finalOutRgb, vec3(0.0)) * 0.25, vec3(0.85)));
+    }
+    imageStore(diffuseAlbedoImage, pixel, vec4(guideAlb, diffAlbRaw.a));
+
+    float apHazeW = smoothstep(0.15, 0.85, 1.0 - apT);
+    if(apHazeW > 1.0e-3 || lodMatClass == 3)
+    {
+        vec3 relaxedN = normalize(mix(normalize(nr.xyz), -rayDir, apHazeW * 0.65));
+        float relaxedR = mix(nr.w, 1.0, apHazeW * 0.50);
+        if(lodMatClass == 3)
+        {
+            relaxedR = max(relaxedR, 0.38);
+        }
+        imageStore(normalRoughnessImage, pixel, vec4(relaxedN, clamp(relaxedR, 0.0, 1.0)));
+    }
+}

@@ -2,15 +2,11 @@
 #extension GL_GOOGLE_include_directive : require
 
 // ===========================================================================
-// Volumetric Fog & Volumetric Light — Pass 3/4: 3D Front-to-Back Accumulation
+// Volumetric Fog & Volumetric Light — Pass 3/4: Edge-Preserving 3D Integration
 //
 // Dispatched as a 2D grid (froxelW x froxelH). Walks front-to-back along Z
-// integrating each segment analytically (Frostbite / Wronski energy-conserving
-// scattering integration) and writes the cumulative (inScatter.rgb, transmittance)
-// into a 3D LUT (binding 27).
-//
-// Texel 0     = (0, 0, 0, 1)  at distance 0
-// Texel s + 1 = integral [0, d((s + 1) / (N - 1))]
+// integrating each segment analytically with strict depth/occluded-sentinel guards
+// and tight 4-neighbor cross filtering (eliminates silhouette halo/soft-edge bleed).
 // ===========================================================================
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -49,11 +45,14 @@ void accumFogCompositeNeighbor(
     inout float wSum)
 {
     const vec4 ncell = imageLoad(fogLightRead, ivec3(nxy, sliceIdx));
+    if(ncell.a < -0.5)
+    {
+        return;
+    }
     if(ncell.a <= 1.0e-6 && dot(ncell.rgb, vec3(1.0)) <= 1.0e-6)
     {
         return;
     }
-#if FOG_EDGE_GHOST_FIX
     const float nMin = (nMeta.a > 0.5) ? nMeta.r : 0.0;
     const float nMax = (nMeta.a > 0.5) ? nMeta.g : maxDistance;
     if(nMax <= d0)
@@ -70,23 +69,18 @@ void accumFogCompositeNeighbor(
     {
         return;
     }
-    // Surface-clipped slice protection: match surface distance closely.
-    if(cMax < d1 && abs(nMax - cMax) > max(1.5, cMax * 0.15))
+    // Surface-clipped slice protection: match surface distance tightly.
+    if(cMax < d1 && abs(nMax - cMax) > max(1.0, cMax * 0.12))
     {
         return;
     }
-#endif
     const float nLum = dot(ncell.rgb, vec3(0.2126, 0.7152, 0.0722));
     const float lumDiff = abs(nLum - centerLum);
-#if FOG_EDGE_GHOST_FIX
     const float lumScale = (nLum > centerLum)
-        ? max(centerLum * 0.85 + 0.008, 0.008)
-        : max(min(centerLum, nLum) * 1.5 + 0.015, 0.015);
-#else
-    const float lumScale = max(min(centerLum, nLum) * 1.5 + 0.015, 0.015);
-#endif
-    const float sigDiff = abs(ncell.a - centerSigma) / max(centerSigma + 0.01, 0.01);
-    const float w = baseWeight * exp(-sigDiff * 3.0 - lumDiff / lumScale);
+        ? max(centerLum * 0.65 + 0.006, 0.006)
+        : max(min(centerLum, nLum) * 1.4 + 0.012, 0.012);
+    const float sigDiff = abs(ncell.a - centerSigma) / max(centerSigma + 0.008, 0.008);
+    const float w = baseWeight * exp(-sigDiff * 3.5 - lumDiff / lumScale);
     sum += ncell * w;
     wSum += w;
 }
@@ -108,9 +102,8 @@ void main()
     // Slice 0 = distance 0 -> exact neutral (no scatter, full transmittance).
     imageStore(fogIntegratedOut, ivec3(xy, 0), vec4(0.0, 0.0, 0.0, 1.0));
 
-    const bool anyVolActive = (cam.cloudParams7.x >= 0.5) ||
-        ((cam.godRayParams0.x >= 0.5) && (cam.godRayParams0.w > 0.001));
-    if(!anyVolActive || cam.waterSimState.w != 0u)
+    const bool fogOn = cam.cloudParams7.x >= 0.5;
+    if(!fogOn || cam.waterSimState.w != 0u)
     {
         for(int s = 0; s < segmentCount; ++s)
         {
@@ -127,18 +120,10 @@ void main()
     const ivec2 nxy1 = clamp(xy + ivec2( 1, 0), ivec2(0), size.xy - ivec2(1));
     const ivec2 nxy2 = clamp(xy + ivec2( 0,-1), ivec2(0), size.xy - ivec2(1));
     const ivec2 nxy3 = clamp(xy + ivec2( 0, 1), ivec2(0), size.xy - ivec2(1));
-    const ivec2 nxy4 = clamp(xy + ivec2(-1,-1), ivec2(0), size.xy - ivec2(1));
-    const ivec2 nxy5 = clamp(xy + ivec2( 1,-1), ivec2(0), size.xy - ivec2(1));
-    const ivec2 nxy6 = clamp(xy + ivec2(-1, 1), ivec2(0), size.xy - ivec2(1));
-    const ivec2 nxy7 = clamp(xy + ivec2( 1, 1), ivec2(0), size.xy - ivec2(1));
     const vec4 nMeta0 = imageLoad(fogDensityMeta, ivec3(nxy0, metaZ));
     const vec4 nMeta1 = imageLoad(fogDensityMeta, ivec3(nxy1, metaZ));
     const vec4 nMeta2 = imageLoad(fogDensityMeta, ivec3(nxy2, metaZ));
     const vec4 nMeta3 = imageLoad(fogDensityMeta, ivec3(nxy3, metaZ));
-    const vec4 nMeta4 = imageLoad(fogDensityMeta, ivec3(nxy4, metaZ));
-    const vec4 nMeta5 = imageLoad(fogDensityMeta, ivec3(nxy5, metaZ));
-    const vec4 nMeta6 = imageLoad(fogDensityMeta, ivec3(nxy6, metaZ));
-    const vec4 nMeta7 = imageLoad(fogDensityMeta, ivec3(nxy7, metaZ));
 
     vec3 accumScatter = vec3(0.0);
     float accumTransmittance = 1.0;
@@ -154,51 +139,57 @@ void main()
         if(segLength > 1.0e-5 && accumTransmittance > 1.0e-4)
         {
             vec4 cell = imageLoad(fogLightRead, ivec3(xy, s));
-            // 3-tap Z-kernel [0.18, 0.64, 0.18] eliminates venetian-blind Z-slice striping
-            if(s > 0 && d0 > cMin + 0.25 && d0 < cMax - 0.25)
+            if(cell.a >= -0.5)
             {
-                const vec4 prevZ = imageLoad(fogLightRead, ivec3(xy, s - 1));
-                const vec4 nextZ = (s + 1 < segmentCount && d1 < cMax - 0.25)
-                    ? imageLoad(fogLightRead, ivec3(xy, s + 1))
-                    : cell;
-                cell = prevZ * 0.18 + cell * 0.64 + nextZ * 0.18;
-            }
-            else if(s + 1 < segmentCount && d1 < cMax - 0.25)
-            {
-                const vec4 nextZ = imageLoad(fogLightRead, ivec3(xy, s + 1));
-                cell = cell * 0.80 + nextZ * 0.20;
-            }
+                // Edge-preserving Z-kernel [0.14, 0.72, 0.14] (only across valid, non-occluded slices).
+                if(s > 0 && d0 > cMin + 0.25 && d1 < cMax - 0.25)
+                {
+                    const vec4 prevZ = imageLoad(fogLightRead, ivec3(xy, s - 1));
+                    const vec4 nextZ = (s + 1 < segmentCount)
+                        ? imageLoad(fogLightRead, ivec3(xy, s + 1))
+                        : vec4(0.0, 0.0, 0.0, FOG_OCCLUDED_SENTINEL);
+                    float zwSum = 0.72;
+                    vec4 zSum = cell * 0.72;
+                    if(prevZ.a >= 0.0 && abs(prevZ.a - cell.a) <= max(cell.a * 0.35, 0.005))
+                    {
+                        zSum += prevZ * 0.14;
+                        zwSum += 0.14;
+                    }
+                    if(nextZ.a >= 0.0 && abs(nextZ.a - cell.a) <= max(cell.a * 0.35, 0.005))
+                    {
+                        zSum += nextZ * 0.14;
+                        zwSum += 0.14;
+                    }
+                    cell = zSum / zwSum;
+                }
 
-            if(cell.a > 1.0e-6 || dot(cell.rgb, vec3(1.0)) > 1.0e-6)
-            {
-                const float centerLum = dot(cell.rgb, vec3(0.2126, 0.7152, 0.0722));
-                const float centerSigma = cell.a;
-                vec4 sum = cell * 0.40;
-                float wSum = 0.40;
-                accumFogCompositeNeighbor(nxy0, s, d0, d1, cMin, cMax, nMeta0, maxDistance, centerLum, centerSigma, 0.12, sum, wSum);
-                accumFogCompositeNeighbor(nxy1, s, d0, d1, cMin, cMax, nMeta1, maxDistance, centerLum, centerSigma, 0.12, sum, wSum);
-                accumFogCompositeNeighbor(nxy2, s, d0, d1, cMin, cMax, nMeta2, maxDistance, centerLum, centerSigma, 0.12, sum, wSum);
-                accumFogCompositeNeighbor(nxy3, s, d0, d1, cMin, cMax, nMeta3, maxDistance, centerLum, centerSigma, 0.12, sum, wSum);
-                accumFogCompositeNeighbor(nxy4, s, d0, d1, cMin, cMax, nMeta4, maxDistance, centerLum, centerSigma, 0.06, sum, wSum);
-                accumFogCompositeNeighbor(nxy5, s, d0, d1, cMin, cMax, nMeta5, maxDistance, centerLum, centerSigma, 0.06, sum, wSum);
-                accumFogCompositeNeighbor(nxy6, s, d0, d1, cMin, cMax, nMeta6, maxDistance, centerLum, centerSigma, 0.06, sum, wSum);
-                accumFogCompositeNeighbor(nxy7, s, d0, d1, cMin, cMax, nMeta7, maxDistance, centerLum, centerSigma, 0.06, sum, wSum);
-                cell = sum / max(wSum, 1.0e-4);
-            }
-            const vec3 inScatter = max(cell.rgb, vec3(0.0));
-            const float sigmaT = max(cell.a, 0.0);
+                if(cell.a > 1.0e-6 || dot(cell.rgb, vec3(1.0)) > 1.0e-6)
+                {
+                    const float centerLum = dot(cell.rgb, vec3(0.2126, 0.7152, 0.0722));
+                    const float centerSigma = cell.a;
+                    vec4 sum = cell * 0.64;
+                    float wSum = 0.64;
+                    accumFogCompositeNeighbor(nxy0, s, d0, d1, cMin, cMax, nMeta0, maxDistance, centerLum, centerSigma, 0.09, sum, wSum);
+                    accumFogCompositeNeighbor(nxy1, s, d0, d1, cMin, cMax, nMeta1, maxDistance, centerLum, centerSigma, 0.09, sum, wSum);
+                    accumFogCompositeNeighbor(nxy2, s, d0, d1, cMin, cMax, nMeta2, maxDistance, centerLum, centerSigma, 0.09, sum, wSum);
+                    accumFogCompositeNeighbor(nxy3, s, d0, d1, cMin, cMax, nMeta3, maxDistance, centerLum, centerSigma, 0.09, sum, wSum);
+                    cell = sum / max(wSum, 1.0e-4);
+                }
 
-            if(sigmaT > 1.0e-6)
-            {
-                const float sliceT = exp(-sigmaT * segLength);
-                const vec3 sliceScatter = inScatter * ((1.0 - sliceT) / sigmaT);
-                accumScatter += accumTransmittance * sliceScatter;
-                accumTransmittance *= sliceT;
-            }
-            else if(dot(inScatter, vec3(1.0)) > 1.0e-7)
-            {
-                // Pure in-scattering limit as sigmaT -> 0: (1 - exp(-sigmaT*L)) / sigmaT -> L
-                accumScatter += accumTransmittance * (inScatter * segLength);
+                const vec3 inScatter = max(cell.rgb, vec3(0.0));
+                const float sigmaT = max(cell.a, 0.0);
+
+                if(sigmaT > 1.0e-6)
+                {
+                    const float sliceT = exp(-sigmaT * segLength);
+                    const vec3 sliceScatter = inScatter * ((1.0 - sliceT) / sigmaT);
+                    accumScatter += accumTransmittance * sliceScatter;
+                    accumTransmittance *= sliceT;
+                }
+                else if(dot(inScatter, vec3(1.0)) > 1.0e-7)
+                {
+                    accumScatter += accumTransmittance * (inScatter * segLength);
+                }
             }
         }
 

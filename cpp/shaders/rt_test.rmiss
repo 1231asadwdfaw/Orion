@@ -11,17 +11,10 @@ layout(binding = 2, set = 0) uniform CameraProperties {
     #include "camera_ubo.glsl"
 } cam;
 
-// The Tyndall cloud field needs the same two 3D noise samplers the raygen
-// already binds in this set (38/39).  The include is the single source of
-// cloud density shared by the primary compute pass, reflections and shadows.
+// 360-degree Octahedral Neural Cloud Reflection Sky-Dome for secondary rays (reflection / glass refraction).
+// Baked by cloud_refl_dome.comp into binding 104 (zero 20-step march in .rmiss).
 #ifndef RMISS_SKIP_CLOUDS
-layout(binding = 38, set = 0) uniform sampler3D cloudShapeNoise;
-layout(binding = 39, set = 0) uniform sampler3D cloudCurlNoise;
-
-#include "tyndall_cloud_field.glsl"
-// 高层平面云（2026-10-02 C 档）。必须在 tyndall_cloud_field.glsl 之后 ——
-// 它复用那里的 tyndallTime / tyndallSphereRoots / tyndallNoiseLod / TYNDALL_RADIUS。
-#include "high_cloud_field.glsl"
+layout(binding = 104, set = 0) uniform sampler2D cloudReflDome;
 #endif
 
 // Physical sky scattering and sun transmittance are precomputed by
@@ -77,27 +70,7 @@ const uint RT_STATE_NO_SUN_DISK_BIT = 1u << 14u;
 const uint RT_STATE_NO_SUN_GLOW_BIT    = 1u << 15u;
 const uint RT_STATE_GI_SKIP_CLOUDS_BIT = 1u << 19u;
 
-// 球形壳体求交算法
-bool RayIntersectSphereSolution(vec3 RayOrigin, vec3 RayDirection, vec4 Sphere, inout vec2 Solutions) {
-    vec3 LocalPosition = RayOrigin - Sphere.xyz;
-    float LocalPositionSqr = dot(LocalPosition, LocalPosition);
-
-    vec3 QuadraticCoef;
-    QuadraticCoef.x = dot(RayDirection, RayDirection);
-    QuadraticCoef.y = 2.0 * dot(RayDirection, LocalPosition);
-    QuadraticCoef.z = LocalPositionSqr - Sphere.w * Sphere.w;
-
-    float Discriminant = QuadraticCoef.y * QuadraticCoef.y - 4.0 * QuadraticCoef.x * QuadraticCoef.z;
-
-    if (Discriminant >= 0.0) {
-        float SqrtDiscriminant = sqrt(Discriminant);
-        Solutions = (-QuadraticCoef.y + vec2(-1.0, 1.0) * SqrtDiscriminant) / (2.0 * QuadraticCoef.x);
-        return true;
-    }
-    return false;
-}
-
-// 3D 分形噪声
+// 3D 分形噪声（orbWisps / orbPlasma 使用）
 float hash3D(vec3 p) {
     p = fract(p * vec3(123.34, 456.21, 789.12));
     p += dot(p, p + 34.45);
@@ -126,117 +99,6 @@ float fbm3D(vec3 p) {
     }
     return f;
 }
-
-// Henyey-Greenstein 相函数
-float henyeyGreenstein(float cosTheta, float g) {
-    float g2 = g * g;
-    return (1.0 - g2) / (4.0 * 3.14159265 * pow(1.0 + g2 - 2.0 * g * cosTheta, 1.5));
-}
-
-// 云的双瓣 HG 常量，必须与 volumetric_clouds.comp 的 CLOUD_PHASE_* 逐位一致，
-// 否则反射里的云与主视野的云会有一道亮度接缝。
-const float CLOUD_PHASE_FORWARD_G = 0.80;
-const float CLOUD_PHASE_BACK_G = -0.35;
-const float CLOUD_PHASE_BACK_MIX = 0.30;
-
-// 次级光线（反射/折射）的体积云：与主视野 compute 管线共用同一套 Tyndall 云场
-// （tyndall_cloud_field.glsl），云的形状/位置/天气响应与天空逐位一致。
-// 光照为主管线的简化版：不做逐步光线行军，用「密度 × 云厚 × 高度」的解析
-// 自阴影近似（exp(-lightOD*1.35)），视觉上保住亮顶暗底，省 12x N 次密度采样。
-#if 0
-// 旧 fbm 行军（与 Tyndall 场完全不同源，形状对不上且能量标定失效，
-// 反射里基本不可见）——按死代码保留。
-vec4 sampleVolumetricClouds(vec3 rayOriginKm, vec3 rayDir, vec3 sunDir) {
-    vec3 cloudLayerCenter = vec3(0.0, -6360.0, 0.0);
-    float bottomRadius = 6360.0 + 2.5; // 降低云层底高，使其更容易被看到
-    float topRadius = 6360.0 + 6.0;
-
-    vec2 tTop = vec2(-1.0);
-    vec2 tBottom = vec2(-1.0);
-
-    float TMin = 0.0;
-    float TMax = 0.0;
-
-    if (RayIntersectSphereSolution(rayOriginKm, rayDir, vec4(cloudLayerCenter, topRadius), tTop)) {
-        if (RayIntersectSphereSolution(rayOriginKm, rayDir, vec4(cloudLayerCenter, bottomRadius), tBottom)) {
-            bool topValid = all(greaterThan(tTop, vec2(0.0)));
-            bool bottomValid = all(greaterThan(tBottom, vec2(0.0)));
-
-            float tempTop = topValid ? min(tTop.x, tTop.y) : max(tTop.x, tTop.y);
-            float tempBottom = bottomValid ? min(tBottom.x, tBottom.y) : max(tBottom.x, tBottom.y);
-            TMin = min(tempBottom, tempTop);
-            TMax = max(tempBottom, tempTop);
-        } else {
-            TMin = tTop.x;
-            TMax = tTop.y;
-        }
-    } else {
-        return vec4(0.0, 0.0, 0.0, 1.0);
-    }
-
-    TMin = max(0.0, TMin) * 100000.0;
-    TMax = max(0.0, TMax) * 100000.0;
-
-    // 放宽地平线限制，允许在平视时也能看到云层延伸到天边
-    if (TMax <= TMin || rayDir.y < -0.05) {
-        return vec4(0.0, 0.0, 0.0, 1.0);
-    }
-
-    // 2026-11-09：这条 fallback 行军**只服务次级射线** —— 调用点在同文件
-    // :1358 被 `purpose != RT_PURPOSE_PRIMARY_SKY` 包着（主视图天空的云由
-    // volumetric_clouds_v5.comp 合成）。所以 24 步的"细腻"在这里是白付：
-    // 反射/玻璃后的云最终还要被 RR 重投影 + 低分辨率重建。降到 8 步。
-    // 回退：-DCLOUD_SECONDARY_FALLBACK_STEPS=24。
-#ifndef CLOUD_SECONDARY_FALLBACK_STEPS
-#define CLOUD_SECONDARY_FALLBACK_STEPS 8
-#endif
-    int steps = CLOUD_SECONDARY_FALLBACK_STEPS;
-    // 2026-09-30 远处云马赛克修复（与 volumetric_clouds.comp 同步）：
-    // 掠射弦长钳到 48km，避免固定 24 步摊在几十公里上出块状马赛克。
-    endDistance = min(endDistance, startDistance + 48000.0);
-    float dt = (TMax - TMin) / float(steps);
-    float transmittance = 1.0;
-    vec3 accumColor = vec3(0.0);
-    vec3 wind = vec3(float(cam.frameCount) * 15.0, 0.0, float(cam.frameCount) * 8.0);
-
-    for (int i = 0; i < steps; ++i) {
-        float t = TMin + (float(i) + 0.5) * dt;
-        vec3 worldPos = rayDir * t + wind;
-
-        // 调整噪声频率与密度阈值，让云层清晰可见且浓密
-        float baseNoise = fbm3D(worldPos * 0.00003);
-        float heightGradient = smoothstep(0.0, 0.2, fract(t / (TMax - TMin + 1e-5))) *
-                               (1.0 - smoothstep(0.8, 1.0, fract(t / (TMax - TMin + 1e-5))));
-        float density = max(0.0, baseNoise - 0.22) * heightGradient * 2.2;
-
-        if (density > 0.005) {
-            float sunAttenuation = exp(-density * 0.3);
-            float cosTheta = dot(rayDir, sunDir);
-            float phase = henyeyGreenstein(cosTheta, 0.4);
-
-            // The caller already swapped in the moon direction after sunset, so
-            // the light *direction* is correct here, but this fallback march
-            // still lit the deck with full daytime energy and ambient.  Use the
-            // same 2.5% moonlight ratio as the primary cloud pass.
-            float cycleElevation = sin(fract(cam.historyParams.w) * 6.28318530718) *
-                0.81915204429;
-            float dayAmount = smoothstep(-0.03, 0.03, cycleElevation);
-            vec3 sunColor = vec3(1.0, 0.96, 0.9) *
-                mix(4.5 * (0.03 / 1.22077458876), 4.5, dayAmount);
-            vec3 ambientColor = vec3(0.35, 0.45, 0.65) * mix(0.03, 1.0, dayAmount);
-
-            vec3 stepColor = (sunColor * sunAttenuation * phase + ambientColor) * density * (dt * 0.0001);
-
-            accumColor += transmittance * stepColor;
-            transmittance *= exp(-density * (dt * 0.0001) * 0.15);
-
-            if (transmittance < 0.05) break;
-        }
-    }
-
-    return vec4(accumColor, transmittance);
-}
-#endif
 
 // Fixed northern-latitude equinox path, identical to the primary raygen.
 // 0.0 = due-east sunrise, 0.25 = due-south noon, 0.5 = due-west sunset.
@@ -339,26 +201,6 @@ vec3 getTimeDrivenMoonDirection()
 // 自定义 sampler `endSkyAtlas` 已在上面声明（binding 60）。
 #include "end_sky_common.glsl"
 
-#ifndef RMISS_SKIP_CLOUDS
-// 2026-09-30 P2：实现移入 sky_model_common.glsl（单一共享版本）。
-// goldenStrength=1.0
-vec3 tyndallReflectionSunColor(vec3 lightDirection)
-{
-    return skyModelSunColor(lightDirection, 1.0);
-}
-
-// 2026-11-19：交接带用的连续版（不判夜、不早退），与主管线同口径。
-vec3 tyndallReflectionSunColorContinuous(vec3 lightDirection)
-{
-    return skyModelSunColorContinuous(lightDirection, 1.0);
-}
-#endif
-
-// 火烧云强度，与 volumetric_clouds.comp 逐字一致。
-const float CLOUD_FIRE_RIM_STRENGTH = 3.0;
-// BASE 只服务于云底泛光分支，该分支已用 #if 0 屏蔽，当前无调用点。
-const float CLOUD_FIRE_BASE_STRENGTH = 1.4;
-
 // 拂晓时星场保留的比例（1.0 = 不减弱）。拂晓天幕已在发光，星要压下去。
 const float PREDAWN_STAR_FADE = 0.65;
 
@@ -369,139 +211,60 @@ const float PREDAWN_STAR_FADE = 0.65;
 
 
 #ifndef RMISS_SKIP_CLOUDS
-vec4 sampleVolumetricClouds(vec3 rayOrigin, vec3 rayDir, vec3 sunDir) {
-    // 2026-10-02 修：高层平面云与体积云层是两套独立开关。旧实现把整个函数挂在
-    // 体积云层开关（cloudParams1.w）上，且在 tyndallInterval 失败时也直接 return
-    // —— 体积云一关（或视线碰不到云层壳），反射里的高层云跟着整条消失。
-    if(abs(cam.weatherParams.z - 1.0) >= 0.25)
+vec2 rmissDirToOctUv(vec3 n)
+{
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-6);
+    if(n.z < 0.0)
+    {
+        vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return clamp(n.xy * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+}
+
+float rmissIntersectShell(float originR, float rayDirY, float sphereR)
+{
+    float b = originR * rayDirY;
+    float c0 = originR * originR - sphereR * sphereR;
+    float d = b * b - c0;
+    if(d < 0.0) return -1.0;
+    float s = sqrt(d);
+    float q = -(b + (b >= 0.0 ? s : -s));
+    if(abs(q) < 1.0e-9) return 0.0;
+    return c0 / q;
+}
+
+vec4 sampleVolumetricClouds(vec3 rayOrigin, vec3 rayDir, vec3 activeLightDir) {
+    if(abs(cam.weatherParams.z - 1.0) >= 0.25 || cam.cloudParams1.w < 0.5)
+    {
         return vec4(0.0, 0.0, 0.0, 1.0);
-
-    float transmittance = 1.0;
-    vec3 scattering = vec3(0.0);
-
-    float startDistance = 0.0;
-    float endDistance = 0.0;
-    if(cam.cloudParams1.w >= 0.5 &&
-       tyndallIntervalFar(rayOrigin, rayDir, startDistance, endDistance))
-    {
-    // 光照参数逐条对齐 volumetric_clouds.comp 主行军（除光线行军外）。
-    float trueSunElevation = getTimeDrivenSunElevation();
-    float dayAmount = smoothstep(-0.03, 0.03, trueSunElevation);
-    // 2026-11-19：直射光交接带与主管线同口径（sky_model_common.glsl 单一真源）。
-    // 旧式在 trueSunElevation >= 0 处硬翻方向，而 dayAmount 在翻转点只有 0.5
-    // ⇒ 反射里的云还有半档能量时整束换方向 ⇒ 水面/玻璃里的夕阳云突跳。
-    float sunDirectAmount = skyDirectSunAmount(trueSunElevation);
-    float moonDirectAmount = skyDirectMoonAmount(trueSunElevation);
-    // 月光相位地板，与主管线 CLOUD_MOON_PHASE_FLOOR(0.55) 同值：夜里直射 =
-    // 月光 × phase，而 phase 是前向瓣，背月面塌到 ~0.05 ⇒ 反射里的夜云只剩
-    // 正对月亮那一片亮、其余全黑。地板把受光面拉平到「整层都能照到月光」。
-    float moonPhaseFloor = moonDirectAmount * 0.55;
-    float elevationMagnitude = abs(trueSunElevation) / 0.81915204429;
-    // sunDir 由 main() 传入，夜间已换成月亮方向，与主管线一致。
-    float viewLightCosine = dot(rayDir, sunDir);
-    float phase = mix(henyeyGreenstein(viewLightCosine, CLOUD_PHASE_FORWARD_G),
-        henyeyGreenstein(viewLightCosine, CLOUD_PHASE_BACK_G), CLOUD_PHASE_BACK_MIX);
-    vec3 directLightColor = skyDirectIsSun(trueSunElevation)
-        ? tyndallReflectionSunColorContinuous(sunDir)
-        : vec3(0.46, 0.56, 1.00);
-    // 2026-10-01 夜间档与主管线（volumetric_clouds.comp）对齐：月光直射抬到
-    // ≈4% 正午（原 2.5%，与 CLOUD_MOON_LIGHT_SCALE 同值），环境地板
-    // 0.03 → 0.08（与 CLOUD_NIGHT_AMBIENT 同值）。不同步的话，反射里的夜云
-    // 比正片暗一档。
-    float directLightEnergy = (6.0 * sunDirectAmount +
-        6.0 * (0.05 / 1.22077458876) * moonDirectAmount) *
-        clamp(cam.cloudParams5.z, 0.0, 3.0);
-    vec3 directLight = directLightColor * directLightEnergy;
-    float daylight = mix(0.08, 1.0, smoothstep(-0.10, 0.15, trueSunElevation));
-    float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
-
-#ifndef CLOUD_REFLECT_STEPS
-// 2026-10-02 Route A：12 → 24。反射 march 与主视图一起抬射程（tyndallIntervalFar），
-// 弦长从 ≤42 km 涨到 ≤277 km，12 步摊上去每步 16 km ⇒ 反射云会被采样糊没。
-#define CLOUD_REFLECT_STEPS 24
-#endif
-    const int STEPS = CLOUD_REFLECT_STEPS;
-    float stepLength = (endDistance - startDistance) / float(STEPS);
-    float distance = startDistance + stepLength * 0.5;
-    for(int step = 0; step < STEPS; ++step)
-    {
-        if(transmittance < 0.05) break;
-        vec3 position = rayOrigin + rayDir * distance;
-        // =====================================================
-        // 2026-10-05 修"透过玻璃等半透明物看的云一片一片叠起来"：
-        //
-        // 此前这里全程 cheap=true（tyndallDensity 的 cheap 分支跳过 detail
-        // 侵蚀）⇒ 次级光线（玻璃透射 / 反射 / 太阳可见性 miss）里的云是
-        // **未侵蚀的底形板**：又密又平，与主视图（volumetric_clouds.comp 走
-        // 完整侵蚀——用户档 cloudDetailStrength=0.5 / contrast=3.0 / scale=3.0
-        // 把云雕成稀疏絮状）完全接不上。透过玻璃看天空时，成片的平板底形
-        // 盖住了本应稀疏的云，就是报告里"一片一片叠起来的云"。
-        //
-        // 现在与主管线的两级步进同构：cheap 探测，命中后**全量重采样**。
-        // 侵蚀只会减密度（(d−e)/(1−e) ≤ d）⇒ 探测未命中 ⇒ 全量必未命中，
-        // 无假阴性；只有探测命中的步多付 2 次纹理读，晴空零开销，厚云里
-        // 透射率早退不变。footprint 由 0 改传步长（与主管线的 segment 同义），
-        // 远处样本自动落到噪声 mip 预过滤，与主视图的远档一致。
-        // =====================================================
-        float density = tyndallDensity(position, true, stepLength);
-        if(density > 0.004)
-        {
-            density = tyndallDensity(position, false, stepLength);
-        }
-        if(density > 0.004)
-        {
-            float height = clamp(tyndallHeight(position), 0.0, 1.0);
-            // 解析自阴影：光深度 ≈ 采样密度 × 0.6 × 采样点上方云厚 /
-            // 光线天顶角修正，再乘主管线同款 1.35。
-            float lightOpticalDepth = density * 0.6 *
-                ((1.0 - height) * max(cam.cloudParams0.y, 1.0)) /
-                max(sunDir.y, 0.15) * cam.cloudParams2.z;
-            float sunlight = exp(-lightOpticalDepth * 1.35);
-            vec3 bottomAmbient = vec3(0.22, 0.28, 0.40) *
-                clamp(cam.cloudParams5.y, 0.0, 3.0);
-            vec3 topAmbient = vec3(0.72, 0.80, 0.96) *
-                clamp(cam.cloudParams5.x, 0.0, 3.0);
-            vec3 ambient = mix(bottomAmbient, topAmbient, height) * 0.90 * daylight;
-            ambient = mix(ambient, ambient * vec3(0.72, 0.80, 0.92), rain * 0.65);
-            float heightShape = smoothstep(0.08, 0.92, height);
-            // 下界从 -0.10 放到 -0.20：拂晓时太阳还在地平线下，云底已经
-            // 先被染亮了，窗口上界不动，所以夜里依旧不会整片泛红。
-            float sunsetGlow = (1.0 - smoothstep(0.04, 0.24, trueSunElevation)) *
-                smoothstep(-0.20, 0.02, trueSunElevation);
-            float rim = smoothstep(0.15, 0.85, viewLightCosine) *
-                smoothstep(0.20, 0.90, height);
-            // 火烧云只留顶缘（rim）。曾把整片朝阳侧云底也一起点亮，实拍像
-            // "整层云被泡在橘色染料里"，不像火烧云 —— "半边天橘色"指的是天空，
-            // 不是云。屏蔽保留为选项，与 volumetric_clouds.comp 逐字一致。
-#if 0
-            float baseGlow = smoothstep(-0.30, 0.80, viewLightCosine) * (1.0 - heightShape);
-#endif
-            // 云边火光跟随曙暮光色相：拂晓冷紫、清晨玫瑰金、傍晚橘。
-            vec3 fireTint = twilightPalette(trueSunElevation) * sunsetGlow *
-                rim * CLOUD_FIRE_RIM_STRENGTH;
-            vec3 radiance = directLight * sunlight * max(phase, moonPhaseFloor) *
-                (0.68 + 0.38 * heightShape) + ambient + fireTint;
-            float sampleTransmittance =
-                exp(-density * cam.cloudParams2.z * stepLength);
-            scattering += radiance * (1.0 - sampleTransmittance) * transmittance;
-            transmittance *= sampleTransmittance;
-        }
-        distance += stepLength;
-    }
     }
 
-    // 高层平面云（2026-10-02 C 档，双层球壳薄板）：与主管线同源。反射路径传
-    // pixelAngle=0（不做噪声 mip 预过滤，沿用旧档观感），sunDir 已是月亮/太阳
-    // 的受光方向，可直接作 lightDir。
-    // 2026-11-13（用户拍板）：撤销 11-12 的"传真实每像素角尺寸"改动，回到
-    // pixelAngle=0 旧档观感。已知代价：t≈100km 处 mip0 噪声在次级射线上混叠
-    // （speckle / 圆云团被直线切开）。
-    float highDistance;
-    vec4 highCloud = sampleHighCloud(rayOrigin, rayDir, sunDir, 0.0, highDistance);
-    scattering += transmittance * highCloud.rgb;
-    transmittance *= highCloud.a;
+    const float PLANET_R = 6360000.0;
+    const float botH = max(cam.cloudParams0.x, 96.0);
+    const float thk = max(cam.cloudParams0.y, 256.0);
+    const float midR = PLANET_R + botH + 0.35 * thk;
+    const vec3 camPosWorld = cam.viewInverse[3].xyz;
+    const vec3 originP = rayOrigin + vec3(0.0, PLANET_R, 0.0);
+    const float tMid = rmissIntersectShell(length(originP), rayDir.y, midR);
 
-    return vec4(scattering, transmittance);
+    vec3 sampleDir = rayDir;
+    if(tMid > 50.0)
+    {
+        float tClamped = clamp(tMid, 350.0, 32000.0);
+        vec3 hitWorld = rayOrigin + rayDir * tClamped;
+        vec3 rel = hitWorld - camPosWorld;
+        if(dot(rel, rel) > 1.0)
+        {
+            sampleDir = normalize(rel);
+        }
+    }
+
+    vec4 dome = textureLod(cloudReflDome, rmissDirToOctUv(sampleDir), 0.0);
+    dome.rgb = mix(dome.rgb, vec3(0.0), bvec3(isnan(dome.rgb.x), isnan(dome.rgb.y), isnan(dome.rgb.z)));
+    dome.rgb = min(max(dome.rgb, vec3(0.0)), vec3(64.0));
+    dome.a = clamp(dome.a, 0.0, 1.0);
+    return dome;
 }
 #endif
 
@@ -1915,7 +1678,7 @@ void main() {
             gl_WorldRayOriginEXT,
             rayDir,
             skyDirectIsSun(sunElevation) ? sunDir : moonDir);
-        finalColor = mix(finalColor, cloudResult.rgb, 1.0 - cloudResult.a);
+        finalColor = finalColor * cloudResult.a + cloudResult.rgb;
     }
 #endif
 

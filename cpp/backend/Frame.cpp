@@ -975,6 +975,9 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_updateCamera(
     populateSkyParams(ubo->skyParams);
     populateSkyModelParams(ubo->skyModelParams);
     populateAtmoParams(ubo->atmoParams0, ubo->atmoParams1, ubo->atmoParams2);
+    applyTimeOfDayAtmoProfile(ubo->atmoParams0, ubo->atmoParams1,
+                              static_cast<float>(overworldTimePhase),
+                              ubo->weatherParams[0], ubo->weatherParams[2]);
     populateMoonParams(ubo->moonParams);
     populateFogMoodParams(ubo->fogMoodParams);
     ubo->fogMoodParams[2] = underwaterSkyFactor;
@@ -4815,6 +4818,11 @@ if(rrGuideBarrierCount > 0)
     createSkyAtmospherePipeline();
     rtSpikeSkyPipe = rtMark();
 
+    {
+        ScopedVkDebugLabel cloudPrepassLabel(cmd, "Clouds-Prepass-RT");
+        recordCloudPrepassForRt(cmd);
+    }
+
     writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_RTPIPE);
 
     recordSunShadowFarMap(cmd);
@@ -4965,6 +4973,8 @@ if(rrGuideBarrierCount > 0)
         renderWidth,
         renderHeight
     );
+
+    recordOrionLodNeuralRadiance(cmd, renderWidth, renderHeight);
 
     rtCheckpoint(cmd, "frame:post-sshybrid");
 
@@ -6025,11 +6035,17 @@ if(dlssLayoutBarrierCount > 0)
             g_fgForceOffFrames.store(2u);
         }
 
+        static int lastResetLodActive = -1;
+        const int resetLodActive = orionBuiltinLodActive() ? 1 : 0;
+        const bool resetByLodToggle =
+            (lastResetLodActive != -1 && lastResetLodActive != resetLodActive);
+        lastResetLodActive = resetLodActive;
+
         const bool sparseRateChanged =
             g_sparseRateHistoryReset.exchange(false, std::memory_order_relaxed);
 
         constants.reset =
-            (!g_hasPrevCameraMatrices || resetByShapeChange || sparseRateChanged)
+            (!g_hasPrevCameraMatrices || resetByShapeChange || sparseRateChanged || resetByLodToggle)
                 ? sl::Boolean::eTrue
                 : sl::Boolean::eFalse;
 

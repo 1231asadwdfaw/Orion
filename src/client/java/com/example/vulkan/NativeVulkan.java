@@ -466,6 +466,13 @@ public final class NativeVulkan {
 
     public static native int getCloudResFloorPercent();
 
+    /** NCSR：体积云神经超分强度（0 = 双三次回退，1.0 = 全神经超分重建）。 */
+    public static native boolean setCloudNeuralSrStrength(
+            float value
+    );
+
+    public static native float getCloudNeuralSrStrength();
+
     /** 远云脱离 RR 水平距离（格 = 米，0 = 全部进 RR）。 */
     public static native boolean setCloudFarBandSplitDistance(
             float distance
@@ -505,6 +512,22 @@ public final class NativeVulkan {
     /** 体积云飘移速度倍率（0 = 静止，1 = 默认，3 = 3倍）。 */
     public static native boolean setCloudDriftSpeedMul(float value);
     public static native float getCloudDriftSpeedMul();
+    public static native boolean setCloudMorphMode(int value);
+    public static native int getCloudMorphMode();
+    public static native boolean setCloudAnvilStrength(float value);
+    public static native float getCloudAnvilStrength();
+    public static native boolean setCloudWaveDeckStrength(float value);
+    public static native float getCloudWaveDeckStrength();
+    public static native boolean setCloudSh1Strength(float value);
+    public static native float getCloudSh1Strength();
+    public static native boolean setCloudMieOpticsStrength(float value);
+    public static native float getCloudMieOpticsStrength();
+    public static native boolean setCloudCrepuscularStrength(float value);
+    public static native float getCloudCrepuscularStrength();
+    public static native boolean setCloudOrographicStrength(float value);
+    public static native float getCloudOrographicStrength();
+    public static native boolean setCloudTurbulenceBoil(float value);
+    public static native float getCloudTurbulenceBoil();
 
     /** 体积云垂直翻涌演化速度（0 = 静止，1 = 默认，3 = 3倍）。 */
     public static native boolean setCloudConvectionSpeed(float value);
@@ -1114,6 +1137,9 @@ public final class NativeVulkan {
 
     /** 设置内置远景 LOD 的 DH 水平细节分级 (0=LOWEST..4=EXTREME)。 */
     public static native void setOrionLodQuality(int quality);
+
+    /** 设置内置远景 LOD 在线神经辐射度模式 (0=关, 1=柔和, 2=标准, 3=完全)。 */
+    public static native void setOrionLodNeuralMode(int mode);
 
     /** 提交 16x16 真实区块柱状表面摘要（4096 bytes，高优先级实机探索数据）。 */
     public static native void submitOrionLodRealChunk(
@@ -2149,6 +2175,11 @@ public final class NativeVulkan {
         )) {
             System.err.println("[RTX CONFIG] Failed to restore cloud res floor");
         }
+        if(!setCloudNeuralSrStrength(
+                RTXSettingsConfig.getCloudNeuralSrStrength()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud neural sr strength");
+        }
         if(!setCloudFarBandSplitDistance(
                 RTXSettingsConfig.getCloudFarBandSplitDistance()
         )) {
@@ -2183,6 +2214,46 @@ public final class NativeVulkan {
                 RTXSettingsConfig.getCloudDriftSpeedMul()
         )) {
             System.err.println("[RTX CONFIG] Failed to restore cloud drift speed mul");
+        }
+        if(!setCloudMorphMode(
+                RTXSettingsConfig.getCloudMorphMode()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud morph mode");
+        }
+        if(!setCloudAnvilStrength(
+                RTXSettingsConfig.getCloudAnvilStrength()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud anvil strength");
+        }
+        if(!setCloudWaveDeckStrength(
+                RTXSettingsConfig.getCloudWaveDeckStrength()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud wave deck strength");
+        }
+        if(!setCloudSh1Strength(
+                RTXSettingsConfig.getCloudSh1Strength()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud SH1 strength");
+        }
+        if(!setCloudMieOpticsStrength(
+                RTXSettingsConfig.getCloudMieOpticsStrength()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud Mie optics strength");
+        }
+        if(!setCloudCrepuscularStrength(
+                RTXSettingsConfig.getCloudCrepuscularStrength()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud crepuscular strength");
+        }
+        if(!setCloudOrographicStrength(
+                RTXSettingsConfig.getCloudOrographicStrength()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud orographic strength");
+        }
+        if(!setCloudTurbulenceBoil(
+                RTXSettingsConfig.getCloudTurbulenceBoil()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud turbulence boil");
         }
         if(!setCloudConvectionSpeed(
                 RTXSettingsConfig.getCloudConvectionSpeed()

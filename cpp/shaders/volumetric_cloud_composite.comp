@@ -20,6 +20,8 @@ layout(push_constant) uniform CloudCompositePush
     float splitDistance;
     float mode;
     float whiteScale;
+    float neuralSrStrength;
+    float srHistoryValid;
 } pc;
 
 layout(set = 0, binding = 3) uniform CameraProperties
@@ -41,11 +43,25 @@ layout(set = 0, binding = 8) uniform sampler3D baseTex;
 layout(set = 0, binding = 9) uniform sampler3D cloudWorley;
 layout(set = 0, binding = 10) uniform sampler2D skyScatteringLut;
 layout(set = 0, binding = 11) uniform sampler2D skyTransmittanceLut;
+layout(std140, set = 0, binding = 12) uniform CloudSrNeuralWeights
+{
+    uvec4 W0[128];
+    uvec4 b0[4];
+    uvec4 W1[128];
+    uvec4 b1[4];
+    uvec4 W2[40];
+    uvec4 b2[2];
+} srNn;
+
+layout(set = 0, binding = 13) uniform sampler2D cloudSrHistory;
+layout(rgba16f, set = 0, binding = 14) uniform writeonly image2D cloudSrCurrent;
+layout(set = 0, binding = 15) uniform sampler2D cloudHistoryDepth;
 
 #include "sky_hillaire_lut.glsl"
 #include "sky_model_common.glsl"
 #include "sky_sun_common.glsl"
 #include "wind_common.glsl"
+#include "cloud_sr_mlp_common.glsl"
 const float TYNDALL_RADIUS = 6360000.0;
 #include "cloud_cirrus_v5.glsl"
 
@@ -145,8 +161,14 @@ float sampleCloudBandDistance(vec2 uv)
     return (wSum > 1.0e-4) ? (dSum / wSum) : 1.0e6;
 }
 
-// 5-tap clamped Catmull-Rom bicubic reconstruction + bounded micro-sharpness.
-vec4 reconstructCloud(vec2 uv, bool oneToOne, bool downsampling, float sharpKnob)
+float srLogHdrY(vec3 c)
+{
+    float y = dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+    return log2(1.0 + y);
+}
+
+// 5-tap clamped Catmull-Rom bicubic + ST-NCSR (32 -> 32 -> 32 -> 10 FP16 QAT Spatiotemporal Neural Cloud Super-Resolution)
+vec4 reconstructCloud(vec2 uv, vec3 worldDirection, bool oneToOne, bool downsampling, int outWidth, float srStrength)
 {
     vec4 centerSample = textureLod(cloudInput, uv, 0.0);
     if(oneToOne || downsampling)
@@ -160,6 +182,22 @@ vec4 reconstructCloud(vec2 uv, bool oneToOne, bool downsampling, float sharpKnob
     vec2 invTexSize = 1.0 / texSize;
 
     vec2 samplePos = uv * texSize;
+    ivec2 iMax = ivec2(texSize) - ivec2(1);
+    ivec2 p00 = clamp(ivec2(floor(samplePos - 0.5)), ivec2(0), iMax);
+    ivec2 p10 = clamp(p00 + ivec2(1, 0), ivec2(0), iMax);
+    ivec2 p01 = clamp(p00 + ivec2(0, 1), ivec2(0), iMax);
+    ivec2 p11 = clamp(p00 + ivec2(1, 1), ivec2(0), iMax);
+    vec4 t00 = texelFetch(cloudInput, p00, 0);
+    vec4 t10 = texelFetch(cloudInput, p10, 0);
+    vec4 t01 = texelFetch(cloudInput, p01, 0);
+    vec4 t11 = texelFetch(cloudInput, p11, 0);
+
+    // Zero-MLP early out for pure clear sky
+    if(min(min(t00.a, t10.a), min(t01.a, t11.a)) > 0.9985)
+    {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+
     vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
     vec2 f = samplePos - texPos1;
 
@@ -189,32 +227,309 @@ vec4 reconstructCloud(vec2 uv, bool oneToOne, bool downsampling, float sharpKnob
     float kSum = max(k01 + k10 + k11 + k12 + k21, 1.0e-5);
     vec4 cubic = (s01 * k01 + s10 * k10 + s11 * k11 + s12 * k12 + s21 * k21) / kSum;
 
-    ivec2 iMax = ivec2(texSize) - ivec2(1);
-    ivec2 p00 = clamp(ivec2(floor(samplePos - 0.5)), ivec2(0), iMax);
-    ivec2 p10 = clamp(p00 + ivec2(1, 0), ivec2(0), iMax);
-    ivec2 p01 = clamp(p00 + ivec2(0, 1), ivec2(0), iMax);
-    ivec2 p11 = clamp(p00 + ivec2(1, 1), ivec2(0), iMax);
-    vec4 t00 = texelFetch(cloudInput, p00, 0);
-    vec4 t10 = texelFetch(cloudInput, p10, 0);
-    vec4 t01 = texelFetch(cloudInput, p01, 0);
-    vec4 t11 = texelFetch(cloudInput, p11, 0);
     vec4 nMin = min(min(t00, t10), min(t01, t11));
     vec4 nMax = max(max(t00, t10), max(t01, t11));
+    vec4 cubicClamped = clamp(cubic, nMin, nMax);
+    cubicClamped.rgb = max(cubicClamped.rgb, vec3(0.0));
+    cubicClamped.a = clamp(cubicClamped.a, 0.0, 1.0);
 
-    vec4 result = clamp(cubic, nMin, nMax);
-
-    float sharpAmount = clamp(sharpKnob, 0.0, 2.0) * 0.22;
-    if(sharpAmount > 0.005)
+    if(srStrength <= 0.01)
     {
-        vec4 detail = result - centerSample;
-        float detailMag = length(detail.rgb) + abs(detail.a);
-        float coreGate = smoothstep(0.015, 0.075, detailMag);
-        result = clamp(result + detail * (sharpAmount * coreGate), nMin, nMax);
+        return cubicClamped;
     }
 
+    // 3x3 low-res neighborhood + 5-tap depth discontinuity for NCSR
+    ivec2 pC = clamp(ivec2(floor(samplePos)), ivec2(0), iMax);
+    ivec2 pW = clamp(pC + ivec2(-1,  0), ivec2(0), iMax);
+    ivec2 pE = clamp(pC + ivec2( 1,  0), ivec2(0), iMax);
+    ivec2 pN = clamp(pC + ivec2( 0, -1), ivec2(0), iMax);
+    ivec2 pS = clamp(pC + ivec2( 0,  1), ivec2(0), iMax);
+    ivec2 pNW = clamp(pC + ivec2(-1, -1), ivec2(0), iMax);
+    ivec2 pNE = clamp(pC + ivec2( 1, -1), ivec2(0), iMax);
+    ivec2 pSW = clamp(pC + ivec2(-1,  1), ivec2(0), iMax);
+    ivec2 pSE = clamp(pC + ivec2( 1,  1), ivec2(0), iMax);
+
+    vec4 cC  = texelFetch(cloudInput, pC,  0);
+    vec4 cW  = texelFetch(cloudInput, pW,  0);
+    vec4 cE  = texelFetch(cloudInput, pE,  0);
+    vec4 cN  = texelFetch(cloudInput, pN,  0);
+    vec4 cS  = texelFetch(cloudInput, pS,  0);
+    vec4 cNW = texelFetch(cloudInput, pNW, 0);
+    vec4 cNE = texelFetch(cloudInput, pNE, 0);
+    vec4 cSW = texelFetch(cloudInput, pSW, 0);
+    vec4 cSE = texelFetch(cloudInput, pSE, 0);
+
+    vec4 min3 = min(min(min(cNW, cN), min(cNE, cW)), min(min(cC, cE), min(min(cSW, cS), cSE)));
+    vec4 max3 = max(max(max(cNW, cN), max(cNE, cW)), max(max(cC, cE), max(max(cSW, cS), cSE)));
+
+    ivec2 dMax = max(textureSize(cloudDepthImage, 0) - ivec2(1), ivec2(0));
+    float dC = texelFetch(cloudDepthImage, clamp(pC, ivec2(0), dMax), 0).g;
+    float dW = texelFetch(cloudDepthImage, clamp(pW, ivec2(0), dMax), 0).g;
+    float dE = texelFetch(cloudDepthImage, clamp(pE, ivec2(0), dMax), 0).g;
+    float dN = texelFetch(cloudDepthImage, clamp(pN, ivec2(0), dMax), 0).g;
+    float dS = texelFetch(cloudDepthImage, clamp(pS, ivec2(0), dMax), 0).g;
+    float dVar = (dC < 9.0e5)
+        ? clamp(max(max(abs(dW - dC), abs(dE - dC)), max(abs(dN - dC), abs(dS - dC))) / max(dC, 200.0), 0.0, 1.5)
+        : 0.0;
+
+    float yC = srLogHdrY(cC.rgb);
+    float dlyW  = clamp((srLogHdrY(cW.rgb)  - yC) * 0.5, -1.5, 1.5);
+    float dlyE  = clamp((srLogHdrY(cE.rgb)  - yC) * 0.5, -1.5, 1.5);
+    float dlyN  = clamp((srLogHdrY(cN.rgb)  - yC) * 0.5, -1.5, 1.5);
+    float dlyS  = clamp((srLogHdrY(cS.rgb)  - yC) * 0.5, -1.5, 1.5);
+    float dlyNW = clamp((srLogHdrY(cNW.rgb) - yC) * 0.5, -1.5, 1.5);
+    float dlyNE = clamp((srLogHdrY(cNE.rgb) - yC) * 0.5, -1.5, 1.5);
+    float dlySW = clamp((srLogHdrY(cSW.rgb) - yC) * 0.5, -1.5, 1.5);
+    float dlySE = clamp((srLogHdrY(cSE.rgb) - yC) * 0.5, -1.5, 1.5);
+
+    float maxGrad = max(max(abs(cW.a - cE.a), abs(cN.a - cS.a)), max(abs(dlyW - dlyE), abs(dlyN - dlyS)));
+    float edgeStr = clamp(maxGrad * 2.5, 0.0, 2.0);
+    float invScale = clamp(texSize.x / float(max(outWidth, 1)), 0.25, 1.0);
+
+    // 1-tap 3D cloudWorley micro-detail at the cloud surface hit point
+    float worleyDet = 0.0;
+    float cloudDist = sampleCloudBandDistance(uv);
+    if(cloudDist < 9.0e5)
+    {
+        float timeSec = max(uintBitsToFloat(cam.padding), 0.0);
+        vec3 camAlt = cam.viewInverse[3].xyz - vec3(cam.cloudParams3.x, 0.0, cam.cloudParams3.y);
+        vec3 posAlt = camAlt + worldDirection * cloudDist;
+        float botH = max(cam.cloudParams0.x, 96.0);
+        float thk = max(cam.cloudParams0.y, 256.0);
+        float h01 = clamp((posAlt.y - botH) / thk, 0.0, 1.0);
+        vec2 wDir = windDirXZ();
+        vec2 wUV = wDir * (12.0 * clamp(cam.cloudShape2Params.w, 0.0, 3.0) * windStrength() * timeSec);
+        float shear = clamp(cam.cloudShapeParams.y >= 0.0 ? cam.cloudShapeParams.y : 1.0, 0.0, 3.0);
+        vec2 pXZ = posAlt.xz - wUV - wDir * (h01 * 260.0 * shear);
+        float convectY = timeSec * (2.5 * clamp(cam.cloudDetailParams.y, 0.0, 3.0));
+        float noiseScale = clamp(cam.cloudParams3.z / 0.55, 0.45, 2.5);
+        float detailScale = clamp(cam.cloudShape2Params.x > 0.05 ? cam.cloudShape2Params.x : 1.0, 0.40, 2.50);
+        float dTile = 520.0 / (noiseScale * detailScale);
+        worleyDet = textureLod(cloudWorley, vec3(pXZ.x, h01 * thk - convectY, pXZ.y) / dTile,
+            clamp(log2(max(cloudDist * 0.0012, 1.0)), 0.0, 3.0)).r - 0.5;
+    }
+
+    vec2 sub = clamp(samplePos - (vec2(pC) + 0.5), vec2(-0.5), vec2(0.5));
+    float sunCos = dot(worldDirection, sunDirection());
+
+    // Spatiotemporal history reprojection with wind compensation + depth validation
+    vec4 histCloud = vec4(0.0, 0.0, 0.0, 1.0);
+    float histValidF = 0.0;
+    float histDepthDiffNorm = 0.0;
+    float motionT = 0.0;
+    float outOfBox = 0.0;
+    if(pc.srHistoryValid > 0.5 && cam.historyValid != 0u && cam.playerVelocityAndSpeed.w <= 48.0 && cloudDist < 9.0e5)
+    {
+        vec3 cameraPos = cam.viewInverse[3].xyz;
+        vec3 hitPoint = cameraPos + worldDirection * cloudDist;
+        bool overworldDim = abs(cam.weatherParams.z - 1.0) < 0.25;
+        float rawDt = (cam.cloudTemporalParams.y > 1.0e-6) ? clamp(cam.cloudTemporalParams.y, 0.0, 0.10) : 0.0167;
+        float cloudDt = overworldDim ? rawDt : 0.0;
+        vec2 wShift = windDirXZ() * (12.0 * clamp(cam.cloudShape2Params.w, 0.0, 3.0) * windStrength() * cloudDt);
+        vec3 histPoint = hitPoint - vec3(wShift.x, 0.0, wShift.y);
+        vec4 prevClip = cam.prevViewProj * vec4(histPoint, 1.0);
+        if(prevClip.w > 1.0e-4)
+        {
+            vec2 prevNdc = prevClip.xy / prevClip.w;
+            vec2 histUV = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+            if(all(greaterThan(histUV, vec2(0.001))) && all(lessThan(histUV, vec2(0.999))))
+            {
+                float expectedDist = length(histPoint - cam.prevViewInverse[3].xyz);
+                ivec2 hdSize = textureSize(cloudHistoryDepth, 0);
+                ivec2 hp = clamp(ivec2(histUV * vec2(hdSize)), ivec2(0), max(hdSize - ivec2(1), ivec2(0)));
+                vec2 hd = texelFetch(cloudHistoryDepth, hp, 0).rg;
+                float prevDist = (hd.g > 0.0 && hd.g < 9.0e5) ? hd.g : hd.r;
+                float tol = max(120.0, expectedDist * 0.14);
+                if(prevDist > 0.0 && prevDist < 9.0e5 && abs(prevDist - expectedDist) <= tol)
+                {
+                    histCloud = textureLod(cloudSrHistory, histUV, 0.0);
+                    histCloud.rgb = max(histCloud.rgb, vec3(0.0));
+                    histCloud.a = clamp(histCloud.a, 0.0, 1.0);
+                    histValidF = 1.0;
+                    histDepthDiffNorm = clamp(abs(prevDist - expectedDist) / tol, 0.0, 1.5);
+                    float cosRot = clamp(dot(normalize(cam.viewInverse[2].xyz), normalize(cam.prevViewInverse[2].xyz)), -1.0, 1.0);
+                    float snapTurn = smoothstep(0.992, 0.96, cosRot);
+                    motionT = clamp(max(cam.playerVelocityAndSpeed.w / 14.0, snapTurn * 0.65), 0.0, 1.0);
+                    outOfBox = max(0.0, max(min3.a - histCloud.a, histCloud.a - max3.a));
+                }
+            }
+        }
+    }
+
+    float histLogDiff = (histValidF > 0.5) ? clamp((srLogHdrY(histCloud.rgb) - yC) * 0.5, -1.0, 1.0) : 0.0;
+    float histAlphaDiff = (histValidF > 0.5) ? (histCloud.a - cC.a) : 0.0;
+
+    vec4 in0 = vec4(sub.x * 2.0, sub.y * 2.0, cC.a, dVar);
+    vec4 in1 = vec4(cW.a - cC.a, cE.a - cC.a, cN.a - cC.a, cS.a - cC.a);
+    vec4 in2 = vec4(cNW.a - cC.a, cNE.a - cC.a, cSW.a - cC.a, cSE.a - cC.a);
+    vec4 in3 = vec4(dlyW, dlyE, dlyN, dlyS);
+    vec4 in4 = vec4(dlyNW, dlyNE, dlySW, dlySE);
+    vec4 in5 = vec4(worleyDet * 2.0, edgeStr, invScale, sunCos);
+    vec4 in6 = vec4(histValidF, histLogDiff, histAlphaDiff, histDepthDiffNorm);
+    vec4 in7 = vec4(motionT, clamp(outOfBox * 4.0, 0.0, 2.0), histCloud.a, (histValidF > 0.5) ? clamp(srLogHdrY(histCloud.rgb) * 0.25, 0.0, 2.0) : 0.0);
+
+    vec4 o0, o1;
+    vec2 o2;
+    evalCloudStSrMLP10(in0, in1, in2, in3, in4, in5, in6, in7, o0, o1, o2);
+
+    vec2 fb = clamp(samplePos - 0.5 - floor(samplePos - 0.5), vec2(0.0), vec2(1.0));
+    vec4 bilW = vec4((1.0 - fb.x) * (1.0 - fb.y), fb.x * (1.0 - fb.y), (1.0 - fb.x) * fb.y, fb.x * fb.y);
+    vec4 logits = log(max(bilW, vec4(1.0e-4))) + clamp(o0, vec4(-4.0), vec4(4.0));
+    float maxL = max(max(logits.x, logits.y), max(logits.z, logits.w));
+    vec4 w4 = exp(logits - maxL);
+    w4 /= max(w4.x + w4.y + w4.z + w4.w, 1.0e-6);
+
+    vec4 dirCloud = t00 * w4.x + t10 * w4.y + t01 * w4.z + t11 * w4.w;
+    float wCubic = 1.0 / (1.0 + exp(-clamp(o1.x, -18.0, 18.0)));
+    vec4 baseCloud = mix(dirCloud, cubicClamped, wCubic);
+
+    float gate = 1.0 / (1.0 + exp(-clamp(o1.w, -18.0, 18.0)));
+    float boost = clamp(srStrength, 0.0, 1.5);
+    float dLogLuma = tanh(clamp(o1.y, -8.0, 8.0)) * 0.35 * gate * boost;
+    float dAlpha = tanh(clamp(o1.z, -8.0, 8.0)) * 0.22 * gate * boost;
+
+    vec4 srSpatial;
+    srSpatial.rgb = clamp(baseCloud.rgb * exp2(dLogLuma), min3.rgb * 0.85, max3.rgb * 1.15);
+    srSpatial.a = clamp(baseCloud.a + dAlpha, min3.a, max3.a);
+
+    float slack = (1.0 / (1.0 + exp(-clamp(o2.y, -18.0, 18.0)))) * 0.20;
+    vec3 spanRgb = max3.rgb - min3.rgb;
+    float spanA = max3.a - min3.a;
+    vec4 clampedHist;
+    clampedHist.rgb = clamp(histCloud.rgb, max(vec3(0.0), min3.rgb * 0.90 - spanRgb * slack), max3.rgb * 1.10 + spanRgb * slack);
+    clampedHist.a = clamp(histCloud.a, max(0.0, min3.a - spanA * slack), min(1.0, max3.a + spanA * slack));
+    float wTemp = (1.0 / (1.0 + exp(-clamp(o2.x, -18.0, 18.0)))) * histValidF * clamp(srStrength, 0.0, 1.0);
+    vec4 srOut = mix(srSpatial, clampedHist, wTemp);
+
+    vec4 result = mix(cubicClamped, srOut, clamp(srStrength, 0.0, 1.0));
     result.rgb = max(result.rgb, vec3(0.0));
     result.a = clamp(result.a, 0.0, 1.0);
     return result;
+}
+
+vec3 evalCompositeCrepuscular(ivec2 pixel, vec2 uv, vec2 ndc, vec3 worldDirection, float vis, float sDist)
+{
+    float crepStr = clamp(cam.cloudMsParams2.y, 0.0, 2.0);
+    if(crepStr <= 0.01)
+    {
+        return vec3(0.0);
+    }
+    vec3 sunD = sunDirection();
+    float sunEl = sunD.y;
+    float cosTh = dot(worldDirection, sunD);
+    float angFade = smoothstep(-0.05, 0.55, cosTh);
+    float sunFade = smoothstep(0.015, 0.10, sunEl);
+    if(!skyDirectIsSun(sunEl) || angFade <= 1.0e-4 || sunFade <= 1.0e-4)
+    {
+        return vec3(0.0);
+    }
+    float cDist = sampleCloudBandDistance(uv);
+    float airEnd = min(sDist, 7000.0);
+    if(cDist > 300.0 && cDist < 9.0e5) airEnd = min(airEnd, cDist);
+    float distFade = smoothstep(80.0, 480.0, airEnd);
+    if(distFade <= 1.0e-4)
+    {
+        return vec3(0.0);
+    }
+
+    float g0 = 0.72, g1 = 0.22;
+    float ph0 = 0.07957747155 * (1.0 - g0 * g0) / pow(max(1.0 + g0 * g0 - 2.0 * g0 * cosTh, 1.0e-4), 1.5);
+    float ph1 = 0.07957747155 * (1.0 - g1 * g1) / pow(max(1.0 + g1 * g1 - 2.0 * g1 * cosTh, 1.0e-4), 1.5);
+    float shaftPhase = 0.75 * ph0 + 0.25 * ph1;
+    float jit = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))) + 0.61803398875 * float(cam.frameCount & 31u));
+
+    float botH = max(cam.cloudParams0.x, 96.0);
+    float thk = max(cam.cloudParams0.y, 256.0);
+    float cloudMidAlt = botH + 0.30 * thk;
+    float wScale = mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
+    float wTile = 40000.0 * wScale;
+    float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
+    float tSec = max(uintBitsToFloat(cam.padding), 0.0);
+    vec2 wDir = windDirXZ();
+    vec2 wOff = wDir * (12.0 * driftMul * windStrength() * tSec);
+    vec2 anchorXZ = cam.cloudParams3.xy;
+    vec3 camAltC = cam.viewInverse[3].xyz - vec3(anchorXZ.x, 0.0, anchorXZ.y);
+    float invSinS = 1.0 / max(sunD.y, 0.14);
+
+    SkyAtmoParams atmoC = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+    vec3 sunTC = skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + 0.5, sunEl);
+    vec3 shaftSun = sunTC * (atmoC.sunIrradianceTOA * skyDirectSunAmount(sunEl) * clamp(cam.cloudParams5.z, 0.0, 3.0));
+    float shaftCoeff = 0.000032 * crepStr * vis * angFade * sunFade * distFade;
+
+    float shaftAccum = 0.0;
+    for(int si = 0; si < 6; ++si)
+    {
+        float s0 = float(si) / 6.0;
+        float s1 = float(si + 1) / 6.0;
+        float segDt = (airEnd - 80.0) * (s1 * s1 - s0 * s0);
+        float sm = s0 + (s1 - s0) * jit;
+        float tAir = 80.0 + (airEnd - 80.0) * (sm * sm);
+        vec3 airPos = camAltC + worldDirection * tAir;
+        float upToCloud = max(cloudMidAlt - airPos.y, 0.0) * invSinS;
+        vec2 projXZ = airPos.xz + sunD.xz * min(upToCloud, 18000.0) - wOff - wDir * 78.0;
+        vec2 cmapS = textureLod(cloudAtlas, projXZ / wTile + 0.5, 0.0).rg;
+        float shaftOpen = exp(-cmapS.r * 4.2 * (0.60 + 0.55 * cmapS.g));
+        float heightHaze = exp(-max(airPos.y - 64.0, 0.0) / 1450.0);
+        shaftAccum += shaftOpen * heightHaze * segDt;
+    }
+    return shaftSun * (shaftAccum * shaftPhase * shaftCoeff);
+}
+
+vec4 evalCompositeCirrus(vec3 worldDirection, ivec2 size)
+{
+    vec3 cameraPosition = cam.viewInverse[3].xyz;
+
+    vec3 lightDir0 = sunDirection();
+    float sunElevation = lightDir0.y;
+    vec3 moonLightDir0 = moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
+    float sunDirectAmount = skyDirectSunAmount(sunElevation);
+    float moonDirectAmount = skyDirectMoonAmount(sunElevation);
+    bool sunIsDirectLight = skyDirectIsSun(sunElevation);
+    vec3 lightDirection = sunIsDirectLight ? lightDir0 : moonLightDir0;
+    float moonElevationMagnitude = clamp(moonLightDir0.y / 0.81915204429, 0.0, 1.0);
+
+    SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+    float cirrusAltKm = clamp((max(cam.cloudParams0.x, 96.0) + max(cam.cloudParams0.y, 256.0) + max(cam.highCloudParams0.y, 800.0)) * 0.001, 1.0, 18.0);
+    float rCirrusKm = SKY_HIL_BOTTOM_KM + cirrusAltKm;
+    vec3 sunT = skyHilTransmittanceToSun(skyTransmittanceLut, rCirrusKm, lightDir0.y);
+    vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceLut, rCirrusKm, moonLightDir0.y);
+    float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
+    float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
+    vec3 weatherScale = mix(1.0, 0.35, rain) * mix(vec3(1.0), vec3(0.72, 0.78, 0.86), thunder);
+
+    float moonStrength = cam.cloudMoonParams.x >= 0.0 ? cam.cloudMoonParams.x : 1.0;
+    float moonPhase = cam.cloudMoonParams.y >= 0.0 ? cam.cloudMoonParams.y : 1.0;
+    float moonPhaseDim = skyModelMoonPhaseDim(cam.sssParams.z, 0.35);
+    float sunlightMul = clamp(cam.cloudParams5.z, 0.0, 3.0);
+    float skyLightIntensity = clamp(cam.cloudParams5.w > 0.01 ? cam.cloudParams5.w : 1.0, 0.25, 2.0);
+
+    vec3 cirrusDirect = sunIsDirectLight
+        ? (sunT * weatherScale * ((atmo.sunIrradianceTOA / SKY_HIL_PI) * sunDirectAmount * sunlightMul))
+        : (moonT * skyModelMoonColor(-moonLightDir0.y) * weatherScale *
+           ((atmo.moonIrradianceTOA / SKY_HIL_PI) * moonDirectAmount * moonStrength * clamp(moonPhase, 0.0, 1.0) * moonPhaseDim * 4.0 * sunlightMul));
+
+    float nightness = 1.0 - smoothstep(-0.14, 0.03, sunElevation);
+    float moonAmbientGain = clamp(moonStrength * (1.0 / 3.0), 0.0, 1.5) * clamp(moonPhase, 0.0, 1.0);
+    vec3 moonSkyAmbient = skyModelMoonColor(-moonLightDir0.y) *
+        moonElevationMagnitude * moonDirectAmount * moonAmbientGain * moonPhaseDim * 0.35 * 0.45;
+    vec3 nightAmbientFloor = skyModelMoonColor(-0.35) * (0.35 * 0.07 * nightness *
+        skyModelMoonPhaseDim(cam.sssParams.z, 0.55) * max(skyLightIntensity, 0.25));
+
+    vec3 skyZenithColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(vec3(0.0, 1.0, 0.0)), 0.0).rgb, vec3(0.0))
+        * skyLightIntensity + moonSkyAmbient + nightAmbientFloor;
+    vec3 skyRayColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(worldDirection), 0.0).rgb, vec3(0.0))
+        * skyLightIntensity + moonSkyAmbient + nightAmbientFloor;
+    float highPixelAngle = 2.0 * abs(cam.projInverse[1][1]) / float(size.y);
+    float cirrusBoltEnv = lightningFlashEnvelope() * clamp(cam.cloudSkyHueParams.y, 0.0, 3.0);
+    float highDistance = 1.0e6;
+    vec4 highCloud = sampleCirrusV5(cameraPosition, worldDirection, lightDirection,
+        sunElevation, skyRayColor, skyZenithColor, cirrusDirect,
+        highPixelAngle, clamp(cam.cloudSkyHueParams.z, 0.0, 2.0), 1.0e30,
+        sunIsDirectLight, cirrusBoltEnv, highDistance);
+    highCloud.rgb = mix(highCloud.rgb, vec3(0.0), bvec3(isnan(highCloud.rgb.x), isnan(highCloud.rgb.y), isnan(highCloud.rgb.z)));
+    highCloud.rgb = min(max(highCloud.rgb, vec3(0.0)), vec3(64.0));
+    highCloud.a = clamp(highCloud.a, 0.0, 1.0);
+    return highCloud;
 }
 
 void main()
@@ -251,6 +566,7 @@ void main()
             vis = farBandVisibility(uv, splitLo, splitHi);
             if(vis < 1.0e-4)
             {
+                imageStore(cloudSrCurrent, pixel, vec4(0.0, 0.0, 0.0, 1.0));
                 return;
             }
         }
@@ -267,13 +583,14 @@ void main()
 
     vec4 scene = farPass ? imageLoad(sceneOutputFar, pixel) : imageLoad(sceneOutputNear, pixel);
     ivec2 cloudSize = textureSize(cloudInput, 0);
-    vec4 cloud = reconstructCloud(uv, cloudSize == size, cloudSize.x > size.x, 0.0);
+    vec4 cloud = reconstructCloud(uv, worldDirection, cloudSize == size, cloudSize.x > size.x, size.x, pc.neuralSrStrength);
     cloud.rgb = mix(cloud.rgb, vec3(0.0), bvec3(isnan(cloud.rgb.x), isnan(cloud.rgb.y), isnan(cloud.rgb.z)));
     cloud.rgb = min(max(cloud.rgb, vec3(0.0)), vec3(64.0));
     cloud.a = clamp(cloud.a, 0.0, 1.0);
 
     if(farPass)
     {
+        imageStore(cloudSrCurrent, pixel, cloud);
         if(bandFar >= 1.0e-4)
         {
             float nearW = 1.0 - bandFar;
@@ -284,63 +601,21 @@ void main()
             scene.rgb = mix(scene.rgb, composited, vis);
         }
 
-        // High-altitude analytic cirrus composited cleanly behind cumulus after temporal resolve
+        // Halo-free kilometer-scale sub-cloud crepuscular rays (composited post-resolve so clear sky has zero edgeBorrow halo)
         const bool overworldDimension = abs(cam.weatherParams.z - 1.0) < 0.25;
+        if(overworldDimension && (cam.cloudParams1.w >= 0.5))
+        {
+            ivec2 dSize = textureSize(sceneDepth, 0);
+            ivec2 dPx = clamp(ivec2(uv * vec2(dSize)), ivec2(0), max(dSize - ivec2(1), ivec2(0)));
+            float sDist = farBandSceneDistance(ndc, texelFetch(sceneDepth, dPx, 0).r);
+            scene.rgb += evalCompositeCrepuscular(pixel, uv, ndc, worldDirection, vis, sDist);
+        }
+
+        // High-altitude analytic cirrus composited cleanly behind cumulus after temporal resolve
         float cirrusW = vis * cloud.a;
         if((cam.highCloudParams0.x >= 0.5) && overworldDimension && (worldDirection.y > 0.008) && (cirrusW >= 1.0e-3))
         {
-            vec3 cameraPosition = cam.viewInverse[3].xyz;
-
-            vec3 lightDir0 = sunDirection();
-            float sunElevation = lightDir0.y;
-            vec3 moonLightDir0 = moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
-            float sunDirectAmount = skyDirectSunAmount(sunElevation);
-            float moonDirectAmount = skyDirectMoonAmount(sunElevation);
-            bool sunIsDirectLight = skyDirectIsSun(sunElevation);
-            vec3 lightDirection = sunIsDirectLight ? lightDir0 : moonLightDir0;
-            float moonElevationMagnitude = clamp(moonLightDir0.y / 0.81915204429, 0.0, 1.0);
-
-            SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
-            float cirrusAltKm = clamp((max(cam.cloudParams0.x, 96.0) + max(cam.cloudParams0.y, 256.0) + max(cam.highCloudParams0.y, 800.0)) * 0.001, 1.0, 18.0);
-            float rCirrusKm = SKY_HIL_BOTTOM_KM + cirrusAltKm;
-            vec3 sunT = skyHilTransmittanceToSun(skyTransmittanceLut, rCirrusKm, lightDir0.y);
-            vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceLut, rCirrusKm, moonLightDir0.y);
-            float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
-            float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
-            vec3 weatherScale = mix(1.0, 0.35, rain) * mix(vec3(1.0), vec3(0.72, 0.78, 0.86), thunder);
-
-            float moonStrength = cam.cloudMoonParams.x >= 0.0 ? cam.cloudMoonParams.x : 1.0;
-            float moonPhase = cam.cloudMoonParams.y >= 0.0 ? cam.cloudMoonParams.y : 1.0;
-            float moonPhaseDim = skyModelMoonPhaseDim(cam.sssParams.z, 0.35);
-            float sunlightMul = clamp(cam.cloudParams5.z, 0.0, 3.0);
-            float skyLightIntensity = clamp(cam.cloudParams5.w > 0.01 ? cam.cloudParams5.w : 1.0, 0.25, 2.0);
-
-            vec3 cirrusDirect = sunIsDirectLight
-                ? (sunT * weatherScale * ((atmo.sunIrradianceTOA / SKY_HIL_PI) * sunDirectAmount * sunlightMul))
-                : (moonT * skyModelMoonColor(-moonLightDir0.y) * weatherScale *
-                   ((atmo.moonIrradianceTOA / SKY_HIL_PI) * moonDirectAmount * moonStrength * clamp(moonPhase, 0.0, 1.0) * moonPhaseDim * 4.0 * sunlightMul));
-
-            float nightness = 1.0 - smoothstep(-0.14, 0.03, sunElevation);
-            float moonAmbientGain = clamp(moonStrength * (1.0 / 3.0), 0.0, 1.5) * clamp(moonPhase, 0.0, 1.0);
-            vec3 moonSkyAmbient = skyModelMoonColor(-moonLightDir0.y) *
-                moonElevationMagnitude * moonDirectAmount * moonAmbientGain * moonPhaseDim * 0.35 * 0.45;
-            vec3 nightAmbientFloor = skyModelMoonColor(-0.35) * (0.35 * 0.07 * nightness *
-                skyModelMoonPhaseDim(cam.sssParams.z, 0.55) * max(skyLightIntensity, 0.25));
-
-            vec3 skyZenithColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(vec3(0.0, 1.0, 0.0)), 0.0).rgb, vec3(0.0))
-                * skyLightIntensity + moonSkyAmbient + nightAmbientFloor;
-            vec3 skyRayColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(worldDirection), 0.0).rgb, vec3(0.0))
-                * skyLightIntensity + moonSkyAmbient + nightAmbientFloor;
-            float highPixelAngle = 2.0 * abs(cam.projInverse[1][1]) / float(size.y);
-            float cirrusBoltEnv = lightningFlashEnvelope() * clamp(cam.cloudSkyHueParams.y, 0.0, 3.0);
-            float highDistance = 1.0e6;
-            vec4 highCloud = sampleCirrusV5(cameraPosition, worldDirection, lightDirection,
-                sunElevation, skyRayColor, skyZenithColor, cirrusDirect,
-                highPixelAngle, clamp(cam.cloudSkyHueParams.z, 0.0, 2.0), 1.0e30,
-                sunIsDirectLight, cirrusBoltEnv, highDistance);
-            highCloud.rgb = mix(highCloud.rgb, vec3(0.0), bvec3(isnan(highCloud.rgb.x), isnan(highCloud.rgb.y), isnan(highCloud.rgb.z)));
-            highCloud.rgb = min(max(highCloud.rgb, vec3(0.0)), vec3(64.0));
-
+            vec4 highCloud = evalCompositeCirrus(worldDirection, size);
             scene.rgb = scene.rgb * (1.0 - cirrusW * (1.0 - highCloud.a)) + cirrusW * highCloud.rgb;
         }
 
@@ -348,9 +623,35 @@ void main()
     }
     else
     {
-        float tNear = 1.0 - vis * (1.0 - cloud.a);
-        vec3 cNear = cloud.rgb * vis;
-        scene.rgb = scene.rgb * tNear + cNear;
+        if(pc.splitDistance <= 0.0)
+        {
+            const bool overworldDimension = abs(cam.weatherParams.z - 1.0) < 0.25;
+            ivec2 dSize = textureSize(sceneDepth, 0);
+            ivec2 dPx = clamp(pixel, ivec2(0), max(dSize - ivec2(1), ivec2(0)));
+            float rawDepth = texelFetch(sceneDepth, dPx, 0).r;
+            float sDistNear = farBandSceneDistance(ndc, rawDepth);
+
+            if((rawDepth <= 1.0e-5) && (cam.highCloudParams0.x >= 0.5) && overworldDimension && (worldDirection.y > 0.008))
+            {
+                vec4 highCloud = evalCompositeCirrus(worldDirection, size);
+                scene.rgb = scene.rgb * highCloud.a + highCloud.rgb;
+            }
+
+            float tNear = 1.0 - vis * (1.0 - cloud.a);
+            vec3 cNear = cloud.rgb * vis;
+            scene.rgb = scene.rgb * tNear + cNear;
+
+            if(overworldDimension && (cam.cloudParams1.w >= 0.5))
+            {
+                scene.rgb += evalCompositeCrepuscular(pixel, uv, ndc, worldDirection, 1.0, sDistNear);
+            }
+        }
+        else
+        {
+            float tNear = 1.0 - vis * (1.0 - cloud.a);
+            vec3 cNear = cloud.rgb * vis;
+            scene.rgb = scene.rgb * tNear + cNear;
+        }
         imageStore(sceneOutputNear, pixel, scene);
     }
 }

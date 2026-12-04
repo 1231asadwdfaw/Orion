@@ -1,0 +1,579 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// ============================================================================
+// Orion NRC-LOD Pass 1: Online Self-Supervised Training (2,048 samples/frame)
+//
+// Supervises on near-field RT diffuse indirect irradiance (excluding direct sun
+// or using far sun shadow visibility to isolate pure indirect/shadowed GI).
+// ZERO atomic floats, ZERO local arrays (funcArr=0).
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(rgba16f, set = 0, binding = 1) uniform readonly image2D rtOutputImage;
+layout(r32f,    set = 0, binding = 2) uniform readonly image2D depthImage;
+layout(rgba16f, set = 0, binding = 3) uniform readonly image2D diffuseAlbedoImage;
+layout(rgba16f, set = 0, binding = 4) uniform readonly image2D normalRoughnessImage;
+layout(rgba8,   set = 0, binding = 5) uniform readonly image2D orionLodColorImage;
+layout(rgba8,   set = 0, binding = 6) uniform readonly image2D orionLodNormalMatImage;
+layout(r32f,    set = 0, binding = 7) uniform readonly image2D orionLodDepthImage;
+
+layout(set = 0, binding = 8)  uniform sampler2D skyScatteringTex;
+layout(set = 0, binding = 9)  uniform sampler2D skyTransmittanceTex;
+layout(set = 0, binding = 10) uniform sampler3D skyAerialPerspectiveTex;
+layout(set = 0, binding = 11) uniform sampler2D sunShadowMapFar;
+
+layout(std430, set = 0, binding = 12) readonly buffer LodNeuralWeights
+{
+    float w[];
+} nnWeights;
+
+layout(std430, set = 0, binding = 13) readonly buffer LodNeuralAdam
+{
+    vec2 mv[];
+} nnAdam;
+
+layout(std430, set = 0, binding = 14) buffer LodNeuralGrads
+{
+    int g[];
+} nnGrads;
+
+layout(std430, set = 0, binding = 15) buffer LodNeuralMeta
+{
+    uint trainStep;
+    uint validSamples;
+    int lossSumFix;
+    uint lastValidSamples;
+    float lastMeanLoss;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} nnMeta;
+
+layout(rgba16f, set = 0, binding = 17) uniform readonly image2D k2GiTraceImage;
+layout(rgba16f, set = 0, binding = 18) uniform readonly image2D k2DirectImage;
+
+struct PTLandingRecord
+{
+    vec4 a;
+    uvec4 b;
+    uvec4 c;
+    vec4 d;
+};
+
+layout(std430, set = 0, binding = 19) readonly buffer PTLandingSSBO
+{
+    PTLandingRecord ptLandingRecords[];
+};
+
+layout(r8ui, set = 0, binding = 20) uniform readonly uimage2D sparseActiveMaskImage;
+
+layout(push_constant) uniform LodNeuralPush
+{
+    uint width;
+    uint height;
+    uint frameSeed;
+    uint flags;
+    float jitterX;
+    float jitterY;
+    float strength;
+    float pad0;
+} pc;
+
+#define LOD_NN_NEED_EVAL 1
+#include "lod_neural_common.glsl"
+
+#define SUN_SHADOW_CONSUMER 1
+#define SUN_SHADOW_NO_NEAR_MAP 1
+#define SUN_SHADOW_FAR_MAP 1
+#include "sun_shadow.glsl"
+
+shared int s_mlpGradFix[LOD_NN_MLP_PARAMS];
+
+uint lodNnPcg(inout uint state)
+{
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float lodNnRng01(inout uint state)
+{
+    return float(lodNnPcg(state) >> 8u) * (1.0 / 16777216.0);
+}
+
+int lodNnFix(float v)
+{
+    return int(round(clamp(v * LOD_NN_GRAD_SCALE, -32768.0 * LOD_NN_GRAD_SCALE, 32768.0 * LOD_NN_GRAD_SCALE)));
+}
+
+void lodNnAccumS(uint idx, float val)
+{
+    int q = lodNnFix(val);
+    if(q != 0)
+    {
+        atomicAdd(s_mlpGradFix[idx], q);
+    }
+}
+
+void lodNnAccumVec4S(uint baseIdx, vec4 v)
+{
+    lodNnAccumS(baseIdx + 0u, v.x);
+    lodNnAccumS(baseIdx + 1u, v.y);
+    lodNnAccumS(baseIdx + 2u, v.z);
+    lodNnAccumS(baseIdx + 3u, v.w);
+}
+
+void lodNnAccumRowW2(uint row, float gz, vec4 h0, vec4 h1, vec4 h2, vec4 h3, vec4 h4, vec4 h5)
+{
+    uint b = 1008u + row * 24u;
+    lodNnAccumVec4S(b + 0u,  h0 * gz);
+    lodNnAccumVec4S(b + 4u,  h1 * gz);
+    lodNnAccumVec4S(b + 8u,  h2 * gz);
+    lodNnAccumVec4S(b + 12u, h3 * gz);
+    lodNnAccumVec4S(b + 16u, h4 * gz);
+    lodNnAccumVec4S(b + 20u, h5 * gz);
+    lodNnAccumS(1200u + row, gz);
+}
+
+vec4 lodNnBackW2Group(uint colGroup, vec4 g_z2A, vec4 g_z2B)
+{
+    uint off = 1008u + colGroup * 4u;
+    vec4 w0 = vec4(nnWeights.w[off + 0u],   nnWeights.w[off + 1u],   nnWeights.w[off + 2u],   nnWeights.w[off + 3u]);
+    vec4 w1 = vec4(nnWeights.w[off + 24u],  nnWeights.w[off + 25u],  nnWeights.w[off + 26u],  nnWeights.w[off + 27u]);
+    vec4 w2 = vec4(nnWeights.w[off + 48u],  nnWeights.w[off + 49u],  nnWeights.w[off + 50u],  nnWeights.w[off + 51u]);
+    vec4 w3 = vec4(nnWeights.w[off + 72u],  nnWeights.w[off + 73u],  nnWeights.w[off + 74u],  nnWeights.w[off + 75u]);
+    vec4 w4 = vec4(nnWeights.w[off + 96u],  nnWeights.w[off + 97u],  nnWeights.w[off + 98u],  nnWeights.w[off + 99u]);
+    vec4 w5 = vec4(nnWeights.w[off + 120u], nnWeights.w[off + 121u], nnWeights.w[off + 122u], nnWeights.w[off + 123u]);
+    vec4 w6 = vec4(nnWeights.w[off + 144u], nnWeights.w[off + 145u], nnWeights.w[off + 146u], nnWeights.w[off + 147u]);
+    vec4 w7 = vec4(nnWeights.w[off + 168u], nnWeights.w[off + 169u], nnWeights.w[off + 170u], nnWeights.w[off + 171u]);
+    return w0 * g_z2A.x + w1 * g_z2A.y + w2 * g_z2A.z + w3 * g_z2A.w
+         + w4 * g_z2B.x + w5 * g_z2B.y + w6 * g_z2B.z + w7 * g_z2B.w;
+}
+
+void lodNnAccumRowW1(uint row, float gz, vec4 h0, vec4 h1, vec4 h2, vec4 h3, vec4 h4, vec4 h5)
+{
+    uint b = 408u + row * 24u;
+    lodNnAccumVec4S(b + 0u,  h0 * gz);
+    lodNnAccumVec4S(b + 4u,  h1 * gz);
+    lodNnAccumVec4S(b + 8u,  h2 * gz);
+    lodNnAccumVec4S(b + 12u, h3 * gz);
+    lodNnAccumVec4S(b + 16u, h4 * gz);
+    lodNnAccumVec4S(b + 20u, h5 * gz);
+    lodNnAccumS(984u + row, gz);
+}
+
+vec4 lodNnBackW1Row4(uint rowBase, uint colOff, vec4 gz)
+{
+    uint o0 = 408u + (rowBase + 0u) * 24u + colOff;
+    uint o1 = 408u + (rowBase + 1u) * 24u + colOff;
+    uint o2 = 408u + (rowBase + 2u) * 24u + colOff;
+    uint o3 = 408u + (rowBase + 3u) * 24u + colOff;
+    vec4 w0 = vec4(nnWeights.w[o0 + 0u], nnWeights.w[o0 + 1u], nnWeights.w[o0 + 2u], nnWeights.w[o0 + 3u]);
+    vec4 w1 = vec4(nnWeights.w[o1 + 0u], nnWeights.w[o1 + 1u], nnWeights.w[o1 + 2u], nnWeights.w[o1 + 3u]);
+    vec4 w2 = vec4(nnWeights.w[o2 + 0u], nnWeights.w[o2 + 1u], nnWeights.w[o2 + 2u], nnWeights.w[o2 + 3u]);
+    vec4 w3 = vec4(nnWeights.w[o3 + 0u], nnWeights.w[o3 + 1u], nnWeights.w[o3 + 2u], nnWeights.w[o3 + 3u]);
+    return w0 * gz.x + w1 * gz.y + w2 * gz.z + w3 * gz.w;
+}
+
+vec4 lodNnBackW1Group(uint colGroup, vec4 gz0, vec4 gz1, vec4 gz2, vec4 gz3, vec4 gz4, vec4 gz5)
+{
+    uint colOff = colGroup * 4u;
+    return lodNnBackW1Row4(0u,  colOff, gz0)
+         + lodNnBackW1Row4(4u,  colOff, gz1)
+         + lodNnBackW1Row4(8u,  colOff, gz2)
+         + lodNnBackW1Row4(12u, colOff, gz3)
+         + lodNnBackW1Row4(16u, colOff, gz4)
+         + lodNnBackW1Row4(20u, colOff, gz5);
+}
+
+void lodNnAccumRowW0(uint row, float gz, vec4 x0, vec4 x1, vec4 x2, vec4 x3)
+{
+    uint b = row * 16u;
+    lodNnAccumVec4S(b + 0u,  x0 * gz);
+    lodNnAccumVec4S(b + 4u,  x1 * gz);
+    lodNnAccumVec4S(b + 8u,  x2 * gz);
+    lodNnAccumVec4S(b + 12u, x3 * gz);
+    lodNnAccumS(384u + row, gz);
+}
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    for(uint i = tid; i < LOD_NN_MLP_PARAMS; i += 64u)
+    {
+        s_mlpGradFix[i] = 0;
+    }
+    barrier();
+
+    uint gid = gl_GlobalInvocationID.x;
+    if(gid < 2048u && pc.width > 0u && pc.height > 0u && pc.strength > 0.001)
+    {
+        uint rng = (pc.frameSeed * 747796405u + 2891336453u) ^ (gid * 1597334677u);
+        uint cellX = gid & 63u;
+        uint cellY = gid >> 6u;
+        ivec2 extent = ivec2(int(pc.width), int(pc.height));
+        ivec2 pixel = ivec2(
+            clamp(int((float(cellX) + lodNnRng01(rng)) * (float(pc.width) * (1.0 / 64.0))), 0, extent.x - 1),
+            clamp(int((float(cellY) + lodNnRng01(rng)) * (float(pc.height) * (1.0 / 32.0))), 0, extent.y - 1));
+
+        bool valid = true;
+        if((pc.flags & 64u) != 0u)
+        {
+            ivec2 blockCoord = ivec2(pixel.x >> 2, pixel.y >> 1);
+            uint bitIndex = (uint(pixel.y & 1) << 2u) | uint(pixel.x & 3);
+            uint maskVal = imageLoad(sparseActiveMaskImage, blockCoord).r;
+            if(maskVal == 0u)
+            {
+                valid = false;
+            }
+            else if(((maskVal >> bitIndex) & 1u) == 0u)
+            {
+                int bIdx = findLSB(maskVal);
+                pixel = clamp(ivec2((pixel.x & ~3) + (bIdx & 3), (pixel.y & ~1) + (bIdx >> 2)), ivec2(0), extent - 1);
+            }
+        }
+
+        float clipDepth = valid ? imageLoad(depthImage, pixel).r : 0.0;
+        float realDist = valid ? lodNnSceneDistFromDepth(pixel, extent, clipDepth) : 0.0;
+        if(!valid || clipDepth <= 2.5e-5 || realDist < 1.5 || realDist > 384.0)
+        {
+            valid = false;
+        }
+
+        if((pc.flags & 16u) != 0u)
+        {
+            if(valid)
+            {
+                uint slots = uint(max(1, int(clamp(cam.rtSampleParams.x, 0.5, 4.0) + 0.5)));
+                uint linearIdx = uint(pixel.y) * pc.width + uint(pixel.x);
+                if(ptLandingRecords[linearIdx * slots].a.x <= 0.5)
+                {
+                    valid = false;
+                }
+            }
+        }
+        else
+        {
+            float lodDist = valid ? imageLoad(orionLodDepthImage, pixel).r : 0.0;
+            if(valid && lodDist > 0.5 && (realDist + max(1.0, realDist * 0.03) >= lodDist))
+            {
+                valid = false;
+            }
+        }
+
+        vec4 nr = valid ? imageLoad(normalRoughnessImage, pixel) : vec4(0.0);
+        vec3 N = nr.xyz;
+        float nLenSq = dot(N, N);
+        if(valid && (any(isnan(nr)) || any(isinf(nr)) || nLenSq <= 0.25 || nr.w < 0.45))
+        {
+            valid = false;
+        }
+        N = valid ? (N * inversesqrt(nLenSq)) : vec3(0.0, 1.0, 0.0);
+
+        vec3 albedo = valid ? imageLoad(diffuseAlbedoImage, pixel).rgb : vec3(0.0);
+        if(valid && (any(isnan(albedo)) || any(isinf(albedo)) || dot(albedo, vec3(0.2126, 0.7152, 0.0722)) < 0.04))
+        {
+            valid = false;
+        }
+
+        vec3 worldPos = vec3(0.0);
+        vec3 E_gt = vec3(0.0);
+        float sampleW = 1.0;
+        vec3 lightDir = lodNnLightDir();
+        vec3 skyGi = vec3(0.0);
+        vec3 ambBase = vec3(0.0);
+        vec3 baseUnocc = vec3(0.0);
+        bool hasAnalytic = false;
+        bool hasRtao = false;
+        float rtaoGt = 1.0;
+        bool hasSunVis = false;
+        float sunVisGt = 1.0;
+        bool hasEnv = false;
+        vec3 envSurfGt = vec3(0.0);
+
+        if(valid)
+        {
+            vec3 camPos = cam.viewInverse[3].xyz;
+            vec3 rayDir = lodNnRayDir(pixel, extent, vec2(pc.jitterX, pc.jitterY));
+            worldPos = camPos + rayDir * realDist;
+
+            if((pc.flags & 32u) != 0u)
+            {
+                vec4 giRaw = imageLoad(k2GiTraceImage, pixel);
+                vec4 dirRaw = imageLoad(k2DirectImage, pixel);
+                if(giRaw.a <= 0.5 || any(isnan(giRaw.rgb)) || any(isinf(giRaw.rgb)))
+                {
+                    valid = false;
+                }
+                else
+                {
+                    lodNnAnalyticIndirect(N, lightDir, skyScatteringTex, (pc.flags & 1u) != 0u, skyGi, ambBase, baseUnocc);
+                    hasAnalytic = true;
+                    bool isOverworld = abs(cam.weatherParams.z - 1.0) < 0.25;
+                    float giScale = isOverworld ? 1.8 : 1.0;
+                    float rtao = (!isnan(dirRaw.a) && !isinf(dirRaw.a) && dirRaw.a > 0.01) ? clamp(dirRaw.a, 0.15, 1.0) : 1.0;
+                    hasRtao = true;
+                    rtaoGt = rtao;
+                    vec3 E_gi = (max(giRaw.rgb, vec3(0.0)) / max(albedo * 0.96, vec3(0.05))) * giScale * rtao;
+                    E_gt = clamp(E_gi + ambBase * rtao, vec3(0.0), vec3(12.0));
+                    sampleW = 1.0;
+
+                    vec3 sunDir0 = sunDirection();
+                    float NdotL = dot(N, sunDir0);
+                    if(isOverworld && sunDir0.y > 0.03 && NdotL > 0.08)
+                    {
+                        vec3 sunRad = lodNnDirectSunRadiance(skyTransmittanceTex, (pc.flags & 2u) != 0u);
+                        vec3 L_sun_unocc = albedo * 0.96 * sunRad * (NdotL * 0.318309886);
+                        const vec3 lumaW = vec3(0.2126, 0.7152, 0.0722);
+                        float unoccLuma = dot(max(L_sun_unocc, vec3(0.0)), lumaW);
+                        float dirLuma = dot(max(dirRaw.rgb, vec3(0.0)), lumaW);
+                        if(unoccLuma > 0.04 && dirLuma <= unoccLuma * 1.45)
+                        {
+                            sunVisGt = clamp(dirLuma / unoccLuma, 0.0, 1.0);
+                            hasSunVis = true;
+                        }
+                    }
+
+                    vec3 L_rt = imageLoad(rtOutputImage, pixel).rgb;
+                    if(!any(isnan(L_rt)) && !any(isinf(L_rt)) && max(L_rt.r, max(L_rt.g, L_rt.b)) < 24.0)
+                    {
+                        float apT = 1.0;
+                        vec3 apInscatter = vec3(0.0);
+                        lodNnAerialParams(camPos, rayDir, realDist, skyAerialPerspectiveTex, (pc.flags & 4u) != 0u, apT, apInscatter);
+                        vec3 L_surf = max((L_rt - apInscatter) / max(apT, 0.05), vec3(0.0));
+                        envSurfGt = clamp(L_surf, vec3(0.0), vec3(6.0));
+                        hasEnv = true;
+                    }
+                }
+            }
+            else
+            {
+                vec3 L_rt = imageLoad(rtOutputImage, pixel).rgb;
+                if(any(isnan(L_rt)) || any(isinf(L_rt)) || max(L_rt.r, max(L_rt.g, L_rt.b)) >= 48.0)
+                {
+                    valid = false;
+                }
+                else
+                {
+                    float apT = 1.0;
+                    vec3 apInscatter = vec3(0.0);
+                    lodNnAerialParams(camPos, rayDir, realDist, skyAerialPerspectiveTex, (pc.flags & 4u) != 0u, apT, apInscatter);
+
+                    vec3 L_surf = max((L_rt - apInscatter) / max(apT, 0.05), vec3(0.0));
+                    vec3 E_obs = L_surf / max(albedo, vec3(0.06));
+                    envSurfGt = clamp(L_surf, vec3(0.0), vec3(6.0));
+                    hasEnv = true;
+
+                    bool isOverworld = abs(cam.weatherParams.z - 1.0) < 0.25;
+                    vec3 sunDir0 = sunDirection();
+                    bool isDay = isOverworld && (sunDir0.y > 0.015);
+                    float NdotL = dot(N, sunDir0);
+
+                    if(!isOverworld || !isDay || NdotL <= 0.02)
+                    {
+                        E_gt = E_obs;
+                        sampleW = 1.0;
+                    }
+                    else if((pc.flags & 8u) != 0u && cam.sunShadowFarParams.w > 0.5)
+                    {
+                        float farVis = sunShadowFarVisibility(worldPos + N * 0.45, sunDir0, 0);
+                        if(farVis < 0.05)
+                        {
+                            E_gt = E_obs;
+                            sampleW = 1.0;
+                        }
+                        else if(farVis > 0.95)
+                        {
+                            vec3 sunRad = lodNnDirectSunRadiance(skyTransmittanceTex, (pc.flags & 2u) != 0u);
+                            vec3 E_sun = sunRad * (NdotL * 0.318309886);
+                            E_gt = max(E_obs - E_sun, vec3(0.0));
+                            sampleW = 0.25;
+                        }
+                        else
+                        {
+                            valid = false;
+                        }
+                    }
+                    else
+                    {
+                        lodNnAnalyticIndirect(N, lightDir, skyScatteringTex, (pc.flags & 1u) != 0u, skyGi, ambBase, baseUnocc);
+                        hasAnalytic = true;
+                        float baseLumaFb = dot(max(baseUnocc, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+                        float obsLumaFb = dot(max(E_obs, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+                        if(obsLumaFb <= max(baseLumaFb * 2.2 + 0.05, 0.04))
+                        {
+                            E_gt = E_obs;
+                            sampleW = 0.6;
+                        }
+                        else
+                        {
+                            valid = false;
+                        }
+                    }
+                    E_gt = clamp(E_gt, vec3(0.0), vec3(12.0));
+                }
+            }
+        }
+
+        if(valid)
+        {
+            if(!hasAnalytic)
+            {
+                lodNnAnalyticIndirect(N, lightDir, skyScatteringTex, (pc.flags & 1u) != 0u, skyGi, ambBase, baseUnocc);
+            }
+
+            float baseLuma = dot(max(baseUnocc, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            float gtLuma = dot(max(E_gt, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            float maxPlausibleGi = max(baseLuma * 3.0 + 0.06, 0.04);
+            if(gtLuma <= maxPlausibleGi)
+            {
+                vec4 x0, x1, x2, x3;
+                lodNnBuildFeatures(worldPos, N, lightDir, baseUnocc, x0, x1, x2, x3);
+
+                vec4 z0_0, z0_1, z0_2, z0_3, z0_4, z0_5;
+                vec4 h0_0, h0_1, h0_2, h0_3, h0_4, h0_5;
+                vec4 z1_0, z1_1, z1_2, z1_3, z1_4, z1_5;
+                vec4 h1_0, h1_1, h1_2, h1_3, h1_4, h1_5;
+                vec4 yA, yB, t2A, t2B;
+                lodNnForwardFull(
+                    x0, x1, x2, x3,
+                    z0_0, z0_1, z0_2, z0_3, z0_4, z0_5,
+                    h0_0, h0_1, h0_2, h0_3, h0_4, h0_5,
+                    z1_0, z1_1, z1_2, z1_3, z1_4, z1_5,
+                    h1_0, h1_1, h1_2, h1_3, h1_4, h1_5,
+                    yA, yB, t2A, t2B);
+
+                vec3 rawRatioLog = log((max(E_gt, vec3(0.0)) + vec3(0.01)) / (max(baseUnocc, vec3(0.0)) + vec3(0.01)));
+                float rawLuma = clamp(dot(rawRatioLog, vec3(0.2126, 0.7152, 0.0722)), -0.65, 0.65);
+                vec3 rawChroma = clamp(rawRatioLog - vec3(rawLuma), vec3(-0.22), vec3(0.22));
+                vec3 targetRatioLog = clamp(vec3(rawLuma) + rawChroma, vec3(-LOD_NN_OUT_SCALE), vec3(LOD_NN_OUT_SCALE));
+                vec3 errGi = yA.xyz - targetRatioLog;
+                vec4 g_z2A;
+                g_z2A.xyz = sampleW * clamp(errGi, vec3(-0.25), vec3(0.25)) * (vec3(1.0) - t2A.xyz * t2A.xyz);
+                g_z2A.w = 0.0;
+
+                vec4 g_z2B = vec4(0.0);
+                if(hasEnv)
+                {
+                    vec3 skyProxy = lodNnSkyEnvProxy(lightDir, skyScatteringTex, (pc.flags & 1u) != 0u);
+                    vec3 targetEnvLog = clamp(
+                        log((envSurfGt + vec3(0.02)) / (skyProxy + vec3(0.02))),
+                        vec3(-LOD_NN_OUT_SCALE),
+                        vec3(LOD_NN_OUT_SCALE));
+                    g_z2B.xyz = sampleW * 0.35 * clamp(yB.xyz - targetEnvLog, vec3(-0.25), vec3(0.25)) * (vec3(1.0) - t2B.xyz * t2B.xyz);
+                }
+
+                float huber = dot(abs(errGi), vec3(1.0 / 3.0));
+                atomicAdd(nnMeta.validSamples, 1u);
+                atomicAdd(nnMeta.lossSumFix, int(clamp(huber * 1024.0, 0.0, 16384.0)));
+
+                // Backprop Layer 2 (8-Output Multi-Head)
+                lodNnAccumRowW2(0u, g_z2A.x, h1_0, h1_1, h1_2, h1_3, h1_4, h1_5);
+                lodNnAccumRowW2(1u, g_z2A.y, h1_0, h1_1, h1_2, h1_3, h1_4, h1_5);
+                lodNnAccumRowW2(2u, g_z2A.z, h1_0, h1_1, h1_2, h1_3, h1_4, h1_5);
+                lodNnAccumRowW2(3u, g_z2A.w, h1_0, h1_1, h1_2, h1_3, h1_4, h1_5);
+                lodNnAccumRowW2(4u, g_z2B.x, h1_0, h1_1, h1_2, h1_3, h1_4, h1_5);
+                lodNnAccumRowW2(5u, g_z2B.y, h1_0, h1_1, h1_2, h1_3, h1_4, h1_5);
+                lodNnAccumRowW2(6u, g_z2B.z, h1_0, h1_1, h1_2, h1_3, h1_4, h1_5);
+                lodNnAccumRowW2(7u, g_z2B.w, h1_0, h1_1, h1_2, h1_3, h1_4, h1_5);
+
+                vec4 gh1_0 = lodNnBackW2Group(0u, g_z2A, g_z2B);
+                vec4 gh1_1 = lodNnBackW2Group(1u, g_z2A, g_z2B);
+                vec4 gh1_2 = lodNnBackW2Group(2u, g_z2A, g_z2B);
+                vec4 gh1_3 = lodNnBackW2Group(3u, g_z2A, g_z2B);
+                vec4 gh1_4 = lodNnBackW2Group(4u, g_z2A, g_z2B);
+                vec4 gh1_5 = lodNnBackW2Group(5u, g_z2A, g_z2B);
+
+            // Backprop Layer 1 (Residual Hidden)
+            vec4 gz1_0 = gh1_0 * lodNnDSiLU(z1_0);
+            vec4 gz1_1 = gh1_1 * lodNnDSiLU(z1_1);
+            vec4 gz1_2 = gh1_2 * lodNnDSiLU(z1_2);
+            vec4 gz1_3 = gh1_3 * lodNnDSiLU(z1_3);
+            vec4 gz1_4 = gh1_4 * lodNnDSiLU(z1_4);
+            vec4 gz1_5 = gh1_5 * lodNnDSiLU(z1_5);
+
+            lodNnAccumRowW1(0u,  gz1_0.x, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(1u,  gz1_0.y, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(2u,  gz1_0.z, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(3u,  gz1_0.w, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(4u,  gz1_1.x, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(5u,  gz1_1.y, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(6u,  gz1_1.z, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(7u,  gz1_1.w, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(8u,  gz1_2.x, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(9u,  gz1_2.y, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(10u, gz1_2.z, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(11u, gz1_2.w, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(12u, gz1_3.x, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(13u, gz1_3.y, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(14u, gz1_3.z, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(15u, gz1_3.w, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(16u, gz1_4.x, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(17u, gz1_4.y, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(18u, gz1_4.z, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(19u, gz1_4.w, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(20u, gz1_5.x, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(21u, gz1_5.y, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(22u, gz1_5.z, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+            lodNnAccumRowW1(23u, gz1_5.w, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5);
+
+            vec4 gh0_0 = gh1_0 + lodNnBackW1Group(0u, gz1_0, gz1_1, gz1_2, gz1_3, gz1_4, gz1_5);
+            vec4 gh0_1 = gh1_1 + lodNnBackW1Group(1u, gz1_0, gz1_1, gz1_2, gz1_3, gz1_4, gz1_5);
+            vec4 gh0_2 = gh1_2 + lodNnBackW1Group(2u, gz1_0, gz1_1, gz1_2, gz1_3, gz1_4, gz1_5);
+            vec4 gh0_3 = gh1_3 + lodNnBackW1Group(3u, gz1_0, gz1_1, gz1_2, gz1_3, gz1_4, gz1_5);
+            vec4 gh0_4 = gh1_4 + lodNnBackW1Group(4u, gz1_0, gz1_1, gz1_2, gz1_3, gz1_4, gz1_5);
+            vec4 gh0_5 = gh1_5 + lodNnBackW1Group(5u, gz1_0, gz1_1, gz1_2, gz1_3, gz1_4, gz1_5);
+
+            // Backprop Layer 0 (Input -> Hidden)
+            vec4 gz0_0 = gh0_0 * lodNnDSiLU(z0_0);
+            vec4 gz0_1 = gh0_1 * lodNnDSiLU(z0_1);
+            vec4 gz0_2 = gh0_2 * lodNnDSiLU(z0_2);
+            vec4 gz0_3 = gh0_3 * lodNnDSiLU(z0_3);
+            vec4 gz0_4 = gh0_4 * lodNnDSiLU(z0_4);
+            vec4 gz0_5 = gh0_5 * lodNnDSiLU(z0_5);
+
+            lodNnAccumRowW0(0u,  gz0_0.x, x0, x1, x2, x3);
+            lodNnAccumRowW0(1u,  gz0_0.y, x0, x1, x2, x3);
+            lodNnAccumRowW0(2u,  gz0_0.z, x0, x1, x2, x3);
+            lodNnAccumRowW0(3u,  gz0_0.w, x0, x1, x2, x3);
+            lodNnAccumRowW0(4u,  gz0_1.x, x0, x1, x2, x3);
+            lodNnAccumRowW0(5u,  gz0_1.y, x0, x1, x2, x3);
+            lodNnAccumRowW0(6u,  gz0_1.z, x0, x1, x2, x3);
+            lodNnAccumRowW0(7u,  gz0_1.w, x0, x1, x2, x3);
+            lodNnAccumRowW0(8u,  gz0_2.x, x0, x1, x2, x3);
+            lodNnAccumRowW0(9u,  gz0_2.y, x0, x1, x2, x3);
+            lodNnAccumRowW0(10u, gz0_2.z, x0, x1, x2, x3);
+            lodNnAccumRowW0(11u, gz0_2.w, x0, x1, x2, x3);
+            lodNnAccumRowW0(12u, gz0_3.x, x0, x1, x2, x3);
+            lodNnAccumRowW0(13u, gz0_3.y, x0, x1, x2, x3);
+            lodNnAccumRowW0(14u, gz0_3.z, x0, x1, x2, x3);
+            lodNnAccumRowW0(15u, gz0_3.w, x0, x1, x2, x3);
+            lodNnAccumRowW0(16u, gz0_4.x, x0, x1, x2, x3);
+            lodNnAccumRowW0(17u, gz0_4.y, x0, x1, x2, x3);
+            lodNnAccumRowW0(18u, gz0_4.z, x0, x1, x2, x3);
+            lodNnAccumRowW0(19u, gz0_4.w, x0, x1, x2, x3);
+            lodNnAccumRowW0(20u, gz0_5.x, x0, x1, x2, x3);
+            lodNnAccumRowW0(21u, gz0_5.y, x0, x1, x2, x3);
+            lodNnAccumRowW0(22u, gz0_5.z, x0, x1, x2, x3);
+            lodNnAccumRowW0(23u, gz0_5.w, x0, x1, x2, x3);
+            }
+        }
+    }
+
+    barrier();
+    for(uint i = tid; i < LOD_NN_MLP_PARAMS; i += 64u)
+    {
+        int v = s_mlpGradFix[i];
+        if(v != 0)
+        {
+            atomicAdd(nnGrads.g[i], v);
+        }
+    }
+}

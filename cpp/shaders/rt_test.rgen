@@ -1279,10 +1279,9 @@ uint g_secondaryCullMask = 0xcfu;
 // The native side still owns the pass and its descriptor; it is never
 // dispatched (kWATER_CAUSTIC_PASS_ENABLED = false), so it costs nothing.
 
-// Static Tyndall 3D fields uploaded once by VulkanCore. They are not tied to
-// the Minecraft atlas and therefore remain valid across resource-pack reloads.
-layout(binding = 38, set = 0) uniform sampler3D cloudShapeNoise;
-layout(binding = 39, set = 0) uniform sampler3D cloudCurlNoise;
+// v12 Neural Cloud 2D maps (cloudAtlas far fallback + cloudShadowMap +-512 blocks).
+layout(binding = 103, set = 0) uniform sampler2D cloudAtlas;
+layout(binding = 106, set = 0) uniform sampler2D cloudShadowMap;
 
 // =====================================================
 // Distant Horizons far field
@@ -6605,20 +6604,13 @@ float c3Saturate(float value)
 #endif
 
 #if CLOUD_SHADOWS
-#include "tyndall_cloud_field.glsl"
-
-float c3CloudDensity(vec3 worldPos, bool simplified)
-{
-    return tyndallDensity(worldPos, simplified, 0.0);
-}
+#include "wind_common.glsl"
 #endif
 
 // 云影总开关（CLOUD_SHADOWS，默认 1；置 0 回纯透射桩 = 无云影）。
-// 实现原本就在（此前被注释停用）：沿受光方向穿过云壳段取 5 个 cheap 密度
-// 样本积分透射率；8 个消费点（水面高光/POM/玻璃/DH 远场）早已乘好该系数，
-// 本体启用即全线生效。性能：仅主世界 + 光源在地平线上时走；浓影早退
-// （transmittance<0.10 即 break）；每次 ≈15 次 noise 读，只付给被直射
-// 命中的表面像素，不进 GI/反射循环。
+// 2026-12-03：全面切换至 v12 神经云体系，近/中景直接 1-tap 采样
+// `cloudShadowMap`（rt_cloud_shadow.comp 烘焙的 256x256 +-512 格软影图），
+// 超出范围（如 DH / Orion 远景）平滑过渡到 `cloudAtlas` 1-tap 远场云影。
 // =====================================================
 // 2026-10-02（帧率优化 B3）：云影透射的**单入口缓存**
 //
@@ -6677,38 +6669,55 @@ float c3CloudSunTransmittance(vec3 worldPos, vec3 sunDirection)
 float c3CloudSunTransmittanceUncached(vec3 worldPos, vec3 sunDirection)
 {
 #if CLOUD_SHADOWS
-    if(abs(cam.weatherParams.z - 1.0) >= 0.25 || sunDirection.y <= 1.0e-5)
+    if(cam.cloudParams1.w < 0.5 || abs(cam.weatherParams.z - 1.0) >= 0.25 || sunDirection.y <= 0.02)
     {
         return 1.0;
     }
-    // Sample only the nearby cloud-shell segment, never the far side.
-    float entryDistance;
-    float exitDistance;
-    if(!tyndallInterval(worldPos, sunDirection, entryDistance, exitDistance))
-        return 1.0;
-    float stepLength = (exitDistance - entryDistance) / float(C3_CLOUD_SUN_SAMPLES);
-    float transmittance = 1.0;
-    for(int i = 0; i < C3_CLOUD_SUN_SAMPLES; ++i)
+
+    const vec3 cameraPos = cam.viewInverse[3].xyz;
+    const float cloudBottom = max(cam.cloudParams0.x, 96.0);
+    const float cloudThick = max(cam.cloudParams0.y, 256.0);
+
+    const float camToCloud = max(cloudBottom - cameraPos.y, 0.0);
+    const float camSlant = min(camToCloud / max(sunDirection.y, 0.12), 4096.0);
+    const vec2 shadowOriginXZ = cameraPos.xz + sunDirection.xz * camSlant;
+
+    const float heightToCloud = max(cloudBottom - worldPos.y, 0.0);
+    const float slant = min(heightToCloud / max(sunDirection.y, 0.12), 4096.0);
+    const vec2 cloudHitXZ = worldPos.xz + sunDirection.xz * slant;
+
+    const vec2 relXZ = (cloudHitXZ - shadowOriginXZ) / 512.0;
+    const float edgeDist = max(abs(relXZ.x), abs(relXZ.y));
+
+    float nearTrans = 1.0;
+    if(edgeDist < 1.0)
     {
-        vec3 samplePos = worldPos + sunDirection *
-            (entryDistance + stepLength * (float(i) + 0.5));
-#if C3_CLOUD_SHADOW_GATE_ON
-        // 云影密度门控（tyndall_cloud_field.glsl 单一真源）：只有大块云核
-        // 参与投影，薄云/碎云/云须贡献清零，地面影子成块跟随云团。
-        float opticalDepth = tyndallShadowGate(c3CloudDensity(samplePos, true)) *
-            C3_CLOUD_EXTINCTION * stepLength;
-#else
-        float opticalDepth = c3CloudDensity(samplePos, true) *
-            C3_CLOUD_EXTINCTION * stepLength;
-#endif
-        transmittance *= exp2(-opticalDepth * 1.44269504089);
-        if(transmittance < C3_CLOUD_MIN_SUN_TRANSMITTANCE)
+        nearTrans = clamp(textureLod(cloudShadowMap, relXZ * 0.5 + 0.5, 0.0).r, 0.0, 1.0);
+        if(edgeDist <= 0.82)
         {
-            break;
+            return nearTrans;
         }
     }
-    return c3Saturate((transmittance - C3_CLOUD_MIN_SUN_TRANSMITTANCE) /
-        (1.0 - C3_CLOUD_MIN_SUN_TRANSMITTANCE));
+
+    // Far-field 1-tap cloudAtlas fallback (DH / Orion far terrain beyond +-512 blocks)
+    const float cloudMidY = cloudBottom + cloudThick * 0.45;
+    const float midSlant = min(max(cloudMidY - worldPos.y, 0.0) / max(sunDirection.y, 0.12), 16000.0);
+    const vec2 windDir = windDirXZ();
+    const float timeSec = max(uintBitsToFloat(cam.padding), 0.0);
+    const float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
+    const vec2 windUV = windDir * (12.0 * driftMul * windStrength() * timeSec);
+    const float weatherScale = mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
+    const vec2 mapXZ = (worldPos.xz + sunDirection.xz * midSlant - cam.cloudParams3.xy) - windUV - windDir * (0.45 * 260.0);
+    const vec4 cmap = textureLod(cloudAtlas, mapXZ / (40000.0 * weatherScale) + 0.5, 0.0);
+    const float sigmaT = 0.026 * (clamp(cam.cloudParams0.w, 0.25, 5.0) / 1.80);
+    const float farOd = smoothstep(0.22, 0.85, clamp(cmap.r, 0.0, 1.0)) * max(cmap.b, 0.35) * sigmaT * (cloudThick * 0.28) / max(sunDirection.y, 0.15);
+    const float farTrans = exp(-farOd);
+
+    if(edgeDist >= 1.0)
+    {
+        return farTrans;
+    }
+    return mix(nearTrans, farTrans, smoothstep(0.82, 1.0, edgeDist));
 #else
     return 1.0;
 #endif

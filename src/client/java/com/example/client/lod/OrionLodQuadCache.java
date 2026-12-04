@@ -19,7 +19,7 @@ import java.util.zip.InflaterInputStream;
  */
 public final class OrionLodQuadCache {
 
-    private static final int MAGIC = 0x4F4C443B; // 'OLD;' (v11)
+    private static final int MAGIC = 0x4F4C443D; // 'OLD=' (v13, true light colors)
     private static final int REGION_SHIFT = 3;   // 8x8 columns per region
     private static final int REGION_MASK = (1 << REGION_SHIFT) - 1;
     private static final int MAX_MEM_REGIONS = 128;
@@ -100,6 +100,13 @@ public final class OrionLodQuadCache {
         }
     }
 
+    public static void clearMemoryCache() {
+        synchronized (LOCK) {
+            flushAllLocked();
+            REGIONS.clear();
+        }
+    }
+
     public static void flushOneDirty() {
         synchronized (LOCK) {
             if (cacheRoot == null || REGIONS.isEmpty()) {
@@ -163,6 +170,10 @@ public final class OrionLodQuadCache {
                 if (in.readInt() != MAGIC) {
                     return reg;
                 }
+                final long fileAtlasHash = in.readLong();
+                if (fileAtlasHash != OrionLodBlockAtlas.getLayoutHash()) {
+                    return reg;
+                }
                 for (int i = 0; i < 64; i++) {
                     int sc = in.readUnsignedByte();
                     if (sc == 255) {
@@ -197,6 +208,7 @@ public final class OrionLodQuadCache {
             ByteArrayOutputStream baos = new ByteArrayOutputStream(16384);
             try (DataOutputStream out = new DataOutputStream(new DeflaterOutputStream(baos))) {
                 out.writeInt(MAGIC);
+                out.writeLong(OrionLodBlockAtlas.getLayoutHash());
                 for (int i = 0; i < 64; i++) {
                     OrionVoxelLodMesher.ColumnQuadMesh m = reg.slots[i];
                     if (m == null || m.sliceTys().length >= 255) {
@@ -222,7 +234,7 @@ public final class OrionLodQuadCache {
     }
 
     private static Path regionFile(Path root, int lod, int rx, int rz) {
-        return root.resolve("q_v11").resolve("lod" + lod + "_r." + rx + "." + rz + ".olod");
+        return root.resolve("q_v13").resolve("lod" + lod + "_r." + rx + "." + rz + ".olod");
     }
 
     private static long packRegionKey(int lod, int rx, int rz) {

@@ -57,19 +57,19 @@ void main()
         {
             vec2 localInChunk = samplePos.xz - vec2(chunkPos * 16);
             bool keepSeamGasket = false;
-            if (localInChunk.x < 0.25 && abs(relChunk.x - 1) <= 63)
+            if (localInChunk.x < 0.10 && abs(relChunk.x - 1) <= 63)
             {
                 keepSeamGasket = texelFetch(chunkOccupancyMask, ivec2((chunkPos.x - 1) & 127, chunkPos.y & 127), 0).r == 0u;
             }
-            else if (localInChunk.x > 15.75 && abs(relChunk.x + 1) <= 63)
+            else if (localInChunk.x > 15.90 && abs(relChunk.x + 1) <= 63)
             {
                 keepSeamGasket = texelFetch(chunkOccupancyMask, ivec2((chunkPos.x + 1) & 127, chunkPos.y & 127), 0).r == 0u;
             }
-            if (!keepSeamGasket && localInChunk.y < 0.25 && abs(relChunk.y - 1) <= 63)
+            if (!keepSeamGasket && localInChunk.y < 0.10 && abs(relChunk.y - 1) <= 63)
             {
                 keepSeamGasket = texelFetch(chunkOccupancyMask, ivec2(chunkPos.x & 127, (chunkPos.y - 1) & 127), 0).r == 0u;
             }
-            else if (!keepSeamGasket && localInChunk.y > 15.75 && abs(relChunk.y + 1) <= 63)
+            else if (!keepSeamGasket && localInChunk.y > 15.90 && abs(relChunk.y + 1) <= 63)
             {
                 keepSeamGasket = texelFetch(chunkOccupancyMask, ivec2(chunkPos.x & 127, (chunkPos.y + 1) & 127), 0).r == 0u;
             }
@@ -92,24 +92,24 @@ void main()
         vec2 tileGrid = vec2(float(vAtlasTileId & 63u), float(vAtlasTileId >> 6u));
         vec2 tileOrigin = tileGrid * TILE_UV_SIZE;
         vec3 texMacro = textureLod(lodBlockAtlas, tileOrigin + vec2(0.5 * TILE_UV_SIZE), 4.0).rgb;
-        if (linearDist >= 600.0)
+        if (linearDist >= 480.0)
         {
             albedo = texMacro * vTint;
         }
         else
         {
-            vec2 dUvDx = dFdx(vLocalUv) * TILE_UV_SIZE;
-            vec2 dUvDy = dFdy(vLocalUv) * TILE_UV_SIZE;
+            vec2 dUvDx = dFdx(vLocalUv) * (TILE_UV_SIZE * 0.60);
+            vec2 dUvDy = dFdy(vLocalUv) * (TILE_UV_SIZE * 0.60);
             vec2 localFrac = clamp(fract(vLocalUv), vec2(INSET_LOCAL), vec2(1.0 - INSET_LOCAL));
             vec2 sampleUv = tileOrigin + localFrac * TILE_UV_SIZE;
 
             vec4 texDetail = textureGrad(lodBlockAtlas, sampleUv, dUvDx, dUvDy);
-            if (vMatId == 2u && texDetail.a < 0.35)
+            if (vMatId == 2u && linearDist < 220.0 && texDetail.a < 0.20)
             {
                 discard;
             }
 
-            float macroBlend = smoothstep(250.0, 600.0, linearDist);
+            float macroBlend = smoothstep(220.0, 480.0, linearDist);
             albedo = mix(texDetail.rgb, texMacro, macroBlend) * vTint;
         }
     }

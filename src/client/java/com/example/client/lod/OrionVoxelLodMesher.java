@@ -11,6 +11,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -69,6 +70,7 @@ public final class OrionVoxelLodMesher {
         public final List<OrionLodBlockAtlas.BlockVisual> palette;
         public final short[][] sectionBlocks; // null = 全空气
         public final byte[][] sectionBlockLight;
+        public final int dominantLightFamily;
 
         public Chunk3DData(
                 int cx, int cz, int minSectionY, int sectionCount,
@@ -76,7 +78,7 @@ public final class OrionVoxelLodMesher {
                 List<OrionLodBlockAtlas.BlockVisual> palette,
                 short[][] sectionBlocks
         ) {
-            this(cx, cz, minSectionY, sectionCount, grassRgb, foliageRgb, waterRgb, palette, sectionBlocks, null);
+            this(cx, cz, minSectionY, sectionCount, grassRgb, foliageRgb, waterRgb, palette, sectionBlocks, null, 0);
         }
 
         public Chunk3DData(
@@ -85,6 +87,17 @@ public final class OrionVoxelLodMesher {
                 List<OrionLodBlockAtlas.BlockVisual> palette,
                 short[][] sectionBlocks,
                 byte[][] sectionBlockLight
+        ) {
+            this(cx, cz, minSectionY, sectionCount, grassRgb, foliageRgb, waterRgb, palette, sectionBlocks, sectionBlockLight, 0);
+        }
+
+        public Chunk3DData(
+                int cx, int cz, int minSectionY, int sectionCount,
+                int grassRgb, int foliageRgb, int waterRgb,
+                List<OrionLodBlockAtlas.BlockVisual> palette,
+                short[][] sectionBlocks,
+                byte[][] sectionBlockLight,
+                int dominantLightFamily
         ) {
             this.cx = cx;
             this.cz = cz;
@@ -96,6 +109,7 @@ public final class OrionVoxelLodMesher {
             this.palette = palette;
             this.sectionBlocks = sectionBlocks;
             this.sectionBlockLight = sectionBlockLight;
+            this.dominantLightFamily = dominantLightFamily;
         }
 
         public int getBlockLight(int lx, int worldY, int lz) {
@@ -187,6 +201,7 @@ public final class OrionVoxelLodMesher {
 
         final short[][] secBlocks = new short[secCount][];
         boolean anyNonAir = false;
+        final int[] lightFamCounts = new int[7];
 
         for (int s = 0; s < secCount; s++) {
             final LevelChunkSection sec = sections[s];
@@ -209,7 +224,14 @@ public final class OrionVoxelLodMesher {
                         if (bs.isAir()) {
                             continue;
                         }
-                        final OrionLodBlockAtlas.BlockVisual vis = resolveBlock(bs);
+                        final boolean unlit = bs.hasProperty(BlockStateProperties.LIT)
+                                && !bs.getValue(BlockStateProperties.LIT);
+                        final String bKey = BuiltInRegistries.BLOCK.getKey(bs.getBlock()).toString();
+                        final int lf = OrionLodBlockAtlas.lightColorFamilyForBlock(bKey, unlit);
+                        if (lf >= 0 && lf < 7) {
+                            lightFamCounts[lf]++;
+                        }
+                        final OrionLodBlockAtlas.BlockVisual vis = OrionLodBlockAtlas.resolve(bKey, unlit);
                         if (vis.materialByte() == OrionLodBlockAtlas.MAT_AIR) {
                             continue;
                         }
@@ -257,7 +279,15 @@ public final class OrionVoxelLodMesher {
         } catch (Throwable ignored) {
         }
 
-        return new Chunk3DData(cx, cz, minSecY, secCount, grassRgb, foliageRgb, waterRgb, palette, secBlocks);
+        int domLightFam = 0;
+        int bestLightCount = 0;
+        for (int f = 0; f < 7; f++) {
+            if (lightFamCounts[f] > bestLightCount) {
+                bestLightCount = lightFamCounts[f];
+                domLightFam = f;
+            }
+        }
+        return new Chunk3DData(cx, cz, minSecY, secCount, grassRgb, foliageRgb, waterRgb, palette, secBlocks, null, domLightFam);
     }
 
     public static Chunk3DData decodeChunkFromNbt(CompoundTag root, int cx, int cz, int dimKind, int defaultGrassRgb) {
@@ -327,7 +357,10 @@ public final class OrionVoxelLodMesher {
         final short[][] secBlocks = new short[secCount][];
         final byte[][] secBlockLight = new byte[secCount][];
         boolean anyNonAir = false;
-        String detectedBiome = "";
+        final int[] lightFamCounts = new int[7];
+        String bestBiome = "";
+        int bestBiomeSy = Integer.MIN_VALUE;
+        boolean bestNonCave = false;
 
         for (int i = 0; i < secList.size(); i++) {
             final CompoundTag sec = secList.getCompoundOrEmpty(i);
@@ -336,12 +369,18 @@ public final class OrionVoxelLodMesher {
             if (dimKind == 1 && baseY >= 120) {
                 continue;
             }
-            if (detectedBiome.isEmpty()) {
-                final CompoundTag biomesTag = sec.getCompoundOrEmpty("biomes");
-                if (!biomesTag.isEmpty()) {
-                    final ListTag bPal = biomesTag.getListOrEmpty("palette");
-                    if (!bPal.isEmpty()) {
-                        detectedBiome = OrionMcaChunkDecoder.extractPaletteName(bPal, 0, "");
+            final CompoundTag biomesTag = sec.getCompoundOrEmpty("biomes");
+            if (!biomesTag.isEmpty()) {
+                final ListTag bPal = biomesTag.getListOrEmpty("palette");
+                if (!bPal.isEmpty()) {
+                    final String bName = OrionMcaChunkDecoder.extractPaletteName(bPal, 0, "");
+                    if (!bName.isEmpty()) {
+                        final boolean nonCave = !bName.contains("cave") && !bName.contains("deep_dark");
+                        if ((nonCave && !bestNonCave) || (nonCave == bestNonCave && sy > bestBiomeSy)) {
+                            bestBiome = bName;
+                            bestBiomeSy = sy;
+                            bestNonCave = nonCave;
+                        }
                     }
                 }
             }
@@ -359,6 +398,10 @@ public final class OrionVoxelLodMesher {
             for (int p = 0; p < palList.size(); p++) {
                 final String name = OrionMcaChunkDecoder.extractPaletteName(palList, p, "minecraft:air");
                 final boolean litFalse = OrionMcaChunkDecoder.isPaletteLitFalse(palList, p);
+                final int lf = OrionLodBlockAtlas.lightColorFamilyForBlock(name, litFalse);
+                if (lf >= 0 && lf < 7) {
+                    lightFamCounts[lf]++;
+                }
                 final OrionLodBlockAtlas.BlockVisual vis = OrionLodBlockAtlas.resolve(name, litFalse);
                 if (vis.materialByte() == OrionLodBlockAtlas.MAT_AIR) {
                     localToGlobal[p] = 0;
@@ -446,10 +489,19 @@ public final class OrionVoxelLodMesher {
             return null;
         }
 
+        final String detectedBiome = bestBiome;
         final int grassRgb = detectedBiome.isEmpty() ? defaultGrassRgb : biomeGrassColor(detectedBiome);
         final int foliageRgb = biomeFoliageColor(detectedBiome);
         final int waterRgb = biomeWaterColor(detectedBiome);
-        return new Chunk3DData(cx, cz, minSecY, secCount, grassRgb, foliageRgb, waterRgb, palette, secBlocks, secBlockLight);
+        int domLightFam = 0;
+        int bestLightCount = 0;
+        for (int f = 0; f < 7; f++) {
+            if (lightFamCounts[f] > bestLightCount) {
+                bestLightCount = lightFamCounts[f];
+                domLightFam = f;
+            }
+        }
+        return new Chunk3DData(cx, cz, minSecY, secCount, grassRgb, foliageRgb, waterRgb, palette, secBlocks, secBlockLight, domLightFam);
     }
 
     public static BuiltMesh meshFlatChunk(int cx, int cz, int flatTopY, int flatRgb, int flatMatId) {
@@ -928,10 +980,16 @@ public final class OrionVoxelLodMesher {
         if (biomeName == null) return 0x79C05A;
         if (biomeName.contains("desert") || biomeName.contains("badlands") || biomeName.contains("savanna")) return 0xBFB755;
         if (biomeName.contains("swamp") || biomeName.contains("mangrove")) return 0x6A7039;
+        if (biomeName.contains("pale_garden")) return 0x778272;
         if (biomeName.contains("taiga") || biomeName.contains("snow") || biomeName.contains("frozen") || biomeName.contains("grove")) return 0x80B497;
+        if (biomeName.contains("windswept") || biomeName.contains("stony")) return 0x8AB689;
         if (biomeName.contains("jungle")) return 0x59C93C;
         if (biomeName.contains("dark_forest")) return 0x507A32;
+        if (biomeName.contains("meadow")) return 0x83BB6D;
+        if (biomeName.contains("birch")) return 0x88BB67;
         if (biomeName.contains("cherry")) return 0xB6DB61;
+        if (biomeName.contains("plains")) return 0x91BD59;
+        if (biomeName.contains("forest")) return 0x79C05A;
         return 0x79C05A;
     }
 
@@ -939,9 +997,15 @@ public final class OrionVoxelLodMesher {
         if (biomeName == null) return 0x59AE30;
         if (biomeName.contains("desert") || biomeName.contains("badlands") || biomeName.contains("savanna")) return 0xAEA42A;
         if (biomeName.contains("swamp") || biomeName.contains("mangrove")) return 0x6A7039;
+        if (biomeName.contains("pale_garden")) return 0x878D76;
         if (biomeName.contains("taiga") || biomeName.contains("snow")) return 0x60A17B;
+        if (biomeName.contains("windswept") || biomeName.contains("stony")) return 0x6DA36B;
         if (biomeName.contains("jungle")) return 0x30BB0B;
         if (biomeName.contains("dark_forest")) return 0x507A32;
+        if (biomeName.contains("meadow")) return 0x63A948;
+        if (biomeName.contains("birch")) return 0x6BA941;
+        if (biomeName.contains("plains")) return 0x77AB2F;
+        if (biomeName.contains("forest")) return 0x59AE30;
         return 0x59AE30;
     }
 
@@ -1029,6 +1093,8 @@ public final class OrionVoxelLodMesher {
     public static final class MesherScratch {
         final OrionLodBlockAtlas.BlockVisual[] grid = new OrionLodBlockAtlas.BlockVisual[32 * 32 * 32];
         final byte[] gridLight = new byte[32 * 32 * 32];
+        final byte[] gridLightColor = new byte[32 * 32 * 32];
+        final byte[] gridLightColorTmp = new byte[32 * 32 * 32];
         final OrionLodBlockAtlas.BlockVisual[] maskVis = new OrionLodBlockAtlas.BlockVisual[32 * 32];
         final long[] maskKey = new long[32 * 32];
         final ByteArrayOutputStream opaOut = new ByteArrayOutputStream(8192);
@@ -1087,6 +1153,32 @@ public final class OrionVoxelLodMesher {
             int[] fallbackCanopyMaxY32,
             OrionLodBlockAtlas.BlockVisual[] fallbackCanopyVis32,
             int fallbackGrassRgb, int fallbackFoliageRgb, int fallbackWaterRgb,
+            MesherScratch scratch
+    ) {
+        return mesh3DColumnQuads(
+                dimKind, seaLevel, xzStep, yStep, chunks, chunksPerSide,
+                isFlat, flatTopY, flatRgb, flatMatId,
+                fallbackSurfY32, fallbackSurfVis32,
+                fallbackTrunkTopY32, fallbackTrunkVis32,
+                fallbackCanopyMinY32, fallbackCanopyMaxY32, fallbackCanopyVis32,
+                fallbackGrassRgb, fallbackFoliageRgb, fallbackWaterRgb,
+                null, null, null, scratch
+        );
+    }
+
+    public static ColumnQuadMesh mesh3DColumnQuads(
+            int dimKind, int seaLevel, int xzStep, int yStep,
+            Chunk3DData[] chunks, int chunksPerSide,
+            boolean isFlat, int flatTopY, int flatRgb, int flatMatId,
+            int[] fallbackSurfY32,
+            OrionLodBlockAtlas.BlockVisual[] fallbackSurfVis32,
+            int[] fallbackTrunkTopY32,
+            OrionLodBlockAtlas.BlockVisual[] fallbackTrunkVis32,
+            int[] fallbackCanopyMinY32,
+            int[] fallbackCanopyMaxY32,
+            OrionLodBlockAtlas.BlockVisual[] fallbackCanopyVis32,
+            int fallbackGrassRgb, int fallbackFoliageRgb, int fallbackWaterRgb,
+            int[] fallbackGrassRgb32, int[] fallbackFoliageRgb32, int[] fallbackWaterRgb32,
             MesherScratch scratch
     ) {
         final int dim = 32;
@@ -1222,6 +1314,8 @@ public final class OrionVoxelLodMesher {
 
         final OrionLodBlockAtlas.BlockVisual[] grid = sc.grid;
         final byte[] gridLight = sc.gridLight;
+        final byte[] gridLightColor = sc.gridLightColor;
+        final byte[] gridLightColorTmp = sc.gridLightColorTmp;
         final OrionLodBlockAtlas.BlockVisual[] maskVis = sc.maskVis;
         final long[] maskKey = sc.maskKey;
         final ByteArrayOutputStream opaOut = sc.opaOut;
@@ -1231,7 +1325,9 @@ public final class OrionVoxelLodMesher {
             final int sliceBaseY = ty * sliceSpan;
             Arrays.fill(grid, OrionLodBlockAtlas.BlockVisual.AIR);
             Arrays.fill(gridLight, (byte) 0);
+            Arrays.fill(gridLightColor, (byte) -1);
             boolean sliceHasVoxel = false;
+            boolean sliceHasLightColor = false;
 
             for (int ly = 0; ly < dim; ly++) {
                 final int wy0 = sliceBaseY + ly * yStep;
@@ -1274,11 +1370,23 @@ public final class OrionVoxelLodMesher {
                                 }
                             }
                             if (best.transparentPass() && best.materialByte() != OrionLodBlockAtlas.MAT_WATER) {
-                                for (int d = 1; d <= 2; d++) {
-                                    if (localX - d >= 0) maxBL = Math.max(maxBL, src.getBlockLight(localX - d, wy0, localZ));
-                                    if (localX + d < 16) maxBL = Math.max(maxBL, src.getBlockLight(localX + d, wy0, localZ));
-                                    if (localZ - d >= 0) maxBL = Math.max(maxBL, src.getBlockLight(localX, wy0, localZ - d));
-                                    if (localZ + d < 16) maxBL = Math.max(maxBL, src.getBlockLight(localX, wy0, localZ + d));
+                                for (int d = 1; d <= 3; d++) {
+                                    if (localX - d >= 0) {
+                                        maxBL = Math.max(maxBL, src.getBlockLight(localX - d, wy0, localZ));
+                                        maxBL = Math.max(maxBL, src.getBlockLight(localX - d, wy0 + 1, localZ));
+                                    }
+                                    if (localX + d < 16) {
+                                        maxBL = Math.max(maxBL, src.getBlockLight(localX + d, wy0, localZ));
+                                        maxBL = Math.max(maxBL, src.getBlockLight(localX + d, wy0 + 1, localZ));
+                                    }
+                                    if (localZ - d >= 0) {
+                                        maxBL = Math.max(maxBL, src.getBlockLight(localX, wy0, localZ - d));
+                                        maxBL = Math.max(maxBL, src.getBlockLight(localX, wy0 + 1, localZ - d));
+                                    }
+                                    if (localZ + d < 16) {
+                                        maxBL = Math.max(maxBL, src.getBlockLight(localX, wy0, localZ + d));
+                                        maxBL = Math.max(maxBL, src.getBlockLight(localX, wy0 + 1, localZ + d));
+                                    }
                                 }
                             }
                         } else if (flatValid) {
@@ -1311,6 +1419,10 @@ public final class OrionVoxelLodMesher {
                             maxBL = 15;
                         }
                         gridLight[gIdx] = (byte) maxBL;
+                        if (best.lightColorFamily() >= 0) {
+                            gridLightColor[gIdx] = (byte) best.lightColorFamily();
+                            sliceHasLightColor = true;
+                        }
                         if (best.materialByte() != OrionLodBlockAtlas.MAT_AIR) {
                             grid[gIdx] = best;
                             sliceHasVoxel = true;
@@ -1321,6 +1433,36 @@ public final class OrionVoxelLodMesher {
 
             if (!sliceHasVoxel) {
                 continue;
+            }
+
+            if (sliceHasLightColor) {
+                for (int pass = 0; pass < 3; pass++) {
+                    System.arraycopy(gridLightColor, 0, gridLightColorTmp, 0, 32 * 32 * 32);
+                    boolean changed = false;
+                    for (int ly = 0; ly < dim; ly++) {
+                        for (int lz = 0; lz < dim; lz++) {
+                            for (int lx = 0; lx < dim; lx++) {
+                                final int gIdx = (ly * dim + lz) * dim + lx;
+                                if (gridLightColor[gIdx] >= 0 || (gridLight[gIdx] & 15) < 4) {
+                                    continue;
+                                }
+                                byte found = -1;
+                                if (lx + 1 < dim && gridLightColor[gIdx + 1] >= 0) found = gridLightColor[gIdx + 1];
+                                else if (lx > 0 && gridLightColor[gIdx - 1] >= 0) found = gridLightColor[gIdx - 1];
+                                else if (lz + 1 < dim && gridLightColor[gIdx + dim] >= 0) found = gridLightColor[gIdx + dim];
+                                else if (lz > 0 && gridLightColor[gIdx - dim] >= 0) found = gridLightColor[gIdx - dim];
+                                else if (ly + 1 < dim && gridLightColor[gIdx + dim * dim] >= 0) found = gridLightColor[gIdx + dim * dim];
+                                else if (ly > 0 && gridLightColor[gIdx - dim * dim] >= 0) found = gridLightColor[gIdx - dim * dim];
+                                if (found >= 0) {
+                                    gridLightColorTmp[gIdx] = found;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    System.arraycopy(gridLightColorTmp, 0, gridLightColor, 0, 32 * 32 * 32);
+                    if (!changed) break;
+                }
             }
 
             opaOut.reset();
@@ -1385,13 +1527,49 @@ public final class OrionVoxelLodMesher {
                                     faceLight = Math.max(faceLight, gridLight[(by * dim + bz) * dim + bx] & 15);
                                 }
                             }
-                            final int curMat = mapMatIdForShader(cur);
-                            final int lightBin = (curMat == 4)
-                                    ? 15
-                                    : (faceLight >= 12 ? 15 : (faceLight >= 8 ? 10 : (faceLight >= 4 ? 5 : 0)));
-
                             final int tileId = cur.tileForFace(faceDir);
-                            final int tint = resolveTint(cur, faceDir, tileId, grassRgb, foliageRgb, waterRgb);
+                            final int cellXRel = (x * xzStep) >> 4;
+                            final int cellZRel = (z * xzStep) >> 4;
+                            final Chunk3DData cellChunk = (cellXRel >= 0 && cellXRel < chunksPerSide && cellZRel >= 0 && cellZRel < chunksPerSide)
+                                    ? chunks[cellZRel * chunksPerSide + cellXRel] : null;
+                            final int curMat = mapMatIdForShader(cur);
+                            if (faceDir >= 2 && curMat == 0) {
+                                final int bx = x - (nx - x);
+                                final int bz = z - (nz - z);
+                                if (bx >= 0 && bx < dim && bz >= 0 && bz < dim) {
+                                    final int inwardLight = gridLight[(y * dim + bz) * dim + bx] & 15;
+                                    faceLight = Math.max(faceLight, (inwardLight * 3) >> 2);
+                                }
+                            }
+                            int colorFam = gridLightColor[curIdx];
+                            if (colorFam < 0 && nx >= 0 && nx < dim && ny >= 0 && ny < dim && nz >= 0 && nz < dim) {
+                                colorFam = gridLightColor[(ny * dim + nz) * dim + nx];
+                            }
+                            if (colorFam < 0 && cellChunk != null) {
+                                colorFam = cellChunk.dominantLightFamily;
+                            }
+                            if (colorFam < 0 || colorFam >= 7) {
+                                colorFam = 0;
+                            }
+                            final int lightBin;
+                            if (curMat == 4) {
+                                lightBin = 15;
+                            } else if (faceLight >= 9) {
+                                lightBin = 8 + colorFam;
+                            } else if (faceLight >= 3) {
+                                lightBin = 1 + colorFam;
+                            } else {
+                                lightBin = 0;
+                            }
+
+                            final int cellIdx2d = (z << 5) | x;
+                            final int cellGrass = (cellChunk != null) ? cellChunk.grassRgb
+                                    : ((fallbackGrassRgb32 != null && fallbackGrassRgb32[cellIdx2d] != 0) ? fallbackGrassRgb32[cellIdx2d] : grassRgb);
+                            final int cellFoliage = (cellChunk != null) ? cellChunk.foliageRgb
+                                    : ((fallbackFoliageRgb32 != null && fallbackFoliageRgb32[cellIdx2d] != 0) ? fallbackFoliageRgb32[cellIdx2d] : foliageRgb);
+                            final int cellWater = (cellChunk != null) ? cellChunk.waterRgb
+                                    : ((fallbackWaterRgb32 != null && fallbackWaterRgb32[cellIdx2d] != 0) ? fallbackWaterRgb32[cellIdx2d] : waterRgb);
+                            final int tint = resolveTint(cur, faceDir, tileId, cellGrass, cellFoliage, cellWater);
                             final int mIdx = v * dim + u;
                             maskVis[mIdx] = cur;
                             maskKey[mIdx] = 1L

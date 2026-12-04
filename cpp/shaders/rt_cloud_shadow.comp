@@ -51,7 +51,7 @@ void main()
         const vec2 windDir = windDirXZ();
         const vec2 windUV = ncWindOffsetXZ(p.timeSec);
         const float wTile = NC_WEATHER_TILE * p.weatherScale;
-        const vec2 zenithWorldXZ = (cameraPos.xz - p.anchorXZ) + ndc * CLOUD_SHADOW_EXTENT - windUV - windDir * 130.0;
+        const vec2 zenithWorldXZ = (cameraPos.xz - p.anchorXZ) + ndc * CLOUD_SHADOW_EXTENT - windUV - windDir * (130.0 * p.windShearMul);
         const vec4 zenithCmap = textureLod(cloudWeather, zenithWorldXZ / wTile + 0.5, 0.0);
         overheadCov = clamp(zenithCmap.r, 0.0, 1.0);
         stormWeight = clamp(overheadCov * (0.55 + 0.45 * clamp(zenithCmap.g, 0.0, 1.0)), 0.0, 1.0);

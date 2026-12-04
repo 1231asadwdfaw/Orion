@@ -62,12 +62,12 @@ layout(binding = 5, set = 0, std140) uniform PostDisplayBlock
     vec4 tonemapParams;     // x contrast        y saturation   z displayGamma w contrastCurve (0 legacy, 1 bounded)
     vec4 outputParams;      // x HDR 参考白 nit  y HDR 峰值 nit z 色域压缩    w 抖动倍率
     vec4 gradeBlackWhite;   // x blackPoint      y whitePoint   z gradeContrast w gradePivot
-    vec4 gradeLift;         // x liftR           y liftG        z liftB        w 未用
-    vec4 gradeGamma;        // x gammaR          y gammaG       z gammaB       w 未用
-    vec4 gradeGain;         // x gainR           y gainG        z gainB        w 未用
+    vec4 gradeLift;         // x liftR           y liftG        z liftB        w todSunEl
+    vec4 gradeGamma;        // x gammaR          y gammaG       z gammaB       w todEveningW
+    vec4 gradeGain;         // x gainR           y gainG        z gainB        w todRain
     vec4 gradeSplitTone;    // x shadowHue       y shadowStrength z highlightHue w highlightStrength
     vec4 gradeAtmosA;       // x vibrance        y fade         z vignette     w vignetteRadius
-    vec4 gradeAtmosB;       // x hueRotate       y tintGreen    zw 未用
+    vec4 gradeAtmosB;       // x hueRotate       y tintGreen    z todActive    w 未用
 } post;
 
 const float POST_HDR_KNEE = 1.0;        // 高光延伸起点（曝光后线性单位，1 = SDR 白点）
@@ -355,6 +355,58 @@ vec3 postApplyContrast(vec3 c, float k, float p)
                 postBoundedContrastChannel(c.b, k, p));
 }
 
+vec3 postTimeOfDayGrade(vec3 c)
+{
+    if(post.gradeAtmosB.z < 0.5)
+    {
+        return c;
+    }
+
+    float sunEl = post.gradeLift.w;
+    float eveningW = clamp(post.gradeGamma.w, 0.0, 1.0);
+    float clearW = 1.0 - clamp(post.gradeGain.w, 0.0, 1.0) * 0.65;
+
+    float wBlue = smoothstep(-0.16, -0.05, sunEl) * (1.0 - smoothstep(-0.04, 0.04, sunEl)) * clearW;
+    float wDawn = (1.0 - eveningW) * smoothstep(-0.04, 0.02, sunEl) * (1.0 - smoothstep(0.08, 0.22, sunEl)) * clearW;
+    float wDusk = eveningW * smoothstep(-0.04, 0.03, sunEl) * (1.0 - smoothstep(0.10, 0.28, sunEl)) * clearW;
+    float wMid = smoothstep(0.28, 0.56, sunEl) * clearW;
+    float wNight = smoothstep(-0.08, -0.20, sunEl) * clearW;
+
+    float luma = dot(max(c, vec3(0.0)), GRADE_LUMA);
+    float shadowM = (1.0 - smoothstep(0.0, 0.50, luma)) * smoothstep(0.003, 0.04, luma);
+    float highM = smoothstep(0.45, 0.96, luma);
+
+    vec3 shTint = wBlue * vec3(-0.018, -0.004, 0.026)
+                + wDawn * vec3(-0.010, 0.002, 0.014)
+                + wDusk * vec3(-0.012, -0.006, 0.020)
+                + wNight * vec3(-0.010, -0.003, 0.016);
+    vec3 hiTint = wBlue * vec3(0.012, -0.004, 0.016)
+                + wDawn * vec3(0.018, 0.006, -0.012)
+                + wDusk * vec3(0.024, 0.004, -0.022)
+                + wNight * vec3(0.0, 0.003, 0.008);
+    c = max(c + shTint * shadowM + hiTint * highM, vec3(0.0));
+
+    float vib = 0.05 * wBlue + 0.06 * wDawn + 0.08 * wDusk;
+    if(vib > 1.0e-4)
+    {
+        float vl = dot(c, GRADE_LUMA);
+        float mx = max(c.r, max(c.g, c.b));
+        float mn = min(c.r, min(c.g, c.b));
+        float chroma = max(mx - mn, 0.0);
+        float amount = vib * (1.0 - smoothstep(0.0, 0.7, chroma));
+        c = mix(vec3(vl), c, clamp(1.0 + amount, 0.0, 2.0));
+    }
+
+    float todContrast = 1.0 + 0.04 * wBlue + 0.04 * wDusk + 0.02 * wMid;
+    if(abs(todContrast - 1.0) > 1.0e-4)
+    {
+        c = vec3(postBoundedContrastChannel(c.r, todContrast, 0.45),
+                 postBoundedContrastChannel(c.g, todContrast, 0.45),
+                 postBoundedContrastChannel(c.b, todContrast, 0.45));
+    }
+    return c;
+}
+
 // 输入输出都是分级空间值。默认参数下 contrast = 1 / saturation = 1 且 cgActive = false
 // ⇒ 除两次 pow 外逐位恒等。
 vec3 postGrade(vec3 displayColor, ivec2 p, ivec2 size)
@@ -455,6 +507,7 @@ vec3 postGrade(vec3 displayColor, ivec2 p, ivec2 size)
         }
     }
 
+    displayColor = postTimeOfDayGrade(displayColor);
     return rrGamutCompress(displayColor, post.outputParams.z);
 }
 

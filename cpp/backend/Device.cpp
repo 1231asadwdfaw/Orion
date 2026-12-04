@@ -337,6 +337,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_initDeviceHandlesNat
         createCloudBaseNoiseResources();
         createCloudV3Resources();
         createCloudV4Resources();
+        initCloudNeuralRtResources();
 
         std::cout << "[ENTITY PBR] create neutral fallback image" << std::endl;
         createEntityPbrFallbackResources();

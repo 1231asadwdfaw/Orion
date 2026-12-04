@@ -2,13 +2,13 @@
 #extension GL_GOOGLE_include_directive : require
 
 // ===========================================================================
-// Volumetric Fog & Volumetric Light — Pass 1/4: Decoupled 3D Froxel Medium
+// Volumetric Fog & Volumetric Light — Pass 1/4: Unified Participating Medium
 //
 // Outputs per froxel (rgba16f):
-//   R = hazeSigmaT   : volumetric fog extinction (1/block)
-//   G = shaftSigmaS  : decoupled ground-anchored aerosol scattering for shafts
+//   R = totalSigmaT  : unified extinction (1/block) of clump + rain mist + shaft carrier
+//   G = clumpWeight  : [0, 1] fraction from dense clump/rain mist vs thin shaft carrier
 //   B = skyOpenness  : [0, 1] openness above local ground (suppresses cave sky leak)
-//   A = 1.0
+//   A = activeFlag   : 1.0 if medium active else 0.0
 // ===========================================================================
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
@@ -36,25 +36,16 @@ layout(push_constant) uniform FogFroxelPush
 #define TERRAIN_HEIGHT_CONSUMER 1
 #include "terrain_height.glsl"
 
-#ifndef FOG_SILHOUETTE_FIX
-#define FOG_SILHOUETTE_FIX 1
-#endif
-#ifndef FOG_INDOOR_OCCLUSION_FIX
-#define FOG_INDOOR_OCCLUSION_FIX 1
-#endif
-
-// Calibrated so UI density 1.0 = subtle depth haze, 2.5 = rich mist, 5+ = thick fog.
-const float FOG_HAZE_EXTINCTION_UNIT = 0.0028;
-const float FOG_SHAFT_AEROSOL_UNIT   = 0.0090;
-const float FOG_SHAFT_SCALE_HEIGHT   = 28.0;
-const float FOG_SIGMA_CLAMP          = 0.25;
+// Calibrated so near-field stays crystal clear except inside 3D clumps, rain mist, or sunbeams.
+const float FOG_CLUMP_EXTINCTION_UNIT   = 0.0040;
+const float FOG_RAIN_MIST_UNIT          = 0.0048;
+const float FOG_SHAFT_CARRIER_UNIT      = 0.00055;
+const float FOG_SHAFT_SCALE_HEIGHT      = 32.0;
+const float FOG_SIGMA_CLAMP             = 0.25;
 
 shared float sTileMaxDist[4][4];
 shared float sTileMinDist[4][4];
-#if FOG_SILHOUETTE_FIX
 shared vec2  sTileFarUv[4][4];
-#endif
-#if FOG_EDGE_GHOST_FIX
 shared float sLaneMinRaw[4][4][4];
 shared float sLaneMaxRaw[4][4][4];
 shared vec2  sLaneMinUv[4][4][4];
@@ -67,11 +58,7 @@ shared vec2  sLaneBestSkyUv[4][4][4];
 shared uint  sTileHasSky[4][4];
 shared float sTileSolidCount[4][4];
 shared vec2  sTileSolidCentroid[4][4];
-#endif
 
-// Wide 9-tap hemisphere openness & smoothed ground elevation from terrainHeightMap.
-// Eliminates artificial vertical light pillars under small ceiling/canopy gaps and smooths
-// 4x4-block NEAREST ground steps without blurring geometric shadow boundaries (those use RT).
 void fogSampleHemisphereTerrain(
     vec3 worldPos,
     out float smoothGroundY,
@@ -93,18 +80,14 @@ void fogSampleHemisphereTerrain(
     float groundSum = 0.0;
     float openSum = 0.0;
     float wSum = 0.0;
-#if FOG_INDOOR_OCCLUSION_FIX
     float centerOpen = 1.0;
-#endif
 
     if(centerValid)
     {
         groundSum += centerH * 0.16;
         openSum += smoothstep(-4.0, 2.0, worldPos.y - centerH) * 0.16;
         wSum += 0.16;
-#if FOG_INDOOR_OCCLUSION_FIX
         centerOpen = smoothstep(-3.5, 1.0, worldPos.y - centerH);
-#endif
     }
 
     for(int i = 0; i < 8; ++i)
@@ -141,12 +124,10 @@ void fogSampleHemisphereTerrain(
             groundValidWeight = clamp(wSum, 0.0, 1.0);
         }
         float rawOpen = openSum / wSum;
-#if FOG_INDOOR_OCCLUSION_FIX
         if(centerValid)
         {
             rawOpen = min(rawOpen, mix(0.22, 1.0, centerOpen));
         }
-#endif
         hemiSkyOpenness = mix(1.0, rawOpen, groundValidWeight);
     }
     else
@@ -163,10 +144,17 @@ void main()
     const int layers = max(int(pc.params.x + 0.5), 2);
     const int segmentCount = layers - 1;
     const float maxDistance = max(pc.params.y > 1.0 ? pc.params.y : cam.cloudParams8.w, 16.0);
+    const vec2 farBgUv = (vec2(coord.xy) + 0.5) / vec2(max(size.xy, ivec2(1)));
+    const vec2 farBgNdc = vec2(farBgUv.x * 2.0 - 1.0, 1.0 - farBgUv.y * 2.0);
+    const vec4 farBgViewH = cam.projInverse * vec4(farBgNdc, 1.0, 1.0);
+    const vec3 farBgViewDir = normalize(abs(farBgViewH.w) > 1.0e-6 ? farBgViewH.xyz / farBgViewH.w : farBgViewH.xyz);
+    const float farBgCos = max(-farBgViewDir.z, 0.25);
+    const vec4 farClipRef = cam.projectionMatrix * vec4(0.0, 0.0, -(maxDistance * 0.96 * farBgCos), 1.0);
+    const float farBgRawThresh = (abs(farClipRef.w) > 1.0e-6)
+        ? max(farClipRef.z / farClipRef.w, 1.0e-5)
+        : 1.0e-5;
 
-    // Conservative per-(x,y) column depth bounds computation across the workgroup.
-    // All barrier() calls execute unconditionally for all invocations before any early return.
-#if FOG_EDGE_GHOST_FIX
+    // Conservative full-tile depth bounds scan (unsigned arithmetic avoids OpSMod).
     {
         const uint lx = gl_LocalInvocationID.x;
         const uint ly = gl_LocalInvocationID.y;
@@ -191,16 +179,16 @@ void main()
                 ivec2(ceil(vec2(coord.xy + ivec2(1)) * vec2(depthSize) / vec2(size.xy))) - ivec2(1),
                 pxMin, depthSize - ivec2(1));
             const ivec2 pxMax = min(pxMaxRaw, pxMin + ivec2(7, 7));
-            const int spanX = pxMax.x - pxMin.x + 1;
-            const int totalTaps = spanX * (pxMax.y - pxMin.y + 1);
-            for(int idx = int(lz); idx < totalTaps; idx += 4)
+            const uint uSpanX = uint(max(pxMax.x - pxMin.x + 1, 1));
+            const uint uTotalTaps = uSpanX * uint(max(pxMax.y - pxMin.y + 1, 1));
+            for(uint uIdx = lz; uIdx < uTotalTaps; uIdx += 4u)
             {
-                const int dx = idx % spanX;
-                const int dy = idx / spanX;
-                const ivec2 dCoord = pxMin + ivec2(dx, dy);
+                const uint uDx = uIdx % uSpanX;
+                const uint uDy = uIdx / uSpanX;
+                const ivec2 dCoord = pxMin + ivec2(int(uDx), int(uDy));
                 const vec2 snappedUv = (vec2(dCoord) + 0.5) / vec2(depthSize);
                 const float d = texelFetch(sceneDepth, dCoord, 0).r;
-                if(d <= 1.0e-5)
+                if(d <= farBgRawThresh)
                 {
                     laneHasSky = 1u;
                 }
@@ -310,14 +298,14 @@ void main()
                 ivec2(ceil(vec2(coord.xy + ivec2(1)) * vec2(depthSize) / vec2(size.xy))) - ivec2(1),
                 pxMin, depthSize - ivec2(1));
             const ivec2 pxMax = min(pxMaxRaw, pxMin + ivec2(7, 7));
-            const int spanX = pxMax.x - pxMin.x + 1;
-            const int totalTaps = spanX * (pxMax.y - pxMin.y + 1);
-            for(int idx = int(lz); idx < totalTaps; idx += 4)
+            const uint uSpanX = uint(max(pxMax.x - pxMin.x + 1, 1));
+            const uint uTotalTaps = uSpanX * uint(max(pxMax.y - pxMin.y + 1, 1));
+            for(uint uIdx = lz; uIdx < uTotalTaps; uIdx += 4u)
             {
-                const int dx = idx % spanX;
-                const int dy = idx / spanX;
-                const ivec2 dCoord = pxMin + ivec2(dx, dy);
-                if(texelFetch(sceneDepth, dCoord, 0).r <= 1.0e-5)
+                const uint uDx = uIdx % uSpanX;
+                const uint uDy = uIdx / uSpanX;
+                const ivec2 dCoord = pxMin + ivec2(int(uDx), int(uDy));
+                if(texelFetch(sceneDepth, dCoord, 0).r <= farBgRawThresh)
                 {
                     const vec2 snappedUv = (vec2(dCoord) + 0.5) / vec2(depthSize);
                     const vec2 dSolid = snappedUv - solidCentroid;
@@ -356,151 +344,6 @@ void main()
         }
     }
     barrier();
-#else
-    if(gl_LocalInvocationID.z == 0u)
-    {
-        float tileMax = maxDistance;
-        float tileMin = maxDistance;
-#if FOG_SILHOUETTE_FIX
-        vec2 farUv = vec2(0.5);
-#endif
-        const ivec2 depthSize = textureSize(sceneDepth, 0);
-        if(coord.x < size.x && coord.y < size.y && depthSize.x > 1 && depthSize.y > 1)
-        {
-            const vec2 centerUv = (vec2(coord.xy) + 0.5) / vec2(size.xy);
-            const vec2 tileStep = 1.0 / vec2(size.xy);
-#if FOG_SILHOUETTE_FIX
-            farUv = centerUv;
-#endif
-            float minRawDepth = 1.0;
-            float maxRawDepth = 0.0;
-            vec2 minDepthUv = centerUv;
-            vec2 maxDepthUv = centerUv;
-            bool hasSky = false;
-#if FOG_SILHOUETTE_FIX
-            uint skyMask = 0u;
-#endif
-
-            for(int ty = 0; ty < 4; ++ty)
-            {
-                for(int tx = 0; tx < 4; ++tx)
-                {
-#if FOG_SILHOUETTE_FIX
-                    const vec2 offset = (vec2(float(tx), float(ty)) * (1.0 / 3.0) - 0.5) * 0.94 * tileStep;
-#else
-                    const vec2 offset = (vec2(float(tx), float(ty)) * (1.0 / 3.0) - 0.5) * 0.90 * tileStep;
-#endif
-                    const vec2 sampleUv = clamp(centerUv + offset, vec2(0.0005), vec2(0.9995));
-                    const ivec2 dCoord = clamp(ivec2(sampleUv * vec2(depthSize)), ivec2(0), depthSize - ivec2(1));
-#if FOG_SILHOUETTE_FIX
-                    const vec2 snappedUv = (vec2(dCoord) + 0.5) / vec2(depthSize);
-                    const int tapIdx = ty * 4 + tx;
-#endif
-                    const float d = texelFetch(sceneDepth, dCoord, 0).r;
-                    if(d <= 1.0e-5)
-                    {
-                        hasSky = true;
-#if FOG_SILHOUETTE_FIX
-                        skyMask |= (1u << uint(tapIdx));
-#endif
-                    }
-                    else
-                    {
-                        if(d < minRawDepth)
-                        {
-                            minRawDepth = d;
-#if FOG_SILHOUETTE_FIX
-                            minDepthUv = snappedUv;
-#else
-                            minDepthUv = sampleUv;
-#endif
-                        }
-                        if(d > maxRawDepth)
-                        {
-                            maxRawDepth = d;
-                            maxDepthUv = sampleUv;
-                        }
-                    }
-                }
-            }
-
-#if FOG_SILHOUETTE_FIX
-            if(hasSky)
-            {
-                if(skyMask == 0xFFFFu)
-                {
-                    farUv = centerUv;
-                }
-                else
-                {
-                    int bestIdx = -1;
-                    int bestSolidDist2 = -1;
-                    float bestCenterDist2 = 1.0e9;
-                    for(int i = 0; i < 16; ++i)
-                    {
-                        if((skyMask & (1u << uint(i))) == 0u)
-                        {
-                            continue;
-                        }
-                        const int ix = i & 3;
-                        const int iy = i >> 2;
-                        int minSolidDist2 = 1000;
-                        for(int j = 0; j < 16; ++j)
-                        {
-                            if((skyMask & (1u << uint(j))) != 0u)
-                            {
-                                continue;
-                            }
-                            const int dx = ix - (j & 3);
-                            const int dy = iy - (j >> 2);
-                            minSolidDist2 = min(minSolidDist2, dx * dx + dy * dy);
-                        }
-                        const vec2 tapOff = (vec2(float(ix), float(iy)) * (1.0 / 3.0) - 0.5) * 0.94 * tileStep;
-                        const vec2 tapSampleUv = clamp(centerUv + tapOff, vec2(0.0005), vec2(0.9995));
-                        const ivec2 tapCoord = clamp(ivec2(tapSampleUv * vec2(depthSize)), ivec2(0), depthSize - ivec2(1));
-                        const vec2 tapSnappedUv = (vec2(tapCoord) + 0.5) / vec2(depthSize);
-                        const vec2 delta = tapSnappedUv - centerUv;
-                        const float centerDist2 = dot(delta, delta);
-                        if(bestIdx < 0 ||
-                           minSolidDist2 > bestSolidDist2 ||
-                           (minSolidDist2 == bestSolidDist2 && centerDist2 < bestCenterDist2))
-                        {
-                            bestIdx = i;
-                            bestSolidDist2 = minSolidDist2;
-                            bestCenterDist2 = centerDist2;
-                            farUv = tapSnappedUv;
-                        }
-                    }
-                }
-            }
-            else
-            {
-                tileMax = min(maxDistance, fogSceneDistanceForDepth(minDepthUv, minRawDepth, cam.projInverse));
-                farUv = minDepthUv;
-            }
-#else
-            if(!hasSky)
-            {
-                tileMax = min(maxDistance, fogSceneDistanceForDepth(minDepthUv, minRawDepth, cam.projInverse));
-            }
-#endif
-            if(maxRawDepth > 1.0e-5)
-            {
-                tileMin = min(tileMax, fogSceneDistanceForDepth(maxDepthUv, maxRawDepth, cam.projInverse));
-            }
-            else
-            {
-                tileMin = tileMax;
-            }
-        }
-        sTileMaxDist[gl_LocalInvocationID.x][gl_LocalInvocationID.y] = tileMax;
-        sTileMinDist[gl_LocalInvocationID.x][gl_LocalInvocationID.y] = tileMin;
-#if FOG_SILHOUETTE_FIX
-        sTileFarUv[gl_LocalInvocationID.x][gl_LocalInvocationID.y] = farUv;
-#endif
-    }
-    barrier();
-#endif
 
     if(any(greaterThanEqual(coord, size)))
     {
@@ -509,43 +352,29 @@ void main()
 
     const bool fogOn = cam.cloudParams7.x >= 0.5;
     const bool godRayOn = (cam.godRayParams0.x >= 0.5) && (cam.godRayParams0.w > 0.001);
-    const bool anyVolActive = fogOn || godRayOn;
 
-    // Last Z slice (layers - 1) is not a segment; Pass 3 stores [0..layers-1] boundaries.
-#if FOG_SILHOUETTE_FIX
+    // Last Z slice (layers - 1) stores tile depth metadata (minDist, maxDist, hasSky, 1.0).
     if(coord.z == segmentCount)
     {
-        if(anyVolActive && cam.waterSimState.w == 0u)
+        if(fogOn && cam.waterSimState.w == 0u)
         {
-#if FOG_EDGE_GHOST_FIX
-            const float metaSky = float(sTileHasSky[gl_LocalInvocationID.x][gl_LocalInvocationID.y]);
-#else
-            const float metaSky = 0.0;
-#endif
             imageStore(fogFroxelDensity, coord, vec4(
                 sTileMinDist[gl_LocalInvocationID.x][gl_LocalInvocationID.y],
                 sTileMaxDist[gl_LocalInvocationID.x][gl_LocalInvocationID.y],
-                metaSky,
+                float(sTileHasSky[gl_LocalInvocationID.x][gl_LocalInvocationID.y]),
                 1.0));
         }
         else
         {
-            imageStore(fogFroxelDensity, coord, vec4(0.0, maxDistance, 0.0, 0.0));
+            imageStore(fogFroxelDensity, coord, vec4(0.0, maxDistance, 1.0, 0.0));
         }
         return;
     }
-    if(!anyVolActive || cam.waterSimState.w != 0u || coord.z > segmentCount)
+    if(!fogOn || cam.waterSimState.w != 0u || coord.z > segmentCount)
     {
         imageStore(fogFroxelDensity, coord, vec4(0.0));
         return;
     }
-#else
-    if(!anyVolActive || cam.waterSimState.w != 0u || coord.z >= segmentCount)
-    {
-        imageStore(fogFroxelDensity, coord, vec4(0.0));
-        return;
-    }
-#endif
 
     const float d0 = fogSliceBoundaryDistance(coord.z, layers, maxDistance);
     const float d1 = fogSliceBoundaryDistance(coord.z + 1, layers, maxDistance);
@@ -556,27 +385,28 @@ void main()
         imageStore(fogFroxelDensity, coord, vec4(0.0));
         return;
     }
-    const float visibleFrac = clamp((tileMaxDist - d0) / max(d1 - d0, 1.0e-4), 0.0, 1.0);
 
     const bool useJitter = cam.fogExtrasParams.w > 0.001;
     const vec3 jitter = useJitter
         ? fogTemporalJitter3D(coord, cam.frameCount)
         : vec3(0.5);
 
-    const vec2 xyOffset = mix(vec2(0.5), jitter.xy, useJitter ? 0.85 : 0.0);
-    const float zOffset = mix(0.5, jitter.z, useJitter ? 0.90 : 0.0);
+    const vec2 xyOffset = mix(vec2(0.5), jitter.xy, useJitter ? 0.75 : 0.0);
+    const float zOffset = mix(0.5, jitter.z, useJitter ? 0.85 : 0.0);
 
     vec2 uv = (vec2(coord.xy) + xyOffset) / vec2(size.xy);
-#if FOG_SILHOUETTE_FIX
-    if(d0 >= tileMinDist)
+    float segEnd = d1;
+    if(d0 < tileMinDist)
+    {
+        segEnd = min(d1, max(d0, tileMinDist - 0.08));
+    }
+    else
     {
         uv = sTileFarUv[gl_LocalInvocationID.x][gl_LocalInvocationID.y];
+        segEnd = min(d1, max(d0, tileMaxDist - 0.08));
     }
-#endif
     const vec3 worldDir = fogWorldRayDirection(uv, cam.projInverse, cam.viewInverse);
     const vec3 cameraPos = cam.viewInverse[3].xyz;
-    const float boundDist = (d0 < tileMinDist) ? tileMinDist : tileMaxDist;
-    const float segEnd = min(d1, max(d0, boundDist - 0.18));
     const float dist = mix(d0, segEnd, zOffset);
     const vec3 fogPos = cameraPos + worldDir * dist;
 
@@ -585,17 +415,18 @@ void main()
     const bool isEnd       = abs(cam.weatherParams.z - 3.0) < 0.25;
 
     const float rawBaseDensity = max(cam.cloudParams7.y, 0.0);
-    // Soft compression keeps high slider values usable without abrupt cutoff.
     const float effectiveDensity = rawBaseDensity / (1.0 + rawBaseDensity * 0.04);
+    const float startDistance = clamp(cam.cloudParams9.x, 0.0, maxDistance);
 
     const float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
-    const float rainMul = mix(1.0, max(cam.cloudParams9.z, 0.0), rain);
+    const float rainBoost = max(cam.cloudParams9.z, 0.0);
+    const float rainBoostEff = 1.0 + max(rainBoost - 1.0, 0.0) * 0.45;
 
     const float timeSec = max(uintBitsToFloat(cam.padding), 0.0);
     const float shapeStrength = clamp(cam.fogMoodParams.x, 0.0, 2.0);
     const float dawnBoostSetting = clamp(cam.fogMoodParams.y, 1.0, 3.0);
+    const float curlStrength = clamp(cam.fogOpticsParams.x, 0.0, 2.0);
 
-    // Smoothed ground elevation & wide hemisphere sky openness (if inside coverage box).
     float smoothGroundY = TERRAIN_HEIGHT_EMPTY;
     float rawGroundY = TERRAIN_HEIGHT_EMPTY;
     float groundValidWeight = 0.0;
@@ -606,53 +437,46 @@ void main()
             fogPos, smoothGroundY, rawGroundY, groundValidWeight, hemiSkyOpenness);
     }
 
-    // Unified wind-driven macro modulation + 3D patchy clump fog (团雾).
     const vec2 wDir = windDirXZ();
     const float wSpd = max(windStrength(), 0.25);
-    const vec3 windDrift = vec3(wDir.x * timeSec * 1.15 * wSpd, timeSec * 0.05, wDir.y * timeSec * 1.15 * wSpd);
+    const vec3 windDrift = vec3(wDir.x * timeSec * 1.10 * wSpd, timeSec * 0.04, wDir.y * timeSec * 1.10 * wSpd);
     float fbmMacro = 0.5;
-    if(shapeStrength > 0.001)
+    if(shapeStrength > 0.001 || godRayOn)
     {
-        fbmMacro = fogFbm3D((fogPos + windDrift * 0.65) * (1.0 / 84.0));
+        fbmMacro = fogFbm3D((fogPos + windDrift * 0.65) * (1.0 / 96.0));
     }
-    const float shapeMod = clamp(1.0 + (fbmMacro - 0.5) * (0.95 * shapeStrength), 0.30, 1.95);
 
-    float hazeSigmaT = 0.0;
-    float shaftSigmaS = 0.0;
+    float clumpAndRainSigmaT = 0.0;
+    float carrierSigmaT = 0.0;
     float skyOpenness = 1.0;
 
     if(isOverworld)
     {
         const vec3 sunDir = sunDirection();
         const float sunElev = sunDir.y;
-
-        // Dawn/dusk golden-hour mist enhancement.
         const float goldenWeight = skySunGoldenHourWeight(sunElev);
         const float morningWeight = (1.0 - twilightEveningWeight()) *
             smoothstep(-0.08, 0.06, sunElev) * (1.0 - smoothstep(0.18, 0.42, sunElev));
         const float dawnFactor = mix(1.0, dawnBoostSetting,
             clamp(max(goldenWeight, morningWeight), 0.0, 1.0));
 
-        // Height band semantics (UI: heightMax / heightMin). Clamp local thickness so
-        // lowering heightMin toward bedrock (-64) never inflates open overhead sky height.
+        // Ground-anchored height band: fixes -64/-64 settings dragging effectiveTop underground.
         const float bandTop = max(cam.cloudParams7.z, cam.cloudParams7.w);
         const float bandBottom = min(cam.cloudParams7.z, cam.cloudParams7.w);
-        const float localLayerH = clamp(bandTop - max(bandBottom, 0.0), 14.0, 36.0);
+        const float localLayerH = clamp(bandTop - max(bandBottom, 0.0), 18.0, 42.0);
         const float groundAnchor = clamp(cam.fogExtrasParams.y, 0.0, 1.0);
 
         const float effectiveGroundY = mix(bandBottom, smoothGroundY, groundValidWeight);
         const float effectiveTop = mix(
             bandTop,
             max(bandTop, effectiveGroundY + localLayerH),
-            groundAnchor * groundValidWeight * 0.65);
+            groundAnchor * groundValidWeight);
         const float innerBase = mix(
             bandBottom,
             max(bandBottom, effectiveGroundY),
             groundAnchor * groundValidWeight);
 
-        // Above top: smooth exponential decay; inside band: upward thinning
-        // plus valley/lowland ground-pool stratification so open overhead sky stays clean.
-        const float outerFalloffH = mix(30.0, 50.0, rain);
+        const float outerFalloffH = mix(28.0, 48.0, rain);
         const float aboveTop = max(fogPos.y - effectiveTop, 0.0);
         const float outerDecay = exp(-aboveTop / outerFalloffH);
 
@@ -661,147 +485,113 @@ void main()
         const float valleyPool = groundValidWeight > 0.01
             ? exp(-max(fogPos.y - smoothGroundY, 0.0) / 18.0) : 0.0;
         const float heightProfile = outerDecay * mix(1.0, innerThinning, 0.85) *
-            mix(1.0, 1.0 + 0.45 * valleyPool, groundAnchor * groundValidWeight);
+            mix(1.0, 1.0 + 0.50 * valleyPool, groundAnchor * groundValidWeight);
 
-        if(fogOn)
+        const float farHandoff = 1.0 - smoothstep(maxDistance * 0.76, maxDistance * 0.99, dist);
+        const float cloudFogCoupling = (cam.cloudParams1.w >= 0.5)
+            ? clamp(cam.cloudProfileParams.w, 0.0, 2.0) : 0.0;
+        float localCloudCov = 0.0;
+        float cloudHumid = 1.0;
+        if(cloudFogCoupling > 0.001)
         {
-            const float nearRamp = smoothstep(6.0, 56.0, dist);
-            const float farHandoff = 1.0 - smoothstep(maxDistance * 0.68, maxDistance * 0.98, dist);
+            const float wTile = 40000.0 * mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
+            const float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
+            const vec2 cUv = (fogPos.xz - cam.cloudParams3.xy - wDir * (12.0 * driftMul * windStrength() * timeSec)) / wTile + 0.5;
+            localCloudCov = clamp(textureLod(cloudAtlas, cUv, 0.0).r, 0.0, 1.0);
+            cloudHumid = 1.0 + cloudFogCoupling * 0.42 * localCloudCov * (1.0 + 0.25 * rain);
+        }
 
-            // Cloud -> Fog condensation & cloud-base merging (zero extra pass)
-            const float cloudFogCoupling = (cam.cloudParams1.w >= 0.5)
-                ? clamp(cam.cloudProfileParams.w, 0.0, 2.0) : 0.0;
-            float localCloudCov = 0.0;
-            float cloudHumid = 1.0;
-            if(cloudFogCoupling > 0.001)
+        // 1) Unified Near/Mid 3D Clump Fog (团雾) — clear air outside pockets!
+        if(shapeStrength > 0.01 && effectiveDensity > 0.001)
+        {
+            const vec3 pMacro = (fogPos + windDrift * 0.5) * vec3(1.0 / 155.0, 1.0 / 64.0, 1.0 / 155.0);
+            const float macroPocket = smoothstep(mix(0.46, 0.34, rain), mix(0.78, 0.74, rain), fogValueNoise3D(pMacro));
+            if(macroPocket > 0.002)
             {
-                const float wTile = 40000.0 * mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
-                const float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
-                const vec2 cUv = (fogPos.xz - cam.cloudParams3.xy - wDir * (12.0 * driftMul * windStrength() * timeSec)) / wTile + 0.5;
-                localCloudCov = clamp(textureLod(cloudAtlas, cUv, 0.0).r, 0.0, 1.0);
-                cloudHumid = 1.0 + cloudFogCoupling * 0.45 * localCloudCov * (1.0 + 0.30 * rain);
-            }
-
-            // Layer A1: Thin near-air veil (keeps foreground crisp while preserving atmospheric depth)
-            const float baseVeilSigmaT = effectiveDensity * (FOG_HAZE_EXTINCTION_UNIT * 0.24) *
-                rainMul * dawnFactor * heightProfile * nearRamp * farHandoff;
-
-            // Layer A2: 3D wind-advected domain-warped patchy clump fog (团雾)
-            float clumpSigmaT = 0.0;
-            if(shapeStrength > 0.01 && effectiveDensity > 0.001)
-            {
-                const vec3 pClump = (fogPos + windDrift) * vec3(1.0 / 48.0, 1.0 / 22.0, 1.0 / 48.0);
-                const float warp = (fogValueNoise3D(pClump * 0.85 + vec3(7.3, 1.9, -5.1)) - 0.5) * 0.65;
+                const vec3 pClump = (fogPos + windDrift) * vec3(1.0 / 46.0, 1.0 / 20.0, 1.0 / 46.0);
+                const float warp = (fogValueNoise3D(pClump * 0.85 + vec3(7.3, 1.9, -5.1)) - 0.5) * (0.45 * curlStrength + 0.25);
                 const float clumpRaw = fogFbm3D(pClump + vec3(warp, warp * 0.25, -warp));
-                const float clumpPocket = smoothstep(0.42, 0.78, clumpRaw);
-                const float clumpHeight = mix(heightProfile, valleyPool, 0.55 * groundValidWeight);
-                const float clumpNearGate = smoothstep(8.0, 32.0, dist);
-                clumpSigmaT = effectiveDensity * (FOG_HAZE_EXTINCTION_UNIT * 1.15) *
-                    shapeStrength * rainMul * dawnFactor * cloudHumid * clumpHeight * clumpPocket *
-                    clumpNearGate * farHandoff;
-            }
-
-            // Cloud-base mist merging when fog approaches cloudBottom
-            float cloudBaseMist = 0.0;
-            if(cloudFogCoupling > 0.001 && localCloudCov > 0.08)
-            {
-                const float cloudBottom = max(cam.cloudParams0.x, 96.0);
-                const float dToCloudBase = fogPos.y - cloudBottom;
-                if(dToCloudBase > -110.0 && dToCloudBase < 64.0)
-                {
-                    const float zBell = exp(-pow((dToCloudBase + 16.0) / 48.0, 2.0));
-                    cloudBaseMist = zBell * localCloudCov * cloudFogCoupling *
-                        effectiveDensity * (FOG_HAZE_EXTINCTION_UNIT * 0.75) * nearRamp * farHandoff;
-                }
-            }
-
-            hazeSigmaT = baseVeilSigmaT + clumpSigmaT + cloudBaseMist;
-
-            // Layer A3: Ground-clinging rolling mist (godRayParams1 + fogOpticsParams.x).
-            if(cam.godRayParams1.x >= 0.5 && groundValidWeight > 0.01)
-            {
-                const float mistLayerH = clamp(cam.godRayParams1.y, 0.25, 8.0) * 4.5;
-                const float mistExtinction = max(cam.godRayParams1.z, 0.0);
-                const float mistMaxDist = clamp(cam.godRayParams1.w, 8.0, 128.0);
-                const float mistSpeed = max(cam.godRayParams2.z, 0.0);
-                const float curlStrength = clamp(cam.fogOpticsParams.x, 0.0, 2.0);
-                const float mistWeather = clamp(rain * 1.15 + morningWeight * 0.45 + 0.15 * clamp(shapeStrength, 0.0, 1.0) + 0.15 * localCloudCov * cloudFogCoupling, 0.0, 1.0);
-
-                if(mistExtinction > 0.001 && mistWeather > 0.01 && dist < mistMaxDist)
-                {
-                    const float hAboveGround = fogPos.y - rawGroundY;
-                    if(hAboveGround > -2.0 && hAboveGround < mistLayerH * 3.0)
-                    {
-                        const float hProfile = exp(-max(hAboveGround, 0.0) / max(mistLayerH, 0.5)) *
-                            smoothstep(-2.0, 0.25, hAboveGround);
-                        const float distFade = 1.0 - smoothstep(mistMaxDist * 0.55, mistMaxDist, dist);
-                        const vec3 advectPos = fogPos * 0.085 + vec3(wDir.x * timeSec * mistSpeed * 0.45, 0.0, wDir.y * timeSec * mistSpeed * 0.45);
-                        const float curlOffset = (fogValueNoise3D(advectPos * 1.3 + vec3(4.1, 0.0, -7.3)) - 0.5) * curlStrength;
-                        const float mistNoise = fogFbm3D(advectPos + vec3(curlOffset, 0.0, -curlOffset));
-                        const float mistWisps = smoothstep(0.28, 0.82, mistNoise);
-                        hazeSigmaT += mistExtinction * 0.012 * mistWeather * cloudHumid *
-                            hProfile * distFade * mistWisps * groundValidWeight * farHandoff;
-                    }
-                }
+                const float clumpPuff = smoothstep(0.36, 0.76, clumpRaw);
+                const float clumpHeight = mix(heightProfile, valleyPool, 0.60 * groundValidWeight);
+                const float clumpNearGate = smoothstep(max(startDistance, 6.0), max(startDistance, 6.0) + 18.0, dist);
+                clumpAndRainSigmaT += effectiveDensity * FOG_CLUMP_EXTINCTION_UNIT *
+                    shapeStrength * rainBoostEff * dawnFactor * cloudHumid *
+                    clumpHeight * macroPocket * clumpPuff * clumpNearGate * farHandoff;
             }
         }
 
-        // Decoupled Silky Volumetric Light (Shaft) Aerosol Medium:
-        // Driven by godRayEnabled & godRayIntensity independently of fogEnabled,
-        // smooth macro flow (zero grainy 15-block mottling).
+        // Cloud-base mist merging when fog approaches cloudBottom
+        if(cloudFogCoupling > 0.001 && localCloudCov > 0.08 && effectiveDensity > 0.001)
+        {
+            const float cloudBottom = max(cam.cloudParams0.x, 96.0);
+            const float dToCloudBase = fogPos.y - cloudBottom;
+            if(dToCloudBase > -110.0 && dToCloudBase < 64.0)
+            {
+                const float zBell = exp(-pow((dToCloudBase + 16.0) / 48.0, 2.0));
+                const float nearRamp = smoothstep(8.0, 48.0, dist);
+                clumpAndRainSigmaT += zBell * localCloudCov * cloudFogCoupling *
+                    effectiveDensity * (FOG_CLUMP_EXTINCTION_UNIT * 0.55) * nearRamp * farHandoff;
+            }
+        }
+
+        // 2) Dedicated Rain Mist (雨雾: wind-swept rain sheets + ground rain vapor, sheltered indoors)
+        if(rain > 0.001)
+        {
+            const float rainNearGate = smoothstep(10.0, 44.0, dist);
+            const vec3 rainFlow = fogPos * vec3(1.0 / 54.0, 1.0 / 28.0, 1.0 / 54.0) +
+                vec3(wDir.x * timeSec * 1.8 * wSpd, timeSec * 0.65, wDir.y * timeSec * 1.8 * wSpd);
+            const float rainWarp = (fogValueNoise3D(rainFlow * 0.9 + vec3(3.1, -2.7, 5.4)) - 0.5) * (0.35 * curlStrength + 0.15);
+            const float rainSheet = mix(0.45, 1.15, fogFbm3D(rainFlow + vec3(rainWarp, 0.0, -rainWarp)));
+            const float groundVapor = groundValidWeight > 0.01
+                ? exp(-max(fogPos.y - smoothGroundY, 0.0) / 14.0) : 0.35;
+            const float rainHeight = mix(heightProfile, max(heightProfile, groundVapor), 0.55);
+            const float outdoorShelter = mix(0.10, 1.0, hemiSkyOpenness);
+            const float rainBaseDrive = max(effectiveDensity, 0.85) * rainBoostEff;
+            clumpAndRainSigmaT += rain * rainBaseDrive * FOG_RAIN_MIST_UNIT *
+                rainSheet * rainHeight * outdoorShelter * cloudHumid * rainNearGate * farHandoff;
+        }
+
+        // 3) Volumetric Light Carrier Medium (体积光回归介质: 极薄光束载体，不雾化近场)
         if(godRayOn)
         {
             const float godRayIntensity = clamp(cam.godRayParams0.w, 0.0, 4.0);
-            const float sunStrength = max(cam.cloudParams8.y, 0.0);
-            const float shaftDrive = godRayIntensity *
-                (fogOn ? mix(0.65, 1.35, clamp(sunStrength * 0.5, 0.0, 1.0)) : 1.0);
             const float shaftGroundY = mix(bandTop, smoothGroundY, groundValidWeight);
             const float aboveShaftGround = max(fogPos.y - shaftGroundY, 0.0);
             const float shaftHeightProfile = exp(-aboveShaftGround / FOG_SHAFT_SCALE_HEIGHT);
-            const float rainShaftFade = 1.0 - rain * 0.68;
+            const float rainShaftFade = 1.0 - rain * 0.72;
             const float shaftDistEnv = smoothstep(3.0, 14.0, dist) *
                 (1.0 - smoothstep(maxDistance * 0.78, maxDistance * 0.99, dist));
-            const float macroFlow = mix(0.90, 1.10, fbmMacro);
-            shaftSigmaS = shaftDrive * FOG_SHAFT_AEROSOL_UNIT *
+            const float macroFlow = mix(0.88, 1.12, fbmMacro);
+            carrierSigmaT = godRayIntensity * FOG_SHAFT_CARRIER_UNIT *
+                clamp(effectiveDensity, 0.35, 2.2) *
                 shaftHeightProfile * rainShaftFade * shaftDistEnv * macroFlow;
         }
 
-        // Hemisphere sky openness: suppresses cave ambient leak without skylight pillar artifacts.
         skyOpenness = hemiSkyOpenness;
     }
     else if(isNether)
     {
-        if(fogOn)
-        {
-            hazeSigmaT = effectiveDensity * (FOG_HAZE_EXTINCTION_UNIT * 1.35) * shapeMod;
-        }
+        const float shapeMod = clamp(1.0 + (fbmMacro - 0.5) * (0.95 * shapeStrength), 0.30, 1.95);
+        clumpAndRainSigmaT = effectiveDensity * 0.0038 * shapeMod;
         skyOpenness = 1.0;
     }
     else if(isEnd)
     {
-        if(fogOn)
-        {
-            const float endHeightFade = exp(-abs(fogPos.y - 64.0) / 90.0);
-            hazeSigmaT = effectiveDensity * (FOG_HAZE_EXTINCTION_UNIT * 0.90) *
-                mix(0.35, 1.0, endHeightFade) * shapeMod;
-        }
+        const float shapeMod = clamp(1.0 + (fbmMacro - 0.5) * (0.95 * shapeStrength), 0.30, 1.95);
+        const float endHeightFade = exp(-abs(fogPos.y - 64.0) / 90.0);
+        clumpAndRainSigmaT = effectiveDensity * 0.0025 * mix(0.35, 1.0, endHeightFade) * shapeMod;
         skyOpenness = 1.0;
     }
 
-    hazeSigmaT *= visibleFrac;
-    shaftSigmaS *= visibleFrac;
-
-    if(!(hazeSigmaT == hazeSigmaT) || hazeSigmaT < 0.0)
+    float totalSigmaT = clumpAndRainSigmaT + carrierSigmaT;
+    if(!(totalSigmaT == totalSigmaT) || totalSigmaT < 0.0)
     {
-        hazeSigmaT = 0.0;
+        totalSigmaT = 0.0;
     }
-    if(!(shaftSigmaS == shaftSigmaS) || shaftSigmaS < 0.0)
-    {
-        shaftSigmaS = 0.0;
-    }
-    hazeSigmaT = min(hazeSigmaT, FOG_SIGMA_CLAMP);
-    shaftSigmaS = min(shaftSigmaS, FOG_SIGMA_CLAMP);
-
-    const float activeFlag = (hazeSigmaT > 1.0e-6 || shaftSigmaS > 1.0e-6) ? visibleFrac : 0.0;
-    imageStore(fogFroxelDensity, coord, vec4(hazeSigmaT, shaftSigmaS, skyOpenness, activeFlag));
+    totalSigmaT = min(totalSigmaT, FOG_SIGMA_CLAMP);
+    const float clumpWeight = (totalSigmaT > 1.0e-6)
+        ? clamp(clumpAndRainSigmaT / totalSigmaT, 0.0, 1.0)
+        : 0.0;
+    const float activeFlag = (totalSigmaT > 1.0e-6) ? 1.0 : 0.0;
+    imageStore(fogFroxelDensity, coord, vec4(totalSigmaT, clumpWeight, skyOpenness, activeFlag));
 }

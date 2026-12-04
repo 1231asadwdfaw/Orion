@@ -62,10 +62,22 @@ float nPerlin3(vec3 x, int period, uint seed)
                      mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z) * 0.85 + 0.5, 0.0, 1.0);
 }
 
-float nWorleyPuff(vec3 x, int period, uint seed)
+float nBillow3(vec3 x, int period, uint seed)
+{
+    float p = nPerlin3(x, period, seed);
+    return 1.0 - abs(p * 2.0 - 1.0);
+}
+
+float nSmin(float a, float b, float k)
+{
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+float nWorleySmoothPuff(vec3 x, int period, uint seed, float smoothness)
 {
     ivec3 i = ivec3(floor(x));
-    float md = 1.0e9;
+    float md = 4.0;
     for(int dz = -1; dz <= 1; ++dz)
     for(int dy = -1; dy <= 1; ++dy)
     for(int dx = -1; dx <= 1; ++dx)
@@ -73,9 +85,10 @@ float nWorleyPuff(vec3 x, int period, uint seed)
         ivec3 c = i + ivec3(dx, dy, dz);
         ivec3 w = ivec3(nWrapM(c.x, period), nWrapM(c.y, period), nWrapM(c.z, period));
         vec3 d = vec3(c) + vec3(nHash3(w, seed + 17u), nHash3(w, seed + 53u), nHash3(w, seed + 97u)) - x;
-        md = min(md, dot(d, d));
+        md = nSmin(md, length(d), smoothness);
     }
-    return clamp(1.0 - sqrt(md) * 0.92, 0.0, 1.0);
+    float t = clamp(md * 0.94, 0.0, 1.0);
+    return 1.0 - t * t * (3.0 - 2.0 * t);
 }
 
 void main()
@@ -95,13 +108,28 @@ void main()
         ivec3 size = imageSize(worleyImage);
         if(any(greaterThanEqual(id, size))) return;
         vec3 uvw = (vec3(id) + 0.5) / vec3(size);
-        float wf = nWorleyPuff(uvw * 4.0, 4, 101u) * 0.625
-                 + nWorleyPuff(uvw * 8.0, 8, 211u) * 0.25
-                 + nWorleyPuff(uvw * 16.0, 16, 307u) * 0.125;
-        float cx = nPerlin3(uvw * 4.0 + vec3(0.13, 0.29, 0.47), 4, 401u);
-        float cy = nPerlin3(uvw * 4.0 + vec3(0.71, 0.17, 0.83), 4, 509u);
-        float cz = nPerlin3(uvw * 4.0 + vec3(0.37, 0.61, 0.19), 4, 617u);
-        imageStore(worleyImage, id, vec4(wf, cx, cy, cz));
+        float rb = nBillow3(uvw * 4.0, 4, 101u) * 0.55
+                 + nBillow3(uvw * 8.0, 8, 211u) * 0.30
+                 + nBillow3(uvw * 16.0, 16, 307u) * 0.15;
+        float cr = nWorleySmoothPuff(uvw * 6.0, 6, 149u, 0.02) * 0.60
+                 + nWorleySmoothPuff(uvw * 12.0, 12, 263u, 0.02) * 0.28
+                 + nWorleySmoothPuff(uvw * 24.0, 24, 353u, 0.02) * 0.12;
+        float wf = clamp(mix(rb, cr, 0.45), 0.0, 1.0);
+        // True divergence-free 3D curl noise with soft compression (prevents 0/1 clipping)
+        const float eps = 1.0 / 64.0;
+        vec3 ox = vec3(eps, 0.0, 0.0);
+        vec3 oy = vec3(0.0, eps, 0.0);
+        vec3 oz = vec3(0.0, 0.0, eps);
+        float dPz_dy = (nPerlin3((uvw + oy) * 4.0, 4, 617u) - nPerlin3((uvw - oy) * 4.0, 4, 617u));
+        float dPy_dz = (nPerlin3((uvw + oz) * 4.0, 4, 509u) - nPerlin3((uvw - oz) * 4.0, 4, 509u));
+        float dPx_dz = (nPerlin3((uvw + oz) * 4.0, 4, 401u) - nPerlin3((uvw - oz) * 4.0, 4, 401u));
+        float dPz_dx = (nPerlin3((uvw + ox) * 4.0, 4, 617u) - nPerlin3((uvw - ox) * 4.0, 4, 617u));
+        float dPy_dx = (nPerlin3((uvw + ox) * 4.0, 4, 509u) - nPerlin3((uvw - ox) * 4.0, 4, 509u));
+        float dPx_dy = (nPerlin3((uvw + oy) * 4.0, 4, 401u) - nPerlin3((uvw - oy) * 4.0, 4, 401u));
+        vec3 curl = vec3(dPz_dy - dPy_dz, dPx_dz - dPz_dx, dPy_dx - dPx_dy) * (0.11875 / (2.0 * eps));
+        curl = curl / (1.0 + length(curl) * 0.35);
+        vec3 curlPacked = clamp(curl * 0.5 + 0.5, 0.0, 1.0);
+        imageStore(worleyImage, id, vec4(wf, curlPacked));
         return;
     }
     if(mode == 2)
@@ -109,21 +137,41 @@ void main()
         ivec3 size = imageSize(baseVolume);
         if(any(greaterThanEqual(id, size))) return;
         vec3 uvw = (vec3(id) + 0.5) / vec3(size);
-        float pf = nPerlin3(uvw * 4.0, 4, 11u) * 0.50
-                 + nPerlin3(uvw * 8.0, 8, 23u) * 0.25
-                 + nPerlin3(uvw * 16.0, 16, 37u) * 0.15
-                 + nPerlin3(uvw * 32.0, 32, 53u) * 0.10;
-        float wf = nWorleyPuff(uvw * 4.0, 4, 71u) * 0.625
-                 + nWorleyPuff(uvw * 8.0, 8, 89u) * 0.25
-                 + nWorleyPuff(uvw * 16.0, 16, 107u) * 0.125;
-        // .b = high-contrast billowing cauliflower lobes, .a = anvil/high-altitude stretched streaks
-        float bfRaw = nWorleyPuff(uvw * 6.0, 6, 137u) * 0.55
-                    + nWorleyPuff(uvw * 12.0, 12, 163u) * 0.30
-                    + nWorleyPuff(uvw * 24.0, 24, 193u) * 0.15;
-        float bf = pow(clamp(bfRaw, 0.0, 1.0), 0.72);
-        float sf = nPerlin3(vec3(uvw.x * 3.0, uvw.y * 6.0, uvw.z * 3.0), 6, 229u) * 0.65
-                 + nPerlin3(vec3(uvw.x * 6.0, uvw.y * 12.0, uvw.z * 6.0), 12, 251u) * 0.35;
-        imageStore(baseVolume, id, vec4(pf, wf, bf, sf));
+        vec3 warp = vec3(
+            nPerlin3(uvw * 2.0 + vec3(0.11, 0.37, 0.73), 2, 701u) - 0.5,
+            nPerlin3(uvw * 2.0 + vec3(0.59, 0.19, 0.41), 2, 733u) - 0.5,
+            nPerlin3(uvw * 2.0 + vec3(0.83, 0.61, 0.23), 2, 769u) - 0.5
+        ) * 0.045;
+        vec3 uvwW = uvw + warp * 0.85;
+
+        // Atmospheric Fluid / Flat-Base Chiseled Terrace Skeleton (zero metaball soup)
+        vec3 uvwPlume = vec3(uvwW.x, uvwW.y - 0.035 * (nPerlin3(uvwW * 3.0, 3, 811u) - 0.5), uvwW.z);
+        vec3 uvwFluid = uvwPlume + vec3(
+            nPerlin3(uvwPlume * 3.0 + vec3(0.19, 0.71, 0.43), 3, 853u) - 0.5,
+            nPerlin3(uvwPlume * 3.0 + vec3(0.67, 0.29, 0.89), 3, 887u) - 0.5,
+            nPerlin3(uvwPlume * 3.0 + vec3(0.41, 0.53, 0.17), 3, 919u) - 0.5
+        ) * 0.06;
+        float bodyR = nPerlin3(uvwFluid * 4.0, 4, 11u) * 0.50
+                    + nPerlin3(uvwFluid * 8.0, 8, 23u) * 0.26
+                    + nPerlin3(uvwFluid * 16.0, 16, 37u) * 0.15
+                    + nPerlin3(uvwFluid * 32.0, 32, 53u) * 0.09;
+
+        float terraceG = nBillow3(uvwPlume * 4.0, 4, 71u) * 0.52
+                       + nBillow3(uvwPlume * 8.0, 8, 89u) * 0.28
+                       + nBillow3(uvwPlume * 16.0, 16, 107u) * 0.14
+                       + nBillow3(uvwPlume * 32.0, 32, 127u) * 0.06;
+
+        float cragBillow = nBillow3(uvwPlume * 6.0, 6, 137u) * 0.60
+                         + nBillow3(uvwPlume * 12.0, 12, 163u) * 0.40;
+        float cragWorley = nWorleySmoothPuff(uvwPlume * 6.0, 6, 181u, 0.02) * 0.62
+                         + nWorleySmoothPuff(uvwPlume * 12.0, 12, 193u, 0.02) * 0.38;
+        float cragB = 0.50 * cragBillow + 0.50 * cragWorley;
+
+        vec3 uvwWisp = uvwPlume + vec3(bodyR - 0.5, 0.0, 0.5 - bodyR) * 0.08;
+        float wispA = nPerlin3(vec3(uvwWisp.x * 3.0, uvwWisp.y * 8.0, uvwWisp.z * 3.0), 6, 229u) * 0.55
+                    + nPerlin3(vec3(uvwWisp.x * 6.0, uvwWisp.y * 16.0, uvwWisp.z * 6.0), 12, 251u) * 0.30
+                    + nPerlin3(vec3(uvwWisp.x * 12.0, uvwWisp.y * 24.0, uvwWisp.z * 12.0), 24, 277u) * 0.15;
+        imageStore(baseVolume, id, vec4(bodyR, terraceG, cragB, wispA));
         return;
     }
 }

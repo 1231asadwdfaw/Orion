@@ -10,15 +10,15 @@ const float NC_PI = 3.14159265359;
 const float NC_INV_4PI = 0.07957747155;
 const float NC_PLANET_RADIUS = 6360000.0;
 const float NC_WEATHER_TILE = 40000.0;
-const float NC_BASE_TILE = 4600.0;
-const float NC_DETAIL_TILE = 520.0;
+const float NC_BASE_TILE = 7200.0;
+const float NC_DETAIL_TILE = 1350.0;
 const int NC_CLIP_XZ = 96;
 const int NC_CLIP_Y  = 24;
-const float NC_CLIP_V0 = 160.0; // Cascade 0: 96*160 = 15360 m (+/- 7.68 km)
+const float NC_CLIP_V0 = 120.0; // Cascade 0: 96*120 = 11520 m (+/- 5.76 km)
 const float NC_CLIP_V1 = 640.0; // Cascade 1: 96*640 = 61440 m (+/- 30.72 km)
 const int NC_RES_XZ = 48;
 const int NC_RES_Y  = 12;
-const float NC_RES_V0 = 320.0;  // 48*320 = 15360 m
+const float NC_RES_V0 = 240.0;  // 48*240 = 11520 m
 const float NC_RES_V1 = 1280.0; // 48*1280 = 61440 m
 const float NC_WIND_BASE_SPEED = 12.0;
 
@@ -60,6 +60,19 @@ struct NcCloudParams
     float alpenglowContrast;
     float driftSpeedMul;
     float convectionSpeed;
+    int morphMode;
+    float anvilStrength;
+    float waveDeckStrength;
+    float sh1Strength;
+    float mieOpticsStrength;
+    float crepuscularStrength;
+    float orographicStrength;
+    float turbulenceBoil;
+    float detailScale;
+    float detailContrast;
+    float sharpness;
+    float bottomSmoothHeight;
+    float windShearMul;
     vec2 anchorXZ;
     float timeSec;
     int viewSteps;
@@ -98,6 +111,19 @@ NcCloudParams ncLoadCloudParams()
     p.alpenglowContrast = clamp(cam.cloudMoonParams.w, 0.0, 2.0);
     p.driftSpeedMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
     p.convectionSpeed = clamp(cam.cloudDetailParams.y, 0.0, 3.0);
+    p.morphMode = clamp(int(floor(cam.cloudAmbientParams.x + 0.5)), 0, 4);
+    p.anvilStrength = clamp(cam.cloudAmbientParams.y, 0.0, 2.0);
+    p.waveDeckStrength = clamp(cam.cloudAmbientParams.z, 0.0, 2.0);
+    p.sh1Strength = clamp(cam.cloudAmbientParams.w, 0.0, 2.0);
+    p.mieOpticsStrength = clamp(cam.cloudMsParams2.x, 0.0, 2.0);
+    p.crepuscularStrength = clamp(cam.cloudMsParams2.y, 0.0, 2.0);
+    p.orographicStrength = clamp(cam.cloudMsParams2.z, 0.0, 2.0);
+    p.turbulenceBoil = clamp(cam.cloudMsParams2.w, 0.0, 2.0);
+    p.detailScale = clamp(cam.cloudShape2Params.x > 0.05 ? cam.cloudShape2Params.x : 1.0, 0.40, 2.50);
+    p.detailContrast = clamp(cam.cloudShape2Params.y > 0.05 ? cam.cloudShape2Params.y : 1.0, 0.25, 2.00);
+    p.sharpness = clamp(cam.cloudLightParams2.z > 0.01 ? cam.cloudLightParams2.z : 0.75, 0.10, 2.00);
+    p.bottomSmoothHeight = clamp(cam.cloudShapeParams.x >= 0.0 ? cam.cloudShapeParams.x : 0.22, 0.02, 0.45);
+    p.windShearMul = clamp(cam.cloudShapeParams.y >= 0.0 ? cam.cloudShapeParams.y : 1.0, 0.0, 3.0);
     p.anchorXZ = cam.cloudParams3.xy;
     p.timeSec = max(uintBitsToFloat(cam.padding), 0.0);
     p.viewSteps = int(clamp(cam.cloudParams2.x, 32.0, 96.0));
@@ -141,17 +167,53 @@ float ncHeight01(vec3 posAlt, NcCloudParams p)
     return (r - (NC_PLANET_RADIUS + p.bottomHeight)) / max(p.thickness, 1.0);
 }
 
-float ncHeightProfile(float h, float ct, float profileCurve)
+float ncHeightProfile(float h, float ct, float profileCurve, float bottomSmoothHeight)
 {
-    float bot = smoothstep(0.0, 0.12, h);
+    // Crisp flat atmospheric condensation base (LCL shelf), never a floating round egg
+    float botH = clamp(bottomSmoothHeight * 0.18, 0.025, 0.095);
+    float bot = smoothstep(0.0, botH, h);
     float curveT = clamp((profileCurve - 0.4) / 1.8, 0.0, 1.0);
-    float topH = clamp(mix(0.42, 0.96, ct) * mix(0.76, 1.12, curveT), 0.35, 0.98);
-    float topSoft = mix(0.55, 0.72, curveT);
+    float topH = clamp(mix(0.36, 0.88, ct) * mix(0.74, 1.04, curveT), 0.28, 0.92);
+    float topSoft = mix(0.34, 0.54, curveT);
     float top = 1.0 - smoothstep(topH * topSoft, topH, h);
     return bot * top;
 }
 
-// Advisor P0-2 photorealistic cloud density (zero-domain-gap parity with train_v5.cpp)
+void ncSunBasis(vec3 lDir, out vec3 eL, out vec3 eU, out vec3 eS)
+{
+    vec2 hXZ = lDir.xz;
+    float hl = length(hXZ);
+    vec2 hs2 = (hl > 1.0e-4) ? (hXZ / hl) : vec2(1.0, 0.0);
+    eL = lDir;
+    eS = vec3(-hs2.y, 0.0, hs2.x);
+    eU = normalize(cross(eS, eL));
+}
+
+// Seamless mesoscale sky partitioning across [0,1)^2 periodic weather tile:
+// returns normalized regime weights (wCum, wCbAnvil, wStratWave, wAltoLenticular).
+// Mode 0 = clean v10 natural cumulus; Mode 4 = 4-morphology same-sky coexistence.
+vec4 ncEvalSkyRegimeWeights(vec2 mapUv, int morphMode)
+{
+    if(morphMode == 0) return vec4(1.0, 0.0, 0.0, 0.0);
+    if(morphMode == 1) return vec4(0.0, 1.0, 0.0, 0.0);
+    if(morphMode == 2) return vec4(0.0, 0.0, 1.0, 0.0);
+    if(morphMode == 3) return vec4(0.0, 0.0, 0.0, 1.0);
+
+    vec2 a = mapUv * 6.2831853;
+    vec2 w = a + vec2(
+        sin(a.y * 2.0 + 0.7) * 0.65 + cos(a.x * 2.0 - a.y * 2.0) * 0.35,
+        cos(a.x * 2.0 - 1.1) * 0.65 + sin(a.x * 2.0 + a.y * 2.0) * 0.35);
+    float rx = sin(w.x * 2.0 + 0.4) * 0.62 + cos(w.x * 2.0 - w.y * 2.0 + 1.3) * 0.38;
+    float ry = cos(w.y * 2.0 - 0.5) * 0.62 + sin(w.x * 2.0 + w.y * 2.0 - 0.8) * 0.38;
+    float sCum  = smoothstep(-0.15, 0.45, -rx) * smoothstep(-0.15, 0.45, -ry);
+    float sCb   = smoothstep(-0.05, 0.50,  rx) * smoothstep(-0.05, 0.50,  ry);
+    float sWave = smoothstep(-0.10, 0.48, -rx) * smoothstep(-0.10, 0.48,  ry);
+    float sAlto = smoothstep(-0.10, 0.48,  rx) * smoothstep(-0.10, 0.48, -ry);
+    vec4 w4 = vec4(sCum, sCb, sWave, sAlto) + vec4(0.06, 0.0, 0.0, 0.0);
+    return w4 / max(w4.x + w4.y + w4.z + w4.w, 1.0e-4);
+}
+
+// Advisor P0-2 + v10 multi-morphology photorealistic cloud density (zero-domain-gap parity with train_v10.cpp)
 float ncSampleDensity(
     vec3 posAlt,
     vec3 camAlt,
@@ -171,37 +233,132 @@ float ncSampleDensity(
 
     vec2 windDir = windDirXZ();
     vec2 windUV = ncWindOffsetXZ(p.timeSec);
-    vec2 pXZ = posAlt.xz - windUV - windDir * (outH01 * 260.0);
+    vec2 pXZ = posAlt.xz - windUV - windDir * (outH01 * (260.0 * p.windShearMul));
 
-    vec4 cmap = textureLod(cloudMapTex, pXZ / (NC_WEATHER_TILE * p.weatherScale) + 0.5, 0.0);
+    vec2 mapUv = pXZ / (NC_WEATHER_TILE * p.weatherScale) + 0.5;
+    vec4 cmap = textureLod(cloudMapTex, mapUv, 0.0);
     float cov = clamp(cmap.r, 0.0, 1.0);
     if(cov <= 0.05)
     {
         return 0.0;
     }
 
-    float topMod = max(cmap.b, 0.35);
-    float hMeters = outH01 * p.thickness;
-    vec3 bUvw = vec3(pXZ.x, hMeters, pXZ.y) / (NC_BASE_TILE / p.noiseScale);
-    vec4 b = textureLod(baseTex, bUvw, simpleMode ? 1.5 : 0.0);
-
-    // Base undulation (p.baseErosion) + per-tower topMod height modulation
-    float baseUndulate = (1.0 - b.g) * (0.14 * p.baseErosion) * (1.0 - smoothstep(0.0, 0.32, outH01));
-    float effH01 = clamp((outH01 - baseUndulate) / topMod, 0.0, 1.0);
-    float hg = ncHeightProfile(effH01, cmap.g, p.profileCurve);
-    if(hg <= 0.002)
+    float distToCam = length(posAlt - camAlt);
+    float distFrac = clamp(distToCam / max(p.viewDistance, 4000.0), 0.0, 1.0);
+    float farCovTrim = smoothstep(0.50, 0.96, distFrac) * 0.16;
+    float effCov = clamp(cov - farCovTrim, 0.0, 1.0);
+    if(effCov <= 0.04)
     {
         return 0.0;
     }
 
-    // Height-stratified billowing cauliflower domes (base.b) + anvil/wispy tops (base.a)
-    float billowHeight = smoothstep(0.10, 0.34, outH01) * (1.0 - smoothstep(0.76, 0.98, outH01));
-    float anvilHeight = smoothstep(0.60, 0.94, outH01) * smoothstep(0.32, 0.85, cmap.g);
-    float billowPuff = mix(b.g, max(b.g, b.b * 1.08), 0.58 * billowHeight);
-    float bodyNoise = mix(b.r, b.a, 0.34 * anvilHeight);
+    float topMod = max(cmap.b, 0.35);
+    float domeRadial = mix(0.54, 1.05, pow(smoothstep(0.06, 0.82, effCov), 0.72));
+    float effTopMod = clamp(topMod * domeRadial, 0.30, 1.18);
+    float ct = cmap.g;
+    float hMeters = outH01 * p.thickness;
+    vec4 reg = ncEvalSkyRegimeWeights(mapUv, p.morphMode);
+    float anvilGate0 = smoothstep(0.48, 0.85, ct);
 
-    float baseShape = ncRemap01(bodyNoise, (1.0 - billowPuff) * 0.46, 0.92) * hg;
-    float shaped = ncRemap01(baseShape, 1.0 - cov * 0.92, 1.0);
+    // Anvil downwind flare (Mode 0 classic: thick-cloud tops only; Mode 1/4: Cumulonimbus regime reg.y)
+    float anvilW = (p.morphMode == 0)
+        ? (min(p.anvilStrength, 2.0) * anvilGate0)
+        : (min(p.anvilStrength, 2.0) * reg.y * mix(smoothstep(0.38, 0.80, ct), 1.0, reg.y));
+    vec2 bXZ = pXZ - windDir * (smoothstep(0.62, 0.96, outH01) * 420.0 * min(anvilW, 1.2));
+
+    float vertScale = clamp(2400.0 / max(p.thickness, 600.0), 0.62, 1.25);
+    vec2 shearXZ = bXZ - windDir * (smoothstep(0.25, 0.95, outH01) * 180.0 * p.windShearMul);
+    vec3 bUvw = vec3(shearXZ.x, hMeters * vertScale, shearXZ.y) / (NC_BASE_TILE / p.noiseScale);
+    vec4 b = textureLod(baseTex, bUvw, simpleMode ? 0.8 : clamp(detailMip * 0.30, 0.0, 1.0));
+
+    // Subtle base undulation (preserves flat LCL shelf) + Mammatus underside domes under storm/anvil bellies
+    float baseUndulate = (1.0 - b.g) * (0.08 * p.baseErosion) * (1.0 - smoothstep(0.0, 0.26, outH01));
+    if(anvilW > 0.25 && cov > 0.42 && outH01 < 0.28)
+    {
+        float mam = (0.55 - pow(clamp(b.b, 0.0, 1.0), 1.35)) * 0.16 * min(anvilW, 1.5)
+                  * smoothstep(0.42, 0.80, cov) * (1.0 - smoothstep(0.04, 0.28, outH01));
+        baseUndulate += mam;
+    }
+
+    float effH01 = clamp((outH01 - baseUndulate) / effTopMod, 0.0, 1.0);
+    float hg = ncHeightProfile(effH01, ct, p.profileCurve, p.bottomSmoothHeight);
+
+    // Stratocumulus Undulatus parallel gravity-wave rolls (Mode 2/4: reg.z; Mode 0: subtle 0.25)
+    float waveW = (p.morphMode == 0)
+        ? (min(p.waveDeckStrength, 2.0) * 0.25 * (1.0 - anvilGate0))
+        : (min(p.waveDeckStrength, 2.0) * reg.z);
+    float crossCoord = dot(bXZ, vec2(-windDir.y, windDir.x));
+    if(waveW > 0.05 && outH01 < 0.62)
+    {
+        float rollWave = 0.5 + 0.5 * sin(crossCoord * (6.2831853 / (1450.0 * p.weatherScale)) + (b.r - 0.5) * 1.8);
+        float rollEnv = smoothstep(0.04, 0.16, outH01) * (1.0 - smoothstep(0.42, 0.62, outH01));
+        hg = mix(hg, hg * mix(0.28, 1.28, rollWave), clamp(waveW * 0.72, 0.0, 0.85) * rollEnv);
+    }
+
+    // Altocumulus / Lenticular upper deck (Mode 3/4: reg.w; Mode 0: airy wind-stretched high veil)
+    float altoW = (p.morphMode == 0)
+        ? (min(p.waveDeckStrength, 2.0) * 0.25)
+        : (min(p.waveDeckStrength, 2.0) * reg.w);
+    float altoShape = 0.0;
+    if(p.morphMode == 0)
+    {
+        if(altoW > 0.05 && outH01 > 0.64 && outH01 < 0.94)
+        {
+            float hVeil = ncRemap01(outH01, 0.64, 0.94);
+            float veilEnv = pow(max(sin(clamp(hVeil, 0.0, 1.0) * NC_PI), 0.0), 1.60);
+            float streak = ncRemap01(mix(b.a, b.r, 0.32), 0.38, 0.86);
+            float fringeBand = smoothstep(0.10, 0.45, effCov) * (1.0 - smoothstep(0.58, 0.90, effCov) * 0.65);
+            altoShape = streak * veilEnv * fringeBand * 0.34 * min(p.waveDeckStrength, 1.5);
+        }
+    }
+    else if(altoW > 0.05 && outH01 > 0.56 && outH01 < 0.94)
+    {
+        float hAlto = ncRemap01(outH01, 0.58, 0.92);
+        float lensEnv = pow(max(sin(clamp(hAlto, 0.0, 1.0) * NC_PI), 0.0), 1.45);
+        float rib = 0.5 + 0.5 * sin((crossCoord / (950.0 * p.weatherScale) + b.r * 0.85) * 6.2831853);
+        float lensCore = ncRemap01(mix(b.r, b.a, 0.55), 0.28, 0.84);
+        altoShape = lensCore * lensEnv * mix(0.45, 1.15, rib) * smoothstep(0.18, 0.65, cov) * min(altoW, 1.25);
+    }
+
+    float midCrown = smoothstep(0.14, 0.48, outH01);
+    float upperWisp = smoothstep(0.62, 0.95, outH01);
+    float baseSpread = mix(1.14, 0.94, smoothstep(0.04, 0.52, outH01));
+    float covAtH = clamp(effCov * baseSpread, 0.0, 0.98);
+    float billowGain = clamp(p.detailContrast, 0.25, 2.0);
+    float shaped = 0.0;
+    if(hg > 0.002)
+    {
+        float anvilHeight = smoothstep(0.64, 0.94, outH01) * smoothstep(0.42, 0.88, ct);
+        // .r = fluid curl body, .g = chiseled ridged terraces, .b = sharp crags, .a = windswept wisps
+        float shelfNoise = mix(b.r, b.a, 0.32);
+        float terraceBody = mix(b.r, b.g * 0.56 + b.b * 0.44, 0.68);
+        float crownNoise = mix(terraceBody, mix(b.b, b.a, 0.42), upperWisp * 0.70);
+        float shapeNoise = mix(shelfNoise, crownNoise, midCrown);
+        shapeNoise = mix(shapeNoise, b.a, 0.26 * anvilHeight);
+
+        float ridgeCarve = mix(b.g, b.b, midCrown * 0.65);
+        float carveAmt = mix(0.24, 0.48, clamp((billowGain - 0.25) / 1.75, 0.0, 1.0));
+        float baseShape = ncRemap01(shapeNoise, (1.0 - ridgeCarve) * carveAmt, 0.94) * hg;
+        if(anvilW > 0.1 && outH01 > 0.66)
+        {
+            float anvilShelf = smoothstep(0.68, 0.82, outH01) * (1.0 - smoothstep(0.88, 0.99, outH01))
+                             * min(anvilW, 1.35) * smoothstep(0.36, 0.72, effCov);
+            baseShape = max(baseShape, anvilShelf * ncRemap01(b.a, 0.30, 0.84) * 0.78);
+        }
+        shaped = ncRemap01(baseShape, 1.0 - covAtH * 0.90, 1.0);
+    }
+
+    if(reg.w > 0.35)
+    {
+        float lowDeckScale = (p.morphMode == 3)
+            ? 0.28
+            : mix(1.0, 0.72, smoothstep(0.45, 0.90, reg.w));
+        shaped = max(shaped * lowDeckScale, altoShape);
+    }
+    else if(altoShape > 0.01)
+    {
+        shaped = max(shaped, altoShape * 0.88);
+    }
     if(shaped <= 0.005)
     {
         return 0.0;
@@ -211,26 +368,51 @@ float ncSampleDensity(
     if(!simpleMode && p.erosionStrength > 0.01)
     {
         float convectY = p.timeSec * (2.5 * p.convectionSpeed);
-        vec3 dPos = vec3(pXZ.x, hMeters - convectY, pXZ.y);
-        float dTile = NC_DETAIL_TILE / p.noiseScale;
-        vec4 dn = textureLod(detailTex, dPos / dTile, max(detailMip, 0.0));
-        float curlAmp = (38.0 + 72.0 * p.wispyStrength) * mix(0.75, 1.35, smoothstep(0.55, 0.95, outH01));
-        vec3 curl = (dn.gba - 0.5) * curlAmp;
-        float hf = textureLod(detailTex, (dPos + curl) / dTile, max(detailMip, 0.0)).r;
-        float hfRounded = mix(hf, pow(max(hf, 1.0e-4), 0.78), billowHeight * 0.65);
-        float erodeMask = smoothstep(0.05, 0.24, outH01) * (1.0 - shaped * mix(0.62, 0.44, clamp(p.wispyStrength * 0.5, 0.0, 1.0)));
-        density = ncRemap01(shaped, (1.0 - hfRounded) * ((0.26 + 0.12 * p.wispyStrength) * p.erosionStrength * erodeMask), 1.0);
+        vec3 dPos = vec3(bXZ.x, hMeters - convectY, bXZ.y);
+        float dTile = NC_DETAIL_TILE / (p.noiseScale * p.detailScale);
+        float dMip = clamp(detailMip * 0.65, 0.0, 2.2);
+        vec4 dn = textureLod(detailTex, dPos / dTile, dMip);
+        float hf = dn.r;
+        if(detailMip < 2.25 && shaped < 0.76)
+        {
+            float boilMul = 0.65 + 0.35 * clamp(p.turbulenceBoil, 0.0, 2.0);
+            float curlAmp = (80.0 + 125.0 * p.wispyStrength) * mix(0.85, 1.35, smoothstep(0.45, 0.95, outH01)) * boilMul;
+            vec3 curl = (dn.gba - 0.5) * curlAmp;
+            hf = textureLod(detailTex, (dPos + curl) / dTile, dMip).r;
+        }
+        float hfPow = mix(1.0, 0.64, clamp((billowGain - 0.25) / 1.75, 0.0, 1.0));
+        float hfRounded = mix(hf, pow(max(hf, 1.0e-4), hfPow), midCrown * 0.60);
+        float erodeMask = smoothstep(0.02, 0.16, outH01) * (1.0 - shaped * mix(0.64, 0.44, clamp(p.wispyStrength * 0.5, 0.0, 1.0)));
+        if(outH01 > 0.56 && (p.morphMode == 3 || (p.morphMode == 4 && reg.w > 0.25)))
+        {
+            erodeMask *= mix(1.0, 0.35, smoothstep(0.25, 0.75, reg.w));
+        }
+        density = ncRemap01(shaped, (1.0 - hfRounded) * ((0.30 + 0.14 * p.wispyStrength) * p.erosionStrength * erodeMask), 1.0);
     }
 
-    // Gentle halo trim + linear volumetric body (no S-curve paper-cut cliff)
-    density = clamp((density - 0.015) / 0.985, 0.0, 1.0);
+    // Gentle halo trim + non-inflating S-curve edge sharpness (0.75 = baseline)
+    float sharpRatio = p.sharpness / 0.75;
+    float trim = clamp(0.015 * sharpRatio, 0.002, 0.08);
+    density = clamp((density - trim) / max(1.0 - trim, 0.25), 0.0, 1.0);
+    if(p.sharpness >= 0.75)
+    {
+        float sAmt = clamp((p.sharpness - 0.75) / 1.25, 0.0, 1.0);
+        float tight = smoothstep(0.03 + 0.06 * sAmt, 0.88 - 0.16 * sAmt, density);
+        density = mix(density, tight, sAmt * 0.75);
+    }
+    else
+    {
+        float softPow = mix(1.45, 1.0, clamp((p.sharpness - 0.10) / 0.65, 0.0, 1.0));
+        density = pow(max(density, 0.0), softPow);
+    }
     if(density <= 0.001)
     {
         return 0.0;
     }
 
     float ramp = mix(0.85, 1.45, smoothstep(0.0, 0.28, outH01));
-    float distFade = 1.0 - smoothstep(p.viewDistance * 0.72, p.viewDistance, length(posAlt - camAlt));
+    float df = 1.0 - smoothstep(0.52, 0.98, distFrac);
+    float distFade = df * mix(0.60, 1.0, df);
     float finalDensity = density * ramp * distFade * p.sigmaT;
     if(p.virgaStrength > 0.01 && (p.rain > 0.15 || p.thunder > 0.15) && outH01 < 0.24 && cov > 0.42)
     {
@@ -291,7 +473,7 @@ void ncSampleWorldClipmap(
     {
         float farFade = smoothstep(0.92, 1.0, edge1);
         outL0 = mix(outL0, vec4(1.0, 0.04, 0.14, 0.0), farFade);
-        outL1 = mix(outL1, vec4(mix(0.35, 0.70, hClamped), 0.35, 0.50, 0.25), farFade);
+        outL1 = mix(outL1, vec4(mix(0.35, 0.70, hClamped), 0.35, 0.0, 0.0), farFade);
     }
 }
 
@@ -319,6 +501,54 @@ vec4 ncComputeV5Phases(float cosTheta, float silverSpread, float phaseFloor)
     float silverG = clamp(mix(0.82, 0.91, clamp(silverSpread * 0.5, 0.0, 1.0)), 0.78, 0.92);
     float pSilver = ncHG(cosTheta, silverG);
     return vec4(max(p1, phaseFloor), max(p2, phaseFloor), max(p3p, phaseFloor), pSilver);
+}
+
+// v11 Physical Mie RGB Phase: forward aureole/corona, thin-cloud RGB iridescence, cloudbow (141 deg), and glory (175 deg)
+void ncComputeV11MiePhases(
+    float cosTheta,
+    float silverSpread,
+    float phaseFloor,
+    float mieStrength,
+    float localSunOd,
+    out vec3 outP1Rgb,
+    out float outP2,
+    out float outP3p,
+    out vec3 outSilverRgb)
+{
+    vec4 base = ncComputeV5Phases(cosTheta, silverSpread, phaseFloor);
+    outP1Rgb = vec3(base.x);
+    outP2 = base.y;
+    outP3p = base.z;
+    outSilverRgb = vec3(base.w);
+    if(mieStrength <= 0.01)
+    {
+        return;
+    }
+    float theta = acos(clamp(cosTheta, -1.0, 1.0));
+    float thinGate = exp(-localSunOd * 0.48) * mieStrength;
+
+    // 1) Aureole / solar corona peak (0..8 deg) + thin-cloud RGB iridescence (8..28 deg)
+    vec3 invLam = vec3(0.84, 1.00, 1.18);
+    vec3 xDiff = vec3(sin(min(theta, 0.55)) * 28.0) * invLam;
+    vec3 coronaRing = vec3(0.5) + 0.5 * cos(xDiff * 2.2);
+    float iridEnv = smoothstep(0.05, 0.16, theta) * (1.0 - smoothstep(0.32, 0.52, theta));
+    vec3 iridTint = mix(vec3(1.0), vec3(0.88) + 0.24 * coronaRing, clamp(iridEnv * thinGate * 0.30, 0.0, 0.35));
+    float aureole = exp(-theta * theta * 180.0) * (0.055 * mieStrength);
+    outP1Rgb = outP1Rgb * iridTint + vec3(aureole);
+    outSilverRgb = outSilverRgb * iridTint;
+
+    // 2) Primary cloudbow (~141 deg) & antisolar glory (~175 deg)
+    vec3 bow = exp(-pow((vec3(theta) - vec3(2.42, 2.46, 2.50)) / 0.065, vec3(2.0))) * (0.032 * mieStrength);
+    vec3 glory = exp(-pow((vec3(theta) - vec3(3.03, 3.06, 3.09)) / 0.042, vec3(2.0))) * (0.042 * mieStrength);
+    outP1Rgb += (bow + glory) * mix(0.35, 1.0, clamp(thinGate, 0.0, 1.5));
+}
+
+// v13 Physical conditioning (matches train_v13.cpp 1:1)
+void ncComputePhysicalConditioning(float h01, NcCloudParams p, vec4 reg, out float outAlbedo, out float outIceFrac)
+{
+    float stormFactor = clamp(p.stormDarkness * 0.55 + p.stormBuild * 0.45, 0.0, 1.35);
+    outAlbedo = clamp(mix(0.9985, 0.84, clamp((1.0 - smoothstep(0.05, 0.78, h01)) * stormFactor * 0.72, 0.0, 1.0)), 0.82, 0.9985);
+    outIceFrac = clamp(smoothstep(0.54, 0.92, h01) * (0.30 + 0.65 * clamp(p.anvilStrength * 0.5 + reg.y * 0.6, 0.0, 1.0)) + reg.w * 0.45, 0.0, 1.0);
 }
 
 #endif

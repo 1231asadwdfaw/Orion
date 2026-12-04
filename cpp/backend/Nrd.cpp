@@ -4518,7 +4518,8 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
     barriers[5].image = g_motionImage;
     barriers[6].image = g_rrSpecularMotionImage;
     vkCmdPipelineBarrier(cmd,
-        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr,
         7u, barriers);
 
@@ -4587,6 +4588,8 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
     push.farCloudDistance = farCloudEnabled ? farCloudDistance : 0.0f;
     push.fogMaxDistance = fogGuideActive ? effectiveFogFroxelMaxDistance() : 0.0f;
     push.fogLayers = fogGuideActive ? float(FOG_FROXEL_DEPTH) : 0.0f;
+    push.fogLodStart = fogGuideActive ? effectiveFogLodStartDistance() : 0.0f;
+    push.fogFarVisScale = fogGuideActive ? std::max(g_fogMaxDistance.load(), 64.0f) : 0.0f;
     vkCmdPushConstants(cmd, g_rrGuideRelaxPipelineLayout,
         VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
 

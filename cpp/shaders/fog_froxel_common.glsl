@@ -22,6 +22,7 @@
 
 const float FOG_PI = 3.14159265359;
 const float FOG_NO_GEOMETRY_DISTANCE = 1.0e30;
+const float FOG_OCCLUDED_SENTINEL = -2.0;
 const float FOG_EXP_K = 4.2;
 const float FOG_EXP_SCALE = 65.6863310409; // exp(4.2) - 1.0
 const float FOG_INV_EXP_K = 1.0 / 4.2;
@@ -209,41 +210,199 @@ float fogFbm3D(vec3 p)
     return a * 0.67 + b * 0.33;
 }
 
-// 2026-11-30（天空"远处地形剪影"单帧闪现回归回退）：FOG_EDGE_GHOST_FIX 整链
-// （density/light/composite/apply）于 11-27 becb063 引入——正落在用户给的三天
-// 回归窗口。机制：天空像素（miss，lookupDistance 巨大）的 farValid=smoothstep
-// 全零 ⇒ 4-tap 权重全零 ⇒ 走 bestFog fallback，选中"低头穿过雾层"的稠密 tile
-//（fog.a≈0.03）⇒ fog_screen_apply 的 scene.rgb*fog.a 把天空 2.5 压到 0.08；
-// froxel tile≈4×4 屏幕像素 ⇒ 暗色折线/阶梯带；w 抖动逐帧旋转 ⇒ 闪电状闪现。
-// A/B：-DFOG_EDGE_GHOST_FIX=1 恢复新链（定罪后另行设计正确的 fallback）。
-#ifndef FOG_EDGE_GHOST_FIX
-#define FOG_EDGE_GHOST_FIX 0
-#endif
-
 // Bidirectional depth weight for 2x2 froxel bilinear lookup:
-// - farValid: rejects foreground tiles whose volume ends before lookupDistance.
-// - nearCompat: when shading solid geometry, strongly suppresses pure background/sky
-//   tiles whose tileMinDist is far behind lookupDistance (stops sky-tile fog bleed).
+// - Sky pixels must hit tiles containing sky or reaching maxDistance (prevents dark sky silhouettes).
+// - Solid/LOD pixels reject foreground-clipped tiles AND suppress pure-background sky tiles.
+float fogScreenTapDepthWeightEx(
+    float lookupDistance,
+    bool isSolidGeometry,
+    float maxDistance,
+    float tileMinDist,
+    float tileMaxDist,
+    float tileHasSky)
+{
+    if(!isSolidGeometry)
+    {
+        if(tileHasSky > 0.5)
+        {
+            return 1.0;
+        }
+        return smoothstep(maxDistance * 0.90, maxDistance * 0.99, tileMaxDist);
+    }
+    const float farValid = smoothstep(
+        lookupDistance * 0.78,
+        lookupDistance * 0.97,
+        tileMaxDist);
+    const float bgExcess = smoothstep(
+        lookupDistance * 1.12 + 0.8,
+        lookupDistance * 1.48 + 3.0,
+        tileMinDist);
+    const float nearCompat = mix(1.0, 0.04, bgExcess);
+    return farValid * nearCompat;
+}
+
 float fogScreenTapDepthWeight(
     float lookupDistance,
     bool isSolidGeometry,
     float tileMinDist,
     float tileMaxDist)
 {
-    const float farValid = smoothstep(
-        lookupDistance * 0.72,
-        lookupDistance * 0.96,
-        tileMaxDist);
-    if(!isSolidGeometry)
+    return fogScreenTapDepthWeightEx(
+        lookupDistance, isSolidGeometry, max(tileMaxDist, 256.0),
+        tileMinDist, tileMaxDist, 1.0);
+}
+
+// Shared Far/LOD Distance Attenuation Fog + Sparse Far-Field Clump Fog (团雾 on LOD).
+// Shared 1:1 between fog_screen_apply.comp and rr_guide_relax.comp so Color and DLSS-RR
+// guides always see identical far-field transmittance (zero silhouette mismatch).
+void fogEvalFarLodMedium(
+    vec3 cameraPos,
+    vec3 worldDir,
+    float sceneDistance,
+    float startDistance,
+    float lodStartDist,
+    float farVisScale,
+    float effectiveDensity,
+    float bandBottom,
+    float bandTop,
+    float rain,
+    float rainBoost,
+    float dawnBoost,
+    float sunElev,
+    float shapeStrength,
+    float curlStrength,
+    float farCloudCov,
+    float cloudFogCoupling,
+    vec2 windDir,
+    float windSpd,
+    float timeSec,
+    out float outDistTau,
+    out float outClumpTau,
+    out float outClumpDist)
+{
+    outDistTau = 0.0;
+    outClumpTau = 0.0;
+    outClumpDist = sceneDistance;
+
+    // 1) Distance attenuation fog: strictly on LOD in clear weather; pulls closer softly in rain.
+    const float clearFarStart = max(startDistance, lodStartDist);
+    const float rainFarStart = min(clearFarStart, 88.0);
+    const float farStart = max(startDistance, mix(clearFarStart, rainFarStart, rain * 0.72));
+    if(sceneDistance <= farStart * 0.85)
     {
-        return farValid;
+        return;
     }
-    const float bgExcess = smoothstep(
-        lookupDistance * 1.15 + 1.0,
-        lookupDistance * 1.55 + 3.5,
-        tileMinDist);
-    const float nearCompat = mix(1.0, 0.05, bgExcess);
-    return farValid * nearCompat;
+
+    const float dB = min(sceneDistance, 8192.0);
+    const float goldenW = smoothstep(-0.14, 0.02, sunElev) * (1.0 - smoothstep(0.10, 0.30, sunElev));
+    const float dawnFactor = mix(1.0, clamp(dawnBoost, 1.0, 3.0), goldenW);
+    const float rainFarMul = mix(1.0, 1.0 + max(rainBoost - 1.0, 0.0) * 0.55, rain);
+
+    if(dB > farStart)
+    {
+        const float dA = farStart;
+        const float segLen = max(dB - dA, 0.0);
+        const float transitionW = max(farStart * 0.32, 56.0);
+        const float entryScale = smoothstep(farStart, farStart + transitionW, dB);
+
+        const float refY = clamp(max(bandBottom, 62.0), 56.0, 118.0);
+        const float scaleH = mix(64.0, 140.0, rain);
+        const float invScaleH = 1.0 / scaleH;
+
+        const float yA = cameraPos.y + worldDir.y * dA;
+        const float yB = cameraPos.y + worldDir.y * dB;
+        const float hA = max(yA - refY, 0.0);
+        const float hB = max(yB - refY, 0.0);
+        const float expA = exp(-hA * invScaleH);
+        const float expB = exp(-hB * invScaleH);
+        const float bDy = worldDir.y * invScaleH;
+        float heightIntegral;
+        if(abs(bDy * segLen) > 1.0e-3 && yA >= refY && yB >= refY)
+        {
+            heightIntegral = max((expA - expB) / bDy, 0.0);
+        }
+        else
+        {
+            heightIntegral = 0.5 * (expA + expB) * segLen;
+        }
+
+        const float sigmaFar = (0.24 / max(farVisScale, 128.0)) *
+            clamp(effectiveDensity / 2.0, 0.20, 2.5) *
+            rainFarMul * mix(1.0, dawnFactor, 0.50) *
+            (1.0 + farCloudCov * cloudFogCoupling * 0.25);
+        outDistTau = clamp(sigmaFar * heightIntegral * entryScale, 0.0, 12.0);
+    }
+
+    // 2) Sparse Far-Field Clump Fog (偶尔浮现在远景 LOD 山谷/山腰上的独立雾团):
+    // 5 deterministic stratified points (zero per-frame jitter, zero ghosting, zero local arrays).
+    if(shapeStrength > 0.01 && effectiveDensity > 0.001)
+    {
+        const float dClumpStart = max(farStart * 0.85, 130.0);
+        const float dClumpEnd = min(sceneDistance, 2400.0);
+        if(dClumpEnd > dClumpStart + 8.0)
+        {
+            const float span = dClumpEnd - dClumpStart;
+            const vec2 driftXZ = windDir * (timeSec * 0.85 * max(windSpd, 0.25));
+            const float timeBreath = timeSec * 0.006;
+            const float clumpScale = mix(0.0020, 0.0028, rain) *
+                clamp(effectiveDensity / 2.2, 0.30, 2.0) *
+                shapeStrength * rainFarMul * mix(1.0, dawnFactor, 0.45);
+            const float macroLow = mix(0.57, 0.43, rain);
+            const float macroHigh = mix(0.80, 0.74, rain);
+            const float heightDecay = mix(38.0, 62.0, rain);
+            const float curlAmt = clamp(curlStrength, 0.0, 2.0) * 0.45;
+
+            float tauSum = 0.0;
+            float distWeightSum = 0.0;
+            float distAcc = 0.0;
+
+            for(int i = 0; i < 5; ++i)
+            {
+                const float u = (i == 0) ? 0.10 :
+                                (i == 1) ? 0.30 :
+                                (i == 2) ? 0.52 :
+                                (i == 3) ? 0.76 : 0.96;
+                const float wSeg = (i == 4) ? 0.16 : 0.21;
+                const float t = dClumpStart + span * u;
+                const vec3 p = cameraPos + worldDir * t;
+
+                // Keep clumps nestled in lowland/foothill valleys (y ~ 50..185); clean peaks.
+                const float hBand = smoothstep(24.0, 56.0, p.y) *
+                    exp(-max(p.y - 78.0, 0.0) / heightDecay);
+                if(hBand > 0.02)
+                {
+                    const vec3 pMacro = vec3(
+                        (p.x + driftXZ.x) * (1.0 / 420.0),
+                        p.y * (1.0 / 110.0) + timeBreath,
+                        (p.z + driftXZ.y) * (1.0 / 420.0));
+                    const float macroN = fogValueNoise3D(pMacro);
+                    const float pocket = smoothstep(macroLow, macroHigh, macroN);
+                    if(pocket > 0.002)
+                    {
+                        const vec3 pDetail = vec3(
+                            (p.x + driftXZ.x * 1.2) * (1.0 / 140.0),
+                            p.y * (1.0 / 48.0),
+                            (p.z + driftXZ.y * 1.2) * (1.0 / 140.0));
+                        const float warp = (fogValueNoise3D(pDetail * 0.8 + vec3(5.7, 1.3, -4.2)) - 0.5) * curlAmt;
+                        const float dN = fogFbm3D(pDetail + vec3(warp, warp * 0.25, -warp));
+                        const float puff = smoothstep(0.34, 0.76, dN);
+                        const float localSigma = clumpScale * hBand * pocket * puff;
+                        const float dTau = localSigma * (span * wSeg);
+                        tauSum += dTau;
+                        distAcc += t * dTau;
+                        distWeightSum += dTau;
+                    }
+                }
+            }
+
+            const float endGate = smoothstep(dClumpStart, dClumpStart + 80.0, dClumpEnd);
+            outClumpTau = clamp(tauSum * endGate, 0.0, 4.5);
+            if(distWeightSum > 1.0e-5)
+            {
+                outClumpDist = distAcc / distWeightSum;
+            }
+        }
+    }
 }
 
 // Effective single-scattering albedo for DLSS-RR diffuse albedo guide modulation.

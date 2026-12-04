@@ -107,6 +107,8 @@ public final class OrionLodManager {
     private static boolean lastEnabled = false;
     private static int lastMaxDistChunks = -1;
     private static int lastQuality = -1;
+    private static int lastNeuralMode = -1;
+    private static int lastAtlasGeneration = -1;
     private static long frameCounter = 0L;
     private static int lastPlanChunkX = Integer.MIN_VALUE;
     private static int lastPlanChunkZ = Integer.MIN_VALUE;
@@ -265,6 +267,7 @@ public final class OrionLodManager {
                 && !VoxyCompat.available();
         final int maxDistChunks = RTXSettingsConfig.getBuiltinLodDistanceChunks();
         final int quality = RTXSettingsConfig.getBuiltinLodQuality();
+        final int neuralMode = RTXSettingsConfig.getBuiltinLodNeuralMode();
 
         final int dimKind = resolveDimKind(level);
         final int seaLevel = level.getSeaLevel();
@@ -273,11 +276,13 @@ public final class OrionLodManager {
         final String worldKey = buildWorldCacheKey(mc, level);
 
         if (enabled != lastEnabled || maxDistChunks != lastMaxDistChunks
-                || quality != lastQuality || !worldKey.equals(lastWorldKey)) {
+                || quality != lastQuality || neuralMode != lastNeuralMode
+                || !worldKey.equals(lastWorldKey)) {
             final boolean worldChanged = !worldKey.equals(lastWorldKey);
             lastEnabled = enabled;
             lastMaxDistChunks = maxDistChunks;
             lastQuality = quality;
+            lastNeuralMode = neuralMode;
             lastWorldKey = worldKey;
             lastPlanChunkX = Integer.MIN_VALUE;
             lastPlanChunkZ = Integer.MIN_VALUE;
@@ -286,6 +291,7 @@ public final class OrionLodManager {
             final String cacheDir = resolveCacheDirectory(mc, level, worldKey);
             NativeVulkan.configureOrionLod(enabled, maxDistChunks, seaLevel, minY, maxY, dimKind, cacheDir);
             NativeVulkan.setOrionLodQuality(quality);
+            NativeVulkan.setOrionLodNeuralMode(neuralMode);
             OrionLodQuadCache.setCacheRoot(cacheDir.isEmpty() ? null : Path.of(cacheDir));
             OrionVoxelLodEngine.reset();
 
@@ -304,8 +310,22 @@ public final class OrionLodManager {
             return;
         }
 
-        // 确保资源包方块图集已上传至 Vulkan（供 orion_lod.frag 使用）
+        // 确保资源包方块图集已就绪并上传至 Vulkan（供 orion_lod.frag 使用）
+        if (!OrionLodBlockAtlas.isReady()) {
+            return;
+        }
         OrionLodBlockAtlas.ensureUploadedToNative();
+        final int curAtlasGen = OrionLodBlockAtlas.getAtlasGeneration();
+        if (lastAtlasGeneration != -1 && curAtlasGen != lastAtlasGeneration) {
+            System.out.println("[ORION-LOD] Block atlas reloaded (gen " + curAtlasGen + "), rebuilding LOD columns");
+            LIVE_CHUNKS.clear();
+            MCA_CHUNKS.clear();
+            OrionLodQuadCache.clearMemoryCache();
+            GEN_EPOCH.incrementAndGet();
+            NativeVulkan.clearOrionLod();
+            resetPlannerState();
+        }
+        lastAtlasGeneration = curAtlasGen;
 
         final int vanillaRd = Math.max(4, mc.options.getEffectiveRenderDistance());
         NativeVulkan.updateOrionLodCamera(cameraPos.x, cameraPos.y, cameraPos.z, vanillaRd);
@@ -769,6 +789,10 @@ public final class OrionLodManager {
                     }
                 }
                 final ColTask task = polled;
+                if (!OrionLodBlockAtlas.isReady()) {
+                    Thread.sleep(50L);
+                    continue;
+                }
                 if (task.epoch != WORLD_EPOCH.get() || task.genEpoch != GEN_EPOCH.get()
                         || !RTXSettingsConfig.isBuiltinLodEnabled() || DhBridge.active() || VoxyCompat.available()) {
                     continue;
@@ -828,6 +852,9 @@ public final class OrionLodManager {
                         int[] fallbackCanopyMinY = null;
                         int[] fallbackCanopyMaxY = null;
                         OrionLodBlockAtlas.BlockVisual[] fallbackCanopyVis = null;
+                        int[] fallbackGrassRgb = null;
+                        int[] fallbackFoliageRgb = null;
+                        int[] fallbackWaterRgb = null;
                         int[] tintOut = new int[] { effFlatRgb, 0x59AE30, 0x3F76E4 };
 
                         if (missingAny && !ctx.isFlat && SEED_MATCHES_WORLD.get()) {
@@ -862,6 +889,9 @@ public final class OrionLodManager {
                                 fallbackCanopyMaxY = new int[1024];
                                 Arrays.fill(fallbackCanopyMaxY, -32768);
                                 fallbackCanopyVis = new OrionLodBlockAtlas.BlockVisual[1024];
+                                fallbackGrassRgb = new int[1024];
+                                fallbackFoliageRgb = new int[1024];
+                                fallbackWaterRgb = new int[1024];
                                 OrionOfflineWorldGen.populateFastProceduralL1SurfaceAndTrees(
                                         ctx.generator, ctx.randomState, ctx.biomeResolver, ctx.heightAccessor,
                                         ctx.seaLevel, ctx.dimKind,
@@ -870,7 +900,7 @@ public final class OrionLodManager {
                                         fallbackSurf, fallbackSurfVis,
                                         fallbackTrunkTopY, fallbackTrunkVis,
                                         fallbackCanopyMinY, fallbackCanopyMaxY, fallbackCanopyVis,
-                                        tintOut, isCancelled);
+                                        tintOut, fallbackGrassRgb, fallbackFoliageRgb, fallbackWaterRgb, isCancelled);
                                 if (isCancelled.getAsBoolean()) {
                                     continue;
                                 }
@@ -883,7 +913,8 @@ public final class OrionLodManager {
                                 fallbackSurf, fallbackSurfVis,
                                 fallbackTrunkTopY, fallbackTrunkVis,
                                 fallbackCanopyMinY, fallbackCanopyMaxY, fallbackCanopyVis,
-                                tintOut[0], tintOut[1], tintOut[2], mesherScratch);
+                                tintOut[0], tintOut[1], tintOut[2],
+                                fallbackGrassRgb, fallbackFoliageRgb, fallbackWaterRgb, mesherScratch);
                     } else {
                         // L2/L3/L4 (cellStride=1 -> 32x32，对应 DH 4/8/16m 分辨率)：高精度平滑远山网格
                         final int cellStride = 1;
@@ -949,6 +980,7 @@ public final class OrionLodManager {
         final boolean flatValid = ctx.isFlat && effFlatTopY > -32000;
 
         final int grassTile = OrionLodBlockAtlas.resolve("minecraft:grass_block").tileForFace(0);
+        final int grassSideTile = OrionLodBlockAtlas.resolve("minecraft:grass_block").tileForFace(2);
         final int dirtTile = OrionLodBlockAtlas.resolve("minecraft:dirt").tileForFace(0);
         final int waterTile = OrionLodBlockAtlas.resolve("minecraft:water").tileForFace(0);
         final int stoneTile = OrionLodBlockAtlas.resolve("minecraft:stone").tileForFace(0);
@@ -1005,7 +1037,12 @@ public final class OrionLodManager {
                     } else if (mat == OrionLodBlockAtlas.MAT_LEAVES || tint == OrionLodBlockAtlas.TINT_FOLIAGE) {
                         matId[idx] = 2;
                         tileId[idx] = tTop >= 0 ? tTop : 4095;
-                        rgb[idx] = live.foliageRgb;
+                        rgb[idx] = switch (tint) {
+                            case OrionLodBlockAtlas.TINT_SPRUCE -> 0x5B865B;
+                            case OrionLodBlockAtlas.TINT_BIRCH -> 0x80AD5E;
+                            case OrionLodBlockAtlas.TINT_NONE, OrionLodBlockAtlas.TINT_CHERRY -> 0xFFFFFF;
+                            default -> live.foliageRgb;
+                        };
                         wdArr[idx] = 0;
                     } else if (mat == OrionLodBlockAtlas.MAT_EMISSIVE || mat == OrionLodBlockAtlas.MAT_LAVA) {
                         matId[idx] = 4;
@@ -1182,15 +1219,29 @@ public final class OrionLodManager {
                     tileId[idx] = (rawMat == OrionLodColorPalette.MAT_OPAQUE && g > r && g > b && grassTile >= 0)
                             ? grassTile
                             : 4095;
-                    rgb[idx] = (tileId[idx] == grassTile)
-                            ? calibratedGrassTintRgb
-                            : ((r << 16) | (g << 8) | b);
-                    wdArr[idx] = (dec != null) ? (byte) Math.min(15, wd) : 0;
+                    rgb[idx] = (r << 16) | (g << 8) | b;
+                    final int encodedWd;
+                    if (dec != null) {
+                        final int fam = Math.floorMod(dec.dominantLightFamily(), 7);
+                        if (wd >= 11) {
+                            encodedWd = 8 + fam;
+                        } else if (wd >= 5) {
+                            encodedWd = 1 + fam;
+                        } else {
+                            encodedWd = 0;
+                        }
+                    } else {
+                        encodedWd = 0;
+                    }
+                    wdArr[idx] = (byte) encodedWd;
                 }
-                sideTile[idx] = (dec != null && tileId[idx] != grassTile)
-                        ? 4095
-                        : (stoneTile >= 0 ? stoneTile : (dirtTile >= 0 ? dirtTile : 4095));
-                sideRgb[idx] = (sr << 16) | (sg << 8) | sb;
+                if (tileId[idx] == grassTile && (grassSideTile >= 0 || dirtTile >= 0 || stoneTile >= 0)) {
+                    sideTile[idx] = grassSideTile >= 0 ? grassSideTile : (dirtTile >= 0 ? dirtTile : stoneTile);
+                    sideRgb[idx] = 0xFFFFFF;
+                } else {
+                    sideTile[idx] = 4095;
+                    sideRgb[idx] = (sr << 16) | (sg << 8) | sb;
+                }
             }
         }
 

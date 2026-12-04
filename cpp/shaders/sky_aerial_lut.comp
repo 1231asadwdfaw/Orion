@@ -131,9 +131,14 @@ void main()
             throughput *= stepT;
         }
 
-        // Apply same overcast desaturation/dimming to inScatter as sky_atmosphere.comp
-        float lumaS = dot(accumScatter, vec3(0.2126, 0.7152, 0.0722));
-        vec3 finalScatter = mix(accumScatter, vec3(lumaS), rain * 0.55) *
+        // Apply matching ToD Dawn/Dusk horizon tint + overcast desaturation/dimming
+        float eveningW = twilightEveningWeight();
+        float twilightW = smoothstep(-0.10, 0.0, sunDir.y) * (1.0 - smoothstep(0.06, 0.22, sunDir.y)) * (1.0 - rain * 0.85);
+        float sunSide = smoothstep(-0.15, 0.85, cosSun);
+        vec3 aerialTodTint = mix(vec3(1.0), mix(vec3(1.04, 0.99, 0.96), vec3(1.10, 0.96, 0.88), eveningW), sunSide * twilightW);
+        vec3 tintedScatter = accumScatter * aerialTodTint;
+        float lumaS = dot(tintedScatter, vec3(0.2126, 0.7152, 0.0722));
+        vec3 finalScatter = mix(tintedScatter, vec3(lumaS), rain * 0.55) *
             mix(1.0, 0.35, rain) *
             mix(vec3(1.0), vec3(0.72, 0.78, 0.86), thunder);
         float scalarT = clamp(dot(throughput, vec3(1.0 / 3.0)), 0.0, 1.0);

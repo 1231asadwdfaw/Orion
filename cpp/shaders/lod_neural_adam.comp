@@ -1,0 +1,111 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// ============================================================================
+// Orion NRC-LOD Pass 2: Sparse Adam Optimizer + Inline Gradient Zeroing
+//
+// Updates 1,088 MLP weights + 131,072 Hash Grid entries (517 groups of 256).
+// ZERO local arrays (funcArr=0).
+// ============================================================================
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 12) buffer LodNeuralWeights
+{
+    float w[];
+} nnWeights;
+
+layout(std430, set = 0, binding = 13) buffer LodNeuralAdam
+{
+    vec2 mv[];
+} nnAdam;
+
+layout(std430, set = 0, binding = 14) buffer LodNeuralGrads
+{
+    int g[];
+} nnGrads;
+
+layout(std430, set = 0, binding = 15) buffer LodNeuralMeta
+{
+    uint trainStep;
+    uint validSamples;
+    int lossSumFix;
+    uint lastValidSamples;
+    float lastMeanLoss;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} nnMeta;
+
+layout(std430, set = 0, binding = 16) buffer LodNeuralInferWeights
+{
+    float w[];
+} nnInferWeights;
+
+#include "lod_neural_common.glsl"
+
+void main()
+{
+    uint idx = gl_GlobalInvocationID.x;
+    if(idx >= LOD_NN_TOTAL_PARAMS)
+    {
+        return;
+    }
+
+    uint valid = nnMeta.validSamples;
+    uint step = nnMeta.trainStep + 1u;
+
+    int gFix = nnGrads.g[idx];
+    if(gFix != 0)
+    {
+        nnGrads.g[idx] = 0;
+    }
+
+    if(valid >= 32u)
+    {
+        float wInfer = nnInferWeights.w[idx];
+        if(isnan(wInfer) || isinf(wInfer))
+        {
+            wInfer = nnWeights.w[idx];
+        }
+
+        float grad = (float(gFix) / LOD_NN_GRAD_SCALE) / float(valid);
+
+        vec2 mv = nnAdam.mv[idx];
+        mv.x = 0.92 * mv.x + 0.08 * grad;
+        mv.y = 0.995 * mv.y + 0.005 * grad * grad;
+
+        float s = float(min(step, 200u));
+        float mHat = mv.x / max(1.0 - pow(0.92, s), 1.0e-4);
+        float vHat = mv.y / max(1.0 - pow(0.995, s), 1.0e-4);
+
+        float lr = 0.0025;
+        float wd = 1.0e-4;
+
+        float w = nnWeights.w[idx];
+        w = w * (1.0 - lr * wd) - lr * mHat / (sqrt(max(vHat, 0.0)) + 1.0e-5);
+        if(isnan(w) || isinf(w))
+        {
+            w = 0.0;
+            mv = vec2(0.0);
+        }
+        w = clamp(w, -4.0, 4.0);
+        nnWeights.w[idx] = w;
+        nnAdam.mv[idx] = mv;
+
+        float ema = mix(wInfer, w, 0.04);
+        nnInferWeights.w[idx] = (isnan(ema) || isinf(ema)) ? 0.0 : clamp(ema, -4.0, 4.0);
+    }
+
+    if(idx == 0u)
+    {
+        if(valid >= 32u)
+        {
+            nnMeta.trainStep = step;
+            nnMeta.lastValidSamples = valid;
+            nnMeta.lastMeanLoss = (float(nnMeta.lossSumFix) / 1024.0) / float(valid);
+        }
+        nnMeta.validSamples = 0u;
+        nnMeta.lossSumFix = 0;
+    }
+}

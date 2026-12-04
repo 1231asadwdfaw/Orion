@@ -384,6 +384,9 @@ public final class OrionOfflineWorldGen {
             int[] outCanopyMaxY,
             OrionLodBlockAtlas.BlockVisual[] outCanopyVis,
             int[] outBiomeTintRgb,
+            int[] outGrassRgb32,
+            int[] outFoliageRgb32,
+            int[] outWaterRgb32,
             BooleanSupplier cancelled
     ) {
         final OrionLodBlockAtlas.BlockVisual grassVis = OrionLodBlockAtlas.resolve("minecraft:grass_block");
@@ -418,7 +421,13 @@ public final class OrionOfflineWorldGen {
         // 17×17 粗网格采样 (每 2 个 L1 格 = 4 方块，恰好对齐 MC 4 格噪声 & 群系四分格，提速 3.5×)
         final int[] cSurf = new int[17 * 17];
         final String[] cBiome = new String[17 * 17];
+        final int[] cGrass = new int[17 * 17];
+        final int[] cFoliage = new int[17 * 17];
+        final int[] cWater = new int[17 * 17];
         Arrays.fill(cSurf, -32768);
+        Arrays.fill(cGrass, 0x79C05A);
+        Arrays.fill(cFoliage, 0x59AE30);
+        Arrays.fill(cWater, 0x3F76E4);
 
         int grassAcc = 0x79C05A;
         int foliageAcc = 0x59AE30;
@@ -447,13 +456,21 @@ public final class OrionOfflineWorldGen {
                     if (biome != null && biome.unwrapKey().isPresent()) {
                         biomeId = biome.unwrapKey().get().identifier().getPath();
                     }
-                    if (!sampledTint && biome != null && lx < 32 && lz < 32) {
+                    if (biome != null) {
                         try {
                             final Biome bv = biome.value();
-                            grassAcc = bv.getGrassColor(wx, wz);
-                            foliageAcc = bv.getFoliageColor();
-                            waterAcc = bv.getWaterColor();
-                            sampledTint = true;
+                            final int gCol = bv.getGrassColor(wx, wz);
+                            final int fCol = bv.getFoliageColor();
+                            final int wCol = bv.getWaterColor();
+                            cGrass[aIdx] = gCol;
+                            cFoliage[aIdx] = fCol;
+                            cWater[aIdx] = wCol;
+                            if (!sampledTint && lx < 32 && lz < 32) {
+                                grassAcc = gCol;
+                                foliageAcc = fCol;
+                                waterAcc = wCol;
+                                sampledTint = true;
+                            }
                         } catch (Throwable ignored) {
                         }
                     }
@@ -476,6 +493,10 @@ public final class OrionOfflineWorldGen {
                 }
                 final int ax = lx >> 1;
                 final int tx = lx & 1;
+                final int coarseIdx = az * 17 + ax;
+                if (outGrassRgb32 != null) outGrassRgb32[cell] = cGrass[coarseIdx];
+                if (outFoliageRgb32 != null) outFoliageRgb32[cell] = cFoliage[coarseIdx];
+                if (outWaterRgb32 != null) outWaterRgb32[cell] = cWater[coarseIdx];
                 final int y00 = cSurf[az * 17 + ax];
                 final int y10 = cSurf[az * 17 + ax + 1];
                 final int y01 = cSurf[(az + 1) * 17 + ax];

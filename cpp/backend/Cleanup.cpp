@@ -424,6 +424,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_cleanup(JNIEnv*,jcla
         destroyCloudNoiseResources();
         destroyCloudBaseNoiseResources();
         destroyCloudV3Resources();
+        destroyCloudNeuralRtResources();
         destroyCloudV4Resources();
         destroySkyAtmosphereResources();
         destroyEntityPbrFallbackResources();

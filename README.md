@@ -7,6 +7,42 @@ Rather than a hybrid raster/path-tracing pipeline, Orion builds its own accelera
 from the world's section data and renders the frame entirely with hardware ray tracing, then
 uses NVIDIA DLSS Ray Reconstruction / Streamline for denoising and frame generation.
 
+## Self-Trained Neural Rendering
+
+The atmosphere stack — volumetric clouds, volumetric fog and the far-field LOD — is powered by
+**tiny neural networks trained entirely in-house** (no GTA/other-game assets or models are used;
+every network is distilled from our own Monte-Carlo ground truth and shipped as FP16 weights in
+`cpp/backend/*Weights.h`):
+
+* **Offline distillation from physically-based ground truth.** A CPU/volume path tracer
+  (delta tracking + next-event estimation, dual-lobe Henyey–Greenstein, up to 48 scattering
+  orders) generates per-voxel reference radiance across hundreds of randomized 3D cloud scenes.
+  Each network is trained with order-decomposed targets (`k=2` double scattering, `k>=3`
+  diffusion, sky/ground hemisphere escape) under a log-space Huber loss with quantization-aware
+  FP16 fine-tuning.
+* **Micro-networks that run inside compute shaders.** Every network is tiny (1.6k–10k params,
+  2–12 KB of FP16 weights) and is inferred directly in Vulkan compute shaders with fully
+  unrolled `vec4` register math (zero local arrays, zero local-memory spills). There is **no
+  PyTorch / ONNX / TensorRT / CUDA runtime dependency** — inference is plain GLSL, weights sit
+  in a device-local UBO, and future RTX hardware can accelerate the same math via
+  `VK_NV_cooperative_vector`.
+* **Neural modules currently shipped:**
+  * `CloudFroxelNeuralWeights` — physics-conditioned **frustum-aligned froxel neural light
+    field** (24→64×2→7): one inference per froxel replaces all per-step sun-shadow marching in
+    the cloud raymarcher (~85% fewer 3D texture taps than the equivalent analytic pipeline);
+  * `CloudNeuralMsWeights` — dual-cascade 3D multiple-scattering cache (order-decomposed);
+  * `CloudOnlineResidual` — an **online path-traced residual pass** that keeps re-fitting a
+    small correction network against live 1-spp path-traced samples at runtime, so the cloud
+    look keeps converging toward ground truth even as weather changes;
+  * `CloudWeatherNeural` / `CloudResolveNeural` / `CloudSrNeural` — neural weather-map
+    evolution, neural temporal resolve, and neural cloud super-resolution (ST-NCSR);
+  * `FogNeuralWeights` — neural volumetric-fog multiple scattering (hold-out R² up to 0.999);
+  * **NRC-LOD** (`lod_neural_*`) — a neural radiance cache for the built-in far-field LOD that
+    **trains itself on-GPU with an Adam compute kernel** (`lod_neural_adam.comp`) while the
+    game is running.
+* All hold-out metrics are printed by the offline trainers in `tools/` and are recorded in the
+  headers themselves (e.g. fog `msSky R²=0.999`, cloud super-res `PSNR=31.3 dB`).
+
 > Status: **beta**. Behaviour and configuration keys may change between builds.
 
 ## Requirements

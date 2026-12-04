@@ -29,6 +29,8 @@ layout(push_constant) uniform RRGuideRelaxPush
     float farCloudDistance;
     float fogMaxDistance;
     float fogLayers;
+    float fogLodStart;
+    float fogFarVisScale;
 } pc;
 
 #include "fog_froxel_common.glsl"
@@ -270,11 +272,14 @@ void main()
         const float evalDistRaw = isCloudOverride
             ? effectiveDist
             : fogSceneDistanceForDepth(uv, effectiveDepth, cam.projInverse);
+        const bool isFroxelSolid = (evalDistRaw < maxDistance * 0.96);
         const float evalDistance = min(evalDistRaw, maxDistance);
 
         if(evalDistance > startDistance + 1.0e-3)
         {
-            const float lookupDistance = max(startDistance, evalDistance - 0.18);
+            const float lookupDistance = isFroxelSolid
+                ? max(startDistance, evalDistance - 0.14)
+                : evalDistance;
             const float wMin = 0.5 / float(layers);
             const float wMax = (float(layers) - 0.5) / float(layers);
             const float w = clamp(
@@ -293,6 +298,7 @@ void main()
             float wSum = 0.0;
             float bestFallbackScore = -1.0e20;
             vec4 bestFog = vec4(0.0, 0.0, 0.0, 1.0);
+            bool bestSkySafe = false;
 
             for(int oy = 0; oy <= 1; ++oy)
             {
@@ -308,30 +314,130 @@ void main()
                     const vec4 meta = imageLoad(fogDensityMeta, ivec3(cxy, metaZ));
                     const float tileMinDist = (meta.a > 0.5) ? meta.r : 0.0;
                     const float tileMaxDist = (meta.a > 0.5) ? meta.g : maxDistance;
-                    const float depthValid = fogScreenTapDepthWeight(
-                        lookupDistance, true, tileMinDist, tileMaxDist);
-                    const float farValid = smoothstep(
-                        lookupDistance * 0.72,
-                        lookupDistance * 0.96,
-                        tileMaxDist);
-                    const float fallbackScore =
-                        farValid * 1000.0 - abs(tileMinDist - lookupDistance) + bW * 0.1;
+                    const float tileHasSky  = (meta.a > 0.5) ? meta.b : 1.0;
+                    const float depthValid = fogScreenTapDepthWeightEx(
+                        lookupDistance, isFroxelSolid, maxDistance,
+                        tileMinDist, tileMaxDist, tileHasSky);
                     const vec2 tapUv = (vec2(cxy) + 0.5) * invFogXy;
                     const vec4 tapFog = textureLod(fogIntegrated, vec3(tapUv, w), 0.0);
                     fogSum += tapFog * (bW * depthValid);
                     wSum += bW * depthValid;
-                    if(fallbackScore > bestFallbackScore)
+                    if(isFroxelSolid)
                     {
-                        bestFallbackScore = fallbackScore;
-                        bestFog = tapFog;
+                        const float farValid = smoothstep(
+                            lookupDistance * 0.78,
+                            lookupDistance * 0.97,
+                            tileMaxDist);
+                        const float fallbackScore =
+                            farValid * 1000.0 - abs(tileMinDist - lookupDistance) + bW * 0.1;
+                        if(fallbackScore > bestFallbackScore)
+                        {
+                            bestFallbackScore = fallbackScore;
+                            bestFog = tapFog;
+                        }
                     }
+                    else
+                    {
+                        const bool isSkySafe = (tileHasSky > 0.5) || (tileMaxDist >= maxDistance * 0.96);
+                        const float fallbackScore = (isSkySafe ? 1000.0 : 0.0) + tileMaxDist + bW * 0.1;
+                        if(fallbackScore > bestFallbackScore)
+                        {
+                            bestFallbackScore = fallbackScore;
+                            bestFog = tapFog;
+                            bestSkySafe = isSkySafe;
+                        }
+                    }
+                }
+            }
+            if(wSum <= 1.0e-4)
+            {
+                const ivec2 centerXy = clamp(ivec2(round(fCoord)), ivec2(0), max(fogSize.xy - ivec2(1), ivec2(0)));
+                for(int dy = -1; dy <= 1; ++dy)
+                {
+                    for(int dx = -1; dx <= 1; ++dx)
+                    {
+                        const ivec2 cxy = clamp(centerXy + ivec2(dx, dy), ivec2(0), max(fogSize.xy - ivec2(1), ivec2(0)));
+                        if(cxy.x >= baseXy.x && cxy.x <= baseXy.x + 1 && cxy.y >= baseXy.y && cxy.y <= baseXy.y + 1)
+                        {
+                            continue;
+                        }
+                        const vec4 meta = imageLoad(fogDensityMeta, ivec3(cxy, metaZ));
+                        const float tileMinDist = (meta.a > 0.5) ? meta.r : 0.0;
+                        const float tileMaxDist = (meta.a > 0.5) ? meta.g : maxDistance;
+                        const float tileHasSky  = (meta.a > 0.5) ? meta.b : 1.0;
+                        const float depthValid = fogScreenTapDepthWeightEx(
+                            lookupDistance, isFroxelSolid, maxDistance,
+                            tileMinDist, tileMaxDist, tileHasSky);
+                        const vec2 tapUv = (vec2(cxy) + 0.5) * invFogXy;
+                        const vec4 tapFog = textureLod(fogIntegrated, vec3(tapUv, w), 0.0);
+                        const float ringW = 1.0 / (1.0 + float(dx * dx + dy * dy));
+                        fogSum += tapFog * (ringW * depthValid);
+                        wSum += ringW * depthValid;
+                        if(!isFroxelSolid)
+                        {
+                            const bool isSkySafe = (tileHasSky > 0.5) || (tileMaxDist >= maxDistance * 0.96);
+                            const float fallbackScore = (isSkySafe ? 1000.0 : 0.0) + tileMaxDist;
+                            if(fallbackScore > bestFallbackScore)
+                            {
+                                bestFallbackScore = fallbackScore;
+                                bestFog = tapFog;
+                                bestSkySafe = isSkySafe;
+                            }
+                        }
+                    }
+                }
+                if(!isFroxelSolid && wSum <= 1.0e-4 && !bestSkySafe)
+                {
+                    bestFog = vec4(0.0, 0.0, 0.0, 1.0);
                 }
             }
             const vec4 fog = (wSum > 1.0e-4) ? (fogSum / wSum) : bestFog;
 
             if(all(equal(fog, fog)))
             {
-                const float fogT = clamp(fog.a, 0.0, 1.0);
+                float farT = 1.0;
+                const bool isOverworld = abs(cam.weatherParams.z - 1.0) < 0.25;
+                if(!isCloudOverride && isOverworld)
+                {
+                    const float lodStartDist = (pc.fogLodStart > 1.0)
+                        ? pc.fogLodStart : max(maxDistance * 0.85, 112.0);
+                    const float farVisScale = max(
+                        pc.fogFarVisScale > 1.0 ? pc.fogFarVisScale : cam.cloudParams8.w,
+                        96.0);
+                    const float rawBaseDensity = max(cam.cloudParams7.y, 0.0);
+                    const float effectiveDensity = rawBaseDensity / (1.0 + rawBaseDensity * 0.04);
+                    const float bandBottom = min(cam.cloudParams7.z, cam.cloudParams7.w);
+                    const float bandTop = max(cam.cloudParams7.z, cam.cloudParams7.w);
+                    const float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
+                    const float rainBoost = max(cam.cloudParams9.z, 0.0);
+                    const float dawnBoost = clamp(cam.fogMoodParams.y, 1.0, 3.0);
+                    const float shapeStrength = clamp(cam.fogMoodParams.x, 0.0, 2.0);
+                    const float curlStrength = clamp(cam.fogOpticsParams.x, 0.0, 2.0);
+                    const float cloudFogCoupling = (cam.cloudParams1.w >= 0.5)
+                        ? clamp(cam.cloudProfileParams.w, 0.0, 2.0) : 0.0;
+                    const float windRad = radians(cam.windParams.x);
+                    const vec2 wDir = (cam.windParams.w > 0.5)
+                        ? vec2(cos(windRad), sin(windRad))
+                        : vec2(0.8660254, 0.5);
+                    const float wSpd = (cam.windParams.w > 0.5)
+                        ? clamp(cam.windParams.y, 0.0, 2.0) : 1.0;
+                    const float timeSec = max(uintBitsToFloat(cam.padding), 0.0);
+                    const vec3 camPos = cam.viewInverse[3].xyz;
+
+                    const float sunElevEst = 0.81915204429 * sin(cam.historyParams.w * 6.28318530718);
+                    float farDistTau = 0.0;
+                    float farClumpTau = 0.0;
+                    float farClumpDist = evalDistRaw;
+                    fogEvalFarLodMedium(
+                        camPos, worldDirection, evalDistRaw, startDistance, lodStartDist,
+                        farVisScale, effectiveDensity, bandBottom, bandTop,
+                        rain, rainBoost, dawnBoost, sunElevEst, shapeStrength, curlStrength,
+                        0.0, cloudFogCoupling, wDir, wSpd, timeSec,
+                        farDistTau, farClumpTau, farClumpDist);
+                    farT = exp(-clamp(farDistTau + farClumpTau, 0.0, 12.0));
+                }
+
+                const float fogT = clamp(fog.a, 0.0, 1.0) * farT;
                 const float fogOpacity = 1.0 - fogT;
                 if(fogOpacity > 1.0e-3)
                 {
@@ -348,14 +454,14 @@ void main()
                     const vec3 baseN = baseNLen2 > 1.0e-8
                         ? outNormalRough.xyz * inversesqrt(baseNLen2)
                         : -worldDirection;
-                    const float fogNormalW = smoothstep(0.18, 0.88, fogOpacity);
+                    const float fogNormalW = smoothstep(0.28, 0.90, fogOpacity);
                     const vec3 blendedN = mix(baseN, -worldDirection, fogNormalW);
                     const float bnLen2 = dot(blendedN, blendedN);
                     outNormalRough.xyz = (bnLen2 > 1.0e-8)
                         ? blendedN * inversesqrt(bnLen2)
                         : -worldDirection;
                     outNormalRough.w = clamp(
-                        mix(outNormalRough.w, 1.0, fogOpacity),
+                        mix(outNormalRough.w, 1.0, smoothstep(0.12, 0.85, fogOpacity)),
                         outNormalRough.w,
                         1.0);
 

@@ -928,6 +928,19 @@ PostDisplayUbo snapshotPostDisplayUbo()
     u.vignetteRadius = g_cgVignetteRadius.load();
     u.hueRotate = g_cgHueRotate.load();
     u.tintGreen = g_cgTintGreen.load();
+
+    // Time-of-Day Color Grading metadata in reserved lanes (PostDisplayUbo stays 208 B)
+    const bool isOverworld = std::fabs(g_cameraUboHost.weatherParams[2] - 1.0f) < 0.25f;
+    const float phaseFrac = g_cameraUboHost.historyParamsPadding1 - std::floor(g_cameraUboHost.historyParamsPadding1);
+    const float angle = phaseFrac * 6.28318530718f;
+    const float sunEl = 0.81915204429f * std::sin(angle);
+    const float cosA = std::cos(angle);
+    const float tEv = std::clamp((cosA - 0.20f) / (-0.40f), 0.0f, 1.0f);
+    const float eveningW = tEv * tEv * (3.0f - 2.0f * tEv);
+    u.reserved1 = sunEl;
+    u.reserved2 = eveningW;
+    u.reserved3 = std::clamp(g_cameraUboHost.weatherParams[0], 0.0f, 1.0f);
+    u.reserved4 = isOverworld ? 1.0f : 0.0f;
     return u;
 }
 

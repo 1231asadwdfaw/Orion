@@ -1,9 +1,9 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// Orion v6 Gradient-Free Online Monte Carlo Residual Correction (SHaRC-EMA).
-// Updates 4,096 voxels/frame (2,048 Cascade 0 + 2,048 Cascade 1) in 48x24x48 residualGridImg
-// using 2 unbiased 4-bounce Delta/Ratio Tracking rays on the live GPU density field.
+// Orion v13 Bootstrapped Online Cloud-SHaRC Residual (SHaRC-EMA + Bellman Clipmap Bootstrapping).
+// Updates 4,096 voxels/frame (2,048 Cascade 0 + 2,048 Cascade 1) in 48x24x48 residualGridImg & residualShImg
+// using 2 unbiased antithetic 2-bounce Delta Tracking rays + terminal Clipmap Bellman bootstrap.
 // ZERO atomicAdd, ZERO backpropagation, ZERO local arrays (`funcArr=0`).
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -20,20 +20,24 @@ layout(rgba16f, set = 0, binding = 4) uniform image3D residualGridImg;
 
 layout(std140, set = 0, binding = 5) uniform CloudFroxelNeuralWeights
 {
-    uvec4 W0[64];
-    uvec4 b0[4];
-    uvec4 W1[128];
-    uvec4 b1[4];
-    uvec4 W2[24];
+    uvec4 W0[192];
+    uvec4 b0[8];
+    uvec4 W1[512];
+    uvec4 b1[8];
+    uvec4 W2[56];
     uvec4 b2;
 } nn;
+
+layout(set = 0, binding = 6) uniform sampler3D clipLight0Tex;
+layout(set = 0, binding = 7) uniform sampler3D clipLight1Tex;
+layout(rgba16f, set = 0, binding = 8) uniform image3D residualShImg;
 
 layout(push_constant) uniform CloudResidualPush
 {
     uint batchOffset;
     uint totalVoxels;
     uint frameSeed;
-    uint pad0;
+    uint pad0; // bit 0: clipmapValid for Bellman bootstrapping
 } pc;
 
 #include "sky_model_common.glsl"
@@ -60,9 +64,18 @@ float sampleHG(float g, float u)
     return clamp((1.0 + g * g - sq * sq) / (2.0 * g), -1.0, 1.0);
 }
 
-vec3 samplePhaseDir(vec3 inDir, inout uint rng)
+vec3 samplePhaseDir(vec3 inDir, float iceFrac, inout uint rng)
 {
-    float g = (rng01(rng) < 0.62) ? 0.72 : -0.42;
+    float g;
+    if(rng01(rng) < iceFrac)
+    {
+        float u = rng01(rng);
+        g = (u < 0.55) ? 0.84 : ((u < 0.80) ? 0.32 : -0.22);
+    }
+    else
+    {
+        g = (rng01(rng) < 0.62) ? 0.72 : -0.42;
+    }
     float ct = sampleHG(g, rng01(rng));
     float st = sqrt(max(1.0 - ct * ct, 0.0));
     float phi = rng01(rng) * (2.0 * NC_PI);
@@ -80,12 +93,14 @@ vec3 sampleSphere(inout uint rng)
     return vec3(r * cos(phi), z, r * sin(phi));
 }
 
-float evalP1(float mu)
+float evalP1(float mu, float iceFrac)
 {
-    return 0.62 * ncHG(mu, 0.72) + 0.38 * ncHG(mu, -0.42);
+    float wPhase = 0.62 * ncHG(mu, 0.72) + 0.38 * ncHG(mu, -0.42);
+    float iPhase = 0.55 * ncHG(mu, 0.84) + 0.25 * ncHG(mu, 0.32) + 0.20 * ncHG(mu, -0.22);
+    return mix(wPhase, iPhase, iceFrac);
 }
 
-float traceOnlineSunT(vec3 posAlt, vec3 camAlt, vec3 lDir, NcCloudParams p, float maxSigmaT, inout uint rng)
+float traceOnlineSunT(vec3 posAlt, vec3 camAlt, vec3 lDir, NcCloudParams p, inout uint rng)
 {
     float j = rng01(rng);
     float dh = 0.0;
@@ -124,10 +139,9 @@ void main()
     ivec3 texCoord = ivec3(texXZ.x, int(cascade) * NC_RES_Y + iy, texXZ.y);
 
     vec4 prevRes = imageLoad(residualGridImg, texCoord);
-    if(any(isnan(prevRes)) || any(isinf(prevRes)))
-    {
-        prevRes = vec4(0.0);
-    }
+    vec4 prevResSh = imageLoad(residualShImg, texCoord);
+    if(any(isnan(prevRes)) || any(isinf(prevRes))) prevRes = vec4(0.0);
+    if(any(isnan(prevResSh)) || any(isinf(prevResSh))) prevResSh = vec4(0.0);
 
     vec2 posXZ = (vec2(worldCellXZ) + 0.5) * V;
     float rHoriz2 = dot(posXZ, posXZ);
@@ -139,6 +153,7 @@ void main()
     if(p.onlineResidual <= 0.001 || mapCov <= 0.05)
     {
         imageStore(residualGridImg, texCoord, prevRes * 0.90);
+        imageStore(residualShImg, texCoord, prevResSh * 0.90);
         return;
     }
 
@@ -147,6 +162,7 @@ void main()
     if(d0 < 1.0e-4)
     {
         imageStore(residualGridImg, texCoord, prevRes * 0.90);
+        imageStore(residualShImg, texCoord, prevResSh * 0.90);
         return;
     }
 
@@ -154,93 +170,150 @@ void main()
     float sunElev = lightDir0.y;
     vec3 moonDir0 = moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
     vec3 lDir = skyDirectIsSun(sunElev) ? lightDir0 : moonDir0;
+    vec3 eL, eU, eS;
+    ncSunBasis(lDir, eL, eU, eS);
 
-    vec4 f0, f1, f2;
-    float t1Far;
-    ncExtractNeuralFeatures(posAlt, h01, camAlt, lDir, p, cloudMapTex, baseTex, detailTex, f0, f1, f2, t1Far);
-    vec4 yPred = evalFroxelMLP(f0, f1, f2, vec4(0.0));
+    vec4 f0, f1, f2, f3, f4, f5;
+    float t1Far, localAlbedo, localIceFrac;
+    ncExtractNeuralFeatures(posAlt, h01, camAlt, lDir, mapCov, p, cloudMapTex, baseTex, detailTex,
+        f0, f1, f2, f3, f4, f5, t1Far, localAlbedo, localIceFrac);
+    vec4 yPred = vec4(0.0);
+    vec3 yShPred = vec3(0.0);
+    evalFroxelMLP7(f0, f1, f2, f3, f4, f5, yPred, yShPred);
 
     uint rng = pc.frameSeed ^ (gid * 747796405u + 2891336453u) ^ (voxelIdx * 1597334677u);
     float maxSigmaT = max(p.sigmaT * 1.45, 0.012);
     float invMaxSigmaT = 1.0 / maxSigmaT;
-    const float ALBEDO = 0.9985;
+    bool clipmapValid = (pc.pad0 & 1u) != 0u;
 
     float s2 = 0.0;
     float s3p = 0.0;
     float sSky = 0.0;
     float sGnd = 0.0;
-    bool truncated = false;
+    float shNumL = 0.0;
+    float shNumU = 0.0;
+    float shDen = 0.0;
+    float orderNum = 0.0;
+    float orderDen = 0.0;
+    int validRays = 0;
 
-    vec3 pos = posAlt;
-    vec3 dir = sampleSphere(rng);
-    float tp = 1.0;
-
-    for(int bounce = 0; bounce < 3; ++bounce)
+    vec3 baseDir = sampleSphere(rng);
+    for(int ray = 0; ray < 2; ++ray)
     {
-        float t = 0.0;
-        bool hit = false;
-        float rNow = length(pos + vec3(0.0, NC_PLANET_RADIUS, 0.0));
-        float tBot = ncIntersectShell(rNow, dir.y, NC_PLANET_RADIUS + p.bottomHeight);
-        float tTop = ncIntersectShell(rNow, dir.y, NC_PLANET_RADIUS + p.topHeight);
-        float tExit = 22000.0;
-        if(dir.y >= 0.0 && tTop > 0.0) tExit = min(tExit, tTop);
-        else if(dir.y < 0.0 && tBot > 0.0) tExit = min(tExit, tBot);
+        vec3 pos = posAlt;
+        vec3 initDir = (ray == 0) ? baseDir : -baseDir;
+        vec3 dir = initDir;
+        float tp = 1.0;
+        bool rayTruncated = false;
+        float rayRad = 0.0;
 
-        for(int st = 0; st < 28; ++st)
+        for(int bounce = 0; bounce < 2; ++bounce)
         {
-            t -= log(max(1.0 - rng01(rng), 1.0e-6)) * invMaxSigmaT;
-            if(t >= tExit) break;
-            vec3 cand = pos + dir * t;
-            float dens = ncSampleDensity(cand, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh);
-            if(rng01(rng) * maxSigmaT < dens)
+            float t = 0.0;
+            bool hit = false;
+            float rNow = length(pos + vec3(0.0, NC_PLANET_RADIUS, 0.0));
+            float tBot = ncIntersectShell(rNow, dir.y, NC_PLANET_RADIUS + p.bottomHeight);
+            float tTop = ncIntersectShell(rNow, dir.y, NC_PLANET_RADIUS + p.topHeight);
+            float tExit = 22000.0;
+            if(dir.y >= 0.0 && tTop > 0.0) tExit = min(tExit, tTop);
+            else if(dir.y < 0.0 && tBot > 0.0) tExit = min(tExit, tBot);
+
+            for(int st = 0; st < 28; ++st)
             {
-                pos = cand;
-                hit = true;
+                t -= log(max(1.0 - rng01(rng), 1.0e-6)) * invMaxSigmaT;
+                if(t >= tExit) break;
+                vec3 cand = pos + dir * t;
+                float dens = ncSampleDensity(cand, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh);
+                if(rng01(rng) * maxSigmaT < dens)
+                {
+                    pos = cand;
+                    hit = true;
+                    break;
+                }
+            }
+
+            if(!hit)
+            {
+                if(t < tExit)
+                {
+                    rayTruncated = true;
+                    break;
+                }
+                if(dir.y > 0.0) sSky += tp;
+                else sGnd += tp;
+                rayRad += tp * (0.30 + 0.70 * max(dot(dir, eL), 0.0));
+                orderNum += float(bounce) * tp;
+                orderDen += tp;
                 break;
             }
-        }
 
-        if(!hit)
-        {
-            if(t < tExit)
+            tp *= localAlbedo;
+            if(lDir.y > -0.04)
             {
-                truncated = true;
-                break;
+                float tSun = traceOnlineSunT(pos, camAlt, lDir, p, rng);
+                float c = tp * tSun * evalP1(dot(lDir, dir), localIceFrac);
+                if(bounce == 0) s2 += c;
+                else s3p += c;
+                float cw = 4.0 * NC_PI * c;
+                rayRad += cw;
+                orderNum += float(bounce + 1) * cw;
+                orderDen += cw;
             }
-            if(dir.y > 0.0) sSky += tp;
-            else sGnd += tp;
-            break;
-        }
 
-        tp *= ALBEDO;
-        if(lDir.y > -0.04)
-        {
-            float tSun = traceOnlineSunT(pos, camAlt, lDir, p, maxSigmaT, rng);
-            float c = tp * tSun * evalP1(dot(lDir, dir));
-            if(bounce == 0) s2 += c;
-            else s3p += c;
+            // Bellman Bootstrapping at terminal bounce (bounce == 1)
+            if(bounce == 1 && clipmapValid)
+            {
+                float hHit = clamp(ncHeight01(pos, p), 0.0, 1.0);
+                vec4 b0 = vec4(0.0);
+                vec4 b1 = vec4(0.0);
+                ncSampleWorldClipmap(pos, hHit, camAlt, clipLight0Tex, clipLight1Tex, b0, b1);
+                float tailSun = clamp(b0.g + b0.b, 0.0, 12.0) * NC_INV_4PI;
+                float tailSky = clamp(b1.r, 0.0, 1.0);
+                float tailGnd = clamp(b1.g, 0.0, 1.0);
+                s3p += tp * tailSun;
+                sSky += tp * tailSky;
+                sGnd += tp * tailGnd;
+                float tailOrder = 2.0 + (-8.0 * log(max(1.0 - clamp(b1.a, 0.0, 0.95), 0.05)));
+                float tailW = tp * (clamp(b0.g + b0.b, 0.0, 12.0) * 0.25 + tailSky + tailGnd);
+                rayRad += tailW;
+                orderNum += tailOrder * tailW;
+                orderDen += tailW;
+            }
+            dir = samplePhaseDir(dir, localIceFrac, rng);
         }
-        dir = samplePhaseDir(dir, rng);
+        if(!rayTruncated)
+        {
+            ++validRays;
+            shNumL += rayRad * dot(initDir, eL);
+            shNumU += rayRad * dot(initDir, eU);
+            shDen += rayRad;
+        }
     }
 
-    if(truncated)
+    if(validRays == 0)
     {
         return;
     }
 
-    const float invN = 1.0;
+    float invN = 1.0 / float(validRays);
     vec4 yMc = vec4(
         clamp(4.0 * NC_PI * s2 * invN, 0.0, 4.0),
         clamp(4.0 * NC_PI * s3p * invN, 0.0, 8.0),
         clamp(sSky * invN, 0.0, 1.0),
         clamp(sGnd * invN, 0.0, 1.0));
 
-    vec4 delta = clamp(yMc - yPred, vec4(-0.35), vec4(0.35));
-    if(any(isnan(delta)) || any(isinf(delta)))
-    {
-        delta = vec4(0.0);
-    }
+    float shDenSafe = shDen + 0.12;
+    float shLMc = clamp(shNumL / shDenSafe, -0.96, 0.96);
+    float shUMc = clamp(shNumU / shDenSafe, -0.96, 0.96);
+    float meanB = (orderDen > 1.0e-5) ? (orderNum / orderDen) : 0.0;
+    float orderMc = clamp(1.0 - exp(-meanB / 8.0), 0.0, 1.0);
+    vec3 yShMc = vec3(shLMc, shUMc, orderMc);
 
-    vec4 nextRes = mix(prevRes, delta, 0.04);
-    imageStore(residualGridImg, texCoord, nextRes);
+    vec4 delta = clamp(yMc - yPred, vec4(-0.40), vec4(0.40));
+    vec3 deltaSh = clamp(yShMc - yShPred, vec3(-0.25), vec3(0.25));
+    if(any(isnan(delta)) || any(isinf(delta))) delta = vec4(0.0);
+    if(any(isnan(deltaSh)) || any(isinf(deltaSh))) deltaSh = vec3(0.0);
+
+    imageStore(residualGridImg, texCoord, mix(prevRes, delta, 0.05));
+    imageStore(residualShImg, texCoord, mix(prevResSh, vec4(deltaSh, 0.0), 0.05));
 }

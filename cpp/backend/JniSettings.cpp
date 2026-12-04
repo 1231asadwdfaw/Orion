@@ -1032,6 +1032,29 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getCloudResFloorPerc
 }
 
 extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudNeuralSrStrength(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 1.5f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudNeuralSrStrength.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudNeuralSrStrength(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudNeuralSrStrength.load());
+}
+
+extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudFarBandSplitDistance(
     JNIEnv*,
     jclass,
@@ -1190,6 +1213,190 @@ JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudDriftSpeed
     jclass)
 {
     return static_cast<jfloat>(g_cloudDriftSpeedMul.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudMorphMode(
+    JNIEnv*,
+    jclass,
+    jint value)
+{
+    const int requested = static_cast<int>(value);
+    if(requested < 0 || requested > 4)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudMorphMode.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getCloudMorphMode(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jint>(g_cloudMorphMode.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudAnvilStrength(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 2.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudAnvilStrength.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudAnvilStrength(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudAnvilStrength.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudWaveDeckStrength(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 2.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudWaveDeckStrength.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudWaveDeckStrength(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudWaveDeckStrength.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudSh1Strength(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 2.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudSh1Strength.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudSh1Strength(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudSh1Strength.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudMieOpticsStrength(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 2.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudMieOpticsStrength.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudMieOpticsStrength(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudMieOpticsStrength.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudCrepuscularStrength(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 2.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudCrepuscularStrength.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudCrepuscularStrength(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudCrepuscularStrength.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudOrographicStrength(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 2.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudOrographicStrength.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudOrographicStrength(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudOrographicStrength.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudTurbulenceBoil(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 2.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudTurbulenceBoil.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudTurbulenceBoil(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudTurbulenceBoil.load());
 }
 
 extern "C"
@@ -1405,6 +1612,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudType(
         return JNI_FALSE;
     }
     g_cloudType.store(std::abs(requested - 0.35f) < 0.005f ? 0.8f : requested);
+    g_cloudMsCacheNeedsFullRebuild.store(true);
     g_volumetricCloudHistoryNeedsClear.store(true);
     return JNI_TRUE;
 }
@@ -1757,6 +1965,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudShapePar
     // 2026-11-13 审计 ⑤：第 4 分量原来是丢掉的。
     g_cloudLightStepErosion.store(values[3]);
 
+    g_cloudMsCacheNeedsFullRebuild.store(true);
     g_volumetricCloudHistoryNeedsClear.store(true);
     return JNI_TRUE;
 }
@@ -1794,6 +2003,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudShape2Pa
     g_cloudDetailContrast.store(values[1]);
     g_cloudProfileCurve.store(values[2]);
 
+    g_cloudMsCacheNeedsFullRebuild.store(true);
     g_volumetricCloudHistoryNeedsClear.store(true);
     return JNI_TRUE;
 }
@@ -1914,6 +2124,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudLight2Pa
     g_cloudBaseErosion.store(
         std::min(std::max(static_cast<float>(values[3]), 0.0f), 1.5f));
 
+    g_cloudMsCacheNeedsFullRebuild.store(true);
     g_volumetricCloudHistoryNeedsClear.store(true);
     return JNI_TRUE;
 }

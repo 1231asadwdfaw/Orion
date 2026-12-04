@@ -123,21 +123,48 @@ void main()
         moonSky *= vec3(0.84, 0.90, 1.02);
     }
 
+    // Forza Horizon Time-of-Day directional twilight & Belt of Venus / Earth's Shadow
+    float rainSkyScale = cam.skyModelParams.w > 0.0 ? cam.skyModelParams.w : 1.0;
+    float clearAtmo = 1.0 - clamp(cam.weatherParams.x * rainSkyScale, 0.0, 1.0) * 0.85;
+    float eveningW = twilightEveningWeight();
+    float sunEl = sunDir.y;
+    float twilightWindow = smoothstep(-0.14, -0.02, sunEl) * (1.0 - smoothstep(0.06, 0.22, sunEl));
+    if(twilightWindow > 0.001 && clearAtmo > 0.01)
+    {
+        float sunDot = dot(direction, sunDir);
+        float sunSide = smoothstep(-0.15, 0.85, sunDot);
+        float horizBand = exp(-max(direction.y, 0.0) * 6.5);
+        float upperBand = smoothstep(0.08, 0.55, max(direction.y, 0.0));
+        vec3 horizTint = mix(vec3(1.04, 0.99, 0.96), vec3(1.10, 0.96, 0.88), eveningW);
+        vec3 upperTint = mix(vec3(0.96, 1.00, 1.06), vec3(0.96, 0.95, 1.09), eveningW);
+        vec3 dirTint = mix(vec3(1.0), horizTint, horizBand * sunSide * twilightWindow * clearAtmo)
+                     * mix(vec3(1.0), upperTint, upperBand * twilightWindow * clearAtmo);
+        sunSky *= dirTint;
+
+        float antiSun = smoothstep(0.15, -0.75, sunDot);
+        float earthShadowBand = smoothstep(0.11, 0.0, max(direction.y, 0.0)) * antiSun * twilightWindow * clearAtmo;
+        float beltArch = smoothstep(0.02, 0.11, direction.y) * (1.0 - smoothstep(0.13, 0.30, direction.y))
+                       * antiSun * twilightWindow * clearAtmo;
+        sunSky *= mix(vec3(1.0), vec3(0.84, 0.88, 1.04), earthShadowBand * 0.45);
+        vec3 beltTint = mix(vec3(0.96, 0.62, 0.76), vec3(0.94, 0.48, 0.72), eveningW);
+        float sunSkyLuma = dot(sunSky, vec3(0.2126, 0.7152, 0.0722));
+        sunSky += beltTint * (sunSkyLuma * 0.22 * beltArch);
+    }
+
     vec3 radiance = sunSky + moonSky;
 
-    // Physical van Rhijn night airglow (subtle horizon brightening, zero flat blue wash)
+    // Physical van Rhijn night airglow (clean deep sapphire-indigo, zero muddy wash)
     float airglowMask = smoothstep(0.05, -0.15, sunDir.y);
     if(airglowMask > 0.0 && atmo.nightAirglowScale > 0.0)
     {
         float vanRhijn = 1.0 / sqrt(max(direction.y * direction.y, 0.0) + 0.08);
-        radiance += vec3(0.00045, 0.00075, 0.00145) * vanRhijn * airglowMask * atmo.nightAirglowScale;
+        radiance += vec3(0.00042, 0.00078, 0.00168) * vanRhijn * airglowMask * atmo.nightAirglowScale;
     }
 
     // Aurora (scaled to unified 5.04 anchor)
     radiance += 0.35 * evaluateAurora(direction, sunDir.y);
 
     // Weather overcast attenuation & lightning flash
-    float rainSkyScale = cam.skyModelParams.w > 0.0 ? cam.skyModelParams.w : 1.0;
     float rainSky = clamp(cam.weatherParams.x * rainSkyScale, 0.0, 1.0);
     float thunderSky = clamp(cam.weatherParams.y, 0.0, 1.0);
     float rainLuma = dot(radiance, vec3(0.2126, 0.7152, 0.0722));

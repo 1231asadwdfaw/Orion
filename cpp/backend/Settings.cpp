@@ -668,16 +668,29 @@ float cloudFarBandSplitDistance() {
   return std::max(g_cloudFarBandSplitDistance.load(), 0.0f);
 }
 float effectiveFogFroxelMaxDistance() {
-  return std::clamp(g_fogMaxDistance.load(), 96.0f, 224.0f);
+  const float vanillaBlocks = orionLodVanillaDistanceBlocks();
+  if (vanillaBlocks > 1.0f) {
+    // 近场 Froxel 完整覆盖全部 RT 区块，不再被远雾能见度滑条截断在 96m
+    return std::clamp(vanillaBlocks * 1.05f, 128.0f, 256.0f);
+  }
+  return std::clamp(g_fogMaxDistance.load(), 128.0f, 256.0f);
 }
+
+float effectiveFogLodStartDistance() {
+  const float vanillaBlocks = orionLodVanillaDistanceBlocks();
+  if (vanillaBlocks > 1.0f) {
+    // 距离衰减雾严格从 LOD 过渡带起算（如 12 chunk=192m -> ~169m），近场保持零距离衰减雾
+    return std::clamp(vanillaBlocks * 0.88f, 96.0f, 240.0f);
+  }
+  return std::max(effectiveFogFroxelMaxDistance() * 0.82f, 112.0f);
+}
+
 bool airVolumetricFogOrGodRayActive() {
+  // 体积光重新回归参与介质：空气中体积雾与体积光同源，由雾开关统一驱动（水下光柱仍走 volumetric_light.comp）
   if (g_cameraInWater.load() != 0u) {
     return false;
   }
-  const bool fogOn = g_fogEnabled.load();
-  const bool godRayOn =
-      g_godRayEnabled.load() && g_godRayIntensity.load() > 0.001f;
-  return fogOn || godRayOn;
+  return g_fogEnabled.load();
 }
 float effectiveCloudFarFadeDistance() {
   const float base = g_cloudFarFadeDistance.load();
@@ -837,6 +850,51 @@ void populateAtmoParams(float *p0, float *p1, float *p2) {
   p2[1] = 0.10f;     // Ground albedo
   p2[2] = 0.12f;     // Physical-scaled full moon TOA irradiance
   p2[3] = 1.0f;      // Host-populated validity flag
+}
+
+void applyTimeOfDayAtmoProfile(float *p0, float *p1, float sunPhase01,
+                               float rainLevel, float dimensionCode) {
+  if (std::fabs(dimensionCode - 1.0f) >= 0.25f) {
+    return;
+  }
+
+  auto smoothstepF = [](float e0, float e1, float x) -> float {
+    float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+  };
+
+  // Quantize to ~1 deg solar steps so Sky.cpp::atmoMediumParamHash() re-bakes
+  // transmittance/multiscatter LUTs cleanly without per-frame spam.
+  const float phaseFrac = sunPhase01 - std::floor(sunPhase01);
+  const float qPhase = std::floor(phaseFrac * 360.0f + 0.5f) / 360.0f;
+  const float angle = qPhase * 6.28318530718f;
+  const float sunEl = 0.81915204429f * std::sin(angle);
+  const float eveningW = smoothstepF(0.20f, -0.20f, std::cos(angle));
+  const float clearW = 1.0f - std::clamp(rainLevel, 0.0f, 1.0f) * 0.70f;
+
+  const float wBlue = smoothstepF(-0.16f, -0.05f, sunEl) *
+                      (1.0f - smoothstepF(-0.04f, 0.04f, sunEl)) * clearW;
+  const float wDawn = (1.0f - eveningW) * smoothstepF(-0.04f, 0.02f, sunEl) *
+                      (1.0f - smoothstepF(0.08f, 0.22f, sunEl)) * clearW;
+  const float wDusk = eveningW * smoothstepF(-0.04f, 0.03f, sunEl) *
+                      (1.0f - smoothstepF(0.10f, 0.28f, sunEl)) * clearW;
+  const float wMid = smoothstepF(0.28f, 0.56f, sunEl) * clearW;
+  const float wNight = smoothstepF(-0.08f, -0.20f, sunEl) * clearW;
+
+  const float rayMul = 1.0f + 0.12f * wBlue + 0.03f * wMid - 0.08f * wNight;
+  const float mieMul = 1.0f + 0.24f * wDawn + 0.38f * wDusk - 0.16f * wMid -
+                       0.22f * wBlue - 0.22f * wNight;
+  const float mieGDelta = 0.03f * (wDawn + wDusk) - 0.02f * wMid;
+  const float ozoneMul =
+      1.0f + 0.60f * wBlue + 0.48f * wDusk + 0.28f * wDawn - 0.04f * wMid;
+  const float aerialMul =
+      1.0f + 0.12f * wDawn + 0.18f * wDusk - 0.10f * wMid - 0.20f * wNight;
+
+  p0[0] = std::clamp(p0[0] * rayMul, 0.10f, 4.0f);
+  p0[1] = std::clamp(p0[1] * mieMul, 0.05f, 4.0f);
+  p0[2] = std::clamp(p0[2] + mieGDelta, 0.0f, 0.94f);
+  p0[3] = std::clamp(p0[3] * ozoneMul, 0.0f, 4.0f);
+  p1[1] = std::clamp(p1[1] * aerialMul, 0.0f, 4.0f);
 }
 
 // 2026-11-16 月光两旋钮（车道见 CameraUBO.moonParams）。
@@ -1072,16 +1130,16 @@ void populateCloudShape2Params(float *params) {
 // 块注释逐字
 // 对应；Profile/Detail 两块同时被密度场的另外三个消费者读取（云影/反射/光柱）。
 void populateCloudAmbientParams(float *params) {
-  params[0] = g_cloudAmbientTopMul.load();
-  params[1] = g_cloudAmbientBottomMul.load();
-  params[2] = g_cloudAmbientSunSide.load();
-  params[3] = g_cloudAmbientHueFollow.load();
+  params[0] = static_cast<float>(std::min(std::max(g_cloudMorphMode.load(), 0), 4));
+  params[1] = std::min(std::max(g_cloudAnvilStrength.load(), 0.0f), 2.0f);
+  params[2] = std::min(std::max(g_cloudWaveDeckStrength.load(), 0.0f), 2.0f);
+  params[3] = std::min(std::max(g_cloudSh1Strength.load(), 0.0f), 2.0f);
 }
 void populateCloudMsParams2(float *params) {
-  params[0] = g_cloudScatterTint.load();
-  params[1] = g_cloudMsOctaves.load();
-  params[2] = g_cloudMsAttenuation.load();
-  params[3] = g_cloudMsEccentricity.load();
+  params[0] = std::min(std::max(g_cloudMieOpticsStrength.load(), 0.0f), 2.0f);
+  params[1] = std::min(std::max(g_cloudCrepuscularStrength.load(), 0.0f), 2.0f);
+  params[2] = std::min(std::max(g_cloudOrographicStrength.load(), 0.0f), 2.0f);
+  params[3] = std::min(std::max(g_cloudTurbulenceBoil.load(), 0.0f), 2.0f);
 }
 // 2026-11-07 死设置清理：`cloudLightParams2` 四个 lane 在 cpp/shaders 里零读取
 // （只剩 camera_ubo.glsl 声明）。其中"光粉强度"不是死项 —— 同一个

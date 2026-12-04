@@ -33,13 +33,19 @@ public final class OrionMcaChunkDecoder {
     public static final class DecodedChunk {
         final List<DecodedSection> sectionsDesc; // 按 secY 从高到低排列
         final int dimKind;
+        final int dominantLightFamily;
         volatile int[] topY256;
         volatile byte[] water256;
         volatile byte[] maxLight256;
 
-        DecodedChunk(List<DecodedSection> sectionsDesc, int dimKind) {
+        DecodedChunk(List<DecodedSection> sectionsDesc, int dimKind, int dominantLightFamily) {
             this.sectionsDesc = sectionsDesc;
             this.dimKind = dimKind;
+            this.dominantLightFamily = dominantLightFamily;
+        }
+
+        public int dominantLightFamily() {
+            return dominantLightFamily;
         }
 
         void ensureSummary() {
@@ -239,6 +245,7 @@ public final class OrionMcaChunkDecoder {
         }
 
         List<DecodedSection> sections = new ArrayList<>(secList.size());
+        int[] lightFamCounts = new int[7];
         for (int i = 0; i < secList.size(); i++) {
             CompoundTag sec = secList.getCompoundOrEmpty(i);
             int secY = sec.getByteOr("Y", (byte) 0);
@@ -270,6 +277,10 @@ public final class OrionMcaChunkDecoder {
                 if (entry.kind != KIND_AIR) {
                     anyNonAir = true;
                 }
+                int lf = OrionLodBlockAtlas.lightColorFamilyForBlock(name, litFalse);
+                if (lf >= 0 && lf < 7) {
+                    lightFamCounts[lf]++;
+                }
             }
             if (!anyNonAir) {
                 continue;
@@ -300,7 +311,15 @@ public final class OrionMcaChunkDecoder {
             return null;
         }
         sections.sort(Comparator.comparingInt((DecodedSection s) -> s.baseY).reversed());
-        return new DecodedChunk(sections, dimKind);
+        int domFam = 0;
+        int bestCount = 0;
+        for (int f = 0; f < 7; f++) {
+            if (lightFamCounts[f] > bestCount) {
+                bestCount = lightFamCounts[f];
+                domFam = f;
+            }
+        }
+        return new DecodedChunk(sections, dimKind, domFam);
     }
 
     static String extractPaletteName(ListTag palList, int index, String fallback) {
@@ -576,9 +595,29 @@ public final class OrionMcaChunkDecoder {
                 || "sea_lantern".equals(name) || "shroomlight".equals(name) || name.endsWith("_froglight")
                 || "lantern".equals(name) || "soul_lantern".equals(name) || "jack_o_lantern".equals(name)
                 || "beacon".equals(name) || "end_rod".equals(name)
+                || "nether_portal".equals(name) || "conduit".equals(name)
+                || "crying_obsidian".equals(name) || "respawn_anchor".equals(name)
                 || (!litFalse && ("redstone_lamp".equals(name) || "copper_bulb".equals(name)
                         || "campfire".equals(name) || "soul_campfire".equals(name)))) {
-            return new PaletteEntry(KIND_EMISSIVE, name.contains("sea_lantern") || name.contains("soul_") ? 0xB8D8D8 : 0xF5A84A);
+            int col = switch (name) {
+                case "sea_lantern" -> 0xE8F6F2;
+                case "end_rod" -> 0xE4ECFF;
+                case "beacon" -> 0xE6F4FF;
+                case "soul_lantern", "soul_campfire", "soul_torch", "soul_fire" -> 0x3DC4FF;
+                case "conduit" -> 0x4DDCFF;
+                case "redstone_lamp" -> 0xFF5A22;
+                case "redstone_torch" -> 0xFF2E12;
+                case "lava" -> 0xFF7B24;
+                case "magma_block" -> 0xD6531A;
+                case "glowstone" -> 0xFFC98B;
+                case "shroomlight" -> 0xFFB25C;
+                case "ochre_froglight" -> 0xFFE8AE;
+                case "verdant_froglight" -> 0x8BE89C;
+                case "pearlescent_froglight" -> 0xE5B6F2;
+                case "crying_obsidian", "respawn_anchor", "nether_portal" -> 0xB058FF;
+                default -> 0xFFA645;
+            };
+            return new PaletteEntry(KIND_EMISSIVE, col);
         }
 
         if (name.endsWith("_leaves") || "vine".equals(name) || "azalea".equals(name) || "moss_carpet".equals(name)) {

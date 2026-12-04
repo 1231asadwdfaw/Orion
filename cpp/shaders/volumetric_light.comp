@@ -16,8 +16,7 @@ layout(set = 0, binding = 0) uniform CameraProperties
 
 #define VL_AIR_GODRAYS 0
 
-layout(set = 0, binding = 1) uniform sampler3D cloudShapeNoise;
-layout(set = 0, binding = 2) uniform sampler3D cloudCurlNoise;
+layout(set = 0, binding = 1) uniform sampler2D cloudShadowMap;
 layout(set = 0, binding = 3) uniform sampler2D sceneDepth;
 layout(rgba16f, set = 0, binding = 4) uniform image2D godRayTarget;
 layout(set = 0, binding = 8) uniform sampler2D godRayHistory;
@@ -349,45 +348,43 @@ float conservativeDepth(ivec2 pixel, ivec2 fullSize)
     return d;
 }
 
-#include "tyndall_cloud_field.glsl"
-
 #include "sun_shadow.glsl"
 
 // Fraction of sunlight that survives the cloud deck between `position` and the
-// sun.  1.0 whenever there is nothing to cross, so the beams fade out on their
-// own when the deck is disabled, when the ray leaves the shell, or at night.
+// sun using the unified v12 cloudShadowMap (256x256, +-512 blocks).
 float cloudSunTransmittance(vec3 position, vec3 lightDirection)
 {
-    if(cam.cloudParams1.w < 0.5 || lightDirection.y <= 1.0e-4)
+    if(cam.cloudParams1.w < 0.5 || abs(cam.weatherParams.z - 1.0) >= 0.25 || lightDirection.y <= 0.02)
     {
         return 1.0;
     }
-    float entryDistance;
-    float exitDistance;
-    if(!tyndallInterval(position, lightDirection, entryDistance, exitDistance))
+    const vec3 cameraPos = cam.viewInverse[3].xyz;
+    const float cloudBottom = max(cam.cloudParams0.x, 96.0);
+    const float camToCloud = max(cloudBottom - cameraPos.y, 0.0);
+    const float camSlant = min(camToCloud / max(lightDirection.y, 0.12), 4096.0);
+    const vec2 shadowOriginXZ = cameraPos.xz + lightDirection.xz * camSlant;
+
+    const float heightToCloud = max(cloudBottom - position.y, 0.0);
+    const float slant = min(heightToCloud / max(lightDirection.y, 0.12), 4096.0);
+    const vec2 cloudHitXZ = position.xz + lightDirection.xz * slant;
+
+    const vec2 relXZ = (cloudHitXZ - shadowOriginXZ) / 512.0;
+    const float edgeDist = max(abs(relXZ.x), abs(relXZ.y));
+    if(edgeDist >= 1.0)
     {
         return 1.0;
     }
-    int samples = clamp(int(cam.godRayParams2.y + 0.5), 1, MAX_OCCLUSION_SAMPLES);
-    float stepLength = (exitDistance - entryDistance) / float(samples);
-    float opticalDepth = 0.0;
-    for(int i = 0; i < MAX_OCCLUSION_SAMPLES; ++i)
+
+    const vec2 uv = relXZ * 0.5 + 0.5;
+    float trans = clamp(textureLod(cloudShadowMap, uv, 0.0).r, 0.0, 1.0);
+    if(cam.cloudParams4.y >= 0.5)
     {
-        if(i >= samples) break;
-        vec3 samplePosition = position + lightDirection *
-            (entryDistance + stepLength * (float(i) + 0.5));
-#if C3_CLOUD_SHADOW_GATE_ON
-        opticalDepth += tyndallShadowGate(
-            tyndallDensity(samplePosition, true, stepLength)) * stepLength;
-#else
-        opticalDepth += tyndallDensity(samplePosition, true, stepLength) * stepLength;
-#endif
-        if(opticalDepth * cam.cloudParams2.z >= OCCLUSION_MAX_OPTICAL_DEPTH)
-        {
-            break;
-        }
+        const float gapStrength = clamp(cam.cloudParams4.z, 0.0, 4.0);
+        const float gapWidth = clamp(cam.cloudParams4.w, 0.0, 1.0);
+        float shaped = pow(trans, max(gapStrength, 0.05));
+        trans = smoothstep(clamp(0.45 * (1.0 - gapWidth), 0.0, 0.45), 1.0, shaped);
     }
-    return exp(-opticalDepth * cam.cloudParams2.z * OCCLUSION_EXTINCTION_SCALE);
+    return mix(trans, 1.0, smoothstep(0.82, 1.0, edgeDist));
 }
 
 

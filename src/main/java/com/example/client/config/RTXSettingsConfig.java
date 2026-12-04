@@ -161,6 +161,8 @@ public final class RTXSettingsConfig {
 
     private static int builtinLodQuality = 2;
 
+    private static int builtinLodNeuralMode = 2;
+
     private static float postBloomStrength =
             0.0f;
     private static float postSharpenStrength =
@@ -1792,7 +1794,10 @@ public final class RTXSettingsConfig {
     // 云固定走 RR 之前的旧合成档。旧存档里的同名 key 会被 Gson 直接忽略。
 
     private static int cloudResFloorPercent =
-            85;
+            50;
+
+    private static float cloudNeuralSrStrength =
+            1.0f;
 
     private static float cloudFarBandSplitDistance =
             4500.0f;
@@ -1814,6 +1819,30 @@ public final class RTXSettingsConfig {
 
     private static float cloudDriftSpeedMul =
             1.0f;
+
+    private static int cloudMorphMode =
+            0;
+
+    private static float cloudAnvilStrength =
+            0.75f;
+
+    private static float cloudWaveDeckStrength =
+            0.55f;
+
+    private static float cloudSh1Strength =
+            1.00f;
+
+    private static float cloudMieOpticsStrength =
+            1.00f;
+
+    private static float cloudCrepuscularStrength =
+            0.85f;
+
+    private static float cloudOrographicStrength =
+            0.0f;
+
+    private static float cloudTurbulenceBoil =
+            1.00f;
 
     private static float cloudConvectionSpeed =
             1.0f;
@@ -2049,6 +2078,20 @@ public final class RTXSettingsConfig {
         return cloudResFloorPercent;
     }
 
+    public static synchronized float getCloudNeuralSrStrength() {
+        return cloudNeuralSrStrength;
+    }
+
+    public static synchronized void setCloudNeuralSrStrength(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(1.5f, value))
+                : 1.0f;
+        if (Float.compare(cloudNeuralSrStrength, clamped) != 0) {
+            cloudNeuralSrStrength = clamped;
+            markDirty();
+        }
+    }
+
     public static synchronized void setCloudResFloorPercent(
             int percent
     ) {
@@ -2155,6 +2198,116 @@ public final class RTXSettingsConfig {
                 : 1.0f;
         if (Float.compare(cloudDriftSpeedMul, clamped) != 0) {
             cloudDriftSpeedMul = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized int getCloudMorphMode() {
+        return cloudMorphMode;
+    }
+
+    public static synchronized void setCloudMorphMode(int value) {
+        final int clamped = Math.max(0, Math.min(4, value));
+        if (cloudMorphMode != clamped) {
+            cloudMorphMode = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudAnvilStrength() {
+        return cloudAnvilStrength;
+    }
+
+    public static synchronized void setCloudAnvilStrength(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(2.0f, value))
+                : 0.75f;
+        if (Float.compare(cloudAnvilStrength, clamped) != 0) {
+            cloudAnvilStrength = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudWaveDeckStrength() {
+        return cloudWaveDeckStrength;
+    }
+
+    public static synchronized void setCloudWaveDeckStrength(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(2.0f, value))
+                : 0.55f;
+        if (Float.compare(cloudWaveDeckStrength, clamped) != 0) {
+            cloudWaveDeckStrength = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudSh1Strength() {
+        return cloudSh1Strength;
+    }
+
+    public static synchronized void setCloudSh1Strength(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(2.0f, value))
+                : 1.00f;
+        if (Float.compare(cloudSh1Strength, clamped) != 0) {
+            cloudSh1Strength = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudMieOpticsStrength() {
+        return cloudMieOpticsStrength;
+    }
+
+    public static synchronized void setCloudMieOpticsStrength(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(2.0f, value))
+                : 1.00f;
+        if (Float.compare(cloudMieOpticsStrength, clamped) != 0) {
+            cloudMieOpticsStrength = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudCrepuscularStrength() {
+        return cloudCrepuscularStrength;
+    }
+
+    public static synchronized void setCloudCrepuscularStrength(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(2.0f, value))
+                : 0.85f;
+        if (Float.compare(cloudCrepuscularStrength, clamped) != 0) {
+            cloudCrepuscularStrength = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudOrographicStrength() {
+        return cloudOrographicStrength;
+    }
+
+    public static synchronized void setCloudOrographicStrength(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(2.0f, value))
+                : 0.0f;
+        if (Float.compare(cloudOrographicStrength, clamped) != 0) {
+            cloudOrographicStrength = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized float getCloudTurbulenceBoil() {
+        return cloudTurbulenceBoil;
+    }
+
+    public static synchronized void setCloudTurbulenceBoil(float value) {
+        final float clamped = Float.isFinite(value)
+                ? Math.max(0.0f, Math.min(2.0f, value))
+                : 1.00f;
+        if (Float.compare(cloudTurbulenceBoil, clamped) != 0) {
+            cloudTurbulenceBoil = clamped;
             markDirty();
         }
     }
@@ -2704,6 +2857,18 @@ public final class RTXSettingsConfig {
         final int clamped = Math.max(0, Math.min(4, quality));
         if (builtinLodQuality != clamped) {
             builtinLodQuality = clamped;
+            markDirty();
+        }
+    }
+
+    public static synchronized int getBuiltinLodNeuralMode() {
+        return builtinLodNeuralMode;
+    }
+
+    public static synchronized void setBuiltinLodNeuralMode(int mode) {
+        final int clamped = Math.max(0, Math.min(3, mode));
+        if (builtinLodNeuralMode != clamped) {
+            builtinLodNeuralMode = clamped;
             markDirty();
         }
     }
@@ -3528,6 +3693,8 @@ public final class RTXSettingsConfig {
 
             builtinLodQuality = 2;
 
+            builtinLodNeuralMode = 2;
+
             cloudSettings = DEFAULT_CLOUD_SETTINGS;
 
             hdrEnabled =
@@ -3612,6 +3779,8 @@ public final class RTXSettingsConfig {
 
                 builtinLodQuality = 2;
 
+                builtinLodNeuralMode = 2;
+
                 sunVisualSettings = DEFAULT_SUN_VISUAL_SETTINGS;
 
 
@@ -3645,7 +3814,10 @@ public final class RTXSettingsConfig {
                         true;
 
                 cloudResFloorPercent =
-                        85;
+                        50;
+
+                cloudNeuralSrStrength =
+                        1.0f;
 
                 cloudFarBandSplitDistance =
                         4500.0f;
@@ -3667,6 +3839,30 @@ public final class RTXSettingsConfig {
 
                 cloudDriftSpeedMul =
                         1.0f;
+
+                cloudMorphMode =
+                        0;
+
+                cloudAnvilStrength =
+                        0.75f;
+
+                cloudWaveDeckStrength =
+                        0.55f;
+
+                cloudSh1Strength =
+                        1.00f;
+
+                cloudMieOpticsStrength =
+                        1.00f;
+
+                cloudCrepuscularStrength =
+                        0.85f;
+
+                cloudOrographicStrength =
+                        0.0f;
+
+                cloudTurbulenceBoil =
+                        1.00f;
 
                 cloudConvectionSpeed =
                         1.0f;
@@ -3899,6 +4095,7 @@ public final class RTXSettingsConfig {
             builtinLodEnabled = data.builtinLodEnabled == null || data.builtinLodEnabled;
             builtinLodDistanceChunks = validSetting(data.builtinLodDistanceChunks, 96, 32, 256);
             builtinLodQuality = validSetting(data.builtinLodQuality, 2, 0, 4);
+            builtinLodNeuralMode = validSetting(data.builtinLodNeuralMode, 2, 0, 3);
 
             if(data.postBloomStrength != null &&
                     Float.isFinite(data.postBloomStrength) &&
@@ -4361,8 +4558,14 @@ public final class RTXSettingsConfig {
 
             cloudResFloorPercent =
                     data.cloudResFloorPercent == null
-                            ? 85
+                            ? 50
                             : Math.max(0, Math.min(100, data.cloudResFloorPercent));
+
+            cloudNeuralSrStrength =
+                    (data.cloudNeuralSrStrength == null ||
+                            !Float.isFinite(data.cloudNeuralSrStrength))
+                            ? 1.0f
+                            : Math.max(0.0f, Math.min(1.5f, data.cloudNeuralSrStrength));
 
             cloudFarBandSplitDistance =
                     (data.cloudFarBandSplitDistance == null ||
@@ -4405,6 +4608,53 @@ public final class RTXSettingsConfig {
                             !Float.isFinite(data.cloudDriftSpeedMul))
                             ? 1.0f
                             : Math.max(0.0f, Math.min(3.0f, data.cloudDriftSpeedMul));
+
+            cloudMorphMode =
+                    data.cloudMorphMode == null
+                            ? 0
+                            : Math.max(0, Math.min(4, data.cloudMorphMode));
+
+            cloudAnvilStrength =
+                    (data.cloudAnvilStrength == null ||
+                            !Float.isFinite(data.cloudAnvilStrength))
+                            ? 0.75f
+                            : Math.max(0.0f, Math.min(2.0f, data.cloudAnvilStrength));
+
+            cloudWaveDeckStrength =
+                    (data.cloudWaveDeckStrength == null ||
+                            !Float.isFinite(data.cloudWaveDeckStrength))
+                            ? 0.55f
+                            : Math.max(0.0f, Math.min(2.0f, data.cloudWaveDeckStrength));
+
+            cloudSh1Strength =
+                    (data.cloudSh1Strength == null ||
+                            !Float.isFinite(data.cloudSh1Strength))
+                            ? 1.00f
+                            : Math.max(0.0f, Math.min(2.0f, data.cloudSh1Strength));
+
+            cloudMieOpticsStrength =
+                    (data.cloudMieOpticsStrength == null ||
+                            !Float.isFinite(data.cloudMieOpticsStrength))
+                            ? 1.00f
+                            : Math.max(0.0f, Math.min(2.0f, data.cloudMieOpticsStrength));
+
+            cloudCrepuscularStrength =
+                    (data.cloudCrepuscularStrength == null ||
+                            !Float.isFinite(data.cloudCrepuscularStrength))
+                            ? 0.85f
+                            : Math.max(0.0f, Math.min(2.0f, data.cloudCrepuscularStrength));
+
+            cloudOrographicStrength =
+                    (data.cloudOrographicStrength == null ||
+                            !Float.isFinite(data.cloudOrographicStrength))
+                            ? 0.0f
+                            : Math.max(0.0f, Math.min(2.0f, data.cloudOrographicStrength));
+
+            cloudTurbulenceBoil =
+                    (data.cloudTurbulenceBoil == null ||
+                            !Float.isFinite(data.cloudTurbulenceBoil))
+                            ? 1.00f
+                            : Math.max(0.0f, Math.min(2.0f, data.cloudTurbulenceBoil));
 
             cloudConvectionSpeed =
                     (data.cloudConvectionSpeed == null ||
@@ -4618,6 +4868,8 @@ public final class RTXSettingsConfig {
 
             builtinLodQuality = 2;
 
+            builtinLodNeuralMode = 2;
+
             cloudSettings = DEFAULT_CLOUD_SETTINGS;
 
             hdrEnabled =
@@ -4642,7 +4894,10 @@ public final class RTXSettingsConfig {
                     true;
 
             cloudResFloorPercent =
-                    0;
+                    50;
+
+            cloudNeuralSrStrength =
+                    1.0f;
 
             cloudFarBandSplitDistance =
                     4500.0f;
@@ -4664,6 +4919,30 @@ public final class RTXSettingsConfig {
 
             cloudDriftSpeedMul =
                     1.0f;
+
+            cloudMorphMode =
+                    0;
+
+            cloudAnvilStrength =
+                    0.75f;
+
+            cloudWaveDeckStrength =
+                    0.55f;
+
+            cloudSh1Strength =
+                    1.00f;
+
+            cloudMieOpticsStrength =
+                    1.00f;
+
+            cloudCrepuscularStrength =
+                    0.85f;
+
+            cloudOrographicStrength =
+                    0.0f;
+
+            cloudTurbulenceBoil =
+                    1.00f;
 
             cloudConvectionSpeed =
                     1.0f;
@@ -4821,6 +5100,7 @@ public final class RTXSettingsConfig {
             data.builtinLodEnabled = builtinLodEnabled;
             data.builtinLodDistanceChunks = builtinLodDistanceChunks;
             data.builtinLodQuality = builtinLodQuality;
+            data.builtinLodNeuralMode = builtinLodNeuralMode;
 
             data.postBloomStrength =
                     postBloomStrength;
@@ -5061,6 +5341,9 @@ public final class RTXSettingsConfig {
             data.cloudResFloorPercent =
                     cloudResFloorPercent;
 
+            data.cloudNeuralSrStrength =
+                    cloudNeuralSrStrength;
+
             data.cloudFarBandSplitDistance =
                     cloudFarBandSplitDistance;
 
@@ -5081,6 +5364,30 @@ public final class RTXSettingsConfig {
 
             data.cloudDriftSpeedMul =
                     cloudDriftSpeedMul;
+
+            data.cloudMorphMode =
+                    cloudMorphMode;
+
+            data.cloudAnvilStrength =
+                    cloudAnvilStrength;
+
+            data.cloudWaveDeckStrength =
+                    cloudWaveDeckStrength;
+
+            data.cloudSh1Strength =
+                    cloudSh1Strength;
+
+            data.cloudMieOpticsStrength =
+                    cloudMieOpticsStrength;
+
+            data.cloudCrepuscularStrength =
+                    cloudCrepuscularStrength;
+
+            data.cloudOrographicStrength =
+                    cloudOrographicStrength;
+
+            data.cloudTurbulenceBoil =
+                    cloudTurbulenceBoil;
 
             data.cloudConvectionSpeed =
                     cloudConvectionSpeed;
@@ -5283,6 +5590,7 @@ public final class RTXSettingsConfig {
         Boolean builtinLodEnabled = null;
         Integer builtinLodDistanceChunks = null;
         Integer builtinLodQuality = null;
+        Integer builtinLodNeuralMode = null;
 
         Float postBloomStrength =
                 null;
@@ -5550,6 +5858,9 @@ public final class RTXSettingsConfig {
         Integer cloudResFloorPercent =
                 null;
 
+        Float cloudNeuralSrStrength =
+                null;
+
         Float cloudFarBandSplitDistance =
                 null;
 
@@ -5569,6 +5880,30 @@ public final class RTXSettingsConfig {
                 null;
 
         Float cloudDriftSpeedMul =
+                null;
+
+        Integer cloudMorphMode =
+                null;
+
+        Float cloudAnvilStrength =
+                null;
+
+        Float cloudWaveDeckStrength =
+                null;
+
+        Float cloudSh1Strength =
+                null;
+
+        Float cloudMieOpticsStrength =
+                null;
+
+        Float cloudCrepuscularStrength =
+                null;
+
+        Float cloudOrographicStrength =
+                null;
+
+        Float cloudTurbulenceBoil =
                 null;
 
         Float cloudConvectionSpeed =
