@@ -218,7 +218,7 @@ void main()
             if(dir.y >= 0.0 && tTop > 0.0) tExit = min(tExit, tTop);
             else if(dir.y < 0.0 && tBot > 0.0) tExit = min(tExit, tBot);
 
-            for(int st = 0; st < 28; ++st)
+            for(int st = 0; st < 20; ++st)
             {
                 t -= log(max(1.0 - rng01(rng), 1.0e-6)) * invMaxSigmaT;
                 if(t >= tExit) break;

@@ -1,4 +1,7 @@
 #version 460
+#ifdef ORION_LOD_SOLID_NO_DISCARD
+layout(early_fragment_tests) in;
+#endif
 
 // ============================================================================
 // Orion Built-in Far-Field LOD Rasterizer - Fragment Shader (Phase 1)
@@ -45,6 +48,7 @@ vec2 orionEncodeOctNormal(vec3 n)
 
 void main()
 {
+#ifndef ORION_LOD_SOLID_NO_DISCARD
     // 1. 精确逐区块原版视距裁剪 + 0.25 格接缝垫片（防 Halton 抖动闪露天空，绝不引发 Z-fighting）
     vec3 samplePos = vWorldPos - vNormal * 0.02;
     ivec2 chunkPos = ivec2(floor(samplePos.xz * (1.0 / 16.0)));
@@ -79,6 +83,7 @@ void main()
             }
         }
     }
+#endif
 
     float linearDist = max(length(vRelPos), 0.5);
 
@@ -104,10 +109,12 @@ void main()
             vec2 sampleUv = tileOrigin + localFrac * TILE_UV_SIZE;
 
             vec4 texDetail = textureGrad(lodBlockAtlas, sampleUv, dUvDx, dUvDy);
+#ifndef ORION_LOD_SOLID_NO_DISCARD
             if (vMatId == 2u && linearDist < 220.0 && texDetail.a < 0.20)
             {
                 discard;
             }
+#endif
 
             float macroBlend = smoothstep(220.0, 480.0, linearDist);
             albedo = mix(texDetail.rgb, texMacro, macroBlend) * vTint;

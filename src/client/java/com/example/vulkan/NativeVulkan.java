@@ -1166,6 +1166,10 @@ public final class NativeVulkan {
             int centerChunkX, int centerChunkZ, byte[] mask128x128
     );
 
+    public static native int getOrionLodPendingCount();
+
+    public static native long[] drainEvictedOrionLodKeys();
+
     /** One 4-state record per CUTOUT triangle; unknown records keep Any-Hit. */
     public static native void uploadCutoutOmmSection(
             int sectionX,

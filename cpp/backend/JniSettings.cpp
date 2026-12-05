@@ -1222,7 +1222,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudMorphMod
     jint value)
 {
     const int requested = static_cast<int>(value);
-    if(requested < 0 || requested > 4)
+    if(requested < 0 || requested > 5)
     {
         return JNI_FALSE;
     }

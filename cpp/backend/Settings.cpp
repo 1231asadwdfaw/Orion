@@ -878,17 +878,20 @@ void applyTimeOfDayAtmoProfile(float *p0, float *p1, float sunPhase01,
                       (1.0f - smoothstepF(0.08f, 0.22f, sunEl)) * clearW;
   const float wDusk = eveningW * smoothstepF(-0.04f, 0.03f, sunEl) *
                       (1.0f - smoothstepF(0.10f, 0.28f, sunEl)) * clearW;
+  const float wAft = smoothstepF(0.20f, 0.30f, sunEl) *
+                     (1.0f - smoothstepF(0.42f, 0.56f, sunEl)) * clearW;
   const float wMid = smoothstepF(0.28f, 0.56f, sunEl) * clearW;
   const float wNight = smoothstepF(-0.08f, -0.20f, sunEl) * clearW;
 
-  const float rayMul = 1.0f + 0.12f * wBlue + 0.03f * wMid - 0.08f * wNight;
-  const float mieMul = 1.0f + 0.24f * wDawn + 0.38f * wDusk - 0.16f * wMid -
-                       0.22f * wBlue - 0.22f * wNight;
-  const float mieGDelta = 0.03f * (wDawn + wDusk) - 0.02f * wMid;
-  const float ozoneMul =
-      1.0f + 0.60f * wBlue + 0.48f * wDusk + 0.28f * wDawn - 0.04f * wMid;
-  const float aerialMul =
-      1.0f + 0.12f * wDawn + 0.18f * wDusk - 0.10f * wMid - 0.20f * wNight;
+  const float rayMul = 1.0f + 0.20f * wBlue + 0.08f * wMid - 0.10f * wNight;
+  const float mieMul = 1.0f + 0.42f * wDawn + 0.72f * wDusk + 0.14f * wAft -
+                       0.28f * wMid - 0.30f * wBlue - 0.35f * wNight;
+  const float mieGDelta =
+      0.05f * wDusk + 0.03f * wDawn + 0.01f * wAft - 0.03f * wMid;
+  const float ozoneMul = 1.0f + 1.15f * wBlue + 0.80f * wDusk + 0.45f * wDawn +
+                         0.08f * wAft - 0.06f * wMid;
+  const float aerialMul = 1.0f + 0.20f * wDawn + 0.32f * wDusk + 0.06f * wAft -
+                          0.16f * wMid - 0.30f * wNight;
 
   p0[0] = std::clamp(p0[0] * rayMul, 0.10f, 4.0f);
   p0[1] = std::clamp(p0[1] * mieMul, 0.05f, 4.0f);
@@ -1130,7 +1133,7 @@ void populateCloudShape2Params(float *params) {
 // 块注释逐字
 // 对应；Profile/Detail 两块同时被密度场的另外三个消费者读取（云影/反射/光柱）。
 void populateCloudAmbientParams(float *params) {
-  params[0] = static_cast<float>(std::min(std::max(g_cloudMorphMode.load(), 0), 4));
+  params[0] = static_cast<float>(std::min(std::max(g_cloudMorphMode.load(), 0), 5));
   params[1] = std::min(std::max(g_cloudAnvilStrength.load(), 0.0f), 2.0f);
   params[2] = std::min(std::max(g_cloudWaveDeckStrength.load(), 0.0f), 2.0f);
   params[3] = std::min(std::max(g_cloudSh1Strength.load(), 0.0f), 2.0f);

@@ -128,15 +128,16 @@ void main()
     float clearAtmo = 1.0 - clamp(cam.weatherParams.x * rainSkyScale, 0.0, 1.0) * 0.85;
     float eveningW = twilightEveningWeight();
     float sunEl = sunDir.y;
+    float sunDot = dot(direction, sunDir);
+    float sunSide = smoothstep(-0.15, 0.85, sunDot);
+    float horizBand = exp(-max(direction.y, 0.0) * 6.5);
+    float upperBand = smoothstep(0.08, 0.55, max(direction.y, 0.0));
+
     float twilightWindow = smoothstep(-0.14, -0.02, sunEl) * (1.0 - smoothstep(0.06, 0.22, sunEl));
     if(twilightWindow > 0.001 && clearAtmo > 0.01)
     {
-        float sunDot = dot(direction, sunDir);
-        float sunSide = smoothstep(-0.15, 0.85, sunDot);
-        float horizBand = exp(-max(direction.y, 0.0) * 6.5);
-        float upperBand = smoothstep(0.08, 0.55, max(direction.y, 0.0));
-        vec3 horizTint = mix(vec3(1.04, 0.99, 0.96), vec3(1.10, 0.96, 0.88), eveningW);
-        vec3 upperTint = mix(vec3(0.96, 1.00, 1.06), vec3(0.96, 0.95, 1.09), eveningW);
+        vec3 horizTint = mix(vec3(1.22, 0.98, 0.84), vec3(1.38, 0.86, 0.60), eveningW);
+        vec3 upperTint = mix(vec3(0.88, 1.00, 1.16), vec3(0.84, 0.88, 1.22), eveningW);
         vec3 dirTint = mix(vec3(1.0), horizTint, horizBand * sunSide * twilightWindow * clearAtmo)
                      * mix(vec3(1.0), upperTint, upperBand * twilightWindow * clearAtmo);
         sunSky *= dirTint;
@@ -145,10 +146,31 @@ void main()
         float earthShadowBand = smoothstep(0.11, 0.0, max(direction.y, 0.0)) * antiSun * twilightWindow * clearAtmo;
         float beltArch = smoothstep(0.02, 0.11, direction.y) * (1.0 - smoothstep(0.13, 0.30, direction.y))
                        * antiSun * twilightWindow * clearAtmo;
-        sunSky *= mix(vec3(1.0), vec3(0.84, 0.88, 1.04), earthShadowBand * 0.45);
+        sunSky *= mix(vec3(1.0), vec3(0.68, 0.74, 1.06), earthShadowBand * 0.62);
         vec3 beltTint = mix(vec3(0.96, 0.62, 0.76), vec3(0.94, 0.48, 0.72), eveningW);
         float sunSkyLuma = dot(sunSky, vec3(0.2126, 0.7152, 0.0722));
-        sunSky += beltTint * (sunSkyLuma * 0.22 * beltArch);
+        sunSky += beltTint * (sunSkyLuma * 0.42 * beltArch);
+    }
+
+    float wBlueSky = smoothstep(-0.16, -0.05, sunEl) * (1.0 - smoothstep(-0.04, 0.04, sunEl)) * clearAtmo;
+    if(wBlueSky > 0.001)
+    {
+        vec3 blueHoriz = vec3(0.76, 1.04, 1.24);
+        vec3 blueZenith = vec3(0.74, 0.84, 1.28);
+        sunSky *= mix(vec3(1.0), blueHoriz, horizBand * wBlueSky)
+                * mix(vec3(1.0), blueZenith, upperBand * wBlueSky);
+    }
+
+    float wAftSky = smoothstep(0.20, 0.30, sunEl) * (1.0 - smoothstep(0.42, 0.56, sunEl)) * clearAtmo;
+    if(wAftSky > 0.001)
+    {
+        sunSky *= mix(vec3(1.0), vec3(1.10, 1.01, 0.90), horizBand * sunSide * wAftSky);
+    }
+
+    float wMidSky = smoothstep(0.32, 0.56, sunEl) * clearAtmo;
+    if(wMidSky > 0.001)
+    {
+        sunSky *= mix(vec3(1.0), vec3(0.94, 1.00, 1.10), upperBand * wMidSky);
     }
 
     vec3 radiance = sunSky + moonSky;

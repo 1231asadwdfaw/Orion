@@ -24,24 +24,24 @@ constexpr uint32_t ORION_LOD_MAX_LEVELS = 5u;
 constexpr uint32_t ORION_LOD_QUAD_BYTES = 8u;
 constexpr uint32_t ORION_LOD_SLICE_DIM = 32u;
 
-// 5 分区 SSBO 池（单位：Quad 数；合计 20,971,520 Quads = 160 MB）
+// 5 分区 SSBO 池（单位：Quad 数；合计 29,360,128 Quads = 224 MB）
 constexpr uint32_t ORION_LOD_LEVEL_QUADS[ORION_LOD_MAX_LEVELS] = {
-    8388608u, // L0: 64 MB
-    5242880u, // L1: 40 MB
-    3145728u, // L2: 24 MB
-    2621440u, // L3: 20 MB
-    1572864u  // L4: 12 MB
+    12582912u, // L0: 96 MB
+    10485760u, // L1: 80 MB
+    3145728u,  // L2: 24 MB
+    2097152u,  // L3: 16 MB
+    1048576u   // L4: 8 MB
 };
 constexpr uint32_t ORION_LOD_TOTAL_QUADS =
-    8388608u + 5242880u + 3145728u + 2621440u + 1572864u;
+    12582912u + 10485760u + 3145728u + 2097152u + 1048576u;
 constexpr VkDeviceSize ORION_LOD_POOL_BYTES =
-    static_cast<VkDeviceSize>(ORION_LOD_TOTAL_QUADS) * ORION_LOD_QUAD_BYTES; // 160 MB
+    static_cast<VkDeviceSize>(ORION_LOD_TOTAL_QUADS) * ORION_LOD_QUAD_BYTES; // 224 MB
 
 constexpr uint32_t ORION_LOD_STAGING_FRAMES = 4u;
 constexpr VkDeviceSize ORION_LOD_FRAME_UPLOAD_CAP = 4096ull * 1024ull; // 4.0 MB / frame
-constexpr uint32_t ORION_LOD_MAX_COLUMNS_PER_FRAME = 48u;
+constexpr uint32_t ORION_LOD_MAX_COLUMNS_PER_FRAME = 192u;
 constexpr uint64_t ORION_LOD_RETIRE_FRAMES = 6u;
-constexpr uint32_t ORION_LOD_MAX_DRAW_SLICES = 16384u;
+constexpr uint32_t ORION_LOD_MAX_DRAW_SLICES = 32768u;
 
 constexpr uint32_t ORION_LOD_MASK_DIM = 128u;
 constexpr uint32_t ORION_LOD_MASK_BYTES = ORION_LOD_MASK_DIM * ORION_LOD_MASK_DIM; // 16 KB
@@ -240,7 +240,16 @@ static std::atomic<uint64_t> g_lodEpoch{1u};
 
 static std::mutex g_lodQueueMutex;
 static std::unordered_map<ColumnKey, PendingColumnUpload, ColumnKeyHash> g_pendingQuadColumns;
+static std::atomic<int32_t> g_pendingQuadCount{0};
+static std::vector<int64_t> g_evictedColKeys;
 static std::string g_lodCacheDir;
+
+static int64_t packOrionLodColKey(int32_t lod, int32_t cx, int32_t cz)
+{
+    const uint64_t xBits = (static_cast<uint64_t>(static_cast<int64_t>(cx)) & 0xFFFFFFFull) << 28u;
+    const uint64_t zBits = (static_cast<uint64_t>(static_cast<int64_t>(cz)) & 0xFFFFFFFull);
+    return static_cast<int64_t>((static_cast<uint64_t>(lod & 0xF) << 56u) | xBits | zBits);
+}
 
 static std::mutex g_lodMaskMutex;
 static std::array<uint8_t, ORION_LOD_MASK_BYTES> g_lodMaskShadow{};
@@ -302,6 +311,8 @@ static VkDescriptorPool g_orionLodDescriptorPool = VK_NULL_HANDLE;
 static VkDescriptorSet g_orionLodDescriptorSet[ORION_LOD_STAGING_FRAMES]{};
 static VkPipelineLayout g_orionLodPipelineLayout = VK_NULL_HANDLE;
 static VkPipeline g_orionLodPipeline = VK_NULL_HANDLE;
+static VkPipeline g_orionLodSolidPipeline = VK_NULL_HANDLE;
+static float g_lodMaskMaxDistBlocks = 256.0f;
 static VkImageView g_orionLodBoundAtlasView = VK_NULL_HANDLE;
 
 static VkBuffer g_orionLodQuadBuffer = VK_NULL_HANDLE;
@@ -756,6 +767,19 @@ static void ensureOrionLodRenderPassAndPipeline()
     const std::vector<uint8_t> fragSpv = loadSpv("shaders/orion_lod.frag.spv");
     VkShaderModule vertMod = createShaderModule(g_device, vertSpv);
     VkShaderModule fragMod = createShaderModule(g_device, fragSpv);
+    VkShaderModule solidFragMod = VK_NULL_HANDLE;
+    try
+    {
+        const std::vector<uint8_t> solidFragSpv = loadSpv("shaders/orion_lod_solid.frag.spv");
+        if (!solidFragSpv.empty())
+        {
+            solidFragMod = createShaderModule(g_device, solidFragSpv);
+        }
+    }
+    catch (...)
+    {
+        solidFragMod = VK_NULL_HANDLE;
+    }
 
     try
     {
@@ -828,16 +852,33 @@ static void ensureOrionLodRenderPassAndPipeline()
 
         check(vkCreateGraphicsPipelines(g_device, getSharedPipelineCache(), 1u, &gpInfo, nullptr, &g_orionLodPipeline),
             "orion lod graphics pipeline failed");
+
+        if (solidFragMod != VK_NULL_HANDLE)
+        {
+            stages[1].module = solidFragMod;
+            if (vkCreateGraphicsPipelines(g_device, getSharedPipelineCache(), 1u, &gpInfo, nullptr, &g_orionLodSolidPipeline) != VK_SUCCESS)
+            {
+                g_orionLodSolidPipeline = VK_NULL_HANDLE;
+            }
+        }
     }
     catch (...)
     {
         vkDestroyShaderModule(g_device, vertMod, nullptr);
         vkDestroyShaderModule(g_device, fragMod, nullptr);
+        if (solidFragMod != VK_NULL_HANDLE)
+        {
+            vkDestroyShaderModule(g_device, solidFragMod, nullptr);
+        }
         throw;
     }
 
     vkDestroyShaderModule(g_device, vertMod, nullptr);
     vkDestroyShaderModule(g_device, fragMod, nullptr);
+    if (solidFragMod != VK_NULL_HANDLE)
+    {
+        vkDestroyShaderModule(g_device, solidFragMod, nullptr);
+    }
 }
 
 static void ensureOrionLodQuadPoolAndStaging()
@@ -1000,14 +1041,16 @@ static void retireColumnSlices(const GpuColumnResident& col, uint64_t curFrame)
     }
 }
 
-static void evictFurthestColumnsForLevel(
-    int32_t lod, uint32_t neededQuads, uint64_t curFrame, double camX, double camZ)
+static uint32_t evictFurthestColumnsForLevel(
+    int32_t lod, uint32_t neededQuads, uint64_t curFrame, double camX, double camZ,
+    double ringMaxBlocks, std::vector<int64_t>& evictedOut)
 {
     if (lod < 0 || lod >= static_cast<int32_t>(ORION_LOD_MAX_LEVELS))
     {
-        return;
+        return 0u;
     }
     const double colBlocks = static_cast<double>(ORION_LOD_SLICE_DIM * kXzStep[lod]);
+    const double outOfRingCutoff = ringMaxBlocks + colBlocks;
     std::vector<std::pair<double, ColumnKey>> ranked;
     for (const auto& kv : g_gpuColumns)
     {
@@ -1018,12 +1061,13 @@ static void evictFurthestColumnsForLevel(
         const double cx = (static_cast<double>(kv.first.cx) + 0.5) * colBlocks;
         const double cz = (static_cast<double>(kv.first.cz) + 0.5) * colBlocks;
         const double distSq = (cx - camX) * (cx - camX) + (cz - camZ) * (cz - camZ);
+        const double outBonus = (std::sqrt(distSq) > outOfRingCutoff) ? 1.0e12 : 0.0;
         const double ageBonus = static_cast<double>(curFrame - kv.second.lastUsedFrame) * 65536.0;
-        ranked.push_back({distSq + ageBonus, kv.first});
+        ranked.push_back({outBonus + distSq + ageBonus, kv.first});
     }
     if (ranked.empty())
     {
-        return;
+        return 0u;
     }
     std::sort(ranked.begin(), ranked.end(),
         [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -1041,9 +1085,11 @@ static void evictFurthestColumnsForLevel(
         {
             reclaimed += s.totalQuads;
         }
+        evictedOut.push_back(packOrionLodColKey(it->first.lod, it->first.cx, it->first.cz));
         retireColumnSlices(it->second, curFrame);
         g_gpuColumns.erase(it);
     }
+    return reclaimed;
 }
 } // namespace
 
@@ -1189,6 +1235,21 @@ void recordOrionLodPass(VkCommandBuffer cmd)
     const double camZ = g_lodCamZ.load();
     const int32_t maxDistChunks = g_lodMaxDistanceChunks.load();
     const int32_t vanillaRd = g_lodVanillaRd.load();
+    const float outerRadiusBlocks = static_cast<float>(std::max(32, maxDistChunks) * 16);
+    const float vanillaBlocks = static_cast<float>(std::max(4, vanillaRd) * 16);
+    constexpr double kDhUnitBlocks[5] = { 64.0, 128.0, 192.0, 256.0, 320.0 };
+    constexpr double kDhQuadBase[5]   = { 2.0,  2.0,   2.0,   2.2,   2.2   };
+    const int32_t qIdx = std::clamp(g_lodQuality.load(), 0, 4);
+    const double dhUnit = std::max(kDhUnitBlocks[qIdx], static_cast<double>(vanillaBlocks) + 32.0);
+    auto ringMaxForLevel = [&](int32_t lod) -> double {
+        if (lod >= 4)
+        {
+            return static_cast<double>(outerRadiusBlocks);
+        }
+        return std::min<double>(
+            static_cast<double>(outerRadiusBlocks),
+            dhUnit * std::pow(kDhQuadBase[qIdx], lod + 1) + 64.0 * static_cast<double>(kXzStep[lod]));
+    };
 
     // 2. 分帧上传就绪的 8B Quad 列（粗到细 + 由近到远，零卡顿）
     const uint32_t ringIdx = static_cast<uint32_t>(g_lodRenderFrame % ORION_LOD_STAGING_FRAMES);
@@ -1246,15 +1307,29 @@ void recordOrionLodPass(VkCommandBuffer cmd)
                 g_pendingQuadColumns.erase(it);
                 usedBytes += bytes;
             }
+            g_pendingQuadCount.store(static_cast<int32_t>(g_pendingQuadColumns.size()), std::memory_order_relaxed);
         }
     }
+
+    uint32_t retiringQuads[ORION_LOD_MAX_LEVELS]{};
+    for (const auto& r : g_retiredQuadRanges)
+    {
+        if (r.lod >= 0 && r.lod < static_cast<int32_t>(ORION_LOD_MAX_LEVELS))
+        {
+            retiringQuads[r.lod] += r.count;
+        }
+    }
+    static std::vector<PendingColumnUpload> retryUploads;
+    static std::vector<int64_t> evictedThisFrame;
+    retryUploads.clear();
+    evictedThisFrame.clear();
 
     VkDeviceSize stagingOffset = 0u;
     static std::vector<VkBufferCopy> copies;
     copies.clear();
     copies.reserve(toUpload.size() * 4u);
 
-    for (const auto& col : toUpload)
+    for (auto& col : toUpload)
     {
         if (col.epoch != curEpoch || col.key.lod < 0 || col.key.lod >= static_cast<int32_t>(ORION_LOD_MAX_LEVELS))
         {
@@ -1284,25 +1359,32 @@ void recordOrionLodPass(VkCommandBuffer cmd)
         }
 
         LevelAllocator& alloc = g_levelAllocs[col.key.lod];
-        if (alloc.freeQuads < totalColQuads)
-        {
-            evictFurthestColumnsForLevel(col.key.lod, totalColQuads, g_lodRenderFrame, camX, camZ);
-        }
-
         uint32_t baseQuadOff = 0u;
         if (!alloc.allocate(totalColQuads, baseQuadOff))
         {
-            evictFurthestColumnsForLevel(col.key.lod, totalColQuads * 2u, g_lodRenderFrame, camX, camZ);
+            if (retiringQuads[col.key.lod] < totalColQuads * 2u)
+            {
+                retiringQuads[col.key.lod] += evictFurthestColumnsForLevel(
+                    col.key.lod, totalColQuads, g_lodRenderFrame, camX, camZ,
+                    ringMaxForLevel(col.key.lod), evictedThisFrame);
+            }
             if (!alloc.allocate(totalColQuads, baseQuadOff))
             {
+                retryUploads.push_back(std::move(col));
                 continue;
             }
         }
 
         const VkDeviceSize byteSize = static_cast<VkDeviceSize>(totalColQuads) * ORION_LOD_QUAD_BYTES;
-        if (stagingOffset + byteSize > ORION_LOD_FRAME_UPLOAD_CAP || byteSize > col.quadBytes.size())
+        if (byteSize > col.quadBytes.size())
         {
             alloc.freeRange(baseQuadOff, totalColQuads);
+            continue;
+        }
+        if (stagingOffset + byteSize > ORION_LOD_FRAME_UPLOAD_CAP)
+        {
+            alloc.freeRange(baseQuadOff, totalColQuads);
+            retryUploads.push_back(std::move(col));
             continue;
         }
 
@@ -1329,6 +1411,29 @@ void recordOrionLodPass(VkCommandBuffer cmd)
             runningOff += sc;
         }
         g_gpuColumns[col.key] = std::move(res);
+    }
+
+    if (!retryUploads.empty() || !evictedThisFrame.empty())
+    {
+        std::lock_guard<std::mutex> ql(g_lodQueueMutex);
+        if (g_lodEpoch.load() == curEpoch)
+        {
+            for (auto& r : retryUploads)
+            {
+                if (g_pendingQuadColumns.find(r.key) == g_pendingQuadColumns.end())
+                {
+                    g_pendingQuadColumns[r.key] = std::move(r);
+                }
+            }
+        }
+        for (int64_t ek : evictedThisFrame)
+        {
+            if (g_evictedColKeys.size() < 32768u)
+            {
+                g_evictedColKeys.push_back(ek);
+            }
+        }
+        g_pendingQuadCount.store(static_cast<int32_t>(g_pendingQuadColumns.size()), std::memory_order_relaxed);
     }
 
     if (!copies.empty())
@@ -1369,27 +1474,44 @@ void recordOrionLodPass(VkCommandBuffer cmd)
                 g_tlasChunkAge.fill(0u);
             }
             g_tlasPresentScratch.fill(0u);
+            float maxOccChunkDist = 0.0f;
             for (const auto& kv : g_sectionBLAS)
             {
                 const RTSectionAS& sec = kv.second;
+                const uint64_t classBits = sec.sectionKey & ~SPATIAL_SECTION_KEY_MASK;
+                const bool isStaticTerrainClass =
+                    classBits == 0ull ||
+                    classBits == SECTION_AS_CLASS_OPAQUE ||
+                    classBits == SECTION_AS_CLASS_OMM ||
+                    classBits == SECTION_AS_CLASS_ALPHA ||
+                    classBits == SECTION_AS_CLASS_WATER ||
+                    classBits == SECTION_AS_CLASS_OMM_LEAVES;
                 if (sec.blas == VK_NULL_HANDLE
                     || (sec.activeTriangleCount == 0u && sec.triangleCount == 0u)
-                    || (sec.sectionKey & ~SPATIAL_SECTION_KEY_MASK) != 0ull
+                    || !isStaticTerrainClass
+                    || isDynamicSpatialKey(sec.sectionKey)
+                    || (sec.sectionKey & VOXY_LOD_RESERVED_Y) == VOXY_LOD_RESERVED_Y
                     || sectionRoleOf(sec) != SECTION_ROLE_TERRAIN)
                 {
                     continue;
                 }
-                const int32_t scx = sectionKeyColumnX(sec.sectionKey);
-                const int32_t scz = sectionKeyColumnZ(sec.sectionKey);
+                const uint64_t spatialKey = sec.sectionKey & SPATIAL_SECTION_KEY_MASK;
+                const int32_t scx = sectionKeyColumnX(spatialKey);
+                const int32_t scz = sectionKeyColumnZ(spatialKey);
                 if (std::abs(scx - maskCenterCx) <= 63 && std::abs(scz - maskCenterCz) <= 63)
                 {
                     g_tlasPresentScratch[((scz & 127) << 7) | (scx & 127)] = 1u;
+                    const float cdx = static_cast<float>(scx - maskCenterCx);
+                    const float cdz = static_cast<float>(scz - maskCenterCz);
+                    maxOccChunkDist = std::max(maxOccChunkDist, std::sqrt(cdx * cdx + cdz * cdz));
                 }
             }
+            g_lodMaskMaxDistBlocks = maxOccChunkDist * 16.0f + 48.0f;
 
             bool maskChanged = !g_lodMaskInitialized || !g_tlasMaskCenterInit
                 || maskCenterCx != g_lodMaskCenterCx || maskCenterCz != g_lodMaskCenterCz;
             bool anyTransitioning = false;
+            uint32_t maskedChunks = 0u;
             for (size_t i = 0u; i < ORION_LOD_MASK_BYTES; ++i)
             {
                 if (g_tlasPresentScratch[i] != 0u)
@@ -1405,11 +1527,18 @@ void recordOrionLodPass(VkCommandBuffer cmd)
                     g_tlasChunkAge[i] = 0u;
                 }
                 const uint8_t nextVal = (g_tlasChunkAge[i] >= 2u) ? 1u : 0u;
+                maskedChunks += nextVal;
                 if (g_lodMaskShadow[i] != nextVal)
                 {
                     g_lodMaskShadow[i] = nextVal;
                     maskChanged = true;
                 }
+            }
+            static bool s_loggedNonZeroMask = false;
+            if (!s_loggedNonZeroMask && maskedChunks > 0u)
+            {
+                s_loggedNonZeroMask = true;
+                RTLog("[ORION-LOD] TLAS occupancy mask active: maskedChunks=" + std::to_string(maskedChunks));
             }
             g_lodMaskCenterCx = maskCenterCx;
             g_lodMaskCenterCz = maskCenterCz;
@@ -1468,18 +1597,12 @@ void recordOrionLodPass(VkCommandBuffer cmd)
         hasFrustum = true;
     }
 
-    const float outerRadiusBlocks = static_cast<float>(std::max(32, maxDistChunks) * 16);
-    const float vanillaBlocks = static_cast<float>(std::max(4, vanillaRd) * 16);
     const float innerFullSkipRadius = std::max(0.0f, vanillaBlocks - 64.0f);
     const float minWorldY = static_cast<float>(g_lodMinY.load());
     const float maxWorldY = static_cast<float>(g_lodMaxY.load());
     const float lodSnapCamX = std::floor(static_cast<float>(camX) / 16.0f) * 16.0f + 8.0f;
     const float lodSnapCamZ = std::floor(static_cast<float>(camZ) / 16.0f) * 16.0f + 8.0f;
 
-    constexpr double kDhUnitBlocks[5] = { 64.0, 128.0, 192.0, 256.0, 320.0 };
-    constexpr double kDhQuadBase[5]   = { 2.0,  2.0,   2.0,   2.2,   2.2   };
-    const int32_t qIdx = std::clamp(g_lodQuality.load(), 0, 4);
-    const double dhUnit = std::max(kDhUnitBlocks[qIdx], static_cast<double>(vanillaBlocks) + 32.0);
     const double dhLogBase = std::log(kDhQuadBase[qIdx]);
     auto dhExpectedLod = [&](double distBlocks) -> int32_t {
         if (distBlocks < dhUnit) return 0;
@@ -1590,11 +1713,22 @@ void recordOrionLodPass(VkCommandBuffer cmd)
         uint32_t firstQuad;
         uint32_t quadCount;
     };
-    static std::vector<SliceDraw> opaqueDraws;
-    static std::vector<SliceDraw> waterDraws;
-    opaqueDraws.clear();
-    waterDraws.clear();
-    opaqueDraws.reserve(g_gpuColumns.size() * 2u);
+    static std::vector<SliceDraw> opaqueCutoutDraws;
+    static std::vector<SliceDraw> opaqueSolidDraws;
+    static std::vector<SliceDraw> waterCutoutDraws;
+    static std::vector<SliceDraw> waterSolidDraws;
+    opaqueCutoutDraws.clear();
+    opaqueSolidDraws.clear();
+    waterCutoutDraws.clear();
+    waterSolidDraws.clear();
+    opaqueCutoutDraws.reserve(g_gpuColumns.size());
+    opaqueSolidDraws.reserve(g_gpuColumns.size() * 2u);
+
+    const bool hasSolidPipeline = (g_orionLodSolidPipeline != VK_NULL_HANDLE);
+    const float opaqueCutoutRadius = std::max(std::max(g_lodMaskMaxDistBlocks, vanillaBlocks + 64.0f), 240.0f);
+    const float opaqueCutoutRadiusSq = opaqueCutoutRadius * opaqueCutoutRadius;
+    const float waterCutoutRadius = std::max(g_lodMaskMaxDistBlocks, vanillaBlocks + 64.0f);
+    const float waterCutoutRadiusSq = waterCutoutRadius * waterCutoutRadius;
 
     auto visitNode = [&](auto& selfRef, int32_t lod, int32_t cx, int32_t cz) -> void {
         const float xzStep = static_cast<float>(kXzStep[lod]);
@@ -1682,11 +1816,27 @@ void recordOrionLodPass(VkCommandBuffer cmd)
                 const double distSq = centerX * centerX + centerY * centerY + centerZ * centerZ;
                 if (s.opaqueQuads > 0u)
                 {
-                    opaqueDraws.push_back({distSq, lod, minX, minY, minZ, s.quadOffset, s.opaqueQuads});
+                    const SliceDraw sd{distSq, lod, minX, minY, minZ, s.quadOffset, s.opaqueQuads};
+                    if (!hasSolidPipeline || nearDistSq <= opaqueCutoutRadiusSq)
+                    {
+                        opaqueCutoutDraws.push_back(sd);
+                    }
+                    else
+                    {
+                        opaqueSolidDraws.push_back(sd);
+                    }
                 }
                 if (s.waterQuads > 0u)
                 {
-                    waterDraws.push_back({distSq, lod, minX, minY, minZ, s.quadOffset + s.opaqueQuads, s.waterQuads});
+                    const SliceDraw sd{distSq, lod, minX, minY, minZ, s.quadOffset + s.opaqueQuads, s.waterQuads};
+                    if (!hasSolidPipeline || nearDistSq <= waterCutoutRadiusSq)
+                    {
+                        waterCutoutDraws.push_back(sd);
+                    }
+                    else
+                    {
+                        waterSolidDraws.push_back(sd);
+                    }
                 }
             }
             return;
@@ -1714,8 +1864,10 @@ void recordOrionLodPass(VkCommandBuffer cmd)
     }
 
     auto frontToBack = [](const SliceDraw& a, const SliceDraw& b) { return a.distSq < b.distSq; };
-    std::sort(opaqueDraws.begin(), opaqueDraws.end(), frontToBack);
-    std::sort(waterDraws.begin(), waterDraws.end(), frontToBack);
+    std::sort(opaqueCutoutDraws.begin(), opaqueCutoutDraws.end(), frontToBack);
+    std::sort(opaqueSolidDraws.begin(), opaqueSolidDraws.end(), frontToBack);
+    std::sort(waterCutoutDraws.begin(), waterCutoutDraws.end(), frontToBack);
+    std::sort(waterSolidDraws.begin(), waterSolidDraws.end(), frontToBack);
 
     // 4. 硬件光栅 RenderPass
     VkClearValue clears[4]{};
@@ -1734,10 +1886,10 @@ void recordOrionLodPass(VkCommandBuffer cmd)
     vkCmdBeginRenderPass(cmd, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
 
     OrionLodSliceMeta* sliceOut = static_cast<OrionLodSliceMeta*>(g_orionLodSliceTableMapped[ringIdx]);
-    if (sliceOut != nullptr && (!opaqueDraws.empty() || !waterDraws.empty()))
+    if (sliceOut != nullptr &&
+        (!opaqueCutoutDraws.empty() || !opaqueSolidDraws.empty() ||
+         !waterCutoutDraws.empty() || !waterSolidDraws.empty()))
     {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_orionLodPipeline);
-
         VkViewport viewport{0.0f, 0.0f,
             static_cast<float>(g_orionLodWidth), static_cast<float>(g_orionLodHeight),
             0.0f, 1.0f};
@@ -1795,8 +1947,26 @@ void recordOrionLodPass(VkCommandBuffer cmd)
             }
         };
 
-        emitDraws(opaqueDraws);
-        emitDraws(waterDraws);
+        if (!opaqueCutoutDraws.empty())
+        {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_orionLodPipeline);
+            emitDraws(opaqueCutoutDraws);
+        }
+        if (!opaqueSolidDraws.empty())
+        {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_orionLodSolidPipeline);
+            emitDraws(opaqueSolidDraws);
+        }
+        if (!waterCutoutDraws.empty())
+        {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_orionLodPipeline);
+            emitDraws(waterCutoutDraws);
+        }
+        if (!waterSolidDraws.empty())
+        {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_orionLodSolidPipeline);
+            emitDraws(waterSolidDraws);
+        }
     }
 
     vkCmdEndRenderPass(cmd);
@@ -2462,6 +2632,8 @@ void clearOrionLodState()
     g_lodNeuralResetRequested.store(true);
     std::lock_guard<std::mutex> ql(g_lodQueueMutex);
     g_pendingQuadColumns.clear();
+    g_evictedColKeys.clear();
+    g_pendingQuadCount.store(0, std::memory_order_relaxed);
 }
 
 void destroyOrionLodResources()
@@ -2506,6 +2678,11 @@ void destroyOrionLodResources()
             g_orionLodMaskSampler = VK_NULL_HANDLE;
         }
 
+        if (g_orionLodSolidPipeline != VK_NULL_HANDLE)
+        {
+            vkDestroyPipeline(g_device, g_orionLodSolidPipeline, nullptr);
+            g_orionLodSolidPipeline = VK_NULL_HANDLE;
+        }
         if (g_orionLodPipeline != VK_NULL_HANDLE)
         {
             vkDestroyPipeline(g_device, g_orionLodPipeline, nullptr);
@@ -2675,10 +2852,42 @@ extern "C" JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_submitOri
     }
 
     std::lock_guard<std::mutex> ql(g_lodQueueMutex);
-    if (g_pendingQuadColumns.size() < 2048u || g_pendingQuadColumns.find(col.key) != g_pendingQuadColumns.end())
+    if (g_pendingQuadColumns.size() < 16384u || g_pendingQuadColumns.find(col.key) != g_pendingQuadColumns.end())
     {
         g_pendingQuadColumns[col.key] = std::move(col);
+        g_pendingQuadCount.store(static_cast<int32_t>(g_pendingQuadColumns.size()), std::memory_order_relaxed);
     }
+    else if (g_evictedColKeys.size() < 32768u)
+    {
+        g_evictedColKeys.push_back(packOrionLodColKey(lodLevel, colX, colZ));
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getOrionLodPendingCount(
+    JNIEnv*, jclass)
+{
+    return static_cast<jint>(g_pendingQuadCount.load(std::memory_order_relaxed));
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL Java_com_example_vulkan_NativeVulkan_drainEvictedOrionLodKeys(
+    JNIEnv* env, jclass)
+{
+    std::vector<int64_t> drained;
+    {
+        std::lock_guard<std::mutex> ql(g_lodQueueMutex);
+        if (g_evictedColKeys.empty())
+        {
+            return nullptr;
+        }
+        drained.swap(g_evictedColKeys);
+    }
+    const jsize count = static_cast<jsize>(drained.size());
+    jlongArray arr = env->NewLongArray(count);
+    if (arr != nullptr && count > 0)
+    {
+        env->SetLongArrayRegion(arr, 0, count, reinterpret_cast<const jlong*>(drained.data()));
+    }
+    return arr;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_updateOrionLodChunkMask(

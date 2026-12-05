@@ -964,7 +964,7 @@ inline constexpr uint32_t VOL_RESTIR_DEPTH = 64u;
 inline constexpr uint32_t VOL_FROXEL_DOWNSCALE = 8u;
 inline constexpr uint32_t VOL_RESTIR_DOWNSCALE = 4u;
 // 2026-11-15：体积雾 froxel 重构（密度 3D + 屏幕合成）。
-inline constexpr uint32_t FOG_FROXEL_DEPTH = 64u;
+inline constexpr uint32_t FOG_FROXEL_DEPTH = 48u;
 // 2026-11-15：4 → 2。4 时头顶的雾被切成 4px 的马赛克块（composite 逐格 imageLoad
 // 无插值）；加密一倍后块 2px，在雾的柔和底子上基本看不出来。单格射线数同时
 // 4 → 2（见 fog_froxel_light.comp），总射线量持平。

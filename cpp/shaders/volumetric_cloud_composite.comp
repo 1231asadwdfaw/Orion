@@ -56,12 +56,22 @@ layout(std140, set = 0, binding = 12) uniform CloudSrNeuralWeights
 layout(set = 0, binding = 13) uniform sampler2D cloudSrHistory;
 layout(rgba16f, set = 0, binding = 14) uniform writeonly image2D cloudSrCurrent;
 layout(set = 0, binding = 15) uniform sampler2D cloudHistoryDepth;
+layout(std140, set = 0, binding = 16) uniform CloudCirrusNeuralWeights
+{
+    uvec4 W0[64];
+    uvec4 b0[4];
+    uvec4 W1[128];
+    uvec4 b1[4];
+    uvec4 W2[32];
+    uvec4 b2[1];
+} cirrusNn;
 
 #include "sky_hillaire_lut.glsl"
 #include "sky_model_common.glsl"
 #include "sky_sun_common.glsl"
 #include "wind_common.glsl"
 #include "cloud_sr_mlp_common.glsl"
+#include "cloud_cirrus_mlp_common.glsl"
 const float TYNDALL_RADIUS = 6360000.0;
 #include "cloud_cirrus_v5.glsl"
 
@@ -490,9 +500,12 @@ vec4 evalCompositeCirrus(vec3 worldDirection, ivec2 size)
 
     SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
     float cirrusAltKm = clamp((max(cam.cloudParams0.x, 96.0) + max(cam.cloudParams0.y, 256.0) + max(cam.highCloudParams0.y, 800.0)) * 0.001, 1.0, 18.0);
-    float rCirrusKm = SKY_HIL_BOTTOM_KM + cirrusAltKm;
-    vec3 sunT = skyHilTransmittanceToSun(skyTransmittanceLut, rCirrusKm, lightDir0.y);
-    vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceLut, rCirrusKm, moonLightDir0.y);
+    float cirrusLightAltKm = clamp(cirrusAltKm * 0.48, 4.5, 8.0);
+    float rCirrusLightKm = SKY_HIL_BOTTOM_KM + cirrusLightAltKm;
+    vec3 sunTHigh = skyHilTransmittanceToSun(skyTransmittanceLut, rCirrusLightKm, lightDir0.y);
+    vec3 sunTLow  = skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + 2.8, lightDir0.y);
+    vec3 sunT = mix(sunTHigh, sunTLow, smoothstep(0.28, 0.0, sunElevation) * 0.35);
+    vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceLut, rCirrusLightKm, moonLightDir0.y);
     float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
     float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
     vec3 weatherScale = mix(1.0, 0.35, rain) * mix(vec3(1.0), vec3(0.72, 0.78, 0.86), thunder);
@@ -507,6 +520,8 @@ vec4 evalCompositeCirrus(vec3 worldDirection, ivec2 size)
         ? (sunT * weatherScale * ((atmo.sunIrradianceTOA / SKY_HIL_PI) * sunDirectAmount * sunlightMul))
         : (moonT * skyModelMoonColor(-moonLightDir0.y) * weatherScale *
            ((atmo.moonIrradianceTOA / SKY_HIL_PI) * moonDirectAmount * moonStrength * clamp(moonPhase, 0.0, 1.0) * moonPhaseDim * 4.0 * sunlightMul));
+    vec3 afterglowSunColor = sunT * weatherScale *
+        ((atmo.sunIrradianceTOA / SKY_HIL_PI) * smoothstep(-0.14, -0.02, sunElevation) * 0.60 * sunlightMul);
 
     float nightness = 1.0 - smoothstep(-0.14, 0.03, sunElevation);
     float moonAmbientGain = clamp(moonStrength * (1.0 / 3.0), 0.0, 1.5) * clamp(moonPhase, 0.0, 1.0);
@@ -517,6 +532,12 @@ vec4 evalCompositeCirrus(vec3 worldDirection, ivec2 size)
 
     vec3 skyZenithColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(vec3(0.0, 1.0, 0.0)), 0.0).rgb, vec3(0.0))
         * skyLightIntensity + moonSkyAmbient + nightAmbientFloor;
+    vec3 sunHorizDir = normalize(vec3(lightDir0.x, 0.14, lightDir0.z));
+    vec3 antiSunHorizDir = normalize(vec3(-lightDir0.x, 0.14, -lightDir0.z));
+    vec3 skySunSideColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(sunHorizDir), 0.0).rgb, vec3(0.0))
+        * skyLightIntensity + moonSkyAmbient + nightAmbientFloor;
+    vec3 skyAntiSunColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(antiSunHorizDir), 0.0).rgb, vec3(0.0))
+        * skyLightIntensity + moonSkyAmbient + nightAmbientFloor;
     vec3 skyRayColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(worldDirection), 0.0).rgb, vec3(0.0))
         * skyLightIntensity + moonSkyAmbient + nightAmbientFloor;
     float highPixelAngle = 2.0 * abs(cam.projInverse[1][1]) / float(size.y);
@@ -524,6 +545,7 @@ vec4 evalCompositeCirrus(vec3 worldDirection, ivec2 size)
     float highDistance = 1.0e6;
     vec4 highCloud = sampleCirrusV5(cameraPosition, worldDirection, lightDirection,
         sunElevation, skyRayColor, skyZenithColor, cirrusDirect,
+        skySunSideColor, skyAntiSunColor, afterglowSunColor, cirrusAltKm,
         highPixelAngle, clamp(cam.cloudSkyHueParams.z, 0.0, 2.0), 1.0e30,
         sunIsDirectLight, cirrusBoltEnv, highDistance);
     highCloud.rgb = mix(highCloud.rgb, vec3(0.0), bvec3(isnan(highCloud.rgb.x), isnan(highCloud.rgb.y), isnan(highCloud.rgb.z)));

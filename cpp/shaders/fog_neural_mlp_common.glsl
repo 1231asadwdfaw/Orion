@@ -1,8 +1,8 @@
 #ifndef FOG_NEURAL_MLP_COMMON_GLSL
 #define FOG_NEURAL_MLP_COMMON_GLSL
 
-// v3 FP16-packed 12(16pad) -> 32 (SiLU) -> 32 (+res, SiLU) -> 4 (softplus)
-// Neural Volumetric Fog Multi-Scattering MLP (3,472 B UBO, ZERO local arrays).
+// v4 FP16-packed 16 -> 32 (SiLU) -> 32 (+res, SiLU) -> 8
+// Neural Volumetric Fog Multi-Scattering & 6-Stage ToD Spectral MLP (3,728 B UBO, ZERO local arrays).
 // Requires `fogNn` UBO (FogNeuralWeights) declared prior.
 
 vec4 fogSilu4(vec4 z)
@@ -31,7 +31,7 @@ vec4 fogUnpackBias4(uvec4 pk, int halfSlot)
         : vec4(unpackHalf2x16(pk.z), unpackHalf2x16(pk.w));
 }
 
-#define FOG_L0_ROW(r) (fogDotPack8(fogNn.W0[(r) * 2 + 0], in0, in1) + fogDotPack8(fogNn.W0[(r) * 2 + 1], in2, vec4(0.0)))
+#define FOG_L0_ROW(r) (fogDotPack8(fogNn.W0[(r) * 2 + 0], in0, in1) + fogDotPack8(fogNn.W0[(r) * 2 + 1], in2, in3))
 #define FOG_L0_VEC4(g) fogSilu4(vec4( \
     FOG_L0_ROW((g)*4+0), FOG_L0_ROW((g)*4+1), FOG_L0_ROW((g)*4+2), FOG_L0_ROW((g)*4+3)) + \
     fogUnpackBias4(fogNn.b0[(g) >> 1], (g) & 1))
@@ -47,7 +47,11 @@ vec4 fogUnpackBias4(uvec4 pk, int halfSlot)
     FOG_DOT_H32(fogNn.W1, (g)*4+3, h0, h1, h2, h3, h4, h5, h6, h7)) + \
     fogUnpackBias4(fogNn.b1[(g) >> 1], (g) & 1))
 
-vec4 evalFogMLP4(vec4 in0, vec4 in1, vec4 in2)
+void evalFogMLP8(
+    vec4 in0, vec4 in1, vec4 in2, vec4 in3,
+    out vec4 outMs,
+    out vec3 outSunTint,
+    out float outAmbWarmCool)
 {
     vec4 a0 = FOG_L0_VEC4(0);
     vec4 a1 = FOG_L0_VEC4(1);
@@ -67,12 +71,23 @@ vec4 evalFogMLP4(vec4 in0, vec4 in1, vec4 in2)
     vec4 c6 = FOG_L1_VEC4(6, a0, a1, a2, a3, a4, a5, a6, a7) + a6;
     vec4 c7 = FOG_L1_VEC4(7, a0, a1, a2, a3, a4, a5, a6, a7) + a7;
 
-    vec4 ob = vec4(unpackHalf2x16(fogNn.b2.x), unpackHalf2x16(fogNn.b2.y));
-    return vec4(
-        clamp(fogSoftplus1(FOG_DOT_H32(fogNn.W2, 0, c0, c1, c2, c3, c4, c5, c6, c7) + ob.x), 0.0, 4.0),
-        clamp(fogSoftplus1(FOG_DOT_H32(fogNn.W2, 1, c0, c1, c2, c3, c4, c5, c6, c7) + ob.y), 0.0, 4.0),
-        clamp(fogSoftplus1(FOG_DOT_H32(fogNn.W2, 2, c0, c1, c2, c3, c4, c5, c6, c7) + ob.z), 0.0, 1.25),
-        clamp(fogSoftplus1(FOG_DOT_H32(fogNn.W2, 3, c0, c1, c2, c3, c4, c5, c6, c7) + ob.w), 0.0, 1.0));
+    vec4 ob0 = fogUnpackBias4(fogNn.b2[0], 0);
+    vec4 ob1 = fogUnpackBias4(fogNn.b2[0], 1);
+
+    outMs = vec4(
+        clamp(fogSoftplus1(FOG_DOT_H32(fogNn.W2, 0, c0, c1, c2, c3, c4, c5, c6, c7) + ob0.x), 0.0, 4.0),
+        clamp(fogSoftplus1(FOG_DOT_H32(fogNn.W2, 1, c0, c1, c2, c3, c4, c5, c6, c7) + ob0.y), 0.0, 4.0),
+        clamp(fogSoftplus1(FOG_DOT_H32(fogNn.W2, 2, c0, c1, c2, c3, c4, c5, c6, c7) + ob0.z), 0.0, 1.25),
+        clamp(fogSoftplus1(FOG_DOT_H32(fogNn.W2, 3, c0, c1, c2, c3, c4, c5, c6, c7) + ob0.w), 0.0, 1.0));
+
+    vec3 rawTint = vec3(
+        FOG_DOT_H32(fogNn.W2, 4, c0, c1, c2, c3, c4, c5, c6, c7) + ob1.x,
+        FOG_DOT_H32(fogNn.W2, 5, c0, c1, c2, c3, c4, c5, c6, c7) + ob1.y,
+        FOG_DOT_H32(fogNn.W2, 6, c0, c1, c2, c3, c4, c5, c6, c7) + ob1.z);
+    outSunTint = exp(clamp(rawTint, vec3(-1.2), vec3(0.95)));
+
+    float rawWC = FOG_DOT_H32(fogNn.W2, 7, c0, c1, c2, c3, c4, c5, c6, c7) + ob1.w;
+    outAmbWarmCool = 2.0 / (1.0 + exp(-clamp(rawWC, -18.0, 18.0))) - 1.0;
 }
 
 #endif

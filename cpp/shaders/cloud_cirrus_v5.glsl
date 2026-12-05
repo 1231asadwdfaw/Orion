@@ -27,7 +27,7 @@ float cirrusAsymHalo(float theta, float thetaPeak)
     return exp(-0.5 * z * z);
 }
 
-vec3 cirrusIceCrystalPhaseRGB(
+vec3 cirrusHaloAndSundogRGB(
     float cosTheta,
     float lightElev,
     vec3 direction,
@@ -36,11 +36,6 @@ vec3 cirrusIceCrystalPhaseRGB(
     float haloStrength,
     bool isSun)
 {
-    float basePhase =
-        0.52 * cirrusHG(cosTheta, 0.84) +
-        0.36 * cirrusHG(cosTheta, 0.42) +
-        0.12 * cirrusHG(cosTheta, -0.18);
-
     float theta = acos(clamp(cosTheta, -1.0, 1.0));
     float haloGate =
         smoothstep(0.04, 0.28, cirrusAmount) *
@@ -68,7 +63,7 @@ vec3 cirrusIceCrystalPhaseRGB(
         haloRGB = vec3(dot(haloRGB, vec3(0.30, 0.59, 0.11))) * vec3(0.86, 0.92, 1.06) * 0.55;
     }
 
-    return vec3(basePhase) + (haloRGB * 0.32 + sundogRGB) * haloGate;
+    return (haloRGB * 0.32 + sundogRGB) * haloGate;
 }
 
 bool cirrusIntersectSphere(vec3 origin, vec3 dir, vec3 center, float radius, out float t)
@@ -97,6 +92,10 @@ vec4 sampleCirrusV5(
     vec3 skyRayColor,
     vec3 skyZenithColor,
     vec3 directSunColor,
+    vec3 skySunSideColor,
+    vec3 skyAntiSunColor,
+    vec3 afterglowSunColor,
+    float cirrusAltKm,
     float pixelAngle,
     float sunsetWarmth,
     float maxSceneDist,
@@ -241,36 +240,15 @@ vec4 sampleCirrusV5(
     }
     outDistance = t;
 
-    // Curved-Earth high-altitude solar persistence & Earth-shadow twilight sweep (day vs night decoupled)
+    // Curved-Earth high-altitude solar persistence & Neural Cirrus Radiative Transfer v1
     float hitSunCos = dot(lightDir, localUp);
     float highSunVis = sunIsDirectLight
         ? smoothstep(-0.095, 0.025, hitSunCos)
         : smoothstep(-0.04, 0.06, hitSunCos);
-    vec3 baseSunCol = max(directSunColor, vec3(sunIsDirectLight ? 0.02 : 0.004));
-    vec3 cirrusSunColor = baseSunCol;
-    if(sunIsDirectLight || sunElevation > -0.14)
-    {
-        float twilightPeak = smoothstep(-0.11, -0.015, hitSunCos) * (1.0 - smoothstep(0.03, 0.22, hitSunCos));
-        if(!sunIsDirectLight)
-        {
-            twilightPeak *= smoothstep(-0.14, -0.05, sunElevation);
-        }
-        vec3 goldCol = vec3(1.00, 0.72, 0.38);
-        vec3 coralCol = vec3(1.00, 0.44, 0.28);
-        vec3 crimsonCol = vec3(0.92, 0.30, 0.44);
-        vec3 afterglowColor = mix(goldCol, coralCol, smoothstep(0.04, -0.02, hitSunCos));
-        afterglowColor = mix(afterglowColor, crimsonCol, smoothstep(-0.02, -0.085, hitSunCos));
-        cirrusSunColor = mix(baseSunCol, max(baseSunCol, afterglowColor * 1.35),
-            twilightPeak * clamp(sunsetWarmth, 0.0, 2.0));
-    }
-    else
-    {
-        cirrusSunColor = baseSunCol * vec3(0.84, 0.91, 1.06);
-    }
 
     // 1-tap sun-ward directional self-shadowing for crisp sunlit leading edges
     float sunShadow = 1.0;
-    if(cirrusAmount > 0.04 && t < 80000.0 && highSunVis > 0.02)
+    if(cirrusAmount > 0.04 && t < 80000.0 && (highSunVis > 0.02 || sunElevation > -0.14))
     {
         vec2 qSun = q0 + vec2(dot(lightDir.xz, windDir) * 0.28, dot(lightDir.xz, perpDir) * 1.15) * (baseFreq * 950.0);
         float sunDensity = textureLod(baseTex, vec3(qSun.x, 0.43, qSun.y), min(baseLod + 0.6, 5.0)).r;
@@ -280,22 +258,94 @@ vec4 sampleCirrusV5(
     float cosTheta = clamp(dot(direction, lightDir), -1.0, 1.0);
     float haloStrength = cam.highCloudParams2.y;
     float activeLightElev = sunIsDirectLight ? sunElevation : lightDir.y;
-    vec3 phaseRGB = cirrusIceCrystalPhaseRGB(cosTheta, activeLightElev, direction, cirrusAmount, rain, haloStrength, sunIsDirectLight);
+    vec3 haloAndSundogRGB = cirrusHaloAndSundogRGB(
+        cosTheta, activeLightElev, direction, cirrusAmount, rain, haloStrength, sunIsDirectLight);
     float sunIncidence = smoothstep(-0.10, 0.22, hitSunCos);
-
-    // Self-extinction through thin ice crystals stays subtle so cirrus remains luminous
     float selfTrans = exp(-cirrusAmount * 0.45);
-    vec3 directLit = cirrusSunColor * highSunVis * sunIncidence * (0.12 + phaseRGB * 0.58) * sunShadow * selfTrans * mix(1.0, 0.35, rain);
-    vec3 ambientBase = mix(skyZenithColor, skyRayColor, 0.45);
-    vec3 twilightShadowTint = (sunIsDirectLight || sunElevation > -0.14)
-        ? mix(vec3(1.0), vec3(0.86, 0.78, 1.05), smoothstep(0.06, -0.06, hitSunCos) * (1.0 - sunShadow * 0.6))
-        : vec3(0.88, 0.93, 1.05);
-    vec3 ambientLit = ambientBase * twilightShadowTint * (0.38 + 0.26 * selfTrans);
+    float eveningW = twilightEveningWeight();
+    float sunSideCos = clamp(dot(direction, sunDirection()), -1.0, 1.0);
+
+    vec4 nnIn0 = vec4(
+        clamp(log2(1.0 + opticalDepth) / 2.2, 0.0, 1.0),
+        cirrusAmount,
+        morphMix,
+        sunShadow);
+    vec4 nnIn1 = vec4(
+        cosTheta,
+        clamp(direction.y, 0.008, 1.0),
+        clamp(hitSunCos, -0.5, 1.0),
+        clamp(sunElevation, -0.8, 1.0));
+    vec4 nnIn2 = vec4(
+        eveningW,
+        rain,
+        clamp(sunsetWarmth * 0.5, 0.0, 1.0),
+        sunIsDirectLight ? 1.0 : 0.0);
+    vec4 nnIn3 = vec4(
+        sunSideCos,
+        clamp((cirrusAltKm - 4.0) / 14.0, 0.0, 1.0),
+        clamp(t / 120000.0, 0.0, 1.0),
+        selfTrans);
+
+    vec3 nnDirectTint;
+    float nnMsForward;
+    vec3 nnAmbientTint;
+    float nnGroundBounce;
+    evalCloudCirrusMLP8(nnIn0, nnIn1, nnIn2, nnIn3,
+        nnDirectTint, nnMsForward, nnAmbientTint, nnGroundBounce);
+
+    float rainAtten = mix(1.0, 0.35, rain);
+    vec3 directLit = directSunColor * highSunVis * sunIncidence * nnDirectTint *
+        (vec3(nnMsForward) + haloAndSundogRGB * 0.58) * sunShadow * selfTrans * rainAtten;
+
+    // Civil twilight / Blue Hour curved-Earth solar afterglow over Earth's shadow
+    if(!sunIsDirectLight && sunElevation > -0.14)
+    {
+        float afterglowVis = smoothstep(-0.11, -0.01, hitSunCos);
+        directLit += afterglowSunColor * afterglowVis * nnDirectTint * nnMsForward *
+            sunShadow * selfTrans * rainAtten;
+    }
+
+    // Fiery mackerel underside + curved-Earth shadow silhouette coupling
+    float mackerelEarthVis = 1.0;
+    if(mackerelMask > 0.15 && sunElevation < 0.16 && sunElevation > -0.095)
+    {
+        float rHitKm = length(hitPos - sphereCenter) * 0.001;
+        float altKmC = max(rHitKm - 6360.0, 1.0);
+        float earthHorizC = -sqrt(max(2.0 * altKmC / 6360.0, 0.0)) - 0.010;
+        float hitTrueSunCos = dot(sunDirection(), localUp);
+        mackerelEarthVis = smoothstep(earthHorizC - 0.010, earthHorizC + 0.016, hitTrueSunCos);
+        float limbC = 1.0 - smoothstep(earthHorizC - 0.005, earthHorizC + 0.085, hitTrueSunCos);
+        vec3 fGold = mix(vec3(1.42, 0.96, 0.42), vec3(1.52, 0.84, 0.22), eveningW);
+        vec3 fOrange = mix(vec3(1.62, 0.54, 0.20), vec3(1.78, 0.36, 0.07), eveningW);
+        vec3 fCrimson = mix(vec3(1.42, 0.24, 0.26), vec3(1.52, 0.14, 0.12), eveningW);
+        vec3 fSpec = mix(mix(fGold, fOrange, smoothstep(0.15, 0.58, limbC)), fCrimson, smoothstep(0.58, 0.96, limbC));
+        float macFireW = smoothstep(0.15, 0.65, mackerelMask) * (1.0 - rain * 0.75);
+        directLit *= mix(vec3(1.0), fSpec * mix(0.25, 1.75, mackerelEarthVis), macFireW * (1.0 - smoothstep(0.06, 0.16, sunElevation)));
+    }
+
+    float sunSideBias = pow(clamp(sunSideCos * 0.5 + 0.5, 0.0, 1.0), 1.4);
+    vec3 skyHorizDir = mix(skyAntiSunColor, skySunSideColor, sunSideBias);
+    vec3 ambientBase = mix(skyZenithColor, mix(skyRayColor, skyHorizDir, 0.55), 0.52);
+    float macSilhouette = mix(1.0, mix(0.35, 1.0, mackerelEarthVis), smoothstep(0.15, 0.65, mackerelMask) * (1.0 - rain * 0.75));
+    vec3 ambientLit = ambientBase * nnAmbientTint * (0.36 + 0.24 * selfTrans) * macSilhouette;
+
+    vec3 groundLit = mix(skySunSideColor, max(directSunColor, afterglowSunColor) * 0.14, 0.45) *
+        nnGroundBounce * (0.35 + 0.65 * selfTrans);
+
     vec3 lightningLit = vec3(0.55, 0.68, 1.00) * (lightningFlash * 0.18 * selfTrans);
 
-    vec3 radiance = (directLit + ambientLit + lightningLit) * brightness;
-    float aerialMix = (1.0 - exp(-t / max(fadeDistance * 1.35, 18000.0))) * 0.45;
-    radiance = mix(radiance, skyRayColor, aerialMix);
+    vec3 radiance = (directLit + ambientLit + groundLit + lightningLit) * brightness;
+
+    // Exact Hillaire closed-form spectral RGB camera->cirrus atmospheric transmittance (T_path)
+    float camAltKm = clamp(max(origin.y, 0.0) * 0.001, 0.02, 14.0);
+    float hitAltKm = max(clamp(cirrusAltKm * 0.72, 5.5, 11.5), camAltKm + 0.5);
+    vec3 tCamTop = skyHilTransmittanceToTop(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + camAltKm, clamp(direction.y, 0.004, 1.0));
+    vec3 tHitTop = max(skyHilTransmittanceToTop(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + hitAltKm, clamp(dot(direction, localUp), 0.004, 1.0)), vec3(1.0e-4));
+    vec3 tPath = clamp(tCamTop / tHitTop, vec3(0.0), vec3(1.0));
+    tPath = pow(max(tPath, vec3(1.0e-4)), vec3(clamp(cam.cloudAerialParams.x, 0.45, 2.0)));
+    tPath *= mix(0.25, 1.0, smoothstep(0.008, 0.095, direction.y));
+    radiance = radiance * tPath + skyRayColor * (vec3(1.0) - tPath);
+
     // Premultiply alpha & preserve crisp atmospheric integration into distant sky
     vec3 finalRgb = radiance * alpha;
     float finalTrans = 1.0 - alpha;

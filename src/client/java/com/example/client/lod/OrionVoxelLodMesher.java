@@ -1554,9 +1554,9 @@ public final class OrionVoxelLodMesher {
                             final int lightBin;
                             if (curMat == 4) {
                                 lightBin = 15;
-                            } else if (faceLight >= 9) {
+                            } else if (faceLight >= 10) {
                                 lightBin = 8 + colorFam;
-                            } else if (faceLight >= 3) {
+                            } else if (faceLight >= 5) {
                                 lightBin = 1 + colorFam;
                             } else {
                                 lightBin = 0;

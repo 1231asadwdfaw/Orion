@@ -369,6 +369,7 @@ vec3 postTimeOfDayGrade(vec3 c)
     float wBlue = smoothstep(-0.16, -0.05, sunEl) * (1.0 - smoothstep(-0.04, 0.04, sunEl)) * clearW;
     float wDawn = (1.0 - eveningW) * smoothstep(-0.04, 0.02, sunEl) * (1.0 - smoothstep(0.08, 0.22, sunEl)) * clearW;
     float wDusk = eveningW * smoothstep(-0.04, 0.03, sunEl) * (1.0 - smoothstep(0.10, 0.28, sunEl)) * clearW;
+    float wAft = smoothstep(0.20, 0.30, sunEl) * (1.0 - smoothstep(0.42, 0.56, sunEl)) * clearW;
     float wMid = smoothstep(0.28, 0.56, sunEl) * clearW;
     float wNight = smoothstep(-0.08, -0.20, sunEl) * clearW;
 
@@ -376,17 +377,20 @@ vec3 postTimeOfDayGrade(vec3 c)
     float shadowM = (1.0 - smoothstep(0.0, 0.50, luma)) * smoothstep(0.003, 0.04, luma);
     float highM = smoothstep(0.45, 0.96, luma);
 
-    vec3 shTint = wBlue * vec3(-0.018, -0.004, 0.026)
-                + wDawn * vec3(-0.010, 0.002, 0.014)
-                + wDusk * vec3(-0.012, -0.006, 0.020)
-                + wNight * vec3(-0.010, -0.003, 0.016);
-    vec3 hiTint = wBlue * vec3(0.012, -0.004, 0.016)
-                + wDawn * vec3(0.018, 0.006, -0.012)
-                + wDusk * vec3(0.024, 0.004, -0.022)
-                + wNight * vec3(0.0, 0.003, 0.008);
+    vec3 shTint = wBlue * vec3(-0.042, -0.010, 0.062)
+                + wDawn * vec3(-0.022, 0.004, 0.034)
+                + wDusk * vec3(-0.030, -0.018, 0.048)
+                + wAft * vec3(-0.010, 0.0, 0.016)
+                + wNight * vec3(-0.024, -0.008, 0.038);
+    vec3 hiTint = wBlue * vec3(0.024, -0.008, 0.036)
+                + wDawn * vec3(0.048, 0.018, -0.028)
+                + wDusk * vec3(0.068, 0.014, -0.052)
+                + wAft * vec3(0.024, 0.010, -0.016)
+                + wMid * vec3(0.006, 0.008, 0.012)
+                + wNight * vec3(-0.008, 0.006, 0.024);
     c = max(c + shTint * shadowM + hiTint * highM, vec3(0.0));
 
-    float vib = 0.05 * wBlue + 0.06 * wDawn + 0.08 * wDusk;
+    float vib = 0.10 * wBlue + 0.12 * wDawn + 0.16 * wDusk + 0.05 * wAft + 0.04 * wMid;
     if(vib > 1.0e-4)
     {
         float vl = dot(c, GRADE_LUMA);
@@ -397,7 +401,7 @@ vec3 postTimeOfDayGrade(vec3 c)
         c = mix(vec3(vl), c, clamp(1.0 + amount, 0.0, 2.0));
     }
 
-    float todContrast = 1.0 + 0.04 * wBlue + 0.04 * wDusk + 0.02 * wMid;
+    float todContrast = 1.0 + 0.09 * wBlue + 0.05 * wDawn + 0.10 * wDusk + 0.04 * wMid;
     if(abs(todContrast - 1.0) > 1.0e-4)
     {
         c = vec3(postBoundedContrastChannel(c.r, todContrast, 0.45),

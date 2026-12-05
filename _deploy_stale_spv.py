@@ -338,6 +338,7 @@ def collect_targets():
     add('vpt_restir_spatial.comp', 'vpt_restir_spatial.comp.spv', [])
     add('vpt_sparse_compact.comp', 'vpt_sparse_compact.comp.spv', [])
     add('vpt_k2loc_compact.comp', 'vpt_k2loc_compact.comp.spv', [])
+    add('orion_lod.frag', 'orion_lod_solid.frag.spv', ['-DORION_LOD_SOLID_NO_DISCARD=1'])
     add('vpt_k1_glass_compact.comp', 'vpt_k1_glass_compact.comp.spv', [])
     add('vpt_sharc_compact.comp', 'vpt_sharc_compact.comp.spv', [])
     add('vpt_k2_mega_compact.comp', 'vpt_k2_mega_compact.comp.spv', [])

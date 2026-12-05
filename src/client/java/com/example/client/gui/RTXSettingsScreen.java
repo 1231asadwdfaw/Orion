@@ -1174,10 +1174,11 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                         case 2 -> "波浪层积云 / 云街";
                                         case 3 -> "高积云 / 荚状波云";
                                         case 4 -> "四形态同天共存";
+                                        case 5 -> "双层火烧云 (薄高积+低积云)";
                                         default -> "自然积云 (经典)";
                                 }),
                                 this.pendingCloudMorphMode)
-                                .withValues(0, 1, 2, 3, 4)
+                                .withValues(0, 1, 2, 3, 4, 5)
                                 .create(Component.literal("云形态模式"),
                                                 (button, mode) -> this.pendingCloudMorphMode = mode));
                 this.addOptionRow(CycleButton.builder(
@@ -4003,7 +4004,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 size = 0.55f;
                                 cloudType = 0.40f;
                                 silver = 1.45f;
-                                sunsetWarmth = 1.45f;
+                                sunsetWarmth = 1.60f;
                                 aerial = 1.25f;
                                 stormDarkness = 1.10f;
                                 gapStrength = 3.00f;
@@ -4015,9 +4016,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 profileCurve = 1.15f;
                                 wispy = 1.10f;
                                 powder = 0.85f;
-                                morphMode = 4;
+                                morphMode = 5;
                                 anvilStrength = 0.85f;
-                                waveDeckStrength = 0.90f;
+                                waveDeckStrength = 1.35f;
                         }
                         case 4 -> {
                                 coverage = 0.62f;

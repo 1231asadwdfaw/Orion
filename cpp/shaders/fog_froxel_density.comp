@@ -39,8 +39,8 @@ layout(push_constant) uniform FogFroxelPush
 // Calibrated so near-field stays crystal clear except inside 3D clumps, rain mist, or sunbeams.
 const float FOG_CLUMP_EXTINCTION_UNIT   = 0.0040;
 const float FOG_RAIN_MIST_UNIT          = 0.0048;
-const float FOG_SHAFT_CARRIER_UNIT      = 0.00055;
-const float FOG_SHAFT_SCALE_HEIGHT      = 32.0;
+const float FOG_SHAFT_CARRIER_UNIT      = 0.00088;
+const float FOG_SHAFT_SCALE_HEIGHT      = 56.0;
 const float FOG_SIGMA_CLAMP             = 0.25;
 
 shared float sTileMaxDist[4][4];
@@ -144,15 +144,6 @@ void main()
     const int layers = max(int(pc.params.x + 0.5), 2);
     const int segmentCount = layers - 1;
     const float maxDistance = max(pc.params.y > 1.0 ? pc.params.y : cam.cloudParams8.w, 16.0);
-    const vec2 farBgUv = (vec2(coord.xy) + 0.5) / vec2(max(size.xy, ivec2(1)));
-    const vec2 farBgNdc = vec2(farBgUv.x * 2.0 - 1.0, 1.0 - farBgUv.y * 2.0);
-    const vec4 farBgViewH = cam.projInverse * vec4(farBgNdc, 1.0, 1.0);
-    const vec3 farBgViewDir = normalize(abs(farBgViewH.w) > 1.0e-6 ? farBgViewH.xyz / farBgViewH.w : farBgViewH.xyz);
-    const float farBgCos = max(-farBgViewDir.z, 0.25);
-    const vec4 farClipRef = cam.projectionMatrix * vec4(0.0, 0.0, -(maxDistance * 0.96 * farBgCos), 1.0);
-    const float farBgRawThresh = (abs(farClipRef.w) > 1.0e-6)
-        ? max(farClipRef.z / farClipRef.w, 1.0e-5)
-        : 1.0e-5;
 
     // Conservative full-tile depth bounds scan (unsigned arithmetic avoids OpSMod).
     {
@@ -188,7 +179,7 @@ void main()
                 const ivec2 dCoord = pxMin + ivec2(int(uDx), int(uDy));
                 const vec2 snappedUv = (vec2(dCoord) + 0.5) / vec2(depthSize);
                 const float d = texelFetch(sceneDepth, dCoord, 0).r;
-                if(d <= farBgRawThresh)
+                if(d <= 1.0e-5)
                 {
                     laneHasSky = 1u;
                 }
@@ -305,7 +296,7 @@ void main()
                 const uint uDx = uIdx % uSpanX;
                 const uint uDy = uIdx / uSpanX;
                 const ivec2 dCoord = pxMin + ivec2(int(uDx), int(uDy));
-                if(texelFetch(sceneDepth, dCoord, 0).r <= farBgRawThresh)
+                if(texelFetch(sceneDepth, dCoord, 0).r <= 1.0e-5)
                 {
                     const vec2 snappedUv = (vec2(dCoord) + 0.5) / vec2(depthSize);
                     const vec2 dSolid = snappedUv - solidCentroid;
@@ -455,10 +446,9 @@ void main()
         const vec3 sunDir = sunDirection();
         const float sunElev = sunDir.y;
         const float goldenWeight = skySunGoldenHourWeight(sunElev);
-        const float morningWeight = (1.0 - twilightEveningWeight()) *
-            smoothstep(-0.08, 0.06, sunElev) * (1.0 - smoothstep(0.18, 0.42, sunElev));
+        const float twilightBand = smoothstep(-0.06, 0.04, sunElev) * (1.0 - smoothstep(0.18, 0.40, sunElev));
         const float dawnFactor = mix(1.0, dawnBoostSetting,
-            clamp(max(goldenWeight, morningWeight), 0.0, 1.0));
+            clamp(max(goldenWeight, twilightBand * mix(0.85, 1.0, 1.0 - twilightEveningWeight())), 0.0, 1.0));
 
         // Ground-anchored height band: fixes -64/-64 settings dragging effectiveTop underground.
         const float bandTop = max(cam.cloudParams7.z, cam.cloudParams7.w);
@@ -564,6 +554,7 @@ void main()
             const float macroFlow = mix(0.88, 1.12, fbmMacro);
             carrierSigmaT = godRayIntensity * FOG_SHAFT_CARRIER_UNIT *
                 clamp(effectiveDensity, 0.35, 2.2) *
+                mix(1.0, min(dawnFactor, 2.2), 0.75) *
                 shaftHeightProfile * rainShaftFade * shaftDistEnv * macroFlow;
         }
 

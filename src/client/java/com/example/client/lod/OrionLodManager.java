@@ -331,6 +331,15 @@ public final class OrionLodManager {
         NativeVulkan.updateOrionLodCamera(cameraPos.x, cameraPos.y, cameraPos.z, vanillaRd);
 
         frameCounter++;
+        if ((frameCounter % 10L) == 0L) {
+            final long[] evicted = NativeVulkan.drainEvictedOrionLodKeys();
+            if (evicted != null && evicted.length > 0) {
+                for (long ek : evicted) {
+                    GEN_SCHEDULED_KEYS.remove(ek);
+                }
+                planIncomplete = true;
+            }
+        }
         // 1. 每帧更新 128x128 逐区块原版占用掩码（仅内部 4 邻全就绪区块置 1，消除边界闪烁与 DLSS-RR 滞留）
         updateVanillaChunkMask(level, cameraPos, vanillaRd);
 
@@ -627,7 +636,7 @@ public final class OrionLodManager {
             }
             final int camColX = Math.floorDiv((int) Math.floor(cam.x), colBlocks);
             final int camColZ = Math.floorDiv((int) Math.floor(cam.z), colBlocks);
-            final int colR = Math.max(1, (int) Math.ceil(ringMax / colBlocks));
+            final int colR = Math.max(1, (int) Math.ceil((ringMax + colBlocks) / colBlocks));
 
             for (int dz = -colR; dz <= colR; dz++) {
                 for (int dx = -colR; dx <= colR; dx++) {
@@ -687,9 +696,12 @@ public final class OrionLodManager {
         }
         final int q = Math.max(0, Math.min(4, quality));
         final double effUnit = Math.max(DH_UNIT_BLOCKS[q], vanillaBlocks + 32.0);
-        final double prevBoundary = effUnit * Math.pow(DH_QUAD_BASE[q], lod);
         final double colBlocks = 32.0 * XZ_STEP[lod];
-        return Math.max(0.0, prevBoundary - colBlocks);
+        if (lod == 2) {
+            return Math.max(0.0, effUnit * DH_QUAD_BASE[q] - 2.0 * colBlocks);
+        }
+        final double prevBoundary = effUnit * Math.pow(DH_QUAD_BASE[q], lod);
+        return Math.max(0.0, prevBoundary - 2.0 * colBlocks);
     }
 
     private static double ringMaxForLod(int lod, double maxBlocks, int quality, double vanillaBlocks) {
@@ -777,6 +789,14 @@ public final class OrionLodManager {
         int ops = 0;
         while (true) {
             try {
+                if (!OrionLodBlockAtlas.isReady()) {
+                    Thread.sleep(50L);
+                    continue;
+                }
+                if (NativeVulkan.isLoaded() && NativeVulkan.getOrionLodPendingCount() >= 1536) {
+                    Thread.sleep(10L);
+                    continue;
+                }
                 ColTask polled = queue.poll();
                 if (polled == null && isNear) {
                     polled = FAR_QUEUE.poll();

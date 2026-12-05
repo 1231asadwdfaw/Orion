@@ -131,12 +131,23 @@ void main()
             throughput *= stepT;
         }
 
-        // Apply matching ToD Dawn/Dusk horizon tint + overcast desaturation/dimming
+        // Apply matching ToD Dawn/Dusk/BlueHour/Afternoon aerial perspective tint + overcast desaturation/dimming
         float eveningW = twilightEveningWeight();
-        float twilightW = smoothstep(-0.10, 0.0, sunDir.y) * (1.0 - smoothstep(0.06, 0.22, sunDir.y)) * (1.0 - rain * 0.85);
+        float clearAp = 1.0 - rain * 0.85;
+        float twilightW = smoothstep(-0.14, 0.0, sunDir.y) * (1.0 - smoothstep(0.06, 0.22, sunDir.y)) * clearAp;
+        float wBlueAp = smoothstep(-0.16, -0.05, sunDir.y) * (1.0 - smoothstep(-0.04, 0.04, sunDir.y)) * clearAp;
+        float wAftAp = smoothstep(0.20, 0.30, sunDir.y) * (1.0 - smoothstep(0.42, 0.56, sunDir.y)) * clearAp;
         float sunSide = smoothstep(-0.15, 0.85, cosSun);
-        vec3 aerialTodTint = mix(vec3(1.0), mix(vec3(1.04, 0.99, 0.96), vec3(1.10, 0.96, 0.88), eveningW), sunSide * twilightW);
-        vec3 tintedScatter = accumScatter * aerialTodTint;
+        float antiSun = smoothstep(0.15, -0.75, cosSun);
+        vec3 sunSideTint = mix(vec3(1.18, 1.01, 0.88), vec3(1.36, 0.90, 0.66), eveningW);
+        vec3 antiSunTint = vec3(0.82, 0.89, 1.16);
+        vec3 aerialTodTint = mix(vec3(1.0), sunSideTint, sunSide * twilightW)
+                           * mix(vec3(1.0), antiSunTint, max(antiSun * twilightW, wBlueAp * 0.85))
+                           * mix(vec3(1.0), vec3(1.08, 1.01, 0.92), sunSide * wAftAp);
+        // Backlit golden Mie rim-haze boost toward rising/setting sun
+        float rimGlow = pow(clamp(cosSun * 0.5 + 0.5, 0.0, 1.0), 3.0) * twilightW;
+        vec3 rimTint = mix(vec3(1.15, 0.92, 0.68), vec3(1.24, 0.80, 0.50), eveningW);
+        vec3 tintedScatter = accumScatter * aerialTodTint * mix(vec3(1.0), rimTint, rimGlow * 0.22);
         float lumaS = dot(tintedScatter, vec3(0.2126, 0.7152, 0.0722));
         vec3 finalScatter = mix(tintedScatter, vec3(lumaS), rain * 0.55) *
             mix(1.0, 0.35, rain) *

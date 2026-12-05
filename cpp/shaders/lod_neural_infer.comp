@@ -89,7 +89,7 @@ vec3 lodNnLightFamilyColor(int fam)
     else if(fam == 5) col = vec3(0.76, 0.40, 1.00); // nether_portal / crying_obsidian / amethyst / pearlescent
     else if(fam == 6) col = vec3(0.46, 0.92, 0.56); // verdant_froglight / glow_lichen / sea_pickle
     float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    return col * (0.92 / max(luma, 0.18));
+    return col * (0.72 / max(luma, 0.18));
 }
 
 void main()
@@ -261,7 +261,7 @@ void main()
         vec3 oldEmissiveTint = mix(vec3(1.0, 0.48, 0.14), vec3(1.0), 0.30);
         float emScale = mix(5.8, 4.2, lodDayFactor);
         vec3 oldEm = lodLinEmissive * oldEmissiveTint * emScale;
-        float emNightMul = mix(1.60, 0.80, lodDayFactor);
+        float emNightMul = mix(1.15, 0.78, lodDayFactor);
         vec3 newEm = lodLinEmissive * (emScale * emNightMul);
         vec3 L_surf_new = max(L_surf + (newEm - oldEm), vec3(0.0));
         vec3 L_out_new = L_surf_new * apT + apInscatter;
@@ -330,53 +330,53 @@ void main()
         if(aux4 >= 1 && aux4 <= 7)
         {
             fam = aux4 - 1;
-            newCityLight = 0.48;
+            newCityLight = 0.22;
         }
         else if(aux4 >= 8 && aux4 <= 14)
         {
             fam = aux4 - 8;
-            newCityLight = 1.15;
+            newCityLight = 0.68;
         }
         else if(aux4 == 15)
         {
             fam = 0;
-            newCityLight = 1.15;
+            newCityLight = 0.68;
         }
 
         vec3 newCity = vec3(0.0);
         if(newCityLight > 0.001 && newNightBoost > 0.001)
         {
             vec3 trueLightCol = lodNnLightFamilyColor(fam);
-            float floorBand = step(0.24, fract(worldPosStable.y * 0.333333));
-            float bayBand = step(0.18, fract((worldPosStable.x + worldPosStable.z) * 0.5));
+            float floorBand = step(0.30, fract(worldPosStable.y * 0.333333));
+            float bayBand = step(0.24, fract((worldPosStable.x + worldPosStable.z) * 0.5));
             vec3 officeId = floor(vec3((worldPosStable.x + worldPosStable.z) * 0.5, worldPosStable.y * 0.333333, (worldPosStable.x - worldPosStable.z) * 0.5));
             float officeRand = fract(sin(dot(officeId, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
 
             if(lodMatClass == 3)
             {
                 float glassBay = floorBand * bayBand;
-                float litThreshold = (aux4 >= 8) ? 0.28 : 0.48;
+                float litThreshold = (aux4 >= 8) ? 0.52 : 0.72;
                 float litRoom = step(litThreshold, officeRand);
                 float litStrength = (aux4 >= 8)
-                    ? mix(0.45, mix(1.15, 1.75, officeRand), litRoom)
-                    : mix(0.22, mix(0.85, 1.45, officeRand), litRoom);
-                float glassWindowGlow = mix(0.18, litStrength, glassBay);
-                newCity = mix(lodLinAlb, trueLightCol, 0.78) * (newCityLight * 2.10 * glassWindowGlow * newNightBoost);
+                    ? mix(0.18, mix(0.85, 1.35, officeRand), litRoom)
+                    : mix(0.08, mix(0.55, 1.05, officeRand), litRoom);
+                float glassWindowGlow = mix(0.06, litStrength, glassBay);
+                newCity = mix(lodLinAlb, trueLightCol, 0.78) * (newCityLight * 1.45 * glassWindowGlow * newNightBoost);
             }
             else
             {
-                float newWallWeight = mix(1.0, 0.45, smoothstep(0.35, 0.75, abs(lodN.y)));
-                newCity = lodLinAlb * trueLightCol * (newCityLight * 0.95 * newWallWeight * newNightBoost);
+                float newWallWeight = mix(1.0, 0.18, smoothstep(0.35, 0.75, abs(lodN.y)));
+                newCity = lodLinAlb * trueLightCol * (newCityLight * 0.38 * newWallWeight * newNightBoost);
 
-                float newFarWinFade = smoothstep(96.0, 190.0, lodDist);
+                float newFarWinFade = smoothstep(110.0, 210.0, lodDist);
                 if(newFarWinFade > 0.01 && abs(lodN.y) < 0.5)
                 {
-                    float wallWinMask = step(0.28, fract(worldPosStable.y * 0.333333))
-                                      * step(0.24, fract((worldPosStable.x + worldPosStable.z) * 0.5));
-                    float wallLitThresh = (aux4 >= 8) ? 0.42 : 0.64;
+                    float wallWinMask = step(0.42, fract(worldPosStable.y * 0.333333))
+                                      * step(0.38, fract((worldPosStable.x + worldPosStable.z) * 0.5));
+                    float wallLitThresh = (aux4 >= 8) ? 0.68 : 0.84;
                     float wallWinOn = step(wallLitThresh, officeRand) * wallWinMask;
-                    float winBri = mix(0.75, 1.35, fract(officeRand * 7.13));
-                    float winGain = (aux4 >= 8) ? (2.35 * winBri) : (1.55 * winBri);
+                    float winBri = mix(0.72, 1.25, fract(officeRand * 7.13));
+                    float winGain = (aux4 >= 8) ? (1.35 * winBri) : (0.95 * winBri);
                     newCity += trueLightCol * (wallWinOn * newCityLight * winGain * newFarWinFade * newNightBoost);
                 }
             }
