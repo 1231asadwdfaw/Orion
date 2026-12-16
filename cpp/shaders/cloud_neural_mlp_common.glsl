@@ -134,20 +134,29 @@ void ncExtractNeuralFeatures(
     out float outIceFrac)
 {
     float dh = 0.0;
-    float d0 = ncSampleDensity(posAlt, camAlt, 1.0, false, p, cloudMapTex, baseTex, detailTex, dh);
+    float d0 = ncSampleDensity(posAlt, camAlt, 1.4, true, p, cloudMapTex, baseTex, detailTex, dh);
 
     vec3 eL, eU, eS;
     ncSunBasis(lDir, eL, eU, eS);
 
     float sunNear = ncSampleDensity(posAlt + eL *   60.0, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 140.0
                   + ncSampleDensity(posAlt + eL *  240.0, camAlt, 1.2, true, p, cloudMapTex, baseTex, detailTex, dh) * 260.0;
-    float sunMid680  = ncSampleDensity(posAlt + eL *  680.0, camAlt, 1.4, true, p, cloudMapTex, baseTex, detailTex, dh) * 600.0;
-    float sunMid1500 = ncSampleDensity(posAlt + eL * 1500.0, camAlt, 1.6, true, p, cloudMapTex, baseTex, detailTex, dh) * 1200.0;
+    float sunMid680  = ncSampleDensity(posAlt + eL *  680.0, camAlt, 1.5, true, p, cloudMapTex, baseTex, detailTex, dh) * 600.0;
+    float d1400 = ncSampleDensity(posAlt + eL *  1400.0, camAlt, 1.8, true, p, cloudMapTex, baseTex, detailTex, dh);
+    float d2800 = ncSampleDensity(posAlt + eL *  2800.0, camAlt, 2.0, true, p, cloudMapTex, baseTex, detailTex, dh);
+    float d5200 = ncSampleDensity(posAlt + eL *  5200.0, camAlt, 2.2, true, p, cloudMapTex, baseTex, detailTex, dh);
+    float d8800 = ncSampleDensity(posAlt + eL *  8800.0, camAlt, 2.4, true, p, cloudMapTex, baseTex, detailTex, dh);
+    float d14500 = ncSampleDensity(posAlt + eL * 14500.0, camAlt, 2.6, true, p, cloudMapTex, baseTex, detailTex, dh);
+    float s1400 = (d1400 / (1.0 + d1400 * 140.0)) * 1050.0;
+    float s2800 = (d2800 / (1.0 + d2800 * 180.0)) * 1800.0;
+    float s5200 = (d5200 / (1.0 + d5200 * 180.0)) * 2600.0;
+    float s8800 = (d8800 / (1.0 + d8800 * 180.0)) * 3400.0;
+    float s14500 = (d14500 / (1.0 + d14500 * 180.0)) * 4200.0;
+    float sunMid1500 = s1400;
     float sunMid = sunMid680 + sunMid1500;
-    float sunFar  = ncSampleDensity(posAlt + eL * 4000.0, camAlt, 1.8, true, p, cloudMapTex, baseTex, detailTex, dh) * 3200.0
-                  + ncSampleDensity(posAlt + eL * 9500.0, camAlt, 2.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 6400.0;
-    float sunUltraFar = ncSampleDensity(posAlt + eL * 18500.0, camAlt, 2.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 9000.0;
-    outT1Far = exp(-(sunMid1500 + sunFar + sunUltraFar * 0.45));
+    float sunFar = s2800 + s5200 + s8800;
+    float sunUltraFar = s14500;
+    outT1Far = exp(-(sunMid1500 + sunFar * 0.85 + sunUltraFar * 0.40));
 
     float antiSunOD = ncSampleDensity(posAlt - eL * 280.0, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 340.0
                     + ncSampleDensity(posAlt - eL * 720.0, camAlt, 1.2, true, p, cloudMapTex, baseTex, detailTex, dh) * 480.0;

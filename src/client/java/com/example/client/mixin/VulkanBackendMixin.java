@@ -809,6 +809,22 @@ public class VulkanBackendMixin {
         VulkanPhysicalDevice physicalDevice = RTX_DEVICE.get();
         if (physicalDevice != null) {
             injectStreamlineExtensionsAndFeatures(new HashSet<>(featureSet.extensions()), physicalDevice, features);
+            // Only this redirect returns the feature set used to create the device.
+            // The extension redirect operates on a temporary copy.
+            if (NativeVulkan.rtActive && NativeVulkan.isLoaded()) {
+                boolean mdi;
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    VkPhysicalDeviceFeatures2 available = VkPhysicalDeviceFeatures2.calloc(stack).sType$Default();
+                    VK12.vkGetPhysicalDeviceFeatures2(physicalDevice.vkPhysicalDevice(), available);
+                    mdi = available.features().multiDrawIndirect()
+                            && available.features().drawIndirectFirstInstance();
+                }
+                if (mdi) {
+                    features.add(new VulkanFeature(VK10_FEATURES_STRUCT, "multiDrawIndirect"));
+                    features.add(new VulkanFeature(VK10_FEATURES_STRUCT, "drawIndirectFirstInstance"));
+                }
+                NativeVulkan.setOrionLodMultiDraw(mdi);
+            }
         }
         return features;
     }

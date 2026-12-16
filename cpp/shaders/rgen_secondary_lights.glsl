@@ -574,7 +574,7 @@ float radianceScale =
             decodeLocalLightColor(
                 typeCode
             ) *
-            radianceScale;
+            radianceScale * flameIntensity(typeCode, ivec3(floor(worldPosEmission.xyz)));
 
 
         accumulatedSecondaryLocal +=

@@ -19,9 +19,11 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.particle.Particle;
 import net.minecraft.client.particle.SingleQuadParticle;
@@ -57,6 +59,28 @@ public final class ParticleRtCapture {
     private static final int MAX_RT_WEATHER_QUADS = MAX_RT_RAIN_DROPS * 2;
     private static final float RT_RAIN_REACHABLE_FRACTION = 0.077F;
     private static float weatherRainHalfWidth = 0.039F;
+    // Subtract before conversion to float so long system uptimes don't quantize the gusts.
+    private static final long WEATHER_EPOCH_NS = System.nanoTime();
+    private record RainStyle(int color, float tiltX, float tiltZ) {}
+
+    // Shared by Java and Rust, evaluated once per weather rebuild, never per drop.
+    private static RainStyle rainStyle(RTXSettingsConfig.RainSettings look, float rain, float thunder, float seconds) {
+        var wind = RTXSettingsConfig.getWindSettings();
+        double surge = Math.sin(seconds * 0.85);
+        double flutter = Math.sin(seconds * 2.31 + 1.7);
+        double angle = Math.toRadians(wind.angleDeg()) + wind.gust() * (0.22 * surge - 0.09 * flutter);
+        double gust = 1.0 + wind.gust() * (0.55 * surge + 0.25 * flutter);
+        // Positive lift is the top of the streak, upwind of the impact.
+        double tilt = -Math.min(0.82, 0.34 * wind.strength() * gust * (0.45 + 0.55 * rain + 0.24 * thunder));
+
+        // Compress highlights before packing RGB so bright rain retains its tint.
+        float excess = Math.max(look.brightness() - 0.75F, 0.0F);
+        float gain = Math.min(look.brightness(), 0.75F) + excess / (1.0F + 4.0F * excess);
+        int color = ARGB.colorFromFloat(look.opacity(), RT_RAIN_TINT_RED * gain,
+                RT_RAIN_TINT_GREEN * gain, RT_RAIN_TINT_BLUE * gain);
+        return new RainStyle(color, (float)(Math.cos(angle) * tilt), (float)(Math.sin(angle) * tilt));
+    }
+
     private static final float RT_RAIN_TINT_RED = 228.0F / 255.0F;
     private static final float RT_RAIN_TINT_GREEN = 238.0F / 255.0F;
     private static final float RT_RAIN_TINT_BLUE = 245.0F / 255.0F;
@@ -224,6 +248,7 @@ public final class ParticleRtCapture {
      * handle values are only valid within that atlas lifetime.
      */
     public static void invalidateTextureCache() {
+        AmbientParticles.reset();
         Arrays.fill(publishedViews, 0L);
         Arrays.fill(publishedSamplers, 0L);
         publishedRainStreakView = 0L;
@@ -375,7 +400,23 @@ public final class ParticleRtCapture {
                 rotation.x, rotation.y, rotation.z, rotation.w, color, 0);
     }
 
+    // Append only after the nearest-particle heap has finished. Never evict a vanilla particle.
+    static void appendAmbient(net.minecraft.client.renderer.texture.TextureAtlasSprite sprite,
+            float x, float y, float z, float size, Quaternionf rotation, int color, boolean ember,
+            float dx, float dy, float dz) {
+        if (nearestCount >= genericParticleBudget || nearestCount >= nearest.length) return;
+        Quad q = nearest[nearestCount++];
+        q.set(x*x+y*y+z*z,1,x,y,z,size,sprite.getU0(),sprite.getU1(),sprite.getV0(),sprite.getV1(),
+                rotation.x,rotation.y,rotation.z,rotation.w,color,ember ? 1 : 0);
+        q.dx = dx;
+        q.dy = dy;
+        q.dz = dz;
+    }
+
     public static void endFrame() {
+        if (cachedAtlasTextures[0] instanceof TextureAtlas atlas) {
+            AmbientParticles.append(atlas,genericParticleBudget,genericParticleBudget-nearestCount);
+        }
         final boolean rustWeather = RUST_WEATHER && weatherRustSnapshotReady;
         if (rustWeather || weatherQuadCount + nearestCount > 0) {
             particleVertices.clear();
@@ -476,16 +517,11 @@ public final class ParticleRtCapture {
                 (int)((64.0F + rain * 192.0F) * RT_RAIN_DENSITY_SCALE *
                         RTXSettingsConfig.getRainSettings().densityScale());
         int dropCount = Math.min(requestedDrops, MAX_RT_RAIN_DROPS);
-        float seconds = System.nanoTime() * 1.0e-9F;
+        final float seconds = (System.nanoTime() - WEATHER_EPOCH_NS) * 1.0e-9F;
         RTXSettingsConfig.RainSettings rainLook = RTXSettingsConfig.getRainSettings();
         final float rainScale = rainLook.streakLength() * 0.5F;
         weatherRainHalfWidth = rainHalfWidthBlocks(rainLook);
-        final float rainBrightness = rainLook.brightness();
-        final int rainColor = ARGB.colorFromFloat(
-                rainLook.opacity(),
-                Math.min(RT_RAIN_TINT_RED * rainBrightness, 1.0F),
-                Math.min(RT_RAIN_TINT_GREEN * rainBrightness, 1.0F),
-                Math.min(RT_RAIN_TINT_BLUE * rainBrightness, 1.0F));
+        final RainStyle style = rainStyle(rainLook, rain, minecraft.level.getThunderLevel(1.0F), seconds);
         RTXSettingsConfig.SnowSettings snowLook = RTXSettingsConfig.getSnowSettings();
         int snowCellCount = Math.min(
                 (int)((64.0F + rain * 192.0F)
@@ -510,12 +546,6 @@ public final class ParticleRtCapture {
         final float anyFill = Math.max(rainFill, snowFill);
         final float playerX = (float)minecraft.player.getX();
         final float playerZ = (float)minecraft.player.getZ();
-        final float gust = 1.0F
-                + 0.35F * (float)Math.sin(seconds * 0.85F)
-                + 0.20F * (float)Math.sin(seconds * 2.31F + 1.7F);
-        final float rainWindScale = (0.45F + 0.55F * rain) * gust;
-        final float rainWindX = 0.32F * rainWindScale;
-        final float rainWindZ = 0.11F * rainWindScale;
 
         if (!RustBridge.available()) {
             return;
@@ -529,8 +559,8 @@ public final class ParticleRtCapture {
         pbuf.putInt(anchorX).putInt(anchorZ);
         pbuf.putInt(WEATHER_GRID_SIZE).putInt(MAX_RT_RAIN_DROPS).putInt(MAX_RT_WEATHER_QUADS);
         pbuf.putFloat(anyFill).putFloat(rainFill).putFloat(snowFill);
-        pbuf.putFloat(rainScale).putFloat(weatherRainHalfWidth).putFloat(rainWindX).putFloat(rainWindZ);
-        pbuf.putInt(rainColor).putInt(snowColor);
+        pbuf.putFloat(rainScale).putFloat(weatherRainHalfWidth).putFloat(style.tiltX()).putFloat(style.tiltZ());
+        pbuf.putInt(style.color()).putInt(snowColor);
         pbuf.putFloat(cameraRotation.x).putFloat(cameraRotation.y)
                 .putFloat(cameraRotation.z).putFloat(cameraRotation.w);
         pbuf.putFloat(snowLook.fallSpeedScale()).putFloat(snowLook.swayBlocks())
@@ -595,6 +625,29 @@ public final class ParticleRtCapture {
         weatherRustSnapshotReady = true;
     }
 
+    // Small camera-facing beads from the round half of the weather atlas.
+    // Four rising jets separate, fall under gravity and shrink before landing.
+    private static void appendRainImpact(Quaternionf camera, float x, float y, float z,
+            float age, int seed, float size, int color) {
+        float spin = unitFromSeed(hashWeatherSeed(seed)) * 6.2831853F;
+        for (int j = 0; j < 4; ++j) {
+            int bits = hashWeatherSeed(seed ^ (j + 1) * 0x7feb352d);
+            float a = spin + j * 1.5707963F + unitFromSeed(bits) * 0.78F;
+            float v = (0.88F + 0.77F * unitFromSeed(hashWeatherSeed(bits))) * size;
+            float h = age * (v - 4.905F * age);
+            if (h <= 0.0F) continue;
+            float radius = (0.012F + age * (0.34F + 0.32F * unitFromSeed(bits))) * size;
+            float scale = (0.016F + 0.014F * unitFromSeed(bits)) * size
+                    * (1.0F - smoothstep(0.09F, 0.30F, age));
+            if (scale < 0.005F) continue;
+            float u = (bits & 3) * 0.25F;
+            float v0 = RT_SNOW_TILE_V_BASE + ((bits >>> 2) & 3) * 0.125F;
+            appendWeatherQuad(x + radius * (float)Math.cos(a), y + h, z + radius * (float)Math.sin(a),
+                    scale, u, u + 0.25F, v0, v0 + 0.125F, camera.x, camera.y, camera.z, camera.w,
+                    color, RT_SNOW_MARKER);
+        }
+    }
+
     private static void buildRtWeather() {
         Minecraft minecraft = Minecraft.getInstance();
         if (minecraft.level == null || minecraft.player == null || !minecraft.level.isRaining()) {
@@ -610,16 +663,11 @@ public final class ParticleRtCapture {
                 (int)((64.0F + rain * 192.0F) * RT_RAIN_DENSITY_SCALE *
                         RTXSettingsConfig.getRainSettings().densityScale());
         int dropCount = Math.min(requestedDrops, MAX_RT_RAIN_DROPS);
-        float seconds = System.nanoTime() * 1.0e-9F;
+        final float seconds = (System.nanoTime() - WEATHER_EPOCH_NS) * 1.0e-9F;
         RTXSettingsConfig.RainSettings rainLook = RTXSettingsConfig.getRainSettings();
         final float rainScale = rainLook.streakLength() * 0.5F;
         weatherRainHalfWidth = rainHalfWidthBlocks(rainLook);
-        final float rainBrightness = rainLook.brightness();
-        final int rainColor = ARGB.colorFromFloat(
-                rainLook.opacity(),
-                Math.min(RT_RAIN_TINT_RED * rainBrightness, 1.0F),
-                Math.min(RT_RAIN_TINT_GREEN * rainBrightness, 1.0F),
-                Math.min(RT_RAIN_TINT_BLUE * rainBrightness, 1.0F));
+        final RainStyle style = rainStyle(rainLook, rain, minecraft.level.getThunderLevel(1.0F), seconds);
         RTXSettingsConfig.SnowSettings snowLook = RTXSettingsConfig.getSnowSettings();
         int snowCellCount = Math.min(
                 (int)((64.0F + rain * 192.0F)
@@ -646,13 +694,13 @@ public final class ParticleRtCapture {
         final float anyFill = Math.max(rainFill, snowFill);
         final float playerX = (float)minecraft.player.getX();
         final float playerZ = (float)minecraft.player.getZ();
+        var ripple = RTXSettingsConfig.getRainRippleSettings();
+        float splashSize = Math.max(0.62F, Math.min(1.42F, (float)Math.sqrt(ripple.size())));
+        final float rainBrightness = rainLook.brightness();
+        int splashColor = ARGB.colorFromFloat(Math.min(1.0F, rainLook.opacity()*1.55F),
+                Math.min(1.0F, 0.75F*rainBrightness), Math.min(1.0F, 0.88F*rainBrightness),
+                Math.min(1.0F, rainBrightness));
 
-        final float gust = 1.0F
-                + 0.35F * (float)Math.sin(seconds * 0.85F)
-                + 0.20F * (float)Math.sin(seconds * 2.31F + 1.7F);
-        final float rainWindScale = (0.45F + 0.55F * rain) * gust;
-        final float rainWindX = 0.32F * rainWindScale;
-        final float rainWindZ = 0.11F * rainWindScale;
 
         for (int cell = 0; cell < MAX_RT_RAIN_DROPS; ++cell) {
             int gridX = cell % WEATHER_GRID_SIZE;
@@ -694,6 +742,27 @@ public final class ParticleRtCapture {
                 continue;
             }
             float y = -12.0F + fract(phase - seconds * 0.65F) * 28.0F;
+            // Continue a falling streak analytically below its collision height.
+            // Use the existing column query and precipitation test. No extra grid scan.
+            float rangeSq = x*x + z*z;
+            float below = columnTop - (eyeY + y);
+            if (below > 0.0F && below < 5.46F && rangeSq < 60.0F && rangeSq > 0.20F
+                    && Math.abs(columnTop-eyeY) < 7.5F && ripple.strength() > 0.0F
+                    && unitFromSeed(hashWeatherSeed(seed ^ 0x48f58a31)) < Math.min(0.9F, 0.48F*rain*ripple.strength())) {
+                var pos = weatherProbe.set(blockX, columnTop-1, blockZ);
+                var surface = minecraft.level.getBlockState(pos);
+                var fluid = surface.getFluidState();
+                float base = columnTop - 1.0F;
+                if (fluid.is(net.minecraft.tags.FluidTags.WATER)) {
+                    base += fluid.getHeight(minecraft.level,pos);
+                } else if (fluid.isEmpty() && surface.isCollisionShapeFullBlock(minecraft.level,pos)) {
+                    base += 1.0F;
+                }
+                if (base > columnTop-1.0F) {
+                    float age = (below - (columnTop-base)) / 18.2F;
+                    if (age > 0.0F) appendRainImpact(cameraRotation,x,base-eyeY,z,age,seed,splashSize,splashColor);
+                }
+            }
             if (eyeY + y < columnTop) {
                 continue;
             }
@@ -712,10 +781,10 @@ public final class ParticleRtCapture {
             float v1 = v0 + 0.125F;
             appendWeatherQuad(x, y, z, streakScale, u0, u1, v0, v1,
                     0.0F, 0.0F, 0.0F, 1.0F,
-                    rainColor, RT_RAIN_MARKER, rainWindX, rainWindZ);
+                    style.color(), RT_RAIN_MARKER, style.tiltX(), style.tiltZ());
             appendWeatherQuad(x, y, z, streakScale, u0, u1, v0, v1,
                     0.0F, 0.70710677F, 0.0F, 0.70710677F,
-                    rainColor, RT_RAIN_MARKER, rainWindX, rainWindZ);
+                    style.color(), RT_RAIN_MARKER, style.tiltX(), style.tiltZ());
         }
     }
 
@@ -965,6 +1034,53 @@ public final class ParticleRtCapture {
     /** A texture uploaded by this class rather than by Minecraft's TextureManager. */
     private record OwnTexture(GpuTextureView view, GpuSampler sampler) {}
 
+    // Only the client thread touches this map. Workers decode classpath PNGs only.
+    // Removing a future transfers ownership of its image to the uploader or cleanup.
+    private static final Map<String, CompletableFuture<NativeImage>> pendingImages = new HashMap<>();
+
+    public static void predecodeWorldTextures() {
+        if (!rainStreakLoadAttempted) predecode(RAIN_STREAK_RESOURCE_PATH, "RAINSTREAK");
+        if (!starMapLoadAttempted) predecode(STAR_MAP_RESOURCE_PATH, "STARMAP");
+        if (!endSkyAtlasLoadAttempted) predecode(END_SKY_ATLAS_RESOURCE_PATH, "ENDSKY");
+    }
+
+    private static void predecode(String path, String tag) {
+        pendingImages.computeIfAbsent(path, key -> CompletableFuture.supplyAsync(() -> {
+            long start = System.nanoTime();
+            try (InputStream stream = ParticleRtCapture.class.getResourceAsStream(key)) {
+                if (stream == null) return null;
+                NativeImage image = NativeImage.read(stream);
+                System.out.println("[" + tag + "] predecodeUs=" + (System.nanoTime() - start) / 1000);
+                return image;
+            } catch (Exception failure) {
+                System.out.println("[" + tag + "] predecode failed, retry on upload: " + failure);
+                return null;
+            }
+        }, job -> Thread.ofPlatform().daemon().name("Orion-PNG-" + tag).start(job)));
+    }
+
+    public static void releasePendingTextures() {
+        for (var task : pendingImages.values()) {
+            task.thenAccept(image -> {
+                if (image != null) image.close();
+            });
+        }
+        pendingImages.clear();
+    }
+
+    private static NativeImage takeWorldImage(String path, String tag) throws java.io.IOException {
+        var task = pendingImages.remove(path);
+        if (task != null) {
+            NativeImage decoded = task.join();
+            if (decoded != null) return decoded;
+        }
+        try (InputStream stream = ParticleRtCapture.class.getResourceAsStream(path)) {
+            if (stream != null) return NativeImage.read(stream);
+            System.out.println("[" + tag + "] missing from the mod class path: " + path);
+            return null;
+        }
+    }
+
     /**
      * Uploads one of this mod's own textures straight off its class loader.
      *
@@ -986,37 +1102,32 @@ public final class ParticleRtCapture {
      */
     private static OwnTexture loadOwnTexture(
             String resourcePath, String logTag, String textureLabel) {
-        try (InputStream stream = ParticleRtCapture.class.getResourceAsStream(resourcePath)) {
-            if (stream == null) {
-                System.out.println("[" + logTag + "] missing from the mod class path: "
-                        + resourcePath);
-                return null;
-            }
-            NativeImage image = NativeImage.read(stream);
-            try {
-                GpuDevice device = RenderSystem.getDevice();
-                GpuTexture texture = device.createTexture(
-                        () -> textureLabel,
-                        GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_TEXTURE_BINDING,
-                        GpuFormat.RGBA8_UNORM,
-                        image.getWidth(),
-                        image.getHeight(),
-                        1,
-                        1);
-                device.createCommandEncoder().writeToTexture(texture, image);
-                GpuTextureView view = device.createTextureView(texture);
-                GpuSampler sampler = RenderSystem.getSamplerCache().getSampler(
-                        AddressMode.CLAMP_TO_EDGE,
-                        AddressMode.CLAMP_TO_EDGE,
-                        FilterMode.LINEAR,
-                        FilterMode.LINEAR,
-                        false);
-                System.out.println("[" + logTag + "] uploaded " + image.getWidth() + "x"
-                        + image.getHeight() + " from the mod class path");
-                return new OwnTexture(view, sampler);
-            } finally {
-                image.close();
-            }
+        long start = System.nanoTime();
+        try (NativeImage image = takeWorldImage(resourcePath, logTag)) {
+            if (image == null) return null;
+            long ready = System.nanoTime();
+            GpuDevice device = RenderSystem.getDevice();
+            GpuTexture texture = device.createTexture(
+                    () -> textureLabel,
+                    GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_TEXTURE_BINDING,
+                    GpuFormat.RGBA8_UNORM,
+                    image.getWidth(),
+                    image.getHeight(),
+                    1,
+                    1);
+            device.createCommandEncoder().writeToTexture(texture, image);
+            GpuTextureView view = device.createTextureView(texture);
+            GpuSampler sampler = RenderSystem.getSamplerCache().getSampler(
+                    AddressMode.CLAMP_TO_EDGE,
+                    AddressMode.CLAMP_TO_EDGE,
+                    FilterMode.LINEAR,
+                    FilterMode.LINEAR,
+                    false);
+            System.out.println("[" + logTag + "] uploaded " + image.getWidth() + "x"
+                    + image.getHeight() + " from the mod class path"
+                    + " waitOrDecodeUs=" + (ready - start) / 1000
+                    + " uploadCpuUs=" + (System.nanoTime() - ready) / 1000);
+            return new OwnTexture(view, sampler);
         } catch (Throwable failure) {
             System.out.println("[" + logTag + "] upload failed: " + failure);
             return null;

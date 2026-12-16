@@ -147,6 +147,7 @@ void main()
 
     // 2026-10-31：亮度按光源档案（×15 与上面的权重同量级口径）。
     vec3 radiance = decodeLocalLightColor(selectedType) *
+        flameIntensity(selectedType, ivec3(floor(selectedPosEmission.xyz))) *
         localLightProfileBrightness(selectedType, selectedPosEmission.w) * 15.0 *
         selectedAttenuation * energyScale;
 

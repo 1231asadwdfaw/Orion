@@ -1367,17 +1367,32 @@ static bool sectionSlabIsHostHeap(uint32_t memoryTypeIndex)
     return (s_cachedProperties.memoryHeaps[heapIndex].flags &
             VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0u;
 }
+// 2026-12-16: Also trim idle host-heap slabs (slabKeptMB=160 MB) when VRAM governor is over budget.
+static constexpr bool kVRAM_OVER_TRIM_HOST_SLABS_OPT = true;
+
 static size_t sectionSlabClassKeepSlabs(bool hostClass)
 {
-    return hostClass
-        ? SECTION_MEMORY_POOL_HOST_KEEP_SLABS
-        : sectionMemoryPoolEffectiveKeepSlabs();
+    if(hostClass)
+    {
+        if(kVRAM_OVER_TRIM_HOST_SLABS_OPT && g_vramGovernor.available && g_vramGovernor.over)
+        {
+            return 0u;
+        }
+        return SECTION_MEMORY_POOL_HOST_KEEP_SLABS;
+    }
+    return sectionMemoryPoolEffectiveKeepSlabs();
 }
 static VkDeviceSize sectionSlabClassKeepBytes(bool hostClass)
 {
-    return hostClass
-        ? SECTION_MEMORY_POOL_HOST_KEEP_BYTES
-        : sectionMemoryPoolEffectiveKeepBytes();
+    if(hostClass)
+    {
+        if(kVRAM_OVER_TRIM_HOST_SLABS_OPT && g_vramGovernor.available && g_vramGovernor.over)
+        {
+            return 0u;
+        }
+        return SECTION_MEMORY_POOL_HOST_KEEP_BYTES;
+    }
+    return sectionMemoryPoolEffectiveKeepBytes();
 }
 void releaseSectionMemory(
     uint32_t slabIndex,
@@ -1639,8 +1654,12 @@ void updateVramGovernor()
                 : static_cast<size_t>(3000u);
         }();
 
+        // 2026-12-16 Single-Digit FPS Fix: Never let the 3000 nonResident soft cap disable
+        // VRAM governor once used/budget >= 0.94 (prevents >1.00 WDDM PCIe paging).
+        static constexpr bool kVRAM_EMERGENCY_CEILING_OPT = true;
         if(sNonResidentOverExit > 0u &&
-           g_nonResidentSections.size() >= sNonResidentOverExit)
+           g_nonResidentSections.size() >= sNonResidentOverExit &&
+           (!kVRAM_EMERGENCY_CEILING_OPT || ratio < 0.94))
         {
             g_vramGovernor.over = false;
         }
@@ -2297,7 +2316,12 @@ namespace
         const uint64_t nowSerial = g_perfL10FrameSerial;
         size_t writeIndex = 0u;
         uint64_t flushed = 0u;
-        const bool capped = !force && g_pendingSectionDestroy.size() <= 256u;
+        // 2026-12-16 无损消峰：高速飞行积压 256~1024 段时改为高水位平滑排空（<=48 段 / 2.5ms），
+        // 仅超过 1024 段才解除上限，避免单帧全量销毁打出 pRsv 10+ ms 卡顿。
+        const size_t pendingCount = g_pendingSectionDestroy.size();
+        const bool capped = !force && pendingCount <= 1024u;
+        const uint64_t flushCountCap = (pendingCount > 256u) ? 48u : 16u;
+        const double flushBudgetMs = (pendingCount > 256u) ? 2.5 : 1.5;
         const auto flushStart = std::chrono::steady_clock::now();
 
         for(size_t i = 0u; i < g_pendingSectionDestroy.size(); ++i)
@@ -2312,10 +2336,10 @@ namespace
             const bool budgetReached =
                 capped &&
                 flushed > 0u &&
-                (flushed >= 16u ||
+                (flushed >= flushCountCap ||
                  std::chrono::duration<double, std::milli>(
                      std::chrono::steady_clock::now() - flushStart
-                 ).count() >= 1.5);
+                 ).count() >= flushBudgetMs);
 
             if((force || oldEnough) && !budgetReached)
             {
@@ -2624,14 +2648,30 @@ void reapSignaledRetirements()
         return;
     }
 
-    bool anyRetirementReleased = false;
+    // 2026-12-16 无损消峰：为退休槽回收加 1.5ms 分帧预算（至少释放 1 个已就绪槽保证前向推进；
+    // 仅当 2048 槽里空闲不足 128 个时解除上限），根治单帧集中 destroySectionASImmediate 造成
+    // 的 pRsv 9.75~11.48ms CPU 停顿。
+    uint32_t occupiedCount = 0u;
+    for(uint32_t i = 0u; i < SECTION_RETIREMENT_RING_SIZE; ++i)
+    {
+        if(g_sectionRetirementRing[i].occupied)
+        {
+            ++occupiedCount;
+        }
+    }
+    const bool applyBudget = (occupiedCount + 128u < SECTION_RETIREMENT_RING_SIZE);
+    const auto reapStart = std::chrono::steady_clock::now();
+    static uint32_t s_reapCursor = 0u;
+
+    uint32_t releasedCount = 0u;
 
     for(
-        uint32_t i = 0u;
-        i < SECTION_RETIREMENT_RING_SIZE;
-        ++i
+        uint32_t step = 0u;
+        step < SECTION_RETIREMENT_RING_SIZE;
+        ++step
     )
     {
+        const uint32_t i = (s_reapCursor + step) % SECTION_RETIREMENT_RING_SIZE;
         if(!g_sectionRetirementRing[i].fencePending)
         {
             continue;
@@ -2660,13 +2700,25 @@ void reapSignaledRetirements()
                 i
             );
 
-            anyRetirementReleased = true;
+            ++releasedCount;
+            if(applyBudget)
+            {
+                const double elapsedMs =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - reapStart
+                    ).count();
+                if(elapsedMs >= 1.5)
+                {
+                    s_reapCursor = (i + 1u) % SECTION_RETIREMENT_RING_SIZE;
+                    break;
+                }
+            }
         }
     }
 
     // 2026-11-14：有围栏 signal ⇒ 该提交之前的所有 GPU 工作都已完成，可以
     // 安全释放延迟表里的旧段（见 destroySectionAS 处注释）。
-    if(anyRetirementReleased)
+    if(releasedCount > 0u)
     {
         flushPendingSectionDestroys(false);
     }

@@ -13,9 +13,7 @@ layout(binding = 2, set = 0) uniform CameraProperties {
 
 // 360-degree Octahedral Neural Cloud Reflection Sky-Dome for secondary rays (reflection / glass refraction).
 // Baked by cloud_refl_dome.comp into binding 104 (zero 20-step march in .rmiss).
-#ifndef RMISS_SKIP_CLOUDS
 layout(binding = 104, set = 0) uniform sampler2D cloudReflDome;
-#endif
 
 // Physical sky scattering and sun transmittance are precomputed by
 // sky_atmosphere.comp in an equirectangular projection before the RT pass.
@@ -41,6 +39,17 @@ const uint RT_PURPOSE_PRIMARY_SKY = 7u;
 
 #ifndef RMISS_VISIBILITY_EARLYOUT
 #define RMISS_VISIBILITY_EARLYOUT 1
+#endif
+
+// 2026-12-13 R8-7: rt_test_nocloud.rmiss.spv 仅服务于漫反射 GI (K2-I / SHaRC-Update)
+// 与 K2-SunB，剔除星图/极光/日盘/月面/彩虹/冰晕/110 步末地光球 SDF，直读预烘焙天空 LUT
+// + 1-tap UDS 云穹顶（131.9 KB -> <15 KB）。回退：-DRMISS_NOCLOUD_SLIM_R8=0。
+#ifndef RMISS_NOCLOUD_SLIM_R8
+#define RMISS_NOCLOUD_SLIM_R8 1
+#endif
+
+#ifndef ORION_CLOUD_GI_DOME_LOD
+#define ORION_CLOUD_GI_DOME_LOD 3.0
 #endif
 
 // =====================================================
@@ -70,6 +79,100 @@ const uint RT_STATE_NO_SUN_DISK_BIT = 1u << 14u;
 const uint RT_STATE_NO_SUN_GLOW_BIT    = 1u << 15u;
 const uint RT_STATE_GI_SKIP_CLOUDS_BIT = 1u << 19u;
 
+#if defined(RMISS_SKIP_CLOUDS) && RMISS_NOCLOUD_SLIM_R8
+
+#ifndef SKY_LUT_HORIZON_MAPPING
+#define SKY_LUT_HORIZON_MAPPING 1
+#endif
+
+vec2 skyLutDirectionToUv(vec3 dir)
+{
+    const float TWO_PI = 6.28318530718;
+    const float HALF_PI = 1.57079632679;
+    float u = fract(atan(dir.z, dir.x) / TWO_PI);
+    float elevation = asin(clamp(dir.y, -1.0, 1.0));
+#if SKY_LUT_HORIZON_MAPPING
+    float v = 0.5 + 0.5 * sign(elevation) *
+        sqrt(clamp(abs(elevation) / HALF_PI, 0.0, 1.0));
+#else
+    float v = elevation / 3.14159265359 + 0.5;
+#endif
+    return vec2(u, v);
+}
+
+vec2 rmissDirToOctUv(vec3 n)
+{
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-6);
+    if(n.z < 0.0)
+    {
+        vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return clamp(n.xy * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+}
+
+void main()
+{
+    payload.hitDistance = -1.0;
+    payload.normal = vec3(0.0);
+
+#if RMISS_VISIBILITY_EARLYOUT
+    {
+        const uint missPurpose = payload.state & 0x7u;
+        if(missPurpose == 5u || missPurpose == 3u || missPurpose == 2u)
+        {
+            payload.roughness = 1.0;
+            payload.f0Metal = 0.0;
+#ifndef ORION_RMISS_SLIM
+            payload.emission = vec3(0.0);
+#endif
+            payload.parallaxRayTravel = 0.0;
+            payload.pomSelfShadow = 1.0;
+            return;
+        }
+    }
+#endif
+
+    const vec3 rayDir = gl_WorldRayDirectionEXT;
+    const bool isEnd = abs(cam.weatherParams.z - 3.0) < 0.25;
+    const vec4 scattering = textureLod(skyScatteringTex, skyLutDirectionToUv(rayDir), 0.0);
+    vec3 finalColor = max(scattering.rgb, vec3(0.0));
+
+#if WATER_SKY_SUN_OCCLUSION
+    if((payload.state & RT_STATE_NO_SUN_GLOW_BIT) != 0u && !isEnd)
+    {
+        finalColor *= 1.0 - clamp(scattering.a, 0.0, 1.0);
+    }
+#endif
+
+    // rt_test_nocloud.rmiss (GI / SHaRC): in UE5 UDS mode, capture clouds into SkyLight GI via 1-tap dome
+    if((payload.state & 0x7u) != RT_PURPOSE_PRIMARY_SKY &&
+       cam.skyModelParams.x > 0.5 &&
+       abs(cam.weatherParams.z - 1.0) < 0.25 &&
+       cam.cloudParams1.w >= 0.5 &&
+       rayDir.y > -0.02)
+    {
+        vec4 dome = textureLod(cloudReflDome, rmissDirToOctUv(rayDir), ORION_CLOUD_GI_DOME_LOD);
+        dome.rgb = clamp(mix(dome.rgb, vec3(0.0), bvec3(isnan(dome.rgb.x), isnan(dome.rgb.y), isnan(dome.rgb.z))), vec3(0.0), vec3(64.0));
+        dome.a = clamp(dome.a, 0.0, 1.0);
+        finalColor = finalColor * dome.a + dome.rgb;
+    }
+
+    if((payload.state & 0x7u) != 5u)
+    {
+        payload.albedoPacked = packSkyRadianceUnorm(finalColor);
+    }
+    payload.roughness = 1.0;
+    payload.f0Metal = 0.0;
+#ifndef ORION_RMISS_SLIM
+    payload.emission = vec3(0.0);
+#endif
+    payload.parallaxRayTravel = 0.0;
+    payload.pomSelfShadow = 1.0;
+}
+
+#else // !(defined(RMISS_SKIP_CLOUDS) && RMISS_NOCLOUD_SLIM_R8)
+
 // 3D 分形噪声（orbWisps / orbPlasma 使用）
 float hash3D(vec3 p) {
     p = fract(p * vec3(123.34, 456.21, 789.12));
@@ -87,17 +190,6 @@ float noise3D(vec3 p) {
             mix(hash3D(i + vec3(0,1,0)), hash3D(i + vec3(1,1,0)), f.x), f.y),
         mix(mix(hash3D(i + vec3(0,0,1)), hash3D(i + vec3(1,0,1)), f.x),
             mix(hash3D(i + vec3(0,1,1)), hash3D(i + vec3(1,1,1)), f.x), f.y), f.z);
-}
-
-float fbm3D(vec3 p) {
-    float f = 0.0;
-    float w = 0.5;
-    for (int i = 0; i < 3; i++) {
-        f += w * noise3D(p);
-        p *= 2.0;
-        w *= 0.5;
-    }
-    return f;
 }
 
 // Fixed northern-latitude equinox path, identical to the primary raygen.
@@ -210,7 +302,6 @@ const float PREDAWN_STAR_FADE = 0.65;
 #include "aurora_common.glsl"
 
 
-#ifndef RMISS_SKIP_CLOUDS
 vec2 rmissDirToOctUv(vec3 n)
 {
     n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-6);
@@ -221,6 +312,8 @@ vec2 rmissDirToOctUv(vec3 n)
     }
     return clamp(n.xy * 0.5 + 0.5, vec2(0.0), vec2(1.0));
 }
+
+#ifndef RMISS_SKIP_CLOUDS
 
 float rmissIntersectShell(float originR, float rayDirY, float sphereR)
 {
@@ -617,16 +710,64 @@ vec3 analyticSunTint(float elevationSin)
     return exp(-vec3(0.020, 0.065, 0.185) * airmass);
 }
 
-// ---------------------------------------------------------------- moon ----
-// The night celestial body used to be the sun's disk with a blue tint at the
-// sun's luminance: it clipped into a featureless white ball and read as "the
-// sun is still up".  The moon keeps the same angular size (the disk slider
-// drives it) but gets a real lunar surface - dark maria, mottled regolith and
-// a few bright ray craters - at a luminance close to the real albedo ratio
-// instead of the solar one.  Fully procedural, so no texture, sampler or extra
-// descriptor binding is needed in the ray-tracing set.
-const float MOON_DISK_LUMINANCE = 0.85;
+// Visible solar disk. UDS Sun_Disk uses a radial power (SunSoftness=3
+// in the BP defaults). Keep a photosphere under that gradient so the
+// angular diameter UI still describes the limb. The cloud composite
+// already attenuates direct sunlight, including its ballistic component.
+float solarCubic(float x)
+{
+    float t = max(1.0-x,0.0);
+    return t*t*t;
+}
 
+vec3 evaluateSolarDisk(vec3 ray, vec3 sun, float rCamKm, float pixel,
+                       float mieRatio, bool cameraRay)
+{
+    float radius = radians(0.5*clamp(cam.skyParams0.z,0.10,2.0));
+    float horizon = skyHilHorizonMu(rCamKm);
+    float low = 1.0-smoothstep(0.0,0.22,sun.y);
+    float verticalScale = 1.0-0.14*low;
+    // Chord distance retains precision at the 0.10 degree minimum.
+    vec3 delta = ray-sun;
+    float d2 = dot(delta,delta);
+    float vertical = delta.y/verticalScale;
+    float r = sqrt(max(0.0,d2 + vertical*vertical - delta.y*delta.y))/radius;
+    float footprint = cameraRay ? pixel : 0.0;
+    float edge = clamp(0.55*footprint/radius,0.095,1.0);
+    float coverage = 1.0-smoothstep(1.0-edge,1.0+edge,r);
+    float mu = sqrt(max(0.0,1.0-r*r));
+    float q = 1.0-mu;
+    vec3 limb = vec3(1.0)-q*(vec3(0.35,0.40,0.50)+q*vec3(0.48,0.50,0.53));
+    vec3 profile = mix(max(limb,vec3(0.0)),vec3(solarCubic(r)),0.38);
+    vec3 radiance = coverage*profile;
+
+    // UDS Sun_Centered_Gradient flattens near the horizon. Only fill
+    // the narrow gap between limb and atmospheric Mie scattering.
+    // Keep additional glare out of GI, water and glass reflection rays.
+    if(cameraRay)
+    {
+        float shine = solarCubic(r/3.0);
+        float stretch = 1.0 + 2.0*(1.0-clamp(sun.y,0.0,1.0));
+        float wide2 = d2 + (stretch*stretch-1.0)*delta.y*delta.y;
+        float wide = solarCubic(wide2/(0.075*0.075));
+        float above = smoothstep(horizon-radius,horizon+radius,sun.y);
+        float weight = (1.0-0.75*mieRatio)*above;
+        radiance += vec3(1.0,0.965,0.90)*weight*(0.045*shine+0.0035*wide);
+    }
+
+    // Sample the optical path of each visible part of the disk. The
+    // planet clips the lower edge first, even when the center has set.
+    float aa = max(0.55*footprint,0.015*radius);
+    float visible = smoothstep(horizon-aa,horizon+aa,ray.y);
+    vec3 trans = skyHilTransmittanceToTop(skyTransmittanceTex,rCamKm,max(horizon,ray.y));
+    vec3 tint = vec3(1.0,0.98,0.94);
+    if(cam.skyModelParams.x > 0.5)
+        tint *= mix(vec3(1.18,0.62,0.30),vec3(1.04,0.96,0.84),smoothstep(0.0,0.25,ray.y));
+    return radiance*tint*trans*visible;
+}
+
+// ---------------------------------------------------------------- moon ----
+// NASA SVS CGI Moon Kit, baked into starMap alpha by tools/BakeLunarAtlas.java.
 // 2026-11-16：白天月亮（上弦/下弦常有）的对比度压缩。真实白天月面亮度相对
 // 天空只高一点点，直接按 MOON_DISK_LUMINANCE 画会硬成一块贴纸。
 // 1.0 = 不压（回到"只有夜里才看得见月亮"的观感）。
@@ -645,93 +786,45 @@ float moonDaylightDimUi()
         : MOON_DAYLIGHT_DIM;
 }
 
-vec3 evaluateMoonSurface(vec3 rayDir, vec3 moonDir, float limbCosine)
+vec2 lunarTile(vec2 uv, float level)
 {
-    vec3 reference = abs(moonDir.y) > 0.95 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
-    vec3 moonRight = normalize(cross(reference, moonDir));
-    vec3 moonUp = cross(moonDir, moonRight);
+    float n = 512.0 * exp2(-level);
+    vec2 p = vec2(0.0, 1024.0 - 2.0*n) + clamp(uv*n, vec2(0.5), vec2(n-0.5));
+    vec2 scale = 1.0 / vec2(4096.0, 2048.0);
+    return vec2(textureLod(starMap, p*scale, 0.0).a,
+                textureLod(starMap, (p+vec2(512,0))*scale, 0.0).a);
+}
 
-    // 2026-11-13 天平动：真实月球对地球有 ±8° 的摆动，所以每晚看到的月面
-    // 朝向略有不同。没有天数计数器，用相位（cam.sssParams.z）代替：8 天一轮，
-    // 摆动 ±5.7°。幅度用 MOON_LIBRATION 调，0 = 关。
-#ifndef MOON_LIBRATION
-#define MOON_LIBRATION 0.10
-#endif
-    {
-        float moonLibAngle =
-            MOON_LIBRATION * sin(6.28318530718 * clamp(cam.sssParams.z, 0.0, 1.0));
-        float moonLibCos = cos(moonLibAngle);
-        float moonLibSin = sin(moonLibAngle);
-        vec3 moonRightBeforeLibration = moonRight;
+// Orbit pole fixes lunar north, including at moonrise and moonset.
+// Local +Z points OUT of the visible hemisphere, back toward the camera.
+vec3 evaluateMoonSurface(vec3 ray, vec3 moon, vec3 sun, float radius, float pixel)
+{
+    vec3 north = vec3(0, SOLAR_LATITUDE_35_SIN, -SOLAR_LATITUDE_35_COS);
+    vec3 east = cross(moon, north);
+    vec2 xy = vec2(dot(ray,east),dot(ray,north))/radius;
+    float r = length(xy);
+    float aa = clamp(0.60*pixel/radius, 0.001, 0.25);
+    float coverage = 1.0-smoothstep(1.0-aa,1.0+aa,r);
+    if(coverage <= 0.0) return vec3(0);
+    xy /= max(r,1.0);
+    float z = sqrt(max(0.0,1.0-dot(xy,xy)));
+    vec2 uv = 0.5 + xy*vec2(0.5,-0.5);
+    float lod = clamp(log2(192.0*pixel/radius),0.0,5.0);
+    vec2 terrain = mix(lunarTile(uv,floor(lod)),lunarTile(uv,ceil(lod)),fract(lod));
+    float albedo = pow(terrain.x,2.2)*1.65;
+    float slope = (terrain.y*255.0-128.0)/508.0;
+    vec2 light = vec2(dot(sun,east),-dot(sun,moon));
+    float mu = dot(vec2(xy.x,z),light);
+    float relief = dot(vec2(z,-xy.x),light)/max(length(vec2(xy.x,z)),0.1);
+    float incidence = mu + slope*relief*(1.0-abs(light.y));
+    // Lommel-Seeliger with a small diffuse term. Fade the lunar night side
+    // into twilight through earthshine, independent of the terrain light floor.
+    float lit = max(incidence,0.0);
+    float scatter = mix(2.0*lit/max(lit+z,0.001),lit,0.18);
+    scatter *= smoothstep(-aa,aa,incidence) * (0.60+0.40*max(light.y,0.0));
+    float earth = 0.014*(1.0-light.y)*0.5*(1.0-smoothstep(-0.15,0.02,sun.y));
+    return coverage*albedo*(vec3(scatter)+earth*vec3(0.64,0.78,1.0));
 
-        moonRight = moonRight * moonLibCos + moonUp * moonLibSin;
-        moonUp = moonUp * moonLibCos - moonRightBeforeLibration * moonLibSin;
-    }
-    float radiusSin = max(sqrt(max(1.0 - limbCosine * limbCosine, 0.0)), 1.0e-4);
-    vec2 local = vec2(dot(rayDir, moonRight), dot(rayDir, moonUp)) / radiusSin;
-    float r = length(local);
-    if(r >= 1.0)
-    {
-        return vec3(0.0);
-    }
-    // Spherical warp: without it the crater field stretches at the limb.
-    vec3 samplePosition = vec3(local, sqrt(max(1.0 - r * r, 0.0)));
-
-    // =====================================================
-    // 2026-11-13 月相（真实明暗界线）
-    //
-    // 改动前这里永远是满月（见文件里 "the moon is always full here" 的注释）。
-    // 现在按 cam.sssParams.z（宿主累计的 0..1 相位）给一个**球面明暗界线**：
-    //   · 相位 0   ⇒ 照明方向 = -moonDir ⇒ 整面全亮 = 满月，与旧行为逐位衔接；
-    //   · 相位 0.5 ⇒ 照明方向 = +moonDir ⇒ 背面 ⇒ 新月（只剩地照）；
-    //   · 中间相位自动得到上/下弦的椭圆界线（因为用的是球面法线点乘）。
-    // 地照（earthshine）：新月时盘面不全黑，留一点点（真实约 1e-4，这里给
-    // 可见但很暗的 MOON_EARTHSHINE），否则"月亮消失"会让人以为坏了。
-    // 回退：把 moonLit 恒置 1.0 即逐位回到改动前。
-    // =====================================================
-#ifndef MOON_EARTHSHINE
-#define MOON_EARTHSHINE 0.035
-#endif
-
-    // 2026-11-16：照明方向改用**真实太阳方向**投影到月面局部坐标系。
-    // 旧实现按 cam.sssParams.z 人造一个方向（相位 0 = 满月），那套隐含了
-    // "月亮永远在太阳对面"；月亮现在按月相移动，人造方向会与几何打架
-    //（新月时太阳就在月亮背后，却画出满月）。
-    // 用真实投影后月相自动正确，连"白天看到的月牙朝向"也对：
-    //   满月：realSunDir ≈ -moonDir ⇒ z = -1 ⇒ 整面全亮（= 旧的相位 0）
-    //   新月：realSunDir ≈ +moonDir ⇒ z = +1 ⇒ 背面（只剩地照）
-    vec3 pureSunDir = getTimeDrivenSunDirection();
-    vec3 moonSunLocal = normalize(vec3(
-        dot(pureSunDir, moonRight),
-        dot(pureSunDir, moonUp),
-        dot(pureSunDir, moonDir)));
-
-    // 界线软一点（真实月面界线在地影里本来就有几度过渡）
-    // moonLit 在下面 albedo 之后才求值（齿状界线要用到月面噪声）。
-    float maria = smoothstep(0.40, 0.66, fbm3D(samplePosition * 2.3 + 5.0));
-    float mottle = fbm3D(samplePosition * 7.0 + 23.0);
-    float rays = smoothstep(0.74, 0.96, fbm3D(samplePosition * 12.0 + 71.0));
-    float albedo = clamp(0.94 - 0.46 * maria + 0.12 * (mottle - 0.5) + 0.20 * rays,
-        0.22, 1.0);
-    // Crisp limb (6% of the radius) instead of the sun's very soft feather, so
-    // the moon reads as a solid body rather than as another glow.
-    // 2026-11-13 齿状明暗界线：用同一套月面噪声当**微法线扰动**，让环形山
-    // 边缘先被照亮（参考实现靠 bump map 达到同样效果）。这是 14 px 下"真"与
-    // "假"的主要差别 —— 光滑椭圆界线一眼就是假的。
-    // 幅度 MOON_TERMINATOR_BUMP，0 = 回到光滑界线。
-#ifndef MOON_TERMINATOR_BUMP
-#define MOON_TERMINATOR_BUMP 0.07
-#endif
-    float moonBumpOffset =
-        (mottle - 0.5) * 2.0 * MOON_TERMINATOR_BUMP;
-
-    float moonLit = smoothstep(
-        -0.03,
-        0.03,
-        dot(samplePosition, moonSunLocal) + moonBumpOffset);
-    moonLit = max(moonLit, MOON_EARTHSHINE);
-
-    return vec3(albedo * moonLit * smoothstep(1.0, 0.94, r));
 }
 
 // =============================================================================
@@ -833,12 +926,8 @@ float haloPatchiness(vec3 rayDir, float drift)
 // 窄带（<1 texel）本来就不该进 LUT —— 同一文件里 22° 冰晕的注释早就写明
 // "只在 miss 里画：天空 LUT 分辨率不够"，彩虹漏了这一条。
 //
-// 数学与 sky_atmosphere.comp 里那段**逐位同源**（主虹 42°、霓 51°、
-// Alexander 暗带、低太阳可见度、随雨量线性淡入），只是改在视线方向逐像素求值，
-// 于是任意分辨率下都是清晰的 0.57° 彩带。
-// 回退：-DSKY_RAINBOW_IN_MISS=0（此时改回烘 LUT，见 sky_atmosphere.comp 的
-// SKY_RAINBOW_IN_LUT）。
-// =============================================================================
+// Only a sunlit shower supports a bow. Use physical rain, independent of
+// the artistic sky dimmer, and reject overcast skies via dome transmittance.
 #ifndef SKY_RAINBOW_IN_MISS
 #define SKY_RAINBOW_IN_MISS 1
 #endif
@@ -849,36 +938,39 @@ float haloPatchiness(vec3 rayDir, float drift)
 vec3 skyRainbowRadiance(vec3 rayDir, vec3 sunDirArg, float sunElevationArg)
 {
 #if SKY_RAINBOW_IN_MISS
-    // 雨的压暗倍率车道与 LUT 那边一致（skyModelParams.w，<=0 视为 1）。
-    const float rainDim = cam.skyModelParams.w > 0.0 ? cam.skyModelParams.w : 1.0;
-    const float rainSky = clamp(cam.weatherParams.x * rainDim, 0.0, 1.0);
-    if(rainSky <= 1.0e-3 || rayDir.y <= 0.0 || sunDirArg.y <= 0.0 ||
-       sunElevationArg <= 0.0)
-    {
+    float rain = cam.weatherParams.x;
+    if(rain <= 0.06 || rain >= 0.46 || cam.weatherParams.y > 0.01 ||
+       rayDir.y <= 0.0 || sunElevationArg <= 0.06 || sunElevationArg >= 0.65 ||
+       abs(cam.weatherParams.z - 1.0) >= 0.25 || cam.skyParams0.x <= 0.0)
         return vec3(0.0);
-    }
 
-    const float antiSunAngle =
-        acos(clamp(dot(rayDir, -sunDirArg), -1.0, 1.0));
+    float antiCos = dot(rayDir, -sunDirArg);
+    if(antiCos < 0.55 || antiCos > 0.80) return vec3(0.0);
+    float sunThrough = cam.cloudParams1.w >= 0.5
+        ? textureLod(cloudReflDome, rmissDirToOctUv(sunDirArg), 0.0).a : 1.0;
+    if(!(sunThrough > 0.72)) return vec3(0.0);
+    float rainSky = smoothstep(0.06, 0.20, rain) * (1.0 - smoothstep(0.22, 0.46, rain)) *
+        smoothstep(0.72, 0.96, sunThrough) * (1.0 - smoothstep(0.0, 0.01, cam.weatherParams.y));
+    float antiSunAngle = acos(antiCos);
 
     const vec3 primaryCenter = vec3(0.740, 0.723, 0.707);   // 42.4 / 41.4 / 40.5°
     const vec3 secondaryCenter = vec3(0.888, 0.902, 0.916); // 50.9 / 51.7 / 52.5°
 
     const vec3 primaryBand = exp(-pow(
-        (antiSunAngle - primaryCenter) / vec3(0.010), vec3(2.0)));
+        abs(antiSunAngle - primaryCenter) / vec3(0.010), vec3(2.0)));
     const vec3 secondaryBand = exp(-pow(
-        (antiSunAngle - secondaryCenter) / vec3(0.014), vec3(2.0)));
+        abs(antiSunAngle - secondaryCenter) / vec3(0.014), vec3(2.0)));
 
     const float alexanderDip =
-        1.0 - 0.55 * exp(-pow((antiSunAngle - 0.815) / 0.022, 2.0));
+        1.0 - 0.55 * exp(-pow(abs(antiSunAngle - 0.815) / 0.022, 2.0));
     const float lowSunVisibility =
-        smoothstep(0.75, 0.05, sunElevationArg);
+        smoothstep(0.06, 0.16, sunElevationArg) * (1.0 - smoothstep(0.36, 0.65, sunElevationArg));
 
     const vec3 bow =
         (primaryBand + secondaryBand * 0.28) * alexanderDip *
         lowSunVisibility * rainSky;
 
-    return bow * SKY_RAINBOW_STRENGTH * lowSunVisibility * 0.35;
+    return bow * SKY_RAINBOW_STRENGTH * 0.095;
 #else
     return vec3(0.0);
 #endif
@@ -975,11 +1067,14 @@ void main() {
     SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
     float rCamKm = SKY_HIL_BOTTOM_KM + max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
 
-    vec3 sunT = skyHilTransmittanceToSun(skyTransmittanceTex, rCamKm, sunDir.y);
     vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceTex, rCamKm, moonDir.y);
 
-    vec3 diskColor = vec3(1.0, 0.98, 0.94) * sunT;
     vec3 moonDiskColor = vec3(0.97, 0.95, 0.92) * moonT;
+    if(cam.skyModelParams.x > 0.5 && !isEnd)
+    {
+        vec3 udsMoonDiskTint = mix(vec3(1.18, 0.84, 0.52), vec3(0.96, 0.98, 1.04), smoothstep(0.0, 0.24, moonDir.y));
+        moonDiskColor *= udsMoonDiskTint;
+    }
     float diskScale = max(cam.skyParams0.x, 0.0) * atmo.sunIrradianceTOA * 8.5;
     float moonDiskScale = max(cam.skyParams0.x, 0.0) * 0.28;
 
@@ -1013,7 +1108,11 @@ void main() {
     // 2026-09-30 P1 雨天：星随雨隐没（穹顶散射已在 sky_atmosphere 压暗，
     // 这里补非穹顶成分）。雨天能量 0.05 ≈ 原版"雨中看不见星"。
     float rainCelestial = mix(1.0, 0.05, clamp(cam.weatherParams.x, 0.0, 1.0));
-    if(nightFactor > 0.001 && cam.skyParams0.w > 0.001)
+    float udsTwilightStar = (cam.skyModelParams.x > 0.5 && !isEnd)
+        ? smoothstep(0.05, -0.055, sunDir.y) * smoothstep(0.06, 0.36, rayDir.y) * 0.55
+        : 0.0;
+    float effStarFactor = max(nightFactor, udsTwilightStar);
+    if(effStarFactor > 0.001 && cam.skyParams0.w > 0.001)
     {
         float horizonFade = smoothstep(-0.05, 0.18, rayDir.y);
         vec3 stars;
@@ -1031,48 +1130,15 @@ void main() {
         }
         // 末地的银河子图里本来就含星点，程序化星场只作为很淡的叠加
         // （END_STAR_STRENGTH；非末地乘 1.0，逐位不变）。
-        skyColor += stars * nightFactor * horizonFade * cam.skyParams0.w * 0.35 *
+        float visibleStars = isEnd ? 1.0 : 1.0-smoothstep(0.99980,0.99985,dot(rayDir,moonDir));
+        skyColor += visibleStars * stars * effStarFactor * horizonFade * cam.skyParams0.w * 0.35 *
             rainCelestial * (isEnd ? END_STAR_STRENGTH : 1.0);
     }
 
-    float sunDot = max(dot(rayDir, sunDir), 0.0);
-    // 角直径滑杆（度，默认 0.53）：cos 阈值 ≈ 1 - θ²/2，按 (θ/0.53)² 缩放即可线性改变视直径，
-    // 默认值时与旧固定阈值 0.9992 / 0.9998 完全一致。
-    //
-    // 2026-10-05 末地：视角在月球上，太阳视直径固定 0.53°（不跟滑杆走），并按
-    // (滑杆/0.53)² 补偿盘面辐亮度 —— 立体角缩小多少倍、辐亮度就放大多少倍，
-    // 于是地表照度仍与主世界正午观感相当。滑杆保持默认 0.53 时该系数恰为 1.0。
-    float sunDiameterDegrees = isEnd ? END_SUN_DIAMETER_DEGREES : cam.skyParams0.z;
-    float sizeScale = clamp(sunDiameterDegrees / 0.53, 0.0, 10.0);
-    // ⚠ 末地**不能**复用主世界那两颗阈值：0.9992 / 0.9998 的 acos 是
-    //   2.29° / 1.15° 的**半径**（直径约 4.6°）—— 主世界的滑杆刻度"0.53"
-    //   不是度数，那边画出来的日盘比 1.9° 的地球还大。末地直接按真实角半径
-    //   取 cos 阈值，才是"14 px 的小圆盘"。0.85 倍收成 ≈1.5 像素软边。
-    // 2026-11-13：主世界也按**真实角直径**取 cos 阈值 —— 滑杆标签就是
-    // "太阳角直径（度）"，范围 0.10~2.00。旧档 1-(1-0.9992)*sizeScale² 在
-    // 默认 0.53 时 acos = 2.29° 半径（直径 4.6°），比真实大 8.7 倍，
-    // 这正是"太阳看起来假/像贴纸"的主因。末地分支本来就是真实角半径。
-    float sunHalfAngle =
-        max(0.5 * radians(sunDiameterDegrees), 1.0e-4);
+    // Keep the moon readable without magnifying it with the solar diameter UI.
+    const float moonRadius = 0.01876048; // sin(2.15 degrees / 2)
+    float skyPixel = 2.0*abs(cam.projInverse[1][1])/max(float(gl_LaunchSizeEXT.y),1.0);
 
-    // 2026-11-13：月亮与太阳**解耦**。原版 MC 的月亮本来就远大于真实角直径，
-    // 而上一轮把两者都改成真实角直径后月亮只剩 ~14 px（用户："又小"）。
-    // 这里给月亮单独倍率：默认 3.0 ⇒ 太阳 0.53° 时约 42 px。
-#ifndef MOON_SIZE_MULTIPLIER
-#define MOON_SIZE_MULTIPLIER 3.0
-#endif
-    float moonHalfAngle =
-        max(sunHalfAngle * MOON_SIZE_MULTIPLIER, 1.0e-4);
-
-    float moonDiskInner =
-        cos(moonHalfAngle * 0.85);
-
-    float diskOuter = isEnd
-        ? cos(END_SUN_ANGULAR_RADIUS)
-        : cos(sunHalfAngle);
-    float diskInner = isEnd
-        ? cos(END_SUN_ANGULAR_RADIUS * 0.85)
-        : cos(sunHalfAngle * 0.85);
     // 非末地恒 1.0（乘 1.0 在 IEEE 下逐位精确），主世界/下界不受影响。
     float endIlluminanceScale = isEnd
         ? pow(clamp(cam.skyParams0.z, 0.0, 90.0) / END_SUN_DIAMETER_DEGREES, 2.0)
@@ -1084,137 +1150,25 @@ void main() {
     // 月食遮挡：地球完全挡住太阳时可见盘整体消失。非末地恒 1.0。
     float endEclipse = endEarthEclipseFactor(realSunDir, earthDir);
 #endif
-    // Day: soft-feathered solar disk.  Night: the same footprint filled with
-    // the procedural lunar surface (the moon is always full here, because the
-    // sun and the moon are exactly opposite in this cycle model).
-    // P1 雨天：日盘/月面随雨隐没（0.15 ≈ 原版"雨中看不见日月"）。
-    // =====================================================
-    // 2026-11-13 日盘形状：limb darkening + 地平线压扁
-    //
-    // 1) limb darkening：真实日面边缘亮度只有中心的 ~45%（视线穿过的光球层
-    //    路径更斜、温度更低）。只作用于**白天那一支**；月面不加（见上）。
-    // 2) 地平线压扁：大气折射让天体在低仰角看起来是椭圆，竖直方向最多压到
-    //    ~0.86。只在**盘面判定**上用压缩后的夹角，日冕瓣仍用原始 sunDot，
-    //    避免把 ±8° 的瓣也一起拉变形。
-    // 回退：SUN_DISK_LIMB_DARKENING = 1.0 且 SUN_DISK_HORIZON_SQUASH = 0.0
-    //       即逐位回到改动前。
-    // =====================================================
-#ifndef SUN_DISK_LIMB_DARKENING
-#define SUN_DISK_LIMB_DARKENING 1.0
-#endif
-#ifndef SUN_DISK_HORIZON_SQUASH
-#define SUN_DISK_HORIZON_SQUASH 0.14
-#endif
-
-    float sunDiskRadial =
-        clamp((sunDot - diskOuter) / max(diskInner - diskOuter, 1.0e-6), 0.0, 1.0);
-
-    // 中心 1.0 -> 边缘 0.45（smoothstep 让过渡集中在盘的外半圈）
-    // 2026-11-13：物理临边昏暗（Eddington 二次律，逐通道）
-    //     I(ρ)/I(0) = 1 - u1(1-μ) - u2(1-μ)²，  μ = sqrt(1-ρ²)
-    // 蓝光衰减更强 ⇒ 边缘自然偏红。系数取可见光的常见值。
-    // 旧档 smoothstep 在 ρ=0.5 时给 0.73，而真实是 0.94 —— 那是"球状渐变"，
-    // 正是"看着像个球"的来源。
-    float sunDiskRho = clamp(1.0 - sunDiskRadial, 0.0, 1.0);
-    float sunDiskMu = sqrt(max(1.0 - sunDiskRho * sunDiskRho, 0.0));
-    vec3 sunLimbU1 = vec3(0.35, 0.40, 0.50);
-    vec3 sunLimbU2 = vec3(0.48, 0.50, 0.53);
-    vec3 sunLimbProfile = vec3(1.0)
-        - sunLimbU1 * (1.0 - sunDiskMu)
-        - sunLimbU2 * (1.0 - sunDiskMu) * (1.0 - sunDiskMu);
-
-    vec3 sunLimbDarkening =
-        mix(vec3(1.0), sunLimbProfile, SUN_DISK_LIMB_DARKENING);
-
-    // =====================================================
-    // 2026-11-13 自查修正：limb **上下不对称**
-    //
-    // 参考实现（caustica_minecraft_overworld_sky.slang:57）：
-    //   "lower limb by several stops relative to its upper one"
-    // 机制是低仰角时视线穿过更厚的大气 ⇒ 日面的**下缘**先被消光压下去。
-    // 上面那个径向项是对称的，出不来这个味道。
-    // 做法：在径向项上再乘一个"盘内竖直位置"的权重，并按太阳高度淡入
-    // （高太阳时视路径对称，不对称应当消失）。
-    // 回退：SUN_DISK_LIMB_ASYMMETRY = 0.0。
-    // =====================================================
-#ifndef SUN_DISK_LIMB_ASYMMETRY
-#define SUN_DISK_LIMB_ASYMMETRY 1.0
-#endif
-
-    if(SUN_DISK_LIMB_ASYMMETRY > 0.0)
-    {
-        // 盘内角半径（≈ sqrt(1-diskOuter²)），把竖直偏移归一化到 -1..1。
-        float sunDiskAngularRadius =
-            sqrt(max(1.0 - diskOuter * diskOuter, 1.0e-8));
-
-        float sunDiskVertical = clamp(
-            dot(rayDir - sunDir, vec3(0.0, 1.0, 0.0)) /
-                max(sunDiskAngularRadius, 1.0e-5),
-            -1.0, 1.0);
-
-        // -1（下缘）压到 0.45，+0.35 以上回到 1.0。
-        float sunLimbAsymmetry =
-            mix(0.45, 1.0, smoothstep(-1.0, 0.35, sunDiskVertical));
-
-        // 太阳高度 0.05..0.45 rad 之间淡出（高太阳不该有上下差）。
-        sunLimbAsymmetry = mix(
-            1.0,
-            sunLimbAsymmetry,
-            smoothstep(0.45, 0.05, sunElevation) * SUN_DISK_LIMB_ASYMMETRY);
-
-        sunLimbDarkening *= sunLimbAsymmetry;
-    }
-
-    float sunElevation01 =
-        clamp(sunElevation / 0.45, 0.0, 1.0);
-
-    float sunSquash =
-        1.0 - SUN_DISK_HORIZON_SQUASH *
-            (1.0 - smoothstep(0.0, 1.0, sunElevation01));
-
-    float sunDiskDot = sunDot;
-
-    if(SUN_DISK_HORIZON_SQUASH > 0.0 && sunSquash < 0.9999)
-    {
-        vec3 diskRel = rayDir - sunDir;
-        float diskRelUp = dot(diskRel, vec3(0.0, 1.0, 0.0));
-        vec3 diskRelSide = diskRel - vec3(0.0, 1.0, 0.0) * diskRelUp;
-
-        // 竖直偏移按 1/squash 放大 ⇒ 同样角偏移被判为"更靠外" ⇒ 盘变扁。
-        sunDiskDot = max(dot(
-            normalize(sunDir + diskRelSide +
-                vec3(0.0, 1.0, 0.0) * (diskRelUp / max(sunSquash, 0.2))),
-            sunDir), 0.0);
-    }
-
-    // =====================================================
-    // 2026-11-16 日盘与月盘**互相独立**。
-    //
-    // 旧实现是"白天太阳 / 夜间月亮"的二选一，因为那时月亮被定义成 -sunDir，
-    // 两者几何上不可能同时可见。现在两者各用自己的方向，各自按"是否在地平线
-    // 之上"决定画不画：
-    //   · 太阳落到地平线下 ⇒ 盘被 step(sunDir.y) 关掉（真实的落日残余被地平线
-    //     和地形挡住，不需要在这里画）
-    //   · 月亮升在地平线上 ⇒ **不论昼夜**都画 —— 这正是"太阳在的时候月亮也在"
-    // 白天看到的是淡月牙（真实上弦月下午就在天上），由 MOON_DAYLIGHT_DIM 压一档。
-    // =====================================================
-    float sunAboveHorizon = step(0.0, sunDir.y);
     float moonAboveHorizon = step(0.0, moonElevation);
     float moonDaylightDim = mix(1.0, moonDaylightDimUi(),
         smoothstep(-0.03, 0.10, sunDir.y));
 
-    vec3 sunDisk = isEnd
-        // 2026-10-07 末地太阳/月亮盘退役：末地的天体只剩光源球（下面）。
-        ? vec3(0.0)
-        : (diskColor * endIlluminanceScale) *
-            smoothstep(diskOuter, diskInner, sunDiskDot) *
-            sunLimbDarkening * diskScale * sunAboveHorizon;
+    // Outer support <= 0.075 radians. Do no solar LUT work outside it.
+    vec3 sunDisk = vec3(0.0);
+    if(!isEnd && dot(rayDir,sunDir) > 0.997 && diskScale > 0.0)
+    {
+        bool cameraSun = (payload.state & 0x7u) == RT_PURPOSE_PRIMARY_SKY &&
+                         (payload.state & RT_STATE_NO_SUN_GLOW_BIT) == 0u;
+        sunDisk = diskScale * evaluateSolarDisk(rayDir,sunDir,rCamKm,skyPixel,
+                                               skyAureoleRatio,cameraSun);
+    }
 
-    vec3 moonDisk = isEnd
-        ? vec3(0.0)
-        : (moonDiskColor * endIlluminanceScale) *
-            evaluateMoonSurface(rayDir, moonDir, moonDiskInner) *
-            moonDiskScale * moonAboveHorizon * moonDaylightDim;
+    vec3 moonDisk = vec3(0);
+    // The projected disk alone would also match the antipodal direction.
+    if(!isEnd && moonAboveHorizon > 0.5 && dot(rayDir,moonDir) > 0.9996)
+        moonDisk = moonDiskColor * evaluateMoonSurface(rayDir,moonDir,sunDir,moonRadius,skyPixel)
+                 * moonDiskScale * moonDaylightDim;
 
     sunDisk *= rainCelestial;
     moonDisk *= rainCelestial;
@@ -1235,6 +1189,25 @@ void main() {
 #endif
     // 2026-12-01: Solar aureole is now computed purely by Cornette-Shanks Mie scattering in SkyView LUT.
     vec3 sunGlow = vec3(0.0);
+    // A soft silver rim and broad blue aureole, composited behind clouds.
+    // Keep the texture and the dark side of a crescent free of additive glow.
+    float moonCos = dot(rayDir, moonDir);
+    if(!isEnd && moonElevation > 0.0 && moonCos > 0.80 && sunElevation < 0.02 &&
+       (payload.state & RT_STATE_NO_SUN_GLOW_BIT) == 0u)
+    {
+        float phase = clamp(0.5 - 0.5 * dot(sunDir, moonDir), 0.0, 1.0);
+        float night = 1.0 - smoothstep(-0.16, 0.02, sunElevation);
+        float visibility = night * smoothstep(0.0, 0.09, moonElevation) *
+            phase * rainCelestial * moonDaylightDim * clamp(moonDiskScale / 0.28, 0.0, 1.5);
+        float d2 = max(2.0 * (1.0 - moonCos), 0.0);
+        float rim = smoothstep(moonRadius * moonRadius * 0.94, moonRadius * moonRadius * 1.18, d2);
+        float inner = 0.052 * exp2(-d2 * 760.0) + 0.020 * exp2(-d2 * 107.0);
+        float outer = 0.006 * exp2(-d2 * 21.0);
+        vec3 tint = mix(vec3(1.06, 0.90, 0.75), vec3(0.78, 0.90, 1.12),
+            smoothstep(0.02, 0.32, moonElevation));
+        sunGlow += moonDiskColor * visibility * rim *
+            (inner * tint + outer * vec3(0.56, 0.76, 1.08));
+    }
 #if WATER_SKY_SUN_OCCLUSION
     if((payload.state & RT_STATE_NO_SUN_GLOW_BIT) != 0u)
     {
@@ -1671,14 +1644,36 @@ void main() {
     if((payload.state & 0x7u) != RT_PURPOSE_PRIMARY_SKY &&
        (payload.state & RT_STATE_GI_SKIP_CLOUDS_BIT) == 0u)
     {
-        // 2026-11-16：夜间云被月亮照亮 ⇒ 传月亮方向（与 rgen 的"夜间光源 =
-        // 月亮"同口径）；白天仍是太阳。2026-11-19：交接点改由 skyDirectIsSun
-        // 判定（-0.05），与云/光柱/雾同一点翻转（那一帧直射能量为 0）。
         vec4 cloudResult = sampleVolumetricClouds(
             gl_WorldRayOriginEXT,
             rayDir,
             skyDirectIsSun(sunElevation) ? sunDir : moonDir);
         finalColor = finalColor * cloudResult.a + cloudResult.rgb;
+    }
+    else if((payload.state & 0x7u) != RT_PURPOSE_PRIMARY_SKY &&
+            cam.skyModelParams.x > 0.5 &&
+            abs(cam.weatherParams.z - 1.0) < 0.25 &&
+            cam.cloudParams1.w >= 0.5 &&
+            rayDir.y > -0.02)
+    {
+        // UE5 UDS SkyLight Cloud-GI Capture (1-tap octahedral dome, zero raymarch)
+        vec4 dome = textureLod(cloudReflDome, rmissDirToOctUv(rayDir), ORION_CLOUD_GI_DOME_LOD);
+        dome.rgb = clamp(mix(dome.rgb, vec3(0.0), bvec3(isnan(dome.rgb.x), isnan(dome.rgb.y), isnan(dome.rgb.z))), vec3(0.0), vec3(64.0));
+        dome.a = clamp(dome.a, 0.0, 1.0);
+        finalColor = finalColor * dome.a + dome.rgb;
+    }
+#else
+    // rt_test_nocloud.rmiss (GI / SHaRC): in UE5 UDS mode, capture clouds into SkyLight GI via 1-tap dome
+    if((payload.state & 0x7u) != RT_PURPOSE_PRIMARY_SKY &&
+       cam.skyModelParams.x > 0.5 &&
+       abs(cam.weatherParams.z - 1.0) < 0.25 &&
+       cam.cloudParams1.w >= 0.5 &&
+       rayDir.y > -0.02)
+    {
+        vec4 dome = textureLod(cloudReflDome, rmissDirToOctUv(rayDir), ORION_CLOUD_GI_DOME_LOD);
+        dome.rgb = clamp(mix(dome.rgb, vec3(0.0), bvec3(isnan(dome.rgb.x), isnan(dome.rgb.y), isnan(dome.rgb.z))), vec3(0.0), vec3(64.0));
+        dome.a = clamp(dome.a, 0.0, 1.0);
+        finalColor = finalColor * dome.a + dome.rgb;
     }
 #endif
 
@@ -1712,3 +1707,4 @@ void main() {
     // （rmiss 会把 hitDistance 设成 -1.0），但"靠下游判据兜住未初始化值"不该是
     // 唯一防线 —— 这里补齐是零成本的确定行为。
 }
+#endif // !(defined(RMISS_SKIP_CLOUDS) && RMISS_NOCLOUD_SLIM_R8)

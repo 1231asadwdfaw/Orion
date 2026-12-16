@@ -40,6 +40,8 @@ layout(binding = 2, set = 0) uniform CameraProperties
 
 layout(binding = 98, set = 0, rgba16f) coherent uniform image2D hitOffsetImage;
 
+const uint RT_STATE_GLASS_HANDOFF_BIT = 1u << 13u;
+
 void main()
 {
     #ifdef ORION_RT_STAGE_COUNTERS
@@ -64,7 +66,7 @@ void main()
         sectionVertexAddressBuffer.vertexAddresses[k1InstanceIndex];
     const uint64_t k1RawAddr = packUint2x32(k1SectionEntry.xy);
 
-    if(k1RawAddr != 0ul && k1SectionEntry.z != 0u)
+    if((payload.state & RT_STATE_GLASS_HANDOFF_BIT) == 0u && k1RawAddr != 0ul && k1SectionEntry.z != 0u)
     {
         const bool k1IndexedQuads = (k1SectionEntry.w & 1u) != 0u;
         const uint k1QuadBase = (k1PrimitiveIndex >> 1u) * 4u;

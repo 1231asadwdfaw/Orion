@@ -2,6 +2,20 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
+// 2026-12-13 R8-2: 在 Mega-Compact 中按 Light Grid 空光格 + 动态光剔除 K2-Loc-NEE（0=回退）。
+#ifndef MEGA_COMPACT_LIGHTGRID_CULL
+#define MEGA_COMPACT_LIGHTGRID_CULL 1
+#endif
+// 2026-12-16 Batch 5: 解锁 ReSTIR DI (cam.sparseParams.x >= 1.5) 下的空 LightGrid 剔除，
+// 同步清零当帧 VPTDirectHistory valid 位防跨帧陈旧复用（0=回退）。
+#ifndef MEGA_COMPACT_RESTIR_LIGHTGRID_CULL
+#define MEGA_COMPACT_RESTIR_LIGHTGRID_CULL 1
+#endif
+// 2026-12-16 4-Pack Opt #2: 100% 逐比特精确剔除纯背光不透明像素的 K2-SunB 发射（0=回退）。
+#ifndef MEGA_COMPACT_SUNB_BACKFACE_CULL
+#define MEGA_COMPACT_SUNB_BACKFACE_CULL 1
+#endif
+
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 shared uint s_wgCount1;
@@ -14,6 +28,9 @@ shared uint s_wgBase2;
 shared uint s_wgBase3;
 shared uint s_wgBase4;
 shared uint s_wgBase5;
+shared uint s_wgSkyMiss;
+shared uint s_wgGlassWater;
+shared uint s_wgSunlit;
 
 layout(binding = 2, set = 0) uniform CameraProperties
 {
@@ -37,7 +54,11 @@ layout(std430, binding = 88, set = 0) buffer PTLandingSSBO
     PTLandingRecord ptLandingRecords[];
 };
 
-layout(binding = 89, set = 0, rgba16f) uniform readonly image2D k2DirectImage;
+layout(binding = 89, set = 0, rgba16f) uniform image2D k2DirectImage;
+#if MEGA_COMPACT_SUNB_BACKFACE_CULL
+layout(binding = 107, set = 0, rgba16f) uniform writeonly image2D nrdDiffuseColorImage;
+layout(binding = 108, set = 0, rgba16f) uniform writeonly image2D nrdSpecularColorImage;
+#endif
 
 struct MatReuseRecord
 {
@@ -49,6 +70,21 @@ layout(std430, binding = 94, set = 0) readonly buffer MatReuseSSBO
 {
     MatReuseRecord matReuseRecords[];
 };
+
+struct GlassHandoffRecord
+{
+    vec4 a;
+    vec4 b;
+    vec4 c;
+    vec4 d;
+};
+
+layout(std430, binding = 110, set = 0) readonly buffer GlassHandoffSSBO
+{
+    GlassHandoffRecord glassHandoffRecords[];
+};
+
+const uint RT_STATE_GLASS_HANDOFF_BIT = 1u << 13u;
 
 struct CompactSlotHeader
 {
@@ -67,6 +103,43 @@ layout(std430, binding = 100, set = 0) buffer K2iSparseCompactSSBO
     CompactSlotHeader headers[6];
     uint activeCoords[];
 } k2iCompact;
+
+#if MEGA_COMPACT_LIGHTGRID_CULL
+struct DynamicLightRecord
+{
+    vec4 worldPosEmission;
+    uvec4 meta;
+};
+
+layout(std430, binding = 61, set = 0) readonly buffer DynamicLightBuffer
+{
+    uvec4 header;
+    DynamicLightRecord lights[];
+} dynamicLights;
+
+layout(std430, binding = 99, set = 0) readonly buffer VPTLightGridBuffer
+{
+    uvec4 header;
+    uvec4 cellMeta[32000];
+} vptLightGridBuffer;
+#if MEGA_COMPACT_RESTIR_LIGHTGRID_CULL
+struct VPTDirectHistoryCompact
+{
+    vec4 radianceAndSampleCount;
+    vec4 hitPositionAndValid;
+    vec4 normalAndPadding;
+    vec4 reservoirNormalAndPadding;
+};
+layout(std430, binding = 26, set = 0) buffer VPTDirectHistoryBuffer0Compact
+{
+    VPTDirectHistoryCompact entries[];
+} vptDirectHistoryBuffer0;
+layout(std430, binding = 27, set = 0) buffer VPTDirectHistoryBuffer1Compact
+{
+    VPTDirectHistoryCompact entries[];
+} vptDirectHistoryBuffer1;
+#endif
+#endif
 
 const float SOLAR_LATITUDE_35_SIN = 0.57357643635;
 const float SOLAR_LATITUDE_35_COS = 0.81915204429;
@@ -230,8 +303,54 @@ ivec2 sharcUpdateBlockOffset(const ivec2 sharcBlock, const uint blockSize)
     return ivec2(int(sharcIndex % blockSize), int(sharcIndex / blockSize));
 }
 
+#include "aperture_scan.glsl"
+#if MEGA_COMPACT_SUNB_BACKFACE_CULL
+// Reuses apertureTable (binding 22) & aperturePages (binding 23) from aperture_scan.glsl
+// (zero duplicate descriptor bindings). 100% bit-exact match to rt_test.rgen::vliReadSourceVoxel
+// + rgen_local_sss.glsl::sssClass; conservative false on 64-probe cap.
+bool vliVoxelProvablyNonSssMega(ivec3 worldBlock)
+{
+    const ivec3 sectionCoord = worldBlock >> 4;
+    uint h = uint(sectionCoord.x) * 0x8da6b343u ^
+             uint(sectionCoord.y) * 0xd8163841u ^
+             uint(sectionCoord.z) * 0xcb1ab31fu;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    uint slot = h & 8191u;
+    for(uint probe = 0u; probe < 64u; ++probe)
+    {
+        const uint b = slot * 4u;
+        const uint pagePlusOne = apertureTable.words[b + 3u];
+        if(pagePlusOne == 0u)
+        {
+            return true;
+        }
+        if(all(equal(sectionCoord, ivec3(
+            apertureTable.words[b],
+            apertureTable.words[b + 1u],
+            apertureTable.words[b + 2u]))))
+        {
+            const uint pageIndex = pagePlusOne - 1u;
+            const ivec3 local = worldBlock & 15;
+            const uint idx = uint(local.x) + 16u * (uint(local.z) + 16u * uint(local.y));
+            const uint word = aperturePages.words[pageIndex * 4096u + idx];
+            const uint code = (word >> 6u) & 31u;
+            const uint cls = ((word & 60u) != 0u)
+                ? (code == 23u ? 2u : (code == 22u ? 4u : 0u))
+                : (code <= 8u ? code : 0u);
+            return (cls == 0u);
+        }
+        slot = (slot + 1u) & 8191u;
+    }
+    return false;
+}
+#endif
 void main()
 {
+    findAperture();
     if(gl_LocalInvocationIndex == 0u)
     {
         s_wgCount1 = 0u;
@@ -239,6 +358,9 @@ void main()
         s_wgCount3 = 0u;
         s_wgCount4 = 0u;
         s_wgCount5 = 0u;
+        s_wgSkyMiss = 0u;
+        s_wgGlassWater = 0u;
+        s_wgSunlit = 0u;
     }
     barrier();
 
@@ -257,6 +379,9 @@ void main()
     bool active3 = false;
     bool active4 = false;
     bool active5 = false;
+    bool visSkyMiss = false;
+    bool visGlassWater = false;
+    bool visSunlit = false;
 
     if(inBounds)
     {
@@ -267,7 +392,11 @@ void main()
         if(rtSampleThisPixel)
         {
             const uint linearIdx = uint(pixelCoord.y) * uint(size.x) + uint(pixelCoord.x);
-            if(ptLandingRecords[linearIdx].a.x > 0.5)
+            if(ptLandingRecords[linearIdx].a.x <= 0.5)
+            {
+                visSkyMiss = true;
+            }
+            else
             {
                 const MatReuseRecord mr = matReuseRecords[linearIdx];
                 const bool matReuseValid =
@@ -275,7 +404,7 @@ void main()
 
                 bool maskBitLoaded = false;
                 bool maskBitActive = true;
-                if(mode2 == 1u || mode4 == 1u)
+                if(mode1 == 2u || mode2 == 1u || mode2 == 3u || mode4 == 1u)
                 {
                     const ivec2 blockCoord = ivec2(pixelCoord.x >> 2, pixelCoord.y >> 1);
                     const uint bitIndex = (uint(pixelCoord.y & 1) << 2u) | uint(pixelCoord.x & 3);
@@ -286,10 +415,13 @@ void main()
 
                 if(!matReuseValid)
                 {
+                    // Conservative: unknown material class might be glass/water or sunlit.
+                    visGlassWater = true;
+                    visSunlit = true;
                     active1 = (mode1 != 0u);
                     if(mode2 != 0u)
                     {
-                        active2 = (mode2 == 1u)
+                        active2 = (mode2 == 1u || mode2 == 3u)
                             ? (maskBitActive || (cam.sparseParams.x >= 0.5 && cam.sparseParams.z > 0.5))
                             : true;
                     }
@@ -302,9 +434,18 @@ void main()
                 else
                 {
                     const uint hitClass = (mr.a.y >> 3u) & 0x3u;
+                    if(hitClass == 1u)
+                    {
+                        visGlassWater = true;
+                    }
                     if(hitClass != 1u)
                     {
                         const float primaryHitDistance = max(uintBitsToFloat(mr.a.x), 0.0);
+                        const bool isGlassHandoff = (mr.a.y & RT_STATE_GLASS_HANDOFF_BIT) != 0u;
+                        if(isGlassHandoff)
+                        {
+                            visGlassWater = true;
+                        }
                         const uint perfStage = cam.perfAblationStage.x;
                         const float tierScale = (perfStage == 13u) ? 0.5 : 1.0;
 
@@ -312,12 +453,140 @@ void main()
                         active1 = (mode1 != 0u);
 
                         // Slot 2: K2-Loc-NEE
+                        // mode2 == 3u: ReSTIR DI inactive pixels are offloaded to concurrent
+                        // 0-ray Compute pass vpt_restir_inactive_carry.comp, so K2-Loc-NEE
+                        // only launches ~30% active sparse pixels!
                         if(mode2 != 0u)
                         {
-                            active2 = (mode2 == 1u)
-                                ? (maskBitActive || (cam.sparseParams.x >= 0.5 && cam.sparseParams.z > 0.5))
-                                : true;
+                            active2 = (mode2 == 3u)
+                                ? maskBitActive
+                                : ((mode2 == 1u)
+                                    ? (maskBitActive || (cam.sparseParams.x >= 0.5 && cam.sparseParams.z > 0.5))
+                                    : true);
                         }
+
+                        vec3 hitPosWorld = cam.viewInverse[3].xyz;
+                        bool hitPosComputed = false;
+#if MEGA_COMPACT_LIGHTGRID_CULL
+                        if(active2 &&
+                           (
+#if MEGA_COMPACT_RESTIR_LIGHTGRID_CULL
+                               true
+#else
+                               cam.sparseParams.x < 1.5
+#endif
+                           ) &&
+                           vptLightGridBuffer.header.w != 0u)
+                        {
+                            if(isGlassHandoff)
+                            {
+                                const GlassHandoffRecord gh = glassHandoffRecords[linearIdx];
+                                hitPosWorld = gh.a.xyz + gh.b.xyz * primaryHitDistance;
+                            }
+                            else
+                            {
+                                const vec2 inUV = (vec2(pixelCoord) + vec2(0.5)) / vec2(size);
+                                vec2 ndc = inUV * 2.0 - 1.0;
+                                ndc.y = -ndc.y;
+                                const vec4 target = cam.projInverse * vec4(ndc.x, ndc.y, 1.0, 1.0);
+                                const vec3 viewTarget = abs(target.w) > 1.0e-6 ? (target.xyz / target.w) : target.xyz;
+                                const float vtLenSq = dot(viewTarget, viewTarget);
+                                const vec3 rayDirView = vtLenSq > 1.0e-12
+                                    ? viewTarget * inversesqrt(vtLenSq)
+                                    : vec3(0.0, 0.0, -1.0);
+                                const vec3 rayDirWorld = (cam.viewInverse * vec4(rayDirView, 0.0)).xyz;
+                                hitPosWorld = cam.viewInverse[3].xyz + rayDirWorld * primaryHitDistance;
+                            }
+                            hitPosComputed = true;
+
+                            bool nearDynLight = false;
+                            const uint dynCount = min(dynamicLights.header.x, 64u);
+                            if(dynCount > 0u)
+                            {
+                                const float dynGate = 144.0 * tierScale;
+                                if(primaryHitDistance < dynGate)
+                                {
+                                    for(uint di = 0u; di < dynCount; ++di)
+                                    {
+                                        const vec4 dl = dynamicLights.lights[di].worldPosEmission;
+                                        if(dl.w <= 0.0) continue;
+                                        const vec3 dd = hitPosWorld - dl.xyz;
+                                        if(dot(dd, dd) <= 48.0 * 48.0)
+                                        {
+                                            nearDynLight = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if(!nearDynLight)
+                            {
+                                const ivec3 gridOrigin = ivec3(
+                                    int(vptLightGridBuffer.header.x),
+                                    int(vptLightGridBuffer.header.y),
+                                    int(vptLightGridBuffer.header.z));
+                                // 检查 ±2.0 格随机三线性抖动可达的精确 2x2x2 八分格，杜绝网格边界接缝。
+                                const ivec3 relLo = ivec3(floor((hitPosWorld - vec3(2.0)) / 4.0)) - gridOrigin;
+                                const ivec3 relHi = ivec3(floor((hitPosWorld + vec3(2.0)) / 4.0)) - gridOrigin;
+                                if(all(greaterThanEqual(relLo, ivec3(0))) &&
+                                   all(lessThan(relHi, ivec3(40, 20, 40))))
+                                {
+                                    bool anyDirectOrRes = false;
+                                    bool anyNearbySection = false;
+                                    for(int gy = relLo.y; gy <= relHi.y && !anyDirectOrRes; ++gy)
+                                    {
+                                        const uint yBase = uint(gy) * 1600u;
+                                        for(int gz = relLo.z; gz <= relHi.z && !anyDirectOrRes; ++gz)
+                                        {
+                                            const uint yzBase = yBase + uint(gz) * 40u;
+                                            for(int gx = relLo.x; gx <= relHi.x; ++gx)
+                                            {
+                                                const uvec4 meta = vptLightGridBuffer.cellMeta[yzBase + uint(gx)];
+                                                if(meta.x != 0u || meta.z != 0u)
+                                                {
+                                                    anyDirectOrRes = true;
+                                                    break;
+                                                }
+                                                if(meta.w != 0u)
+                                                {
+                                                    anyNearbySection = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if(!anyDirectOrRes)
+                                    {
+                                        const uint sharcModeVal = (cam.sharcCacheParams.x != 0u)
+                                            ? (cam.sharcCacheParams.w & 0xFFu)
+                                            : 0u;
+                                        const bool sharcQueryOn =
+                                            (sharcModeVal == 2u || sharcModeVal == 3u) &&
+                                            (cam.perfPrimary.z >= 2u);
+                                        if(!anyNearbySection ||
+                                           (sharcQueryOn && primaryHitDistance >= 40.0 * tierScale))
+                                        {
+                                            active2 = false;
+                                            ptLandingRecords[linearIdx].c.w = 0u;
+#if MEGA_COMPACT_RESTIR_LIGHTGRID_CULL
+                                            if(cam.sparseParams.x >= 0.5)
+                                            {
+                                                if(cam.historyReadIndex == 0u)
+                                                {
+                                                    vptDirectHistoryBuffer1.entries[linearIdx].hitPositionAndValid.w = 0.0;
+                                                }
+                                                else
+                                                {
+                                                    vptDirectHistoryBuffer0.entries[linearIdx].hitPositionAndValid.w = 0.0;
+                                                }
+                                            }
+#endif
+                                        }
+                                    }
+                                }
+                            }
+                        }
+#endif
 
                         // Slots 3, 4 & 5: evaluate Glossy & Diffuse GI candidates together and apply
                         // unbiased single-lobe stochastic BSDF split (Slot 5 SHaRC-Update stays independent).
@@ -332,12 +601,17 @@ void main()
                         bool quarterSample = false;
                         bool wetPossible = false;
 
+                        const vec3 hitNormal = ptOctDecode(unpackSnorm2x16(mr.b.x));
+                        const float rainStrength = overworldRainStrength();
+                        const vec3 sunDir = getTimeDrivenSunDirection3D();
+                        if(sunDir.y > 0.01 && dot(hitNormal, sunDir) > -0.02)
+                        {
+                            visSunlit = true;
+                        }
+
                         if(mode3 != 0u)
                         {
-                            const vec3 hitNormal = ptOctDecode(unpackSnorm2x16(mr.b.x));
                             const float normalY = hitNormal.y;
-                            const float rainStrength = overworldRainStrength();
-                            const vec3 sunDir = getTimeDrivenSunDirection3D();
                             const vec3 toWaterDir = vec3(sunDir.x, -sunDir.y, sunDir.z);
 
                             const float waterY = cam.waterSimSurfaceAndOrigin.x;
@@ -360,7 +634,7 @@ void main()
                             bool needGlossyBase =
                                 (cam.ssHybridParams.z >= 0.5f) &&
                                 !glossyDisabledByStage &&
-                                (primaryHitDistance < 160.0 * tierScale);
+                                orionGlossyInRange(primaryHitDistance, tierScale, f0MetalCode);
 
                             const bool needShorelineCheck =
                                 needGlossyBase &&
@@ -368,21 +642,30 @@ void main()
                                 (cam.waterSimState.w == 0u) &&
                                 (primaryHitDistance < 48.0);
 
-                            float hitPosY = cam.viewInverse[3].y;
-                            bool hitPosYComputed = false;
-                            if(needWaterSunCand || needShorelineCheck)
+                            float hitPosY = hitPosWorld.y;
+                            bool hitPosYComputed = hitPosComputed;
+                            if(!hitPosYComputed && (needWaterSunCand || needShorelineCheck))
                             {
-                                const vec2 inUV = (vec2(pixelCoord) + vec2(0.5)) / vec2(size);
-                                vec2 ndc = inUV * 2.0 - 1.0;
-                                ndc.y = -ndc.y;
-                                const vec4 target = cam.projInverse * vec4(ndc.x, ndc.y, 1.0, 1.0);
-                                const vec3 viewTarget = abs(target.w) > 1.0e-6 ? (target.xyz / target.w) : target.xyz;
-                                const float vtLenSq = dot(viewTarget, viewTarget);
-                                const vec3 rayDirView = vtLenSq > 1.0e-12
-                                    ? viewTarget * inversesqrt(vtLenSq)
-                                    : vec3(0.0, 0.0, -1.0);
-                                const vec3 rayDirWorld = (cam.viewInverse * vec4(rayDirView, 0.0)).xyz;
-                                hitPosY = cam.viewInverse[3].y + rayDirWorld.y * primaryHitDistance;
+                                if(isGlassHandoff)
+                                {
+                                    const GlassHandoffRecord gh = glassHandoffRecords[linearIdx];
+                                    hitPosWorld = gh.a.xyz + gh.b.xyz * primaryHitDistance;
+                                }
+                                else
+                                {
+                                    const vec2 inUV = (vec2(pixelCoord) + vec2(0.5)) / vec2(size);
+                                    vec2 ndc = inUV * 2.0 - 1.0;
+                                    ndc.y = -ndc.y;
+                                    const vec4 target = cam.projInverse * vec4(ndc.x, ndc.y, 1.0, 1.0);
+                                    const vec3 viewTarget = abs(target.w) > 1.0e-6 ? (target.xyz / target.w) : target.xyz;
+                                    const float vtLenSq = dot(viewTarget, viewTarget);
+                                    const vec3 rayDirView = vtLenSq > 1.0e-12
+                                        ? viewTarget * inversesqrt(vtLenSq)
+                                        : vec3(0.0, 0.0, -1.0);
+                                    const vec3 rayDirWorld = (cam.viewInverse * vec4(rayDirView, 0.0)).xyz;
+                                    hitPosWorld = cam.viewInverse[3].xyz + rayDirWorld * primaryHitDistance;
+                                }
+                                hitPosY = hitPosWorld.y;
                                 hitPosYComputed = true;
                             }
 
@@ -424,6 +707,79 @@ void main()
                                 glossyCandidate = (glossySampleLevel < 3);
                             }
                         }
+
+#if MEGA_COMPACT_SUNB_BACKFACE_CULL
+                        // Backlit opaque voxels can still transmit light without a LabPBR map.
+                        // Both skip paths must consult the same material and distance tests.
+                        const bool skipSparseSun = mode1 == 2u && !maskBitActive &&
+                            cam.sparseParams.y > 0.0 && cam.sparseParams.y < 100.0;
+                        const bool skipBackfaceSun =
+                           !isGlassHandoff &&
+                           mode3 != 0u &&
+                           hitClass == 0u &&
+                           abs(cam.weatherParams.z - 1.0) < 0.25 &&
+                           sunDir.y > 0.04 &&
+                           rainStrength <= 0.01 &&
+                           !wetPossible &&
+                           cam.waterSimState.w == 0u &&
+                           primaryHitDistance < 160.0 * tierScale &&
+                           (mr.a.y & ((1u << 16u) | (1u << 18u) | (1u << 20u))) == 0u &&
+                           !(((mr.a.y & (1u << 23u)) != 0u) && (((mr.a.y >> 24u) & 0xFFu) >= 65u)) &&
+                           dot(hitNormal, sunDir) <= -0.02;
+                        if(active1 && rainStrength <= 0.01 && (skipSparseSun || skipBackfaceSun))
+                        {
+                            bool canCullSunB = false;
+                            const bool isFoliage = (mr.a.y & (1u << 18u)) != 0u;
+                            if(isFoliage)
+                            {
+                                canCullSunB = (cam.sssParams.x <= 0.5);
+                            }
+                            else if(hitClass != 0u ||
+                                    primaryHitDistance >= 40.0 ||
+                                    f0MetalCode >= 230 ||
+                                    (mr.a.y & ((1u << 16u) | (1u << 20u) | (1u << 13u))) != 0u ||
+                                    (sunDir.y <= 0.02 && cam.sssParams.x <= 0.5))
+                            {
+                                canCullSunB = true;
+                            }
+                            else
+                            {
+                                const bool hasLabSss =
+                                    ((mr.a.y & (1u << 23u)) != 0u) &&
+                                    (((mr.a.y >> 24u) & 0xFFu) >= 65u);
+                                const uint rawAlphaByte = (mr.b.w >> 16u) & 0xFFu;
+                                const bool skinPossible =
+                                    (rawAlphaByte > 152u && rawAlphaByte < 236u);
+                                if(!hasLabSss && !skinPossible)
+                                {
+                                    const vec2 jitter = cam.cloudLightParams.xy;
+                                    const vec2 inUVj = (vec2(pixelCoord) + vec2(0.5) + jitter) / vec2(size);
+                                    vec2 ndcj = inUVj * 2.0 - 1.0;
+                                    ndcj.y = -ndcj.y;
+                                    const vec4 targetj = cam.projInverse * vec4(ndcj.x, ndcj.y, 1.0, 1.0);
+                                    const vec3 viewTargetj = abs(targetj.w) > 1.0e-6 ? (targetj.xyz / targetj.w) : targetj.xyz;
+                                    const float vtLenSqj = dot(viewTargetj, viewTargetj);
+                                    const vec3 rayDirViewj = vtLenSqj > 1.0e-12
+                                        ? viewTargetj * inversesqrt(vtLenSqj)
+                                        : vec3(0.0, 0.0, -1.0);
+                                    const vec3 rayDirWorldj = (cam.viewInverse * vec4(rayDirViewj, 0.0)).xyz;
+                                    const vec3 exactHitPos = cam.viewInverse[3].xyz + rayDirWorldj * primaryHitDistance;
+                                    canCullSunB = vliVoxelProvablyNonSssMega(
+                                        ivec3(floor(exactHitPos - hitNormal * 0.004)));
+                                }
+                            }
+                            if(canCullSunB)
+                            {
+                                active1 = false;
+                                if(cam.perfSerAb.w != 0u)
+                                {
+                                    imageStore(k2DirectImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
+                                }
+                                imageStore(nrdDiffuseColorImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
+                                imageStore(nrdSpecularColorImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
+                            }
+                        }
+#endif
 
                         const bool perfBandDisabled =
                             (cam.perfBandParams.z > 0.5f) &&
@@ -504,6 +860,9 @@ void main()
     const uvec4 ballot3 = subgroupBallot(active3);
     const uvec4 ballot4 = subgroupBallot(active4);
     const uvec4 ballot5 = subgroupBallot(active5);
+    const uvec4 ballotSky = subgroupBallot(visSkyMiss);
+    const uvec4 ballotGW = subgroupBallot(visGlassWater);
+    const uvec4 ballotSun = subgroupBallot(visSunlit);
 
     uint wgSgOff1 = 0u;
     uint wgSgOff2 = 0u;
@@ -516,6 +875,9 @@ void main()
         const uint sg3 = subgroupBallotBitCount(ballot3);
         const uint sg4 = subgroupBallotBitCount(ballot4);
         const uint sg5 = subgroupBallotBitCount(ballot5);
+        const uint sgSky = subgroupBallotBitCount(ballotSky);
+        const uint sgGW = subgroupBallotBitCount(ballotGW);
+        const uint sgSun = subgroupBallotBitCount(ballotSun);
         if(subgroupElect())
         {
             if(sg1 > 0u) wgSgOff1 = atomicAdd(s_wgCount1, sg1);
@@ -523,6 +885,9 @@ void main()
             if(sg3 > 0u) wgSgOff3 = atomicAdd(s_wgCount3, sg3);
             if(sg4 > 0u) wgSgOff4 = atomicAdd(s_wgCount4, sg4);
             if(sg5 > 0u) wgSgOff5 = atomicAdd(s_wgCount5, sg5);
+            if(sgSky > 0u) atomicAdd(s_wgSkyMiss, sgSky);
+            if(sgGW > 0u) atomicAdd(s_wgGlassWater, sgGW);
+            if(sgSun > 0u) atomicAdd(s_wgSunlit, sgSun);
         }
         wgSgOff1 = subgroupBroadcastFirst(wgSgOff1);
         wgSgOff2 = subgroupBroadcastFirst(wgSgOff2);
@@ -571,6 +936,18 @@ void main()
         const uint end5 = s_wgBase5 + s_wgCount5;
         const uint cols5 = (compactH == 1u) ? end5 : ((end5 + compactH - 1u) / compactH);
         atomicMax(k2iCompact.headers[5].width, cols5);
+    }
+    if(gl_LocalInvocationIndex == 5u && s_wgSkyMiss > 0u)
+    {
+        atomicAdd(k2iCompact.headers[1].pad0, s_wgSkyMiss);
+    }
+    if(gl_LocalInvocationIndex == 6u && s_wgGlassWater > 0u)
+    {
+        atomicAdd(k2iCompact.headers[1].pad1, s_wgGlassWater);
+    }
+    if(gl_LocalInvocationIndex == 7u && s_wgSunlit > 0u)
+    {
+        atomicAdd(k2iCompact.headers[2].pad0, s_wgSunlit);
     }
     barrier();
 

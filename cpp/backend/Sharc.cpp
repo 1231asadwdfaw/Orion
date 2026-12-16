@@ -106,10 +106,14 @@ uint32_t sharcEntryCount()
 }
 uint32_t sharcUpdateBlockForResolution(uint32_t width, uint32_t height)
 {
+    // 2026-12-13 R11-3a: 将 SHaRC 更新目标像素数由 14000 收紧至 7500（707x400 下 block 由 4->6，
+    // 减少 55% SHaRC update 多跳 RT 光线，动态通过 UBO 同步至所有着色器、零 RT 冷编）。回退：置 false。
+    constexpr bool kSharcUpdateStrideR11Opt = true;
+    constexpr double kSharcTargetSamples = kSharcUpdateStrideR11Opt ? 7500.0 : 14000.0;
     const double pixels = static_cast<double>(std::max(1u, width)) *
                           static_cast<double>(std::max(1u, height));
     const uint32_t block = static_cast<uint32_t>(
-        std::lround(std::sqrt(pixels / 14000.0)));
+        std::lround(std::sqrt(pixels / kSharcTargetSamples)));
     return std::clamp(block, 2u, 8u);
 }
 // ---------------------------------------------------------------------------
@@ -1999,7 +2003,10 @@ namespace
             const char* raw = std::getenv("ORION_SHARC_RESOLVE_PARITY");
             if(raw == nullptr || raw[0] == '\0')
             {
-                return 1u;
+                // 2026-12-13 R11-3b: 默认 Resolve 间隔由 2 帧放宽至 3 帧（126 FPS 下约 24ms 刷新一次，
+                // 降低 33% 哈希表 Resolve 带宽）。回退：置 kSharcResolveParityR11Opt = false。
+                constexpr bool kSharcResolveParityR11Opt = true;
+                return kSharcResolveParityR11Opt ? 3u : 2u;
             }
             const int parsed = std::atoi(raw);
             if(parsed < 1)
@@ -2018,6 +2025,10 @@ namespace
         if(!g_sharcZeroed || !g_sharcBuffersReady)
         {
             return false;
+        }
+        if(g_sharcUrgentResolveFrames.load(std::memory_order_relaxed) > 0u)
+        {
+            return true;
         }
         const uint32_t parity = sharcResolveParityValue();
         return parity <= 1u || (s_sharcResolveTick % parity) == 0u;
@@ -2149,7 +2160,10 @@ void recordSharcUpdate(VkCommandBuffer cmd, uint32_t width, uint32_t height)
 {
     recordSharcUpdateImpl(cmd, width, height, false);
 }
-static void recordSharcResolveImpl(VkCommandBuffer cmd, bool skipLeadingBarrier)
+static void recordSharcResolveImpl(
+    VkCommandBuffer cmd,
+    bool skipLeadingBarrier,
+    bool skipTrailingBarrier = false)
 {
     if(!g_sharcZeroed || !g_sharcBuffersReady)
     {
@@ -2171,7 +2185,14 @@ static void recordSharcResolveImpl(VkCommandBuffer cmd, bool skipLeadingBarrier)
     // 全量扫描（1<<22 entry ⇒ 65536 个 workgroup）的显存流量地板约 0.20~0.25 ms/帧。
     // ORION_SHARC_RESOLVE_PARITY=1 回到每帧（默认 1 = 拆灯/熄灯即时响应）。
     const uint32_t parity = sharcResolveParityValue();
-    if(parity > 1u && (s_sharcResolveTick++ % parity) != 0u)
+    const uint32_t urgentLeft =
+        g_sharcUrgentResolveFrames.load(std::memory_order_relaxed);
+    if(urgentLeft > 0u)
+    {
+        g_sharcUrgentResolveFrames.store(urgentLeft - 1u, std::memory_order_relaxed);
+        ++s_sharcResolveTick;
+    }
+    else if(parity > 1u && (s_sharcResolveTick++ % parity) != 0u)
     {
         return;
     }
@@ -2196,9 +2217,11 @@ static void recordSharcResolveImpl(VkCommandBuffer cmd, bool skipLeadingBarrier)
             0u, 1u, &g_rayTracingDescriptorSet,
             0u, nullptr);
 
-        const uint32_t sliceCount = (parity <= 1u) ? 2u : 1u;
+        // 2026-12-11 Perf Round 3 #5: 176MB 哈希表拆 4 切片（44MB/帧，4 帧=32ms 一轮，
+        // 配合 staleFrameNumMax=128u 无冷态退化），将 SHaRC-Resolve 带宽开销再减半。
+        const uint32_t sliceCount = (parity <= 1u) ? 4u : 1u;
         const uint32_t sliceIdx = (sliceCount > 1u)
-            ? static_cast<uint32_t>(g_perfL10FrameSerial & 1u)
+            ? static_cast<uint32_t>(g_perfL10FrameSerial & 3u)
             : 0u;
         const uint32_t entriesPerSlice =
             (g_sharcEntryCountResolved + sliceCount - 1u) / sliceCount;
@@ -2221,15 +2244,18 @@ static void recordSharcResolveImpl(VkCommandBuffer cmd, bool skipLeadingBarrier)
         }
     }
 
-    sharcCacheBarrier(
-        cmd,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    if(!skipTrailingBarrier)
+    {
+        sharcCacheBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
 }
 void recordSharcResolve(VkCommandBuffer cmd)
 {
-    recordSharcResolveImpl(cmd, false);
+    recordSharcResolveImpl(cmd, false, false);
 }
 void destroyGiHalfPipeline()
 {
@@ -2618,6 +2644,89 @@ void ensureK1LandingBuffer(uint32_t width, uint32_t height, uint32_t slots)
               << std::endl;
 }
 
+namespace
+{
+VkDescriptorSet s_glassHandoffBoundSet = VK_NULL_HANDLE;
+void writeGlassHandoffDescriptor()
+{
+    if(g_rayTracingDescriptorSet == VK_NULL_HANDLE ||
+       g_glassHandoffBuffer == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    VkDescriptorBufferInfo info{};
+    info.buffer = g_glassHandoffBuffer;
+    info.offset = 0u;
+    info.range = VK_WHOLE_SIZE;
+
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = g_rayTracingDescriptorSet;
+    write.dstBinding = 110;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &info;
+
+    vkUpdateDescriptorSets(g_device, 1u, &write, 0u, nullptr);
+    s_glassHandoffBoundSet = g_rayTracingDescriptorSet;
+}
+}
+void destroyGlassHandoffBuffer()
+{
+    if(g_glassHandoffBuffer != VK_NULL_HANDLE)
+    {
+        vkDestroyBuffer(g_device, g_glassHandoffBuffer, nullptr);
+        g_glassHandoffBuffer = VK_NULL_HANDLE;
+    }
+    if(g_glassHandoffMemory != VK_NULL_HANDLE)
+    {
+        vkFreeMemory(g_device, g_glassHandoffMemory, nullptr);
+        g_glassHandoffMemory = VK_NULL_HANDLE;
+    }
+    g_glassHandoffWidth = 0u;
+    g_glassHandoffHeight = 0u;
+    g_glassHandoffSlots = 0u;
+    s_glassHandoffBoundSet = VK_NULL_HANDLE;
+}
+void ensureGlassHandoffBuffer(uint32_t width, uint32_t height, uint32_t slots)
+{
+    if(g_rayTracingDescriptorSet == VK_NULL_HANDLE ||
+       width == 0u || height == 0u || slots == 0u)
+    {
+        return;
+    }
+    if(g_glassHandoffBuffer != VK_NULL_HANDLE &&
+       g_glassHandoffWidth == width && g_glassHandoffHeight == height &&
+       g_glassHandoffSlots == slots)
+    {
+        return;
+    }
+
+    FGDeviceWaitIdle(g_device);
+    destroyGlassHandoffBuffer();
+
+    const VkDeviceSize bytes =
+        (VkDeviceSize)width * height * slots * 64ull;
+    createBuffer(g_device, g_physicalDevice, bytes,
+                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                 g_glassHandoffBuffer, g_glassHandoffMemory, false);
+    if(g_glassHandoffBuffer == VK_NULL_HANDLE)
+    {
+        std::cerr << "[K1/K2] glassHandoff 缓冲创建失败（" << bytes << " 字节）"
+                  << std::endl;
+        return;
+    }
+    g_glassHandoffWidth = width;
+    g_glassHandoffHeight = height;
+    g_glassHandoffSlots = slots;
+
+    writeGlassHandoffDescriptor();
+    std::cerr << "[K1/K2] glassHandoff 缓冲就绪 " << width << "x" << height
+              << " x" << slots << "spp (" << bytes << " 字节, binding 110)"
+              << std::endl;
+}
+
 // ============================================================================
 // P2（2026-11-17）：K2 三腿材质结果中转 buffer（binding 94）。
 //
@@ -2850,7 +2959,156 @@ namespace
 {
 VkDescriptorSet s_k2iCompactBoundSet = VK_NULL_HANDLE;
 bool s_k2iComposePipelineFailed = false;
+VkPipeline s_glassOpticsPipeline = VK_NULL_HANDLE;
+bool s_glassOpticsFailed = false;
+constexpr bool kGlassOpticsIndirectOpt = true;
+VkBuffer s_glassOpticsIndirectBuffer = VK_NULL_HANDLE;
+VkDeviceMemory s_glassOpticsIndirectMemory = VK_NULL_HANDLE;
+bool s_glassOpticsIndirectInited = false;
 
+// 2026-12-16 Batch 6: Zero-stall async sky/glassWater/sunlit visibility readback ring
+// (4 slots x 192B CompactSlotHeaderHost[6], HOST_VISIBLE | HOST_COHERENT, permanently mapped).
+constexpr bool kAUTO_INVISIBLE_SKY_LOD_CLOUD_CULL = true;
+constexpr uint32_t VIS_READBACK_SLOTS = 4u;
+constexpr VkDeviceSize VIS_READBACK_SLOT_BYTES = 6ull * 32ull; // 6 x CompactSlotHeaderHost
+VkBuffer s_visReadbackBuffer = VK_NULL_HANDLE;
+VkDeviceMemory s_visReadbackMemory = VK_NULL_HANDLE;
+void* s_visReadbackMapped = nullptr;
+uint64_t s_visReadbackSlotFrame[VIS_READBACK_SLOTS] = {0u, 0u, 0u, 0u};
+uint32_t s_visNoSkyStreak = 0u;
+uint32_t s_visNoSkyNoSunStreak = 0u;
+bool s_visCamPrevValid = false;
+float s_visPrevCamPos[3] = {0.0f, 0.0f, 0.0f};
+float s_visPrevCamFwd[3] = {0.0f, 0.0f, -1.0f};
+float s_visPrevDimension = -1.0f;
+bool s_visPrevCloudEnabled = true;
+} // namespace
+
+void updateSceneVisibilityCullBeforeFrame()
+{
+    g_sceneSkipLodThisFrame = false;
+    g_sceneSkipCloudScreenThisFrame = false;
+    g_sceneSkipCloudPrepassThisFrame = false;
+
+    if(!kAUTO_INVISIBLE_SKY_LOD_CLOUD_CULL ||
+       s_visReadbackMapped == nullptr ||
+       !k2DirectIndirectSplitEnabled())
+    {
+        s_visNoSkyStreak = 0u;
+        s_visNoSkyNoSunStreak = 0u;
+        s_visCamPrevValid = false;
+        return;
+    }
+
+    const float cx = g_cameraUboHost.viewInverse[12];
+    const float cy = g_cameraUboHost.viewInverse[13];
+    const float cz = g_cameraUboHost.viewInverse[14];
+    float fx = -g_cameraUboHost.viewInverse[8];
+    float fy = -g_cameraUboHost.viewInverse[9];
+    float fz = -g_cameraUboHost.viewInverse[10];
+    const float flen = std::sqrt(fx * fx + fy * fy + fz * fz);
+    if(flen > 1.0e-5f)
+    {
+        fx /= flen; fy /= flen; fz /= flen;
+    }
+    const float curDim = g_cameraUboHost.weatherParams[2];
+    const bool curCloudEnabled = g_cloudEnabled.load(std::memory_order_relaxed);
+
+    bool wakeup = false;
+    if(!s_visCamPrevValid ||
+       std::fabs(curDim - s_visPrevDimension) > 0.25f ||
+       curCloudEnabled != s_visPrevCloudEnabled ||
+       g_perfL10FrameSerial < 16u)
+    {
+        wakeup = true;
+    }
+    else
+    {
+        const float dx = cx - s_visPrevCamPos[0];
+        const float dy = cy - s_visPrevCamPos[1];
+        const float dz = cz - s_visPrevCamPos[2];
+        const float moveSq = dx * dx + dy * dy + dz * dz;
+        const float fwdDot = fx * s_visPrevCamFwd[0] + fy * s_visPrevCamFwd[1] + fz * s_visPrevCamFwd[2];
+        // Instant wake-up on fast movement (>0.35m) or rotation (>~2.5 deg) so turning
+        // toward a window/door never flashes 1 frame without LOD or clouds.
+        if(moveSq > (0.35f * 0.35f) || fwdDot < 0.9990f)
+        {
+            wakeup = true;
+        }
+    }
+
+    s_visPrevCamPos[0] = cx; s_visPrevCamPos[1] = cy; s_visPrevCamPos[2] = cz;
+    s_visPrevCamFwd[0] = fx; s_visPrevCamFwd[1] = fy; s_visPrevCamFwd[2] = fz;
+    s_visPrevDimension = curDim;
+    s_visPrevCloudEnabled = curCloudEnabled;
+    s_visCamPrevValid = true;
+
+    if(wakeup)
+    {
+        s_visNoSkyStreak = 0u;
+        s_visNoSkyNoSunStreak = 0u;
+        return;
+    }
+
+    // Read 3-frames-old async slot (guaranteed completed on GPU, zero CPU stall).
+    const uint64_t targetFrame = g_perfL10FrameSerial - 3u;
+    const uint32_t slot = static_cast<uint32_t>(targetFrame & (VIS_READBACK_SLOTS - 1u));
+    if(s_visReadbackSlotFrame[slot] != targetFrame)
+    {
+        s_visNoSkyStreak = 0u;
+        s_visNoSkyNoSunStreak = 0u;
+        return;
+    }
+
+    const auto* hdrs = reinterpret_cast<const CompactSlotHeaderHost*>(
+        static_cast<const uint8_t*>(s_visReadbackMapped) +
+        static_cast<size_t>(slot) * static_cast<size_t>(VIS_READBACK_SLOT_BYTES));
+    const uint32_t skyMissCount = hdrs[1].pad0;
+    const uint32_t glassWaterCount = hdrs[1].pad1;
+    const uint32_t sunlitCount = hdrs[2].pad0;
+
+    // 2026-12-16 Batch 6:
+    // - LOD raster / neural LOD are only sampled on primary sky misses (including
+    //   glass-to-sky refraction, which leaves ptLandingRecords.a.x <= 0.5 and
+    //   increments skyMissCount). Thus skyMissCount == 0u alone safely gates LOD
+    //   and screen-space clouds (below cloud altitude), even inside enclosed
+    //   stained-glass halls!
+    // - Cloud prepass (shadow map + reflection dome) stays strictly conservative:
+    //   requires skyMissCount == 0 && glassWaterCount == 0 && sunlitCount == 0.
+    if(skyMissCount == 0u)
+    {
+        if(s_visNoSkyStreak < 64u) ++s_visNoSkyStreak;
+        if(glassWaterCount == 0u && sunlitCount == 0u)
+        {
+            if(s_visNoSkyNoSunStreak < 64u) ++s_visNoSkyNoSunStreak;
+        }
+        else
+        {
+            s_visNoSkyNoSunStreak = 0u;
+        }
+    }
+    else
+    {
+        s_visNoSkyStreak = 0u;
+        s_visNoSkyNoSunStreak = 0u;
+    }
+
+    if(s_visNoSkyStreak >= 2u)
+    {
+        g_sceneSkipLodThisFrame = true;
+        if(glassWaterCount == 0u || cy < 160.0f)
+        {
+            g_sceneSkipCloudScreenThisFrame = true;
+        }
+    }
+    if(s_visNoSkyNoSunStreak >= 2u)
+    {
+        g_sceneSkipCloudPrepassThisFrame = true;
+    }
+}
+
+namespace
+{
 void writeK2iCompactDescriptors()
 {
     if(g_rayTracingDescriptorSet == VK_NULL_HANDLE ||
@@ -2926,6 +3184,36 @@ void destroyK2iCompactResources()
         vkDestroyPipelineLayout(g_device, s_k2iCompactPipelineLayout, nullptr);
         s_k2iCompactPipelineLayout = VK_NULL_HANDLE;
     }
+    if(s_visReadbackMapped != nullptr && s_visReadbackMemory != VK_NULL_HANDLE)
+    {
+        vkUnmapMemory(g_device, s_visReadbackMemory);
+        s_visReadbackMapped = nullptr;
+    }
+    if(s_visReadbackBuffer != VK_NULL_HANDLE)
+    {
+        vkDestroyBuffer(g_device, s_visReadbackBuffer, nullptr);
+        s_visReadbackBuffer = VK_NULL_HANDLE;
+    }
+    if(s_visReadbackMemory != VK_NULL_HANDLE)
+    {
+        vkFreeMemory(g_device, s_visReadbackMemory, nullptr);
+        s_visReadbackMemory = VK_NULL_HANDLE;
+    }
+    for(uint32_t i = 0u; i < VIS_READBACK_SLOTS; ++i) s_visReadbackSlotFrame[i] = 0u;
+    s_visNoSkyStreak = 0u;
+    s_visNoSkyNoSunStreak = 0u;
+    s_visCamPrevValid = false;
+    if(s_glassOpticsIndirectBuffer != VK_NULL_HANDLE)
+    {
+        vkDestroyBuffer(g_device, s_glassOpticsIndirectBuffer, nullptr);
+        s_glassOpticsIndirectBuffer = VK_NULL_HANDLE;
+    }
+    if(s_glassOpticsIndirectMemory != VK_NULL_HANDLE)
+    {
+        vkFreeMemory(g_device, s_glassOpticsIndirectMemory, nullptr);
+        s_glassOpticsIndirectMemory = VK_NULL_HANDLE;
+    }
+    s_glassOpticsIndirectInited = false;
     if(g_k2iCompactBuffer != VK_NULL_HANDLE)
     {
         vkDestroyBuffer(g_device, g_k2iCompactBuffer, nullptr);
@@ -3026,6 +3314,7 @@ void ensureK2iCompactResources(uint32_t width, uint32_t height)
                 bytes,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                     VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
@@ -3037,6 +3326,47 @@ void ensureK2iCompactResources(uint32_t width, uint32_t height)
                 g_k2iCompactBufferAddress = getBufferDeviceAddress(g_device, g_k2iCompactBuffer);
                 g_k2iCompactCapacityPixels = pixels;
                 s_k2iCompactBoundSet = VK_NULL_HANDLE;
+            }
+        }
+    }
+
+    if(kGlassOpticsIndirectOpt && s_glassOpticsIndirectBuffer == VK_NULL_HANDLE)
+    {
+        createBuffer(
+            g_device,
+            g_physicalDevice,
+            16ull,
+            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            s_glassOpticsIndirectBuffer,
+            s_glassOpticsIndirectMemory,
+            false);
+        s_glassOpticsIndirectInited = false;
+    }
+    if(kAUTO_INVISIBLE_SKY_LOD_CLOUD_CULL && s_visReadbackBuffer == VK_NULL_HANDLE)
+    {
+        createBuffer(
+            g_device,
+            g_physicalDevice,
+            VIS_READBACK_SLOT_BYTES * VIS_READBACK_SLOTS,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            s_visReadbackBuffer,
+            s_visReadbackMemory,
+            false);
+        if(s_visReadbackMemory != VK_NULL_HANDLE)
+        {
+            if(vkMapMemory(g_device, s_visReadbackMemory, 0u,
+                           VIS_READBACK_SLOT_BYTES * VIS_READBACK_SLOTS, 0u,
+                           &s_visReadbackMapped) != VK_SUCCESS)
+            {
+                s_visReadbackMapped = nullptr;
+            }
+            else if(s_visReadbackMapped != nullptr)
+            {
+                std::memset(s_visReadbackMapped, 0,
+                            static_cast<size_t>(VIS_READBACK_SLOT_BYTES * VIS_READBACK_SLOTS));
             }
         }
     }
@@ -3151,6 +3481,10 @@ void ensureK2iCompactResources(uint32_t width, uint32_t height)
             "[K2-I COMPACT] compose compute 管线",
             g_k2iComposePipeline,
             s_k2iComposePipelineFailed);
+        ensureCompactComputePipeline(
+            "shaders/glass_optics.comp.spv",
+            "[GLASS OPTICS] filter",
+            s_glassOpticsPipeline, s_glassOpticsFailed);
     }
 }
 
@@ -3173,6 +3507,10 @@ void destroyK1K2Pipeline()
     }
     g_k2iComposeRaygenRegion = {};
     s_k2iComposePipelineFailed = false;
+    if(s_glassOpticsPipeline != VK_NULL_HANDLE)
+        vkDestroyPipeline(g_device, s_glassOpticsPipeline, nullptr);
+    s_glassOpticsPipeline = VK_NULL_HANDLE;
+    s_glassOpticsFailed = false;
     if(g_k1k2SbtBuffer != VK_NULL_HANDLE)
     {
         vkDestroyBuffer(g_device, g_k1k2SbtBuffer, nullptr);
@@ -3342,6 +3680,1325 @@ void destroyK2DirectImage()
     g_k2DirectWidth = 0u;
     g_k2DirectHeight = 0u;
     s_k2DirectBoundSet = VK_NULL_HANDLE;
+}
+
+namespace
+{
+constexpr uint32_t TC_DESC_RING_SIZE = 4u;
+constexpr uint32_t TC_MAX_LOCAL_LIGHTS = 1024u;
+constexpr uint32_t TC_SUN_CELL_WORDS = 128u;      // 4096 bits (64x64)
+constexpr uint32_t TC_SUN_MAX_CELLS = 4096u;
+constexpr VkDeviceSize TC_LIGHT_LIST_HEADER_CLEAR_BYTES =
+    16ull + static_cast<VkDeviceSize>(TC_MAX_LOCAL_LIGHTS) * 4ull +
+    static_cast<VkDeviceSize>(TC_SUN_CELL_WORDS) * 4ull; // 4624 bytes
+constexpr VkDeviceSize TC_LIGHT_LIST_BYTES =
+    TC_LIGHT_LIST_HEADER_CLEAR_BYTES +
+    static_cast<VkDeviceSize>(TC_SUN_MAX_CELLS) * 4ull +
+    static_cast<VkDeviceSize>(TC_MAX_LOCAL_LIGHTS) * 64ull; // 86544 bytes
+constexpr VkDeviceSize TC_LIGHT_LIST_INDIRECT_OFFSET = TC_LIGHT_LIST_BYTES;
+constexpr VkDeviceSize TC_LIGHT_LIST_INDIRECT_BYTES = 5ull * 16ull; // 5 x uvec4 (mode5, mode0, mode1, resolveStage1, resolveStage0)
+constexpr VkDeviceSize TC_LIGHT_LIST_PERSISTENT_OFFSET =
+    TC_LIGHT_LIST_INDIRECT_OFFSET + TC_LIGHT_LIST_INDIRECT_BYTES;
+constexpr VkDeviceSize TC_LIGHT_LIST_PERSISTENT_BYTES = 16ull; // uvec4 persistentState
+constexpr VkDeviceSize TC_LIGHT_LIST_ALLOC_BYTES =
+    TC_LIGHT_LIST_PERSISTENT_OFFSET + TC_LIGHT_LIST_PERSISTENT_BYTES; // 86640 bytes
+
+struct TcDescSignature
+{
+    VkAccelerationStructureKHR tlas = VK_NULL_HANDLE;
+    VkBuffer cam = VK_NULL_HANDLE;
+    VkBuffer vert = VK_NULL_HANDLE;
+    VkImageView blockView = VK_NULL_HANDLE;
+    VkSampler blockSampler = VK_NULL_HANDLE;
+    VkImageView normView = VK_NULL_HANDLE;
+    VkSampler normSampler = VK_NULL_HANDLE;
+    VkBuffer matReuse = VK_NULL_HANDLE;
+    VkBuffer accum = VK_NULL_HANDLE;
+    VkImageView k2Direct = VK_NULL_HANDLE;
+    VkBuffer pageTable = VK_NULL_HANDLE;
+    VkImageView rtOut = VK_NULL_HANDLE;
+    VkBuffer emitterIdx = VK_NULL_HANDLE;
+    VkBuffer lightList = VK_NULL_HANDLE;
+    VkImageView prevHist = VK_NULL_HANDLE;
+    VkImageView currHist = VK_NULL_HANDLE;
+    VkImageView prevMeta = VK_NULL_HANDLE;
+    VkImageView currMeta = VK_NULL_HANDLE;
+    VkBuffer dynamic = VK_NULL_HANDLE;
+    VkBuffer landing = VK_NULL_HANDLE;
+    VkBuffer handoff = VK_NULL_HANDLE;
+
+    bool operator==(const TcDescSignature& o) const
+    {
+        return tlas == o.tlas && cam == o.cam && vert == o.vert &&
+               blockView == o.blockView && blockSampler == o.blockSampler &&
+               normView == o.normView && normSampler == o.normSampler &&
+               matReuse == o.matReuse && accum == o.accum &&
+               k2Direct == o.k2Direct && pageTable == o.pageTable &&
+               rtOut == o.rtOut && emitterIdx == o.emitterIdx &&
+               lightList == o.lightList && prevHist == o.prevHist &&
+               currHist == o.currHist && prevMeta == o.prevMeta &&
+               currMeta == o.currMeta && dynamic == o.dynamic && landing == o.landing && handoff == o.handoff;
+    }
+};
+TcDescSignature s_tcDescSigs[TC_DESC_RING_SIZE] = {};
+VkDescriptorSetLayout s_tcSetLayout = VK_NULL_HANDLE;
+VkPipelineLayout s_tcPipeLayout = VK_NULL_HANDLE;
+VkPipeline s_tcSplatPipe = VK_NULL_HANDLE;
+VkPipeline s_tcResolvePipe = VK_NULL_HANDLE;
+VkPipeline s_tcAnalyticPipe = VK_NULL_HANDLE;
+VkPipeline s_tcPrepPipe = VK_NULL_HANDLE;
+VkPipeline s_tcNeuralSmsPipe = VK_NULL_HANDLE;
+static constexpr bool kTC_USE_ANALYTIC_CUBE = true;
+bool s_tcNeuralGuideValid = false;
+VkDescriptorPool s_tcDescPool = VK_NULL_HANDLE;
+VkDescriptorSet s_tcDescSets[TC_DESC_RING_SIZE] = {};
+uint32_t s_tcRingCursor = 0u;
+VkBuffer s_tcAccumBuffer = VK_NULL_HANDLE;
+VkDeviceMemory s_tcAccumMemory = VK_NULL_HANDLE;
+VkDeviceSize s_tcAccumBytes = 0ull;
+VkBuffer s_tcLightListBuffer = VK_NULL_HANDLE;
+VkDeviceMemory s_tcLightListMemory = VK_NULL_HANDLE;
+VkImage s_tcHistoryImages[2] = {};
+VkDeviceMemory s_tcHistoryMemories[2] = {};
+VkImageView s_tcHistoryViews[2] = {};
+VkImageLayout s_tcHistoryLayouts[2] = {VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED};
+VkImage s_tcHistoryMetaImages[2] = {};
+VkDeviceMemory s_tcHistoryMetaMemories[2] = {};
+VkImageView s_tcHistoryMetaViews[2] = {};
+VkImageLayout s_tcHistoryMetaLayouts[2] = {VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED};
+uint32_t s_tcHistorySlot = 0u;
+bool s_tcHistoryValid = false;
+uint32_t s_tcHalfWidth = 0u;
+uint32_t s_tcHalfHeight = 0u;
+bool s_tcInitFailed = false;
+
+struct TranslucentCausticPush
+{
+    uint32_t fullW;
+    uint32_t fullH;
+    uint32_t halfW;
+    uint32_t halfH;
+    uint32_t matReuseSlots;
+    uint32_t hasNormalAtlas;
+    float strength;
+    float emitterExtent;
+};
+
+void ensureTranslucentCausticResources(uint32_t width, uint32_t height, bool hardcore)
+{
+    if(s_tcInitFailed || g_device == VK_NULL_HANDLE || width == 0u || height == 0u)
+    {
+        return;
+    }
+
+    const uint32_t halfW = width;
+    const uint32_t halfH = height;
+    const VkDeviceSize needBytes = std::max(
+        static_cast<VkDeviceSize>(halfW) * static_cast<VkDeviceSize>(halfH) * 3ull * sizeof(uint32_t)
+            + (hardcore ? 128ull*128ull*128ull*3ull*sizeof(uint32_t) : 0ull),
+        4ull * 1024ull * 1024ull); // >= 4 MB for 65536x2 persistent + staging hash cache
+
+    if(s_tcSetLayout == VK_NULL_HANDLE)
+    {
+        try
+        {
+            VkDescriptorSetLayoutBinding bindings[19]{};
+            bindings[0].binding = 0u;
+            bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+            bindings[0].descriptorCount = 1u;
+            bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[1].binding = 1u;
+            bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            bindings[1].descriptorCount = 1u;
+            bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[2].binding = 2u;
+            bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[2].descriptorCount = 1u;
+            bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[3].binding = 3u;
+            bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            bindings[3].descriptorCount = 1u;
+            bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[4].binding = 4u;
+            bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            bindings[4].descriptorCount = 1u;
+            bindings[4].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[5].binding = 5u;
+            bindings[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[5].descriptorCount = 1u;
+            bindings[5].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[6].binding = 6u;
+            bindings[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[6].descriptorCount = 1u;
+            bindings[6].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[7].binding = 7u;
+            bindings[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            bindings[7].descriptorCount = 1u;
+            bindings[7].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[8].binding = 8u;
+            bindings[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[8].descriptorCount = 1u;
+            bindings[8].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[9].binding = 9u;
+            bindings[9].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            bindings[9].descriptorCount = 1u;
+            bindings[9].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[10].binding = 10u;
+            bindings[10].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[10].descriptorCount = 1u;
+            bindings[10].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[11].binding = 11u;
+            bindings[11].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[11].descriptorCount = 1u;
+            bindings[11].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[12].binding = 12u;
+            bindings[12].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            bindings[12].descriptorCount = 1u;
+            bindings[12].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[13].binding = 13u;
+            bindings[13].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            bindings[13].descriptorCount = 1u;
+            bindings[13].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[14].binding = 14u;
+            bindings[14].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            bindings[14].descriptorCount = 1u;
+            bindings[14].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            bindings[15].binding = 15u;
+            bindings[15].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            bindings[15].descriptorCount = 1u;
+            bindings[15].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+            VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            for(uint32_t i=16u;i<=18u;++i)
+            {
+                bindings[i] = bindings[11];
+                bindings[i].binding = i;
+            }
+            dlci.bindingCount = 19u;
+            dlci.pBindings = bindings;
+            check(vkCreateDescriptorSetLayout(g_device, &dlci, nullptr, &s_tcSetLayout),
+                  "translucent caustic set layout failed");
+
+            VkPushConstantRange pcr{};
+            pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            pcr.offset = 0u;
+            pcr.size = sizeof(TranslucentCausticPush);
+
+            VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            plci.setLayoutCount = 1u;
+            plci.pSetLayouts = &s_tcSetLayout;
+            plci.pushConstantRangeCount = 1u;
+            plci.pPushConstantRanges = &pcr;
+            check(vkCreatePipelineLayout(g_device, &plci, nullptr, &s_tcPipeLayout),
+                  "translucent caustic pipeline layout failed");
+
+            auto makePipe = [](const char* spvPath, const char* tag, VkPipeline& outPipe)
+            {
+                const std::vector<uint8_t> code = loadSpv(spvPath);
+                VkShaderModule mod = createShaderModule(g_device, code);
+                try
+                {
+                    VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                    st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                    st.module = mod;
+                    st.pName = "main";
+                    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                    ci.stage = st;
+                    ci.layout = s_tcPipeLayout;
+                    check(vkCreateComputePipelines(g_device, getSharedPipelineCache(), 1u, &ci, nullptr, &outPipe), tag);
+                }
+                catch(...)
+                {
+                    vkDestroyShaderModule(g_device, mod, nullptr);
+                    throw;
+                }
+                vkDestroyShaderModule(g_device, mod, nullptr);
+            };
+            makePipe("shaders/translucent_caustic_splat.comp.spv",
+                     "translucent caustic splat pipe failed", s_tcSplatPipe);
+            makePipe("shaders/translucent_caustic_resolve.comp.spv",
+                     "translucent caustic resolve pipe failed", s_tcResolvePipe);
+            makePipe("shaders/translucent_caustic_analytic.comp.spv",
+                     "translucent caustic analytic pipe failed", s_tcAnalyticPipe);
+            makePipe("shaders/translucent_caustic_prep.comp.spv",
+                     "translucent caustic prep pipe failed", s_tcPrepPipe);
+            makePipe("shaders/translucent_caustic_neural_sms.comp.spv",
+                     "translucent caustic neural sms pipe failed", s_tcNeuralSmsPipe);
+
+            VkDescriptorPoolSize poolSizes[5]{};
+            poolSizes[0] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, TC_DESC_RING_SIZE};
+            poolSizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, TC_DESC_RING_SIZE};
+            poolSizes[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, TC_DESC_RING_SIZE * 9u};
+            poolSizes[3] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TC_DESC_RING_SIZE * 2u};
+            poolSizes[4] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, TC_DESC_RING_SIZE * 6u};
+            VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            dpci.maxSets = TC_DESC_RING_SIZE;
+            dpci.poolSizeCount = 5u;
+            dpci.pPoolSizes = poolSizes;
+            check(vkCreateDescriptorPool(g_device, &dpci, nullptr, &s_tcDescPool),
+                  "translucent caustic desc pool failed");
+
+            VkDescriptorSetLayout layouts[TC_DESC_RING_SIZE] = {
+                s_tcSetLayout, s_tcSetLayout, s_tcSetLayout, s_tcSetLayout};
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            dsai.descriptorPool = s_tcDescPool;
+            dsai.descriptorSetCount = TC_DESC_RING_SIZE;
+            dsai.pSetLayouts = layouts;
+            check(vkAllocateDescriptorSets(g_device, &dsai, s_tcDescSets),
+                  "translucent caustic desc alloc failed");
+        }
+        catch(const std::exception& error)
+        {
+            s_tcInitFailed = true;
+            RTLog(std::string("[TRANSLUCENT CAUSTIC] init failed: ") + error.what());
+            destroyTranslucentCausticResources();
+            return;
+        }
+    }
+
+    if(s_tcLightListBuffer == VK_NULL_HANDLE)
+    {
+        createBuffer(
+            g_device,
+            g_physicalDevice,
+            TC_LIGHT_LIST_ALLOC_BYTES,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            s_tcLightListBuffer,
+            s_tcLightListMemory,
+            false);
+        if(s_tcLightListBuffer == VK_NULL_HANDLE)
+        {
+            s_tcInitFailed = true;
+            return;
+        }
+    }
+
+    if(s_tcAccumBuffer == VK_NULL_HANDLE || s_tcAccumBytes != needBytes || s_tcHalfWidth != halfW || s_tcHalfHeight != halfH ||
+       s_tcHistoryImages[0] == VK_NULL_HANDLE || s_tcHistoryImages[1] == VK_NULL_HANDLE ||
+       s_tcHistoryMetaImages[0] == VK_NULL_HANDLE || s_tcHistoryMetaImages[1] == VK_NULL_HANDLE)
+    {
+        if(s_tcAccumBuffer != VK_NULL_HANDLE)
+        {
+            FGDeviceWaitIdle(g_device);
+            vkDestroyBuffer(g_device, s_tcAccumBuffer, nullptr);
+            s_tcAccumBuffer = VK_NULL_HANDLE;
+        }
+        if(s_tcAccumMemory != VK_NULL_HANDLE)
+        {
+            vkFreeMemory(g_device, s_tcAccumMemory, nullptr);
+            s_tcAccumMemory = VK_NULL_HANDLE;
+        }
+        for(uint32_t i = 0u; i < 2u; ++i)
+        {
+            if(s_tcHistoryImages[i] != VK_NULL_HANDLE)
+            {
+                FGDeviceWaitIdle(g_device);
+                destroyHistoryImage(
+                    s_tcHistoryImages[i],
+                    s_tcHistoryMemories[i],
+                    s_tcHistoryViews[i],
+                    s_tcHistoryLayouts[i]);
+            }
+            if(s_tcHistoryMetaImages[i] != VK_NULL_HANDLE)
+            {
+                FGDeviceWaitIdle(g_device);
+                destroyHistoryImage(
+                    s_tcHistoryMetaImages[i],
+                    s_tcHistoryMetaMemories[i],
+                    s_tcHistoryMetaViews[i],
+                    s_tcHistoryMetaLayouts[i]);
+            }
+        }
+        createBuffer(
+            g_device,
+            g_physicalDevice,
+            needBytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            s_tcAccumBuffer,
+            s_tcAccumMemory,
+            false);
+        if(s_tcAccumBuffer == VK_NULL_HANDLE)
+        {
+            s_tcInitFailed = true;
+            return;
+        }
+        for(uint32_t i = 0u; i < 2u; ++i)
+        {
+            createRRGuideImage(
+                halfW,
+                halfH,
+                VK_FORMAT_R16G16B16A16_SFLOAT,
+                s_tcHistoryImages[i],
+                s_tcHistoryMemories[i],
+                s_tcHistoryViews[i],
+                s_tcHistoryLayouts[i]);
+            if(s_tcHistoryViews[i] == VK_NULL_HANDLE)
+            {
+                s_tcInitFailed = true;
+                return;
+            }
+            createRRGuideImage(
+                halfW,
+                halfH,
+                VK_FORMAT_R16G16B16A16_SFLOAT,
+                s_tcHistoryMetaImages[i],
+                s_tcHistoryMetaMemories[i],
+                s_tcHistoryMetaViews[i],
+                s_tcHistoryMetaLayouts[i]);
+            if(s_tcHistoryMetaViews[i] == VK_NULL_HANDLE)
+            {
+                s_tcInitFailed = true;
+                return;
+            }
+        }
+        s_tcAccumBytes = needBytes;
+        s_tcHalfWidth = halfW;
+        s_tcHalfHeight = halfH;
+        s_tcHistorySlot = 0u;
+        s_tcHistoryValid = false;
+        s_tcNeuralGuideValid = false;
+        // Resizing on a quality change may recycle the same native handles.
+        for(auto& sig : s_tcDescSigs) sig = TcDescSignature{};
+    }
+}
+} // namespace
+
+void destroyTranslucentCausticResources()
+{
+    if(g_device != VK_NULL_HANDLE)
+    {
+        if(s_tcSplatPipe != VK_NULL_HANDLE) vkDestroyPipeline(g_device, s_tcSplatPipe, nullptr);
+        if(s_tcResolvePipe != VK_NULL_HANDLE) vkDestroyPipeline(g_device, s_tcResolvePipe, nullptr);
+        if(s_tcAnalyticPipe != VK_NULL_HANDLE) vkDestroyPipeline(g_device, s_tcAnalyticPipe, nullptr);
+        if(s_tcPrepPipe != VK_NULL_HANDLE) vkDestroyPipeline(g_device, s_tcPrepPipe, nullptr);
+        if(s_tcNeuralSmsPipe != VK_NULL_HANDLE) vkDestroyPipeline(g_device, s_tcNeuralSmsPipe, nullptr);
+        if(s_tcPipeLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(g_device, s_tcPipeLayout, nullptr);
+        if(s_tcDescPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(g_device, s_tcDescPool, nullptr);
+        if(s_tcSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(g_device, s_tcSetLayout, nullptr);
+        if(s_tcAccumBuffer != VK_NULL_HANDLE) vkDestroyBuffer(g_device, s_tcAccumBuffer, nullptr);
+        if(s_tcAccumMemory != VK_NULL_HANDLE) vkFreeMemory(g_device, s_tcAccumMemory, nullptr);
+        if(s_tcLightListBuffer != VK_NULL_HANDLE) vkDestroyBuffer(g_device, s_tcLightListBuffer, nullptr);
+        if(s_tcLightListMemory != VK_NULL_HANDLE) vkFreeMemory(g_device, s_tcLightListMemory, nullptr);
+        for(uint32_t i = 0u; i < 2u; ++i)
+        {
+            if(s_tcHistoryImages[i] != VK_NULL_HANDLE)
+            {
+                destroyHistoryImage(
+                    s_tcHistoryImages[i],
+                    s_tcHistoryMemories[i],
+                    s_tcHistoryViews[i],
+                    s_tcHistoryLayouts[i]);
+            }
+            if(s_tcHistoryMetaImages[i] != VK_NULL_HANDLE)
+            {
+                destroyHistoryImage(
+                    s_tcHistoryMetaImages[i],
+                    s_tcHistoryMetaMemories[i],
+                    s_tcHistoryMetaViews[i],
+                    s_tcHistoryMetaLayouts[i]);
+            }
+        }
+    }
+    s_tcSplatPipe = VK_NULL_HANDLE;
+    s_tcResolvePipe = VK_NULL_HANDLE;
+    s_tcAnalyticPipe = VK_NULL_HANDLE;
+    s_tcPrepPipe = VK_NULL_HANDLE;
+    s_tcNeuralSmsPipe = VK_NULL_HANDLE;
+    s_tcNeuralGuideValid = false;
+    s_tcPipeLayout = VK_NULL_HANDLE;
+    s_tcDescPool = VK_NULL_HANDLE;
+    s_tcSetLayout = VK_NULL_HANDLE;
+    s_tcAccumBuffer = VK_NULL_HANDLE;
+    s_tcAccumMemory = VK_NULL_HANDLE;
+    s_tcAccumBytes = 0ull;
+    s_tcLightListBuffer = VK_NULL_HANDLE;
+    s_tcLightListMemory = VK_NULL_HANDLE;
+    s_tcHistorySlot = 0u;
+    s_tcHistoryValid = false;
+    s_tcHalfWidth = 0u;
+    s_tcHalfHeight = 0u;
+    s_tcRingCursor = 0u;
+    for(uint32_t i = 0u; i < TC_DESC_RING_SIZE; ++i)
+    {
+        s_tcDescSets[i] = VK_NULL_HANDLE;
+        s_tcDescSigs[i] = TcDescSignature{};
+    }
+}
+
+bool recordTranslucentCausticPass(
+    VkCommandBuffer cmd,
+    uint32_t width,
+    uint32_t height,
+    bool overlapSharcResolve)
+{
+    const float strength = g_materialReflectCausticStrength.load();
+    // Geometry.cpp routes optical solids to split.alpha. A dry scene
+    // can contain glass; rely on the GPU portal mask for empty dispatches.
+    if(strength <= 0.01f)
+    {
+        s_tcHistoryValid = false;
+        s_tcNeuralGuideValid = false;
+        return false;
+    }
+    if(s_tcInitFailed ||
+       g_device == VK_NULL_HANDLE ||
+       g_tlas == VK_NULL_HANDLE ||
+       g_cameraUboBuffer == VK_NULL_HANDLE ||
+       g_sectionVertexAddressBuffer == VK_NULL_HANDLE ||
+       g_atlasImageView == VK_NULL_HANDLE ||
+       g_atlasSampler == VK_NULL_HANDLE ||
+       g_matReuseBuffer == VK_NULL_HANDLE ||
+       g_k2DirectView == VK_NULL_HANDLE ||
+       g_rtOutputView == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+
+    const bool isHardcore = (strength >= 1.5f);
+    ensureTranslucentCausticResources(width, height, !kTC_USE_ANALYTIC_CUBE && isHardcore);
+    if(s_tcSplatPipe == VK_NULL_HANDLE ||
+       s_tcResolvePipe == VK_NULL_HANDLE ||
+       (kTC_USE_ANALYTIC_CUBE && s_tcAnalyticPipe == VK_NULL_HANDLE) ||
+       (kTC_USE_ANALYTIC_CUBE && isHardcore &&
+        (s_tcPrepPipe == VK_NULL_HANDLE || s_tcNeuralSmsPipe == VK_NULL_HANDLE)) ||
+       s_tcAccumBuffer == VK_NULL_HANDLE ||
+       s_tcLightListBuffer == VK_NULL_HANDLE ||
+       s_tcHistoryViews[0] == VK_NULL_HANDLE ||
+       s_tcHistoryViews[1] == VK_NULL_HANDLE ||
+       s_tcHistoryMetaViews[0] == VK_NULL_HANDLE ||
+       s_tcHistoryMetaViews[1] == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+
+    const uint32_t ringIdx = s_tcHistorySlot & (TC_DESC_RING_SIZE - 1u);
+    const uint32_t currSlot = s_tcHistorySlot & 1u;
+    const uint32_t prevSlot = currSlot ^ 1u;
+    VkDescriptorSet ds = s_tcDescSets[ringIdx];
+
+    const bool hasNormal = (g_normalAtlasView != VK_NULL_HANDLE);
+    const VkSampler normSampler =
+        (g_pbrAtlasSampler != VK_NULL_HANDLE) ? g_pbrAtlasSampler : g_atlasSampler;
+    const VkImageView normView = hasNormal ? g_normalAtlasView : g_atlasImageView;
+    const bool hasVli =
+        (g_vliPageTableBuffer != VK_NULL_HANDLE && g_vptEmitterIndexBuffer != VK_NULL_HANDLE);
+    const VkBuffer pageTableBuf = hasVli ? g_vliPageTableBuffer : s_tcLightListBuffer;
+    const VkBuffer emitterIndexBuf = hasVli ? g_vptEmitterIndexBuffer : s_tcLightListBuffer;
+
+    TcDescSignature curSig{};
+    curSig.tlas = g_tlas;
+    curSig.cam = g_cameraUboBuffer;
+    curSig.vert = g_sectionVertexAddressBuffer;
+    curSig.blockView = g_atlasImageView;
+    curSig.blockSampler = g_atlasSampler;
+    curSig.normView = normView;
+    curSig.normSampler = normSampler;
+    curSig.matReuse = g_matReuseBuffer;
+    curSig.accum = s_tcAccumBuffer;
+    curSig.k2Direct = g_k2DirectView;
+    curSig.pageTable = pageTableBuf;
+    curSig.rtOut = g_rtOutputView;
+    curSig.emitterIdx = emitterIndexBuf;
+    curSig.lightList = s_tcLightListBuffer;
+    curSig.prevHist = s_tcHistoryViews[prevSlot];
+    curSig.currHist = s_tcHistoryViews[currSlot];
+    curSig.prevMeta = s_tcHistoryMetaViews[prevSlot];
+    curSig.currMeta = s_tcHistoryMetaViews[currSlot];
+
+    const bool hasDynamic =
+        (kTC_USE_ANALYTIC_CUBE || isHardcore) &&
+        g_dynamicLightBuffer != VK_NULL_HANDLE &&
+        g_dynamicLightUpload.count > 0u;
+    // Both analytic and spectral receivers may lie behind a refracting pane.
+    const bool hasHandoff = g_k1LandingBuffer != VK_NULL_HANDLE && g_glassHandoffBuffer != VK_NULL_HANDLE &&
+        g_k1LandingSlots == g_matReuseSlots && g_glassHandoffSlots == g_matReuseSlots &&
+        g_glassHandoffWidth == width && g_glassHandoffHeight == height;
+    curSig.dynamic = hasDynamic ? g_dynamicLightBuffer : s_tcLightListBuffer;
+    curSig.landing = hasHandoff ? g_k1LandingBuffer : g_matReuseBuffer;
+    curSig.handoff = hasHandoff ? g_glassHandoffBuffer : g_matReuseBuffer;
+    if(!(s_tcDescSigs[ringIdx] == curSig))
+    {
+        VkWriteDescriptorSetAccelerationStructureKHR asInfo{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+        asInfo.accelerationStructureCount = 1u;
+        asInfo.pAccelerationStructures = &g_tlas;
+
+        VkDescriptorBufferInfo camInfo{g_cameraUboBuffer, 0u, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo vertInfo{g_sectionVertexAddressBuffer, 0u, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo blockInfo{
+            g_atlasSampler, g_atlasImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo normInfo{
+            normSampler, normView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorBufferInfo matReuseInfo{g_matReuseBuffer, 0u, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo accumInfo{s_tcAccumBuffer, 0u, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo k2DirectInfo{VK_NULL_HANDLE, g_k2DirectView, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo pageTableInfo{pageTableBuf, 0u, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo rtOutInfo{VK_NULL_HANDLE, g_rtOutputView, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo emitterIndexInfo{emitterIndexBuf, 0u, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo lightListInfo{s_tcLightListBuffer, 0u, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo prevHistInfo{
+            VK_NULL_HANDLE, s_tcHistoryViews[prevSlot], VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo currHistInfo{
+            VK_NULL_HANDLE, s_tcHistoryViews[currSlot], VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo prevHistMetaInfo{
+            VK_NULL_HANDLE, s_tcHistoryMetaViews[prevSlot], VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo currHistMetaInfo{
+            VK_NULL_HANDLE, s_tcHistoryMetaViews[currSlot], VK_IMAGE_LAYOUT_GENERAL};
+
+        VkDescriptorBufferInfo extra[3] = {
+            {curSig.dynamic,0u,VK_WHOLE_SIZE}, {curSig.landing,0u,VK_WHOLE_SIZE},
+            {curSig.handoff,0u,VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet writes[19]{};
+        writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asInfo, ds, 0u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, nullptr, nullptr, nullptr};
+        writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &camInfo, nullptr};
+        writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 2u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &vertInfo, nullptr};
+        writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 3u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &blockInfo, nullptr, nullptr};
+        writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 4u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
+        writes[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 5u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &matReuseInfo, nullptr};
+        writes[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 6u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &accumInfo, nullptr};
+        writes[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 7u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &k2DirectInfo, nullptr, nullptr};
+        writes[8] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 8u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &pageTableInfo, nullptr};
+        writes[9] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 9u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rtOutInfo, nullptr, nullptr};
+        writes[10] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 10u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &emitterIndexInfo, nullptr};
+        writes[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 11u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &lightListInfo, nullptr};
+        writes[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 12u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &prevHistInfo, nullptr, nullptr};
+        writes[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 13u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &currHistInfo, nullptr, nullptr};
+        writes[14] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 14u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &prevHistMetaInfo, nullptr, nullptr};
+        writes[15] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 15u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &currHistMetaInfo, nullptr, nullptr};
+        for(uint32_t i=0u;i<3u;++i)
+        {
+            writes[16+i] = writes[11];
+            writes[16+i].dstBinding = 16u+i;
+            writes[16+i].pBufferInfo = &extra[i];
+        }
+        vkUpdateDescriptorSets(g_device, 19u, writes, 0u, nullptr);
+        s_tcDescSigs[ringIdx] = curSig;
+    }
+
+    static constexpr bool kTC_INDIRECT_DISPATCH_OPT = true;
+
+    const bool hasVliEmitters =
+        hasVli &&
+        (!kTC_INDIRECT_DISPATCH_OPT ||
+         g_vptTotalEmitterCount.load(std::memory_order_relaxed) > 0u);
+    const bool hasLocalEmitters = hasVliEmitters || hasDynamic;
+
+    const uint32_t baseFlags =
+        (hasNormal ? 1u : 0u) |
+        (hasLocalEmitters ? 2u : 0u) |
+        (hasDynamic ? 256u : 0u) | (hasHandoff ? 512u : 0u) | (hasVliEmitters ? 1024u : 0u) |
+        (hasVli ? 2048u : 0u) |
+        (isHardcore ? 32u : 0u);
+    TranslucentCausticPush push{};
+    push.fullW = width;
+    push.fullH = height;
+    push.halfW = s_tcHalfWidth;
+    push.halfH = s_tcHalfHeight;
+    push.matReuseSlots = std::max(1u, g_matReuseSlots);
+    push.hasNormalAtlas = baseFlags;
+    push.strength = 1.0f;
+    // Each dispatch row has 64 workgroups of 16x16 invocations.
+    // Matched RGB triplets: each wavelength gets the same 160 rows
+    // of independent launch positions. No change to the standard pass.
+    constexpr uint32_t tcBandSamples = 160u * 16384u;
+    push.emitterExtent = isHardcore ? float(3u*tcBandSamples) : 65536.0f;
+
+    // 2026-12-14: Two-Tier Screen-Driven Translucent Caustics (O(1) w.r.t. glass count):
+    //   - Standard Mode (strength < 1.5): Pure Flat-Cube Multi-Hop Analytic Reverse Trace
+    //   - Hardcore Mode (strength >= 1.5): Guided 1-Shot 2x2 LM Shooting SMS + C2 Curved Optics
+    //     + 65536x2 World-Space Hash Guiding Cache + Screen-Space RGB Dispersion
+    if(kTC_USE_ANALYTIC_CUBE && isHardcore && s_tcNeuralSmsPipe != VK_NULL_HANDLE)
+    {
+        push.strength = std::clamp(strength, 0.0f, 2.0f);
+        ScopedVkDebugLabel tcLabel(cmd, "Translucent-Caustic-Hardcore-Guided-SMS");
+
+        VkMemoryBarrier preBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        preBarrier.srcAccessMask =
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        preBarrier.dstAccessMask =
+            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                VK_PIPELINE_STAGE_TRANSFER_BIT |
+                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0u, 1u, &preBarrier, 0u, nullptr, 0u, nullptr);
+
+        // Clear per-frame sun portal mask + coarse mask + local light count + indirect cmds (preserves persistentState)
+        vkCmdFillBuffer(cmd, s_tcLightListBuffer, 0u, TC_LIGHT_LIST_HEADER_CLEAR_BYTES, 0u);
+        vkCmdFillBuffer(
+            cmd, s_tcLightListBuffer,
+            TC_LIGHT_LIST_INDIRECT_OFFSET, TC_LIGHT_LIST_INDIRECT_BYTES, 0u);
+        if(!s_tcNeuralGuideValid)
+        {
+            vkCmdFillBuffer(cmd, s_tcAccumBuffer, 0u, 4ull * 1024ull * 1024ull, 0u);
+            vkCmdFillBuffer(
+                cmd, s_tcLightListBuffer,
+                TC_LIGHT_LIST_PERSISTENT_OFFSET, TC_LIGHT_LIST_PERSISTENT_BYTES, 0u);
+        }
+
+        VkMemoryBarrier fillBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        fillBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        fillBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0u, 1u, &fillBarrier, 0u, nullptr, 0u, nullptr);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcPrepPipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcPipeLayout, 0u, 1u, &ds, 0u, nullptr);
+
+        auto stageBarrier = [&](bool needIndirect = false)
+        {
+            VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                              (needIndirect ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u);
+            vkCmdPipelineBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                    (needIndirect ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u),
+                0u, 1u, &b, 0u, nullptr, 0u, nullptr);
+        };
+
+        // 2026-12-14 Pure-Flat Enhanced Hardcore Mode (zero wobble, 12-hop spectral R/G/B +
+        // L-corner 2-bounce reflections + Top-2 local-light Method-of-Images parallax LM-SMS).
+        // Mode 0 writes directly into k2DirectImage (no Mode 1/4/3 passes needed) and uses
+        // Mode 5 + Mode 2 indirectCmds[2] so zero-glass/zero-light scenes cost 0 WGs!
+        static constexpr bool kTC_HARDCORE_INDIRECT_OPT = true;
+
+        // Pass 1a (Mode 5): 64x64 deterministic sun glass portal discovery (4x4 WGs)
+        push.hasNormalAtlas = baseFlags | (5u << 2u);
+        vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+        vkCmdDispatch(cmd, 4u, 4u, 1u);
+        stageBarrier(false);
+
+        // Pass 1b (Mode 2): Compact sun portal count + collect <= 64 local/dyn lights + fill indirectCmds[2] (1 WG)
+        push.hasNormalAtlas = baseFlags | (2u << 2u);
+        vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+        vkCmdDispatch(cmd, 1u, 1u, 1u);
+        stageBarrier(kTC_HARDCORE_INDIRECT_OPT);
+
+        // Pass 2 (Mode 0): Full-res 12-hop pure-flat spectral sun + top-2 local LM-SMS -> k2DirectImage
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcNeuralSmsPipe);
+        push.hasNormalAtlas = baseFlags | (0u << 2u);
+        vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+        if(kTC_HARDCORE_INDIRECT_OPT)
+        {
+            vkCmdDispatchIndirect(cmd, s_tcLightListBuffer, TC_LIGHT_LIST_INDIRECT_OFFSET + 32ull);
+        }
+        else
+        {
+            vkCmdDispatch(cmd, (width + 15u) / 16u, (height + 15u) / 16u, 1u);
+        }
+
+        // 2026-12-14 Perf Round 2: Overlap 44MB SHaRC-Resolve concurrently with Mode 0 SMS
+        // (zero shared resources) and fuse both into outBarrier before K2-I-Trace.
+        if(overlapSharcResolve)
+        {
+            recordSharcResolveImpl(cmd, /*skipLeadingBarrier=*/true, /*skipTrailingBarrier=*/true);
+        }
+
+        VkMemoryBarrier outBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        outBarrier.srcAccessMask =
+            VK_ACCESS_SHADER_WRITE_BIT |
+            (overlapSharcResolve ? VK_ACCESS_SHADER_READ_BIT : 0u);
+        outBarrier.dstAccessMask =
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 1u, &outBarrier, 0u, nullptr, 0u, nullptr);
+
+        s_tcNeuralGuideValid = true;
+        ++s_tcHistorySlot;
+        s_tcHistoryValid = true;
+        return overlapSharcResolve;
+    }
+
+    if(kTC_USE_ANALYTIC_CUBE && s_tcAnalyticPipe != VK_NULL_HANDLE)
+    {
+        s_tcNeuralGuideValid = false;
+        push.strength = std::clamp(strength, 0.0f, 1.5f);
+        ScopedVkDebugLabel tcLabel(cmd, "Translucent-Caustic-Analytic-Cube");
+
+        VkMemoryBarrier preBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        preBarrier.srcAccessMask =
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+            VK_ACCESS_TRANSFER_WRITE_BIT;
+        preBarrier.dstAccessMask =
+            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0u, 1u, &preBarrier, 0u, nullptr, 0u, nullptr);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcAnalyticPipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcPipeLayout, 0u, 1u, &ds, 0u, nullptr);
+
+        if(hasLocalEmitters)
+        {
+            vkCmdFillBuffer(cmd, s_tcLightListBuffer, 0u, 16ull, 0u);
+            VkMemoryBarrier fillBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            fillBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            fillBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0u, 1u, &fillBarrier, 0u, nullptr, 0u, nullptr);
+
+            push.hasNormalAtlas = baseFlags | (2u << 2u);
+            vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+            vkCmdDispatch(cmd, 1u, 1u, 1u);
+
+            VkMemoryBarrier collectBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            collectBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            collectBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0u, 1u, &collectBarrier, 0u, nullptr, 0u, nullptr);
+        }
+
+        push.hasNormalAtlas = baseFlags | (0u << 2u);
+        vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+        vkCmdDispatch(cmd, (width + 15u) / 16u, (height + 15u) / 16u, 1u);
+
+        if(overlapSharcResolve)
+        {
+            recordSharcResolveImpl(cmd, /*skipLeadingBarrier=*/true, /*skipTrailingBarrier=*/true);
+        }
+
+        VkMemoryBarrier outBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        outBarrier.srcAccessMask =
+            VK_ACCESS_SHADER_WRITE_BIT |
+            (overlapSharcResolve ? VK_ACCESS_SHADER_READ_BIT : 0u);
+        outBarrier.dstAccessMask =
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 1u, &outBarrier, 0u, nullptr, 0u, nullptr);
+
+        ++s_tcHistorySlot;
+        s_tcHistoryValid = true;
+        return overlapSharcResolve;
+    }
+
+    ScopedVkDebugLabel tcLabel(cmd, "Translucent-Caustic-Unbiased");
+
+    VkMemoryBarrier preClearBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    preClearBarrier.srcAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+        VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    preClearBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0u, 1u, &preClearBarrier, 0u, nullptr, 0u, nullptr);
+
+    vkCmdFillBuffer(cmd, s_tcAccumBuffer, 0u, s_tcAccumBytes, 0u);
+    vkCmdFillBuffer(cmd, s_tcLightListBuffer, 0u, TC_LIGHT_LIST_HEADER_CLEAR_BYTES, 0u);
+    vkCmdFillBuffer(
+        cmd, s_tcLightListBuffer,
+        TC_LIGHT_LIST_INDIRECT_OFFSET, TC_LIGHT_LIST_INDIRECT_BYTES, 0u);
+    if(!s_tcHistoryValid)
+    {
+        vkCmdFillBuffer(
+            cmd, s_tcLightListBuffer,
+            TC_LIGHT_LIST_PERSISTENT_OFFSET, TC_LIGHT_LIST_PERSISTENT_BYTES, 0u);
+    }
+
+    VkMemoryBarrier clearBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    clearBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+    clearBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0u, 1u, &clearBarrier, 0u, nullptr, 0u, nullptr);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcSplatPipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcPipeLayout, 0u, 1u, &ds, 0u, nullptr);
+
+    // Phase 1: Sun 64x64 portal discovery (Mode 3) + Local light collection (Mode 2)
+    push.hasNormalAtlas = baseFlags | (3u << 2u);
+    vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+    vkCmdDispatch(cmd, 4u, 4u, 1u);
+
+    if(hasLocalEmitters)
+    {
+        push.hasNormalAtlas = baseFlags | (2u << 2u);
+        vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+        vkCmdDispatch(cmd, 1u, 1u, 1u);
+    }
+
+    VkMemoryBarrier phase1Barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    phase1Barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    phase1Barrier.dstAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+        VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+        0u, 1u, &phase1Barrier, 0u, nullptr, 0u, nullptr);
+
+    // Phase 2: Sun active cell compaction (Mode 4) + Local light 64-bin directional portal discovery (Mode 5)
+    push.hasNormalAtlas = baseFlags | (4u << 2u);
+    vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+    vkCmdDispatch(cmd, 1u, 1u, 1u);
+
+    if(hasLocalEmitters)
+    {
+        push.hasNormalAtlas = baseFlags | (5u << 2u);
+        vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+        if(kTC_INDIRECT_DISPATCH_OPT)
+        {
+            vkCmdDispatchIndirect(cmd, s_tcLightListBuffer, TC_LIGHT_LIST_INDIRECT_OFFSET + 0ull);
+        }
+        else
+        {
+            vkCmdDispatch(cmd, 256u, 1u, 1u);
+        }
+    }
+
+    VkMemoryBarrier phase2Barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    phase2Barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    phase2Barrier.dstAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+        VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+        0u, 1u, &phase2Barrier, 0u, nullptr, 0u, nullptr);
+
+    // Phase 3: Local light guided CDF rebuild (Mode 6)
+    if(hasLocalEmitters)
+    {
+        push.hasNormalAtlas = baseFlags | (6u << 2u);
+        vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+        vkCmdDispatch(cmd, 1u, 1u, 1u);
+
+        VkMemoryBarrier phase3Barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        phase3Barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        phase3Barrier.dstAccessMask =
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+            0u, 1u, &phase3Barrier, 0u, nullptr, 0u, nullptr);
+    }
+
+    const uint32_t dispatchY = static_cast<uint32_t>(push.emitterExtent) / 16384u;
+    push.hasNormalAtlas = baseFlags | (0u << 2u);
+    vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+    if(kTC_INDIRECT_DISPATCH_OPT)
+    {
+        vkCmdDispatchIndirect(cmd, s_tcLightListBuffer, TC_LIGHT_LIST_INDIRECT_OFFSET + 16ull);
+    }
+    else
+    {
+        vkCmdDispatch(cmd, 64u, dispatchY, 1u);
+    }
+
+    if(hasLocalEmitters)
+    {
+        push.hasNormalAtlas = baseFlags | (1u << 2u);
+        vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+        if(kTC_INDIRECT_DISPATCH_OPT)
+        {
+            vkCmdDispatchIndirect(cmd, s_tcLightListBuffer, TC_LIGHT_LIST_INDIRECT_OFFSET + 32ull);
+        }
+        else
+        {
+            vkCmdDispatch(cmd, 64u, dispatchY, 1u);
+        }
+    }
+
+    VkMemoryBarrier splatBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    splatBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    splatBarrier.dstAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+        VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+        0u, 1u, &splatBarrier, 0u, nullptr, 0u, nullptr);
+
+    push.hasNormalAtlas = baseFlags | (!s_tcHistoryValid ? 64u : 0u);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcResolvePipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcPipeLayout, 0u, 1u, &ds, 0u, nullptr);
+    vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+    if(kTC_INDIRECT_DISPATCH_OPT && s_tcHistoryValid)
+    {
+        vkCmdDispatchIndirect(cmd, s_tcLightListBuffer, TC_LIGHT_LIST_INDIRECT_OFFSET + 64ull);
+    }
+    else
+    {
+        vkCmdDispatch(cmd, (width + 15u) / 16u, (height + 15u) / 16u, 1u);
+    }
+
+    VkMemoryBarrier resolveStageBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    resolveStageBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    resolveStageBarrier.dstAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+        0u, 1u, &resolveStageBarrier, 0u, nullptr, 0u, nullptr);
+
+    push.hasNormalAtlas = baseFlags | 128u;
+    vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+    if(kTC_INDIRECT_DISPATCH_OPT)
+    {
+        vkCmdDispatchIndirect(cmd, s_tcLightListBuffer, TC_LIGHT_LIST_INDIRECT_OFFSET + 48ull);
+    }
+    else
+    {
+        vkCmdDispatch(cmd, (width + 15u) / 16u, (height + 15u) / 16u, 1u);
+    }
+
+    VkMemoryBarrier outBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    outBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    outBarrier.dstAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0u, 1u, &outBarrier, 0u, nullptr, 0u, nullptr);
+
+    ++s_tcHistorySlot;
+    s_tcHistoryValid = true;
+    return false;
+}
+
+// 2026-12-16 Arch Opt: True Concurrent Wave-Graph for Hardcore Caustics & SHaRC-Resolve.
+// Overlaps Mode 5 with Wave 1 (K2-SunB + Glossy + SHaRC-Update), Mode 2 + SHaRC-Resolve with
+// Wave 2 (K2-Loc-NEE), and Mode 0 with Wave 3 (K2-I-Trace). 100% bit-exact & barrier-minimal.
+struct TcHardcoreWaveContext
+{
+    bool active = false;
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    TranslucentCausticPush push{};
+    uint32_t baseFlags = 0u;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+};
+
+// 2026-12-16 Batch 5: Enable full Wave-Graph concurrency (Caustic Mode5/2/0 + SHaRC-Resolve
+// Wave 2 + Spatial||K2-I-Trace Wave 3) even when ReSTIR DI Spatial Pass is active.
+static constexpr bool kRESTIR_WAVE3_OVERLAP_OPT = true;
+
+static void prepareTranslucentCausticHardcoreWave(
+    VkCommandBuffer cmd,
+    uint32_t width,
+    uint32_t height,
+    bool alreadySyncedTransferFromCompute,
+    TcHardcoreWaveContext& outCtx)
+{
+    outCtx = TcHardcoreWaveContext{};
+    const float strength = g_materialReflectCausticStrength.load();
+    if(!kTC_USE_ANALYTIC_CUBE || strength < 1.5f ||
+       (g_vptRestirSpatialActiveFrame && !kRESTIR_WAVE3_OVERLAP_OPT))
+    {
+        return;
+    }
+    if(s_tcInitFailed ||
+       g_device == VK_NULL_HANDLE ||
+       g_tlas == VK_NULL_HANDLE ||
+       g_cameraUboBuffer == VK_NULL_HANDLE ||
+       g_sectionVertexAddressBuffer == VK_NULL_HANDLE ||
+       g_atlasImageView == VK_NULL_HANDLE ||
+       g_atlasSampler == VK_NULL_HANDLE ||
+       g_matReuseBuffer == VK_NULL_HANDLE ||
+       g_k2DirectView == VK_NULL_HANDLE ||
+       g_rtOutputView == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    ensureTranslucentCausticResources(width, height, false);
+    if(s_tcPrepPipe == VK_NULL_HANDLE ||
+       s_tcNeuralSmsPipe == VK_NULL_HANDLE ||
+       s_tcPipeLayout == VK_NULL_HANDLE ||
+       s_tcAccumBuffer == VK_NULL_HANDLE ||
+       s_tcLightListBuffer == VK_NULL_HANDLE ||
+       s_tcHistoryViews[0] == VK_NULL_HANDLE ||
+       s_tcHistoryViews[1] == VK_NULL_HANDLE ||
+       s_tcHistoryMetaViews[0] == VK_NULL_HANDLE ||
+       s_tcHistoryMetaViews[1] == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    const uint32_t ringIdx = s_tcHistorySlot & (TC_DESC_RING_SIZE - 1u);
+    const uint32_t currSlot = s_tcHistorySlot & 1u;
+    const uint32_t prevSlot = currSlot ^ 1u;
+    VkDescriptorSet ds = s_tcDescSets[ringIdx];
+
+    const bool hasNormal = (g_normalAtlasView != VK_NULL_HANDLE);
+    const VkSampler normSampler =
+        (g_pbrAtlasSampler != VK_NULL_HANDLE) ? g_pbrAtlasSampler : g_atlasSampler;
+    const VkImageView normView = hasNormal ? g_normalAtlasView : g_atlasImageView;
+    const bool hasVli =
+        (g_vliPageTableBuffer != VK_NULL_HANDLE && g_vptEmitterIndexBuffer != VK_NULL_HANDLE);
+    const VkBuffer pageTableBuf = hasVli ? g_vliPageTableBuffer : s_tcLightListBuffer;
+    const VkBuffer emitterIndexBuf = hasVli ? g_vptEmitterIndexBuffer : s_tcLightListBuffer;
+    const bool hasDynamic =
+        g_dynamicLightBuffer != VK_NULL_HANDLE && g_dynamicLightUpload.count > 0u;
+    const bool hasHandoff =
+        g_k1LandingBuffer != VK_NULL_HANDLE && g_glassHandoffBuffer != VK_NULL_HANDLE &&
+        g_k1LandingSlots == g_matReuseSlots && g_glassHandoffSlots == g_matReuseSlots &&
+        g_glassHandoffWidth == width && g_glassHandoffHeight == height;
+
+    TcDescSignature curSig{};
+    curSig.tlas = g_tlas;
+    curSig.cam = g_cameraUboBuffer;
+    curSig.vert = g_sectionVertexAddressBuffer;
+    curSig.blockView = g_atlasImageView;
+    curSig.blockSampler = g_atlasSampler;
+    curSig.normView = normView;
+    curSig.normSampler = normSampler;
+    curSig.matReuse = g_matReuseBuffer;
+    curSig.accum = s_tcAccumBuffer;
+    curSig.k2Direct = g_k2DirectView;
+    curSig.pageTable = pageTableBuf;
+    curSig.rtOut = g_rtOutputView;
+    curSig.emitterIdx = emitterIndexBuf;
+    curSig.lightList = s_tcLightListBuffer;
+    curSig.prevHist = s_tcHistoryViews[prevSlot];
+    curSig.currHist = s_tcHistoryViews[currSlot];
+    curSig.prevMeta = s_tcHistoryMetaViews[prevSlot];
+    curSig.currMeta = s_tcHistoryMetaViews[currSlot];
+    curSig.dynamic = hasDynamic ? g_dynamicLightBuffer : s_tcLightListBuffer;
+    curSig.landing = hasHandoff ? g_k1LandingBuffer : g_matReuseBuffer;
+    curSig.handoff = hasHandoff ? g_glassHandoffBuffer : g_matReuseBuffer;
+
+    if(!(s_tcDescSigs[ringIdx] == curSig))
+    {
+        VkWriteDescriptorSetAccelerationStructureKHR asInfo{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+        asInfo.accelerationStructureCount = 1u;
+        asInfo.pAccelerationStructures = &g_tlas;
+
+        VkDescriptorBufferInfo camInfo{g_cameraUboBuffer, 0u, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo vertInfo{g_sectionVertexAddressBuffer, 0u, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo blockInfo{
+            g_atlasSampler, g_atlasImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo normInfo{
+            normSampler, normView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorBufferInfo matReuseInfo{g_matReuseBuffer, 0u, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo accumInfo{s_tcAccumBuffer, 0u, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo k2DirectInfo{VK_NULL_HANDLE, g_k2DirectView, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo pageTableInfo{pageTableBuf, 0u, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo rtOutInfo{VK_NULL_HANDLE, g_rtOutputView, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo emitterIndexInfo{emitterIndexBuf, 0u, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo lightListInfo{s_tcLightListBuffer, 0u, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo prevHistInfo{
+            VK_NULL_HANDLE, s_tcHistoryViews[prevSlot], VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo currHistInfo{
+            VK_NULL_HANDLE, s_tcHistoryViews[currSlot], VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo prevHistMetaInfo{
+            VK_NULL_HANDLE, s_tcHistoryMetaViews[prevSlot], VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo currHistMetaInfo{
+            VK_NULL_HANDLE, s_tcHistoryMetaViews[currSlot], VK_IMAGE_LAYOUT_GENERAL};
+
+        VkDescriptorBufferInfo extra[3] = {
+            {curSig.dynamic, 0u, VK_WHOLE_SIZE},
+            {curSig.landing, 0u, VK_WHOLE_SIZE},
+            {curSig.handoff, 0u, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet writes[19]{};
+        writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asInfo, ds, 0u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, nullptr, nullptr, nullptr};
+        writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &camInfo, nullptr};
+        writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 2u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &vertInfo, nullptr};
+        writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 3u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &blockInfo, nullptr, nullptr};
+        writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 4u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &normInfo, nullptr, nullptr};
+        writes[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 5u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &matReuseInfo, nullptr};
+        writes[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 6u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &accumInfo, nullptr};
+        writes[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 7u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &k2DirectInfo, nullptr, nullptr};
+        writes[8] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 8u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &pageTableInfo, nullptr};
+        writes[9] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 9u, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rtOutInfo, nullptr, nullptr};
+        writes[10] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 10u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &emitterIndexInfo, nullptr};
+        writes[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 11u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &lightListInfo, nullptr};
+        writes[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 12u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &prevHistInfo, nullptr, nullptr};
+        writes[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 13u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &currHistInfo, nullptr, nullptr};
+        writes[14] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 14u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &prevHistMetaInfo, nullptr, nullptr};
+        writes[15] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 15u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &currHistMetaInfo, nullptr, nullptr};
+        for(uint32_t i = 0u; i < 3u; ++i)
+        {
+            writes[16 + i] = writes[11];
+            writes[16 + i].dstBinding = 16u + i;
+            writes[16 + i].pBufferInfo = &extra[i];
+        }
+        vkUpdateDescriptorSets(g_device, 19u, writes, 0u, nullptr);
+        s_tcDescSigs[ringIdx] = curSig;
+    }
+
+    const bool hasVliEmitters =
+        hasVli && (g_vptTotalEmitterCount.load(std::memory_order_relaxed) > 0u);
+    const bool hasLocalEmitters = hasVliEmitters || hasDynamic;
+    const uint32_t baseFlags =
+        (hasNormal ? 1u : 0u) |
+        (hasLocalEmitters ? 2u : 0u) |
+        (hasDynamic ? 256u : 0u) | (hasHandoff ? 512u : 0u) |
+        (hasVliEmitters ? 1024u : 0u) | (hasVli ? 2048u : 0u) | 32u;
+
+    constexpr uint32_t tcBandSamples = 160u * 16384u;
+    outCtx.active = true;
+    outCtx.ds = ds;
+    outCtx.baseFlags = baseFlags;
+    outCtx.width = width;
+    outCtx.height = height;
+    outCtx.push.fullW = width;
+    outCtx.push.fullH = height;
+    outCtx.push.halfW = s_tcHalfWidth;
+    outCtx.push.halfH = s_tcHalfHeight;
+    outCtx.push.matReuseSlots = std::max(1u, g_matReuseSlots);
+    outCtx.push.hasNormalAtlas = baseFlags;
+    outCtx.push.strength = std::clamp(strength, 0.0f, 2.0f);
+    outCtx.push.emitterExtent = float(3u * tcBandSamples);
+
+    if(!alreadySyncedTransferFromCompute)
+    {
+        VkMemoryBarrier preFill{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        preFill.srcAccessMask =
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        preFill.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                VK_PIPELINE_STAGE_TRANSFER_BIT |
+                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 1u, &preFill, 0u, nullptr, 0u, nullptr);
+    }
+
+    vkCmdFillBuffer(cmd, s_tcLightListBuffer, 0u, TC_LIGHT_LIST_HEADER_CLEAR_BYTES, 0u);
+    vkCmdFillBuffer(
+        cmd, s_tcLightListBuffer,
+        TC_LIGHT_LIST_INDIRECT_OFFSET, TC_LIGHT_LIST_INDIRECT_BYTES, 0u);
+    if(!s_tcNeuralGuideValid)
+    {
+        vkCmdFillBuffer(cmd, s_tcAccumBuffer, 0u, 4ull * 1024ull * 1024ull, 0u);
+        vkCmdFillBuffer(
+            cmd, s_tcLightListBuffer,
+            TC_LIGHT_LIST_PERSISTENT_OFFSET, TC_LIGHT_LIST_PERSISTENT_BYTES, 0u);
+    }
+}
+
+static void recordTcHardcoreMode5(VkCommandBuffer cmd, TcHardcoreWaveContext& ctx)
+{
+    if(!ctx.active) return;
+    ScopedVkDebugLabel lbl(cmd, "Caustic-Mode5-PortalProj");
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcPrepPipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcPipeLayout, 0u, 1u, &ctx.ds, 0u, nullptr);
+    ctx.push.hasNormalAtlas = ctx.baseFlags | (5u << 2u);
+    vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(ctx.push), &ctx.push);
+    vkCmdDispatch(cmd, 4u, 4u, 1u);
+}
+
+static void recordTcHardcoreMode2(VkCommandBuffer cmd, TcHardcoreWaveContext& ctx)
+{
+    if(!ctx.active) return;
+    ScopedVkDebugLabel lbl(cmd, "Caustic-Mode2-LightBoxCompact");
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcPrepPipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcPipeLayout, 0u, 1u, &ctx.ds, 0u, nullptr);
+    ctx.push.hasNormalAtlas = ctx.baseFlags | (2u << 2u);
+    vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(ctx.push), &ctx.push);
+    vkCmdDispatch(cmd, 1u, 1u, 1u);
+}
+
+static void recordTcHardcoreMode0(VkCommandBuffer cmd, TcHardcoreWaveContext& ctx)
+{
+    if(!ctx.active) return;
+    ScopedVkDebugLabel lbl(cmd, "Caustic-Mode0-ForwardGuidedSMS");
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcNeuralSmsPipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_tcPipeLayout, 0u, 1u, &ctx.ds, 0u, nullptr);
+    ctx.push.hasNormalAtlas = ctx.baseFlags | (0u << 2u);
+    vkCmdPushConstants(cmd, s_tcPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(ctx.push), &ctx.push);
+    vkCmdDispatchIndirect(cmd, s_tcLightListBuffer, TC_LIGHT_LIST_INDIRECT_OFFSET + 32ull);
+    s_tcNeuralGuideValid = true;
+    ++s_tcHistorySlot;
+    s_tcHistoryValid = true;
 }
 
 void ensureK1K2Pipelines()
@@ -3681,14 +5338,20 @@ void ensureK1K2Pipelines()
               "Failed to create K1 RT pipeline");
         OrionLogPipelineStats("k1-primary", g_k1Pipeline);
 
-        // Batch U + AM-2: K1-Glass 独立稀疏腿（主玻璃保留 translucentChit + 含云 miss，
-        // 玻璃后方与反射的不透明/水体次级命中走精简 rt_secondary_gi.rchit）。
-        stages1[0].module = mods[14];
-        stages1[1].module = secondaryGiChitMod;
+        // Batch U + AM-2 + 2026-12-09 Caustica Build->Fill: K1-Glass 独立稀疏腿
+        // 携带 k1PrimaryGroupIdx (rt_test_k1_primary.rchit) 供透射末端直接落五元组身份，
+        // 反射次级射线仍走 sbtRecordOffset=0 (rt_secondary_gi.rchit)。
+        VkPipelineShaderStageCreateInfo k1GlassStages[8]{};
+        for(uint32_t i = 0u; i < k1StageCount; ++i)
+        {
+            k1GlassStages[i] = k1Stages[i];
+        }
+        k1GlassStages[0].module = mods[14];
+        k1GlassStages[1].module = secondaryGiChitMod;
         {
             RTLogFlushed("[K1/K2] leg k1-glass compiling...");
-            VkRayTracingPipelineCreateInfoKHR glassPci = pci;
-            glassPci.pStages = stages1;
+            VkRayTracingPipelineCreateInfoKHR glassPci = k1Pci;
+            glassPci.pStages = k1GlassStages;
             VkResult rGlass = OrionCreateRayTracingPipelineTimed(
                 "k1-glass", 1u, &glassPci, getSharedPipelineCache(),
                 &g_k1GlassPipeline);
@@ -3696,7 +5359,7 @@ void ensureK1K2Pipelines()
             {
                 vkDestroyShaderModule(g_device, mods[14], nullptr);
                 makeModule(loadSpv("shaders/rt_test_k1_glass.rgen.spv"), mods[14]);
-                stages1[0].module = mods[14];
+                k1GlassStages[0].module = mods[14];
                 RTLog("[K1/K2] k1-glass SER 档创建失败，降级 plain 重建");
                 rGlass = OrionCreateRayTracingPipelineTimed(
                     "k1-glass-plain", 1u, &glassPci, getSharedPipelineCache(),
@@ -3708,7 +5371,6 @@ void ensureK1K2Pipelines()
             }
             OrionLogPipelineStats("k1-glass", g_k1GlassPipeline);
         }
-        stages1[1].module = mods[3];
 
         if(k2Split)
         {
@@ -3740,9 +5402,9 @@ void ensureK1K2Pipelines()
                     {"k2sunA-direct", "shaders/rt_test_k2sunA.rgen.spv",
                      &mods[9], &g_k2sunAPipeline, mods[2], mods[4], mods[6], mods[5], mods[7]},
                     {"k2-water", "shaders/rt_test_k2water.rgen.spv",
-                     &mods[17], &g_k2WaterPipeline, mods[2], mods[4], mods[6], mods[5], mods[7]},
+                     &mods[17], &g_k2WaterPipeline, secondaryGiChitMod, mods[4], mods[6], secondaryAhitMod, secondaryTranslucentAhitMod},
                     {"k2sunB-direct", "shaders/rt_test_k2sunB.rgen.spv",
-                     &mods[10], &g_k2sunBPipeline, visDummyChitMod, mods[13], visDummyChitMod, mods[5], mods[7]},
+                     &mods[10], &g_k2sunBPipeline, visDummyChitMod, mods[13], visDummyChitMod, secondaryAhitMod, secondaryTranslucentAhitMod},
                     {"k2loc-nee", "shaders/rt_test_k2loc_nee.rgen.spv",
                      &mods[15], &g_k2locNeePipeline, visDummyChitMod, visOnlyMissMod, visDummyChitMod, secondaryAhitMod, secondaryTranslucentAhitMod},
                     {"k2loc-glossy", "shaders/rt_test_k2loc_glossy.rgen.spv",
@@ -4070,9 +5732,11 @@ void ensureK1K2Pipelines()
             alignTo(sbtCursor + k1HitRecordCount * handleAligned);
         for(uint32_t leg = 0u; leg < k2LegCount; ++leg)
         {
+            const uint32_t legHitCount =
+                (leg == 0u) ? (2u * SBT_HIT_RECORD_COUNT) : SBT_HIT_RECORD_COUNT;
             legHitOffset[leg] = sbtCursor;
             sbtCursor =
-                alignTo(sbtCursor + SBT_HIT_RECORD_COUNT * handleAligned);
+                alignTo(sbtCursor + legHitCount * handleAligned);
         }
         uint32_t callableOffset = 0u;
         if(includeMaterialCallable)
@@ -4101,8 +5765,14 @@ void ensureK1K2Pipelines()
               "Failed to get K1 RT shader handles");
         for(uint32_t leg = 0u; leg < k2LegCount; ++leg)
         {
+            const uint32_t legGroupCount =
+                (leg == 0u) ? k1GroupCount : groupCount;
+            if(leg == 0u)
+            {
+                legHandles[0].assign((size_t)legGroupCount * hs, 0);
+            }
             check(getHandles(g_device, k2LegPipelines[leg], 0u,
-                             groupCount, legHandles[leg].size(),
+                             legGroupCount, legHandles[leg].size(),
                              legHandles[leg].data()),
                   "Failed to get K2-leg RT shader handles");
         }
@@ -4142,6 +5812,16 @@ void ensureK1K2Pipelines()
                 std::memcpy(
                     data.data() + legHitOffset[leg] + record * handleAligned,
                     legHandles[leg].data() + recordGroups[record] * hs, hs);
+            }
+            if(leg == 0u)
+            {
+                for(uint32_t record = 0u; record < SBT_HIT_RECORD_COUNT; ++record)
+                {
+                    std::memcpy(
+                        data.data() + legHitOffset[leg] +
+                            (SBT_HIT_RECORD_COUNT + record) * handleAligned,
+                        legHandles[leg].data() + k1PrimaryRecordGroups[record] * hs, hs);
+                }
             }
             if(includeMaterialCallable)
             {
@@ -4188,9 +5868,11 @@ void ensureK1K2Pipelines()
             k2LegMiss[leg]->deviceAddress = sbtAddress + legMissOffset[leg];
             k2LegMiss[leg]->stride = handleAligned;
             k2LegMiss[leg]->size = handleAligned;
+            const uint32_t legHitCount =
+                (leg == 0u) ? (2u * SBT_HIT_RECORD_COUNT) : SBT_HIT_RECORD_COUNT;
             k2LegHit[leg]->deviceAddress = sbtAddress + legHitOffset[leg];
             k2LegHit[leg]->stride = handleAligned;
-            k2LegHit[leg]->size = SBT_HIT_RECORD_COUNT * handleAligned;
+            k2LegHit[leg]->size = legHitCount * handleAligned;
             if(includeMaterialCallable)
             {
                 k2LegCallable[leg]->deviceAddress =
@@ -4259,11 +5941,16 @@ void recordCompactIndirectTrace(
     uint32_t slotIndex)
 {
     VkMemoryBarrier preUpdateBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    preUpdateBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    preUpdateBarrier.srcAccessMask =
+        VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+        VK_ACCESS_SHADER_READ_BIT |
+        VK_ACCESS_SHADER_WRITE_BIT;
     preUpdateBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     vkCmdPipelineBarrier(
         cmd,
-        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
         VK_PIPELINE_STAGE_TRANSFER_BIT,
         0u, 1u, &preUpdateBarrier, 0u, nullptr, 0u, nullptr);
 
@@ -4341,11 +6028,16 @@ void recordCompactBufferDisabledFallback(
         return;
     }
     VkMemoryBarrier preUpdate{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    preUpdate.srcAccessMask = 0u;
+    preUpdate.srcAccessMask =
+        VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+        VK_ACCESS_SHADER_READ_BIT |
+        VK_ACCESS_SHADER_WRITE_BIT;
     preUpdate.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     vkCmdPipelineBarrier(
         cmd,
-        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
         VK_PIPELINE_STAGE_TRANSFER_BIT,
         0u, 1u, &preUpdate, 0u, nullptr, 0u, nullptr);
 
@@ -4394,7 +6086,71 @@ void recordK1GlassDispatch(
             &g_k1GlassRaygenRegion, &g_k1GlassMissRegion,
             &g_k1GlassHitRegion, &g_k1GlassCallableRegion,
             traceIndirect, 1u, 0u, 0u, 0u);
+        if(kGlassOpticsIndirectOpt &&
+           s_glassOpticsIndirectBuffer != VK_NULL_HANDLE &&
+           g_k2iCompactBuffer != VK_NULL_HANDLE)
+        {
+            VkMemoryBarrier preCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            preCopy.srcAccessMask =
+                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+            preCopy.dstAccessMask =
+                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0u, 1u, &preCopy, 0u, nullptr, 0u, nullptr);
+            if(!s_glassOpticsIndirectInited)
+            {
+                const uint32_t initCmd[4] = { 0u, 0u, 1u, 0u };
+                vkCmdUpdateBuffer(
+                    cmd, s_glassOpticsIndirectBuffer, 0ull, sizeof(initCmd), initCmd);
+                VkMemoryBarrier initBar{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                initBar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                initBar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                vkCmdPipelineBarrier(
+                    cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0u, 1u, &initBar, 0u, nullptr, 0u, nullptr);
+                s_glassOpticsIndirectInited = true;
+            }
+            const VkBufferCopy cp{ 24ull, 0ull, 8ull };
+            vkCmdCopyBuffer(
+                cmd, g_k2iCompactBuffer, s_glassOpticsIndirectBuffer, 1u, &cp);
+            VkMemoryBarrier postCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            postCopy.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            postCopy.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+            vkCmdPipelineBarrier(
+                cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                0u, 1u, &postCopy, 0u, nullptr, 0u, nullptr);
+        }
         return;
+    }
+
+    if(kGlassOpticsIndirectOpt && s_glassOpticsIndirectBuffer != VK_NULL_HANDLE)
+    {
+        const uint32_t fullCmd[4] = {
+            (width + 15u) / 16u, (height + 15u) / 16u, 1u, 0u
+        };
+        VkMemoryBarrier preUp{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        preUp.srcAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        preUp.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 1u, &preUp, 0u, nullptr, 0u, nullptr);
+        vkCmdUpdateBuffer(
+            cmd, s_glassOpticsIndirectBuffer, 0ull, sizeof(fullCmd), fullCmd);
+        s_glassOpticsIndirectInited = true;
+        VkMemoryBarrier postUp{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        postUp.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        postUp.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        vkCmdPipelineBarrier(
+            cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+            0u, 1u, &postUp, 0u, nullptr, 0u, nullptr);
     }
 
     recordCompactBufferDisabledFallback(cmd, height, 0u);
@@ -4597,6 +6353,27 @@ void recordK2iComposePass(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                 VK_PIPELINE_STAGE_TRANSFER_BIT,
             0u, 1u, &composeToDownstream, 0u, nullptr, 0u, nullptr);
+
+        if(s_glassOpticsPipeline != VK_NULL_HANDLE)
+        {
+            ScopedVkDebugLabel opticsLabel(cmd, "Glass-Optics");
+            // Same layout/set as compose, with a read-only snapshot in landing.d.
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_glassOpticsPipeline);
+            if(kGlassOpticsIndirectOpt &&
+               s_glassOpticsIndirectBuffer != VK_NULL_HANDLE &&
+               s_glassOpticsIndirectInited)
+            {
+                vkCmdDispatchIndirect(cmd, s_glassOpticsIndirectBuffer, 0ull);
+            }
+            else
+            {
+                vkCmdDispatch(cmd, (width + 15u) / 16u, (height + 15u) / 16u, 1u);
+            }
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0u, 1u, &composeToDownstream, 0u, nullptr, 0u, nullptr);
+        }
     }
 }
 
@@ -4737,6 +6514,13 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
         writeK1LandingDescriptor();
     }
 
+    ensureGlassHandoffBuffer(width, height, slots);
+    if(g_glassHandoffBuffer != VK_NULL_HANDLE &&
+       s_glassHandoffBoundSet != g_rayTracingDescriptorSet)
+    {
+        writeGlassHandoffDescriptor();
+    }
+
     ensureMatReuseBuffer(width, height, slots);
     if(g_matReuseBuffer != VK_NULL_HANDLE &&
        s_matReuseBoundSet != g_rayTracingDescriptorSet)
@@ -4823,11 +6607,6 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
     k1k2Barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     k1k2Barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
                                 VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(
-        cmd,
-        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-        0u, 1u, &k1k2Barrier, 0u, nullptr, 0u, nullptr);
 
     if(k2DirectIndirectSplitEnabled())
     {
@@ -4846,6 +6625,23 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
             createK2DirectImage(width, height);
             ensureK2iCompactResources(width, height);
 
+            const uint32_t giBounces =
+                g_perfGiBounces.load(std::memory_order_relaxed);
+            if(giBounces > 0u &&
+               g_sharcZeroed &&
+               g_sharcBuffersReady &&
+               g_matReuseBuffer != VK_NULL_HANDLE &&
+               sharcUpdateEnabled())
+            {
+                ensureSharcUpdatePipeline();
+            }
+            const bool sharcActive =
+                (giBounces > 0u) &&
+                g_sharcZeroed &&
+                g_sharcBuffersReady &&
+                sharcUpdateEnabled() &&
+                (g_sharcUpdatePipeline != VK_NULL_HANDLE);
+
             auto traceIndirect = getCmdTraceRaysIndirect();
             const bool useMatResolveCompute =
                 traceRaysIndirectSupported() &&
@@ -4862,20 +6658,100 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                 slots == 1u &&
                 g_cameraUboHost.perfSerAb[3] != 0u;
 
+            const bool useMegaCompact =
+                traceRaysIndirectSupported() &&
+                traceIndirect != nullptr &&
+                g_k2MegaCompactPipeline != VK_NULL_HANDLE &&
+                s_k2iCompactPipelineLayout != VK_NULL_HANDLE &&
+                g_k2iCompactBuffer != VK_NULL_HANDLE &&
+                g_k2iCompactBufferAddress != 0u &&
+                g_k2DirectView != VK_NULL_HANDLE &&
+                g_k2GiTraceView != VK_NULL_HANDLE &&
+                g_sparseActiveMaskImage != VK_NULL_HANDLE &&
+                g_matReuseBuffer != VK_NULL_HANDLE &&
+                matReuseLegsEnabled() &&
+                slots == 1u &&
+                g_cameraUboHost.giHalfParams[0] == 0.0f;
+
+            const int sparsePct = sparseRatePercent();
+            const float effectiveSparsePct = g_cameraUboHost.sparseParams[1];
+            static constexpr bool kMEGA_COMPACT_SUNB_SPARSE_EXACT_CULL = true;
+            const bool nrdActive =
+                (g_denoiserMode.load(std::memory_order_relaxed) == DENOISER_MODE_NRD);
+            const uint32_t sunBMode =
+                (kMEGA_COMPACT_SUNB_SPARSE_EXACT_CULL && !nrdActive &&
+                 sparsePct > 0 && sparsePct < 100 &&
+                 effectiveSparsePct > 0.0f && effectiveSparsePct < 100.0f) ? 2u : 1u;
+            const bool zeroSceneLights =
+                (g_vptTotalEmitterCount.load(std::memory_order_relaxed) == 0u) &&
+                (g_localLightGpuCount == 0u) &&
+                (g_dynamicLightUpload.count == 0u);
+            static constexpr bool kRESTIR_INACTIVE_CARRY_COMPUTE_OPT = true;
+            const bool restirInactiveCarryCompute =
+                kRESTIR_INACTIVE_CARRY_COMPUTE_OPT &&
+                !zeroSceneLights &&
+                (sparsePct > 0 && sparsePct < 100) &&
+                (effectiveSparsePct > 0.0f && effectiveSparsePct < 100.0f) &&
+                (g_cameraUboHost.sparseParams[0] >= 0.5f) &&
+                (g_cameraUboHost.sparseParams[2] > 0.5f) &&
+                (g_vptRestirInactiveCarryPipeline != VK_NULL_HANDLE);
+            const uint32_t neeMode = zeroSceneLights
+                ? 0u
+                : ((sparsePct > 0 && sparsePct < 100)
+                    ? (restirInactiveCarryCompute
+                        ? 3u
+                        : ((g_cameraUboHost.sparseParams[0] < 0.5f ||
+                            g_cameraUboHost.sparseParams[2] <= 0.5f)
+                            ? 1u
+                            : 2u))
+                    : 2u);
+            const uint32_t giMode = (giBounces == 0u)
+                ? 0u
+                : ((sparsePct > 0 && sparsePct < 100) ? 1u : 2u);
+            const uint32_t cap = g_k2iCompactCapacityPixels;
+
+            static constexpr bool kFUSE_COMPACT_HEADER_CLEAR = true;
+            bool megaHeadersPreCleared = false;
+
             if(useMatResolveCompute)
             {
-                const CompactSlotHeaderHost waterHdr{ 0u, 1u, 1u, 1u, 0u, 0u, 0u, 0u };
+                // 2026-12-10 Round 2A #5: 省掉 K1 后的冗余 RT->RT 屏障，并在
+                // useMegaCompact 时把 Slots 0..5 (192 B) 合并为单次 vkCmdUpdateBuffer
+                // 一次性清零（K2-MatResolve/K2-Water 仅读写 Slot 0，Slots 1..5 独立）。
                 VkMemoryBarrier preWaterUpdate{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-                preWaterUpdate.srcAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                preWaterUpdate.srcAccessMask =
+                    VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+                    VK_ACCESS_SHADER_READ_BIT |
+                    VK_ACCESS_SHADER_WRITE_BIT;
                 preWaterUpdate.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 vkCmdPipelineBarrier(
                     cmd,
-                    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     0u, 1u, &preWaterUpdate, 0u, nullptr, 0u, nullptr);
 
-                vkCmdUpdateBuffer(
-                    cmd, g_k2iCompactBuffer, 0ull, sizeof(CompactSlotHeaderHost), &waterHdr);
+                if(kFUSE_COMPACT_HEADER_CLEAR && useMegaCompact)
+                {
+                    const CompactSlotHeaderHost allHdrs[6] = {
+                        { 0u, 1u, 1u, 1u, 0u, 0u, 0u, 0u },
+                        { 0u, 1u, 1u, sunBMode, 0u, 1u * cap, 0u, 0u },
+                        { 0u, 1u, 1u, neeMode, 0u, 2u * cap, 0u, 0u },
+                        { 0u, 1u, 1u, 1u, 0u, 3u * cap, 0u, 0u },
+                        { 0u, 1u, 1u, giMode, 0u, 4u * cap, 0u, 0u },
+                        { 0u, 1u, 1u, sharcActive ? 1u : 0u, 0u, 5u * cap, 0u, 0u },
+                    };
+                    vkCmdUpdateBuffer(
+                        cmd, g_k2iCompactBuffer, 0ull, sizeof(allHdrs), allHdrs);
+                    megaHeadersPreCleared = true;
+                }
+                else
+                {
+                    const CompactSlotHeaderHost waterHdr{ 0u, 1u, 1u, 1u, 0u, 0u, 0u, 0u };
+                    vkCmdUpdateBuffer(
+                        cmd, g_k2iCompactBuffer, 0ull, sizeof(CompactSlotHeaderHost), &waterHdr);
+                }
 
                 VkMemoryBarrier xferToMatRes{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                 xferToMatRes.srcAccessMask =
@@ -4931,6 +6807,12 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
             }
             else
             {
+                vkCmdPipelineBarrier(
+                    cmd,
+                    VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                    VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                    0u, 1u, &k1k2Barrier, 0u, nullptr, 0u, nullptr);
+
                 ScopedVkDebugLabel sunALabel(cmd, "K2-SunA");
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
                                   g_k2sunAPipeline);
@@ -4945,87 +6827,75 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
             rtCheckpoint(cmd, "k1k2:post-k2suna");
             if(logTrace) RTLog("[K1/K2] post trace-k2suna");
 
-            const uint32_t giBounces =
-                g_perfGiBounces.load(std::memory_order_relaxed);
-            if(giBounces > 0u &&
-               g_sharcZeroed &&
-               g_sharcBuffersReady &&
-               g_matReuseBuffer != VK_NULL_HANDLE &&
-               sharcUpdateEnabled())
-            {
-                ensureSharcUpdatePipeline();
-            }
-            const bool sharcActive =
-                (giBounces > 0u) &&
-                g_sharcZeroed &&
-                g_sharcBuffersReady &&
-                sharcUpdateEnabled() &&
-                (g_sharcUpdatePipeline != VK_NULL_HANDLE);
-
-            const bool useMegaCompact =
-                traceRaysIndirectSupported() &&
-                traceIndirect != nullptr &&
-                g_k2MegaCompactPipeline != VK_NULL_HANDLE &&
-                s_k2iCompactPipelineLayout != VK_NULL_HANDLE &&
-                g_k2iCompactBuffer != VK_NULL_HANDLE &&
-                g_k2iCompactBufferAddress != 0u &&
-                g_k2DirectView != VK_NULL_HANDLE &&
-                g_k2GiTraceView != VK_NULL_HANDLE &&
-                g_sparseActiveMaskImage != VK_NULL_HANDLE &&
-                g_matReuseBuffer != VK_NULL_HANDLE &&
-                matReuseLegsEnabled() &&
-                slots == 1u &&
-                g_cameraUboHost.giHalfParams[0] == 0.0f;
-
             if(useMegaCompact)
             {
-                const int sparsePct = sparseRatePercent();
-                const bool zeroSceneLights =
-                    (g_vptTotalEmitterCount.load(std::memory_order_relaxed) == 0u) &&
-                    (g_localLightGpuCount == 0u) &&
-                    (g_dynamicLightUpload.count == 0u);
-                const uint32_t neeMode = zeroSceneLights
-                    ? 0u
-                    : ((sparsePct > 0 && sparsePct < 100 &&
-                        g_cameraUboHost.sparseParams[0] < 0.5f) ? 1u : 2u);
-                const uint32_t giMode = (giBounces == 0u)
-                    ? 0u
-                    : ((sparsePct > 0 && sparsePct < 100) ? 1u : 2u);
-                const uint32_t cap = g_k2iCompactCapacityPixels;
-
-                const CompactSlotHeaderHost megaHdrs[5] = {
-                    { 0u, 1u, 1u, 1u, 0u, 1u * cap, 0u, 0u },
-                    { 0u, 1u, 1u, neeMode, 0u, 2u * cap, 0u, 0u },
-                    { 0u, 1u, 1u, 1u, 0u, 3u * cap, 0u, 0u },
-                    { 0u, 1u, 1u, giMode, 0u, 4u * cap, 0u, 0u },
-                    { 0u, 1u, 1u, sharcActive ? 1u : 0u, 0u, 5u * cap, 0u, 0u },
-                };
-
-                VkMemoryBarrier preUpdateBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-                preUpdateBarrier.srcAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-                preUpdateBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                vkCmdPipelineBarrier(
-                    cmd,
-                    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0u, 1u, &preUpdateBarrier, 0u, nullptr, 0u, nullptr);
-
-                vkCmdUpdateBuffer(
-                    cmd, g_k2iCompactBuffer,
-                    sizeof(CompactSlotHeaderHost), sizeof(megaHdrs), megaHdrs);
-
-                VkMemoryBarrier xferToComp{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-                xferToComp.srcAccessMask =
-                    VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-                xferToComp.dstAccessMask =
-                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-                vkCmdPipelineBarrier(
-                    cmd,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT |
+                if(megaHeadersPreCleared)
+                {
+                    VkMemoryBarrier waterToComp{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    waterToComp.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                    waterToComp.dstAccessMask =
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                    vkCmdPipelineBarrier(
+                        cmd,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0u, 1u, &xferToComp, 0u, nullptr, 0u, nullptr);
+                            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0u, 1u, &waterToComp, 0u, nullptr, 0u, nullptr);
+                }
+                else
+                {
+                    const CompactSlotHeaderHost megaHdrs[5] = {
+                        { 0u, 1u, 1u, sunBMode, 0u, 1u * cap, 0u, 0u },
+                        { 0u, 1u, 1u, neeMode, 0u, 2u * cap, 0u, 0u },
+                        { 0u, 1u, 1u, 1u, 0u, 3u * cap, 0u, 0u },
+                        { 0u, 1u, 1u, giMode, 0u, 4u * cap, 0u, 0u },
+                        { 0u, 1u, 1u, sharcActive ? 1u : 0u, 0u, 5u * cap, 0u, 0u },
+                    };
+
+                    VkMemoryBarrier preUpdateBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    preUpdateBarrier.srcAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                    preUpdateBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    vkCmdPipelineBarrier(
+                        cmd,
+                        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0u, 1u, &preUpdateBarrier, 0u, nullptr, 0u, nullptr);
+
+                    vkCmdUpdateBuffer(
+                        cmd, g_k2iCompactBuffer,
+                        sizeof(CompactSlotHeaderHost), sizeof(megaHdrs), megaHdrs);
+
+                    VkMemoryBarrier xferToComp{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    xferToComp.srcAccessMask =
+                        VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                    xferToComp.dstAccessMask =
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                    vkCmdPipelineBarrier(
+                        cmd,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT |
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0u, 1u, &xferToComp, 0u, nullptr, 0u, nullptr);
+                }
+
+                // 2026-12-16 Arch Opt: True Concurrent Wave-Graph (0 extra queues, 100% Streamline-safe):
+                //   Pre-Wave1: K2-Mega-Compact + Caustic buffer clear (fused into compToTrace barrier)
+                //   Wave 1: SHaRC-Update || K2-SunB || K2-Loc-Glossy || Caustic-Mode5
+                //   Wave 2: K2-Loc-NEE || SHaRC-Resolve || Caustic-Mode2
+                //   Wave 3: Caustic-Mode0 (writes k2DirectImage) || K2-I-Trace (writes k2GiTraceImage)
+                //   Wave 4: K2-I-Compose
+                static constexpr bool kK2_GLOSSY_SUNB_OVERLAP = true;
+                static constexpr bool kSHARC_RESOLVE_CAUSTIC_OVERLAP = true;
+                static constexpr bool kTC_WAVE_OVERLAP_OPT = true;
+                static constexpr bool kSHARC_RESOLVE_WAVE2_OVERLAP_OPT = true;
+
+                TcHardcoreWaveContext tcWave{};
+                if(kTC_WAVE_OVERLAP_OPT)
+                {
+                    prepareTranslucentCausticHardcoreWave(
+                        cmd, width, height, megaHeadersPreCleared, tcWave);
+                }
 
                 {
                     ScopedVkDebugLabel megaLabel(cmd, "K2-Mega-Compact");
@@ -5039,23 +6909,63 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                         cmd, (width + 15u) / 16u, (height + 15u) / 16u, 1u);
                 }
 
+                const bool doVisCopy =
+                    kAUTO_INVISIBLE_SKY_LOD_CLOUD_CULL &&
+                    (s_visReadbackBuffer != VK_NULL_HANDLE) &&
+                    (s_visReadbackMapped != nullptr) &&
+                    (g_k2iCompactBuffer != VK_NULL_HANDLE);
                 VkMemoryBarrier compToTrace{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-                compToTrace.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                compToTrace.srcAccessMask =
+                    VK_ACCESS_SHADER_WRITE_BIT |
+                    (tcWave.active ? VK_ACCESS_TRANSFER_WRITE_BIT : 0u);
                 compToTrace.dstAccessMask =
                     VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
                     VK_ACCESS_SHADER_READ_BIT |
-                    VK_ACCESS_SHADER_WRITE_BIT;
+                    VK_ACCESS_SHADER_WRITE_BIT |
+                    (doVisCopy ? VK_ACCESS_TRANSFER_READ_BIT : 0u);
                 vkCmdPipelineBarrier(
                     cmd,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                        (tcWave.active ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0u),
                     VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
-                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                        (tcWave.active ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u) |
+                        (doVisCopy ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0u),
                     0u, 1u, &compToTrace, 0u, nullptr, 0u, nullptr);
+                if(doVisCopy)
+                {
+                    const uint32_t rbSlot =
+                        static_cast<uint32_t>(g_perfL10FrameSerial & (VIS_READBACK_SLOTS - 1u));
+                    VkBufferCopy visCopy{};
+                    visCopy.srcOffset = 0ull;
+                    visCopy.dstOffset = static_cast<VkDeviceSize>(rbSlot) * VIS_READBACK_SLOT_BYTES;
+                    visCopy.size = VIS_READBACK_SLOT_BYTES;
+                    vkCmdCopyBuffer(cmd, g_k2iCompactBuffer, s_visReadbackBuffer, 1u, &visCopy);
+                    s_visReadbackSlotFrame[rbSlot] = g_perfL10FrameSerial;
+                }
 
-                // Overlap SHaRC-Update concurrently with K2-SunB / K2-Loc-NEE /
-                // K2-Loc-Glossy: SHaRC-Update writes only accumulation while the
-                // three legs never write SHaRC accumulation and ptLandingLoad
-                // reads only .a/.b/.e.zw.
+                auto recordK2LocGlossy = [&]()
+                {
+                    ScopedVkDebugLabel glossyLabel(cmd, "K2-Loc-Glossy");
+                    vkCmdBindPipeline(
+                        cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                        g_k2locGlossyPipeline);
+                    vkCmdBindDescriptorSets(
+                        cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                        g_rayTracingPipelineLayout, 0u, 1u,
+                        &g_rayTracingDescriptorSet, 0u, nullptr);
+                    traceIndirect(
+                        cmd, &g_k2locGlossyRaygenRegion, &g_k2locGlossyMissRegion,
+                        &g_k2locGlossyHitRegion, &g_k2locGlossyCallableRegion,
+                        g_k2iCompactBufferAddress +
+                            3ull * sizeof(CompactSlotHeaderHost));
+                };
+
+                // Wave 1: SHaRC-Update || K2-SunB || K2-Loc-Glossy || Caustic-Mode5 (4 disjoint writers)
+                if(tcWave.active)
+                {
+                    recordTcHardcoreMode5(cmd, tcWave);
+                }
                 if(sharcActive)
                 {
                     ScopedVkDebugLabel sharcUpLabel(cmd, "SHaRC-Update");
@@ -5089,18 +6999,52 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                         g_k2iCompactBufferAddress +
                             1ull * sizeof(CompactSlotHeaderHost));
                 }
+                if(kK2_GLOSSY_SUNB_OVERLAP)
+                {
+                    recordK2LocGlossy();
+                }
                 writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_K2SUNB);
                 rtCheckpoint(cmd, "k1k2:post-k2sunb");
                 if(logTrace) RTLog("[K1/K2] post trace-k2sunb");
 
-                vkCmdPipelineBarrier(
-                    cmd,
-                    VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-                    VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0u, 1u, &k1k2Barrier, 0u, nullptr, 0u, nullptr);
+                const bool restirWave3Candidate =
+                    kRESTIR_WAVE3_OVERLAP_OPT &&
+                    g_vptRestirSpatialActiveFrame &&
+                    (g_vptRestirSpatialPipeline != VK_NULL_HANDLE);
+                const bool sharcWave2Resolve =
+                    kSHARC_RESOLVE_WAVE2_OVERLAP_OPT &&
+                    sharcActive &&
+                    (!g_vptRestirSpatialActiveFrame || restirWave3Candidate);
+                const bool restirWave3Overlap =
+                    restirWave3Candidate && (!sharcActive || sharcWave2Resolve);
 
+                if(!kK2_GLOSSY_SUNB_OVERLAP || !zeroSceneLights ||
+                   tcWave.active || sharcWave2Resolve)
+                {
+                    vkCmdPipelineBarrier(
+                        cmd,
+                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                            (tcWave.active ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u),
+                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0u, 1u, &k1k2Barrier, 0u, nullptr, 0u, nullptr);
+                }
+
+                // Wave 2: K2-Loc-NEE (30% active) || ReSTIR-InactiveCarry (70% 0-ray Compute) || SHaRC-Resolve || Caustic-Mode2
                 rtCheckpoint(cmd, "k1k2:trace-k2loc");
+                if(tcWave.active)
+                {
+                    recordTcHardcoreMode2(cmd, tcWave);
+                }
+                if(sharcWave2Resolve)
+                {
+                    recordSharcResolveImpl(
+                        cmd, /*skipLeadingBarrier=*/true, /*skipTrailingBarrier=*/true);
+                }
+                if(restirInactiveCarryCompute)
+                {
+                    recordVPTRestirInactiveCarryPass(cmd, width, height);
+                }
                 if(!zeroSceneLights)
                 {
                     ScopedVkDebugLabel neeLabel(cmd, "K2-Loc-NEE");
@@ -5116,32 +7060,11 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                         &g_k2locNeeHitRegion, &g_k2locNeeCallableRegion,
                         g_k2iCompactBufferAddress +
                             2ull * sizeof(CompactSlotHeaderHost));
-
-                    VkMemoryBarrier neeToGlossy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-                    neeToGlossy.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                    neeToGlossy.dstAccessMask =
-                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-                    vkCmdPipelineBarrier(
-                        cmd,
-                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-                        0u, 1u, &neeToGlossy, 0u, nullptr, 0u, nullptr);
                 }
 
+                if(!kK2_GLOSSY_SUNB_OVERLAP)
                 {
-                    ScopedVkDebugLabel glossyLabel(cmd, "K2-Loc-Glossy");
-                    vkCmdBindPipeline(
-                        cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                        g_k2locGlossyPipeline);
-                    vkCmdBindDescriptorSets(
-                        cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                        g_rayTracingPipelineLayout, 0u, 1u,
-                        &g_rayTracingDescriptorSet, 0u, nullptr);
-                    traceIndirect(
-                        cmd, &g_k2locGlossyRaygenRegion, &g_k2locGlossyMissRegion,
-                        &g_k2locGlossyHitRegion, &g_k2locGlossyCallableRegion,
-                        g_k2iCompactBufferAddress +
-                            3ull * sizeof(CompactSlotHeaderHost));
+                    recordK2LocGlossy();
                 }
                 writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_K2LOC);
                 rtCheckpoint(cmd, "k1k2:post-k2loc");
@@ -5149,51 +7072,143 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
 
                 bool k1k2BarrierDone = false;
                 if(g_vptRestirSpatialActiveFrame &&
-                   g_vptRestirSpatialPipeline != VK_NULL_HANDLE)
+                   g_vptRestirSpatialPipeline != VK_NULL_HANDLE &&
+                   !restirWave3Overlap)
                 {
+                    if(restirInactiveCarryCompute)
+                    {
+                        VkMemoryBarrier carryToSpatial{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                        carryToSpatial.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                        carryToSpatial.dstAccessMask =
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                        vkCmdPipelineBarrier(
+                            cmd,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0u, 1u, &carryToSpatial, 0u, nullptr, 0u, nullptr);
+                    }
                     recordVPTRestirSpatialPass(cmd, width, height);
                 }
                 else
                 {
+                    VkMemoryBarrier wave2To3{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    wave2To3.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                    wave2To3.dstAccessMask =
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                        (tcWave.active ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0u);
                     vkCmdPipelineBarrier(
                         cmd,
-                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
                         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        0u, 1u, &k1k2Barrier, 0u, nullptr, 0u, nullptr);
+                            ((tcWave.active || sharcWave2Resolve || restirInactiveCarryCompute)
+                                 ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                 : 0u),
+                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                            (tcWave.active ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u),
+                        0u, 1u, &wave2To3, 0u, nullptr, 0u, nullptr);
                     k1k2BarrierDone = true;
                 }
 
-                rtCheckpoint(cmd, "k1k2:trace-k2i");
-                if(sharcActive)
+                // Wave 3:
+                //   RT track:      K2-I-Trace (writes k2GiTraceImage ONLY)
+                //   Compute track: [ReSTIR Spatial -> Comp->Comp ->] Caustic-Mode0 (writes k2DirectImage)
+                if(restirWave3Overlap)
                 {
-                    recordSharcResolveImpl(cmd, k1k2BarrierDone);
+                    rtCheckpoint(cmd, "k1k2:trace-k2i");
+                    if(giBounces > 0u)
+                    {
+                        ScopedVkDebugLabel k2iTraceLabel(cmd, "K2-I-Trace");
+                        vkCmdBindPipeline(
+                            cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                            g_k2iPipeline);
+                        vkCmdBindDescriptorSets(
+                            cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                            g_rayTracingPipelineLayout, 0u, 1u,
+                            &g_rayTracingDescriptorSet, 0u, nullptr);
+                        traceIndirect(
+                            cmd, &g_k2iRaygenRegion, &g_k2iMissRegion,
+                            &g_k2iHitRegion, &g_k2iCallableRegion,
+                            g_k2iCompactBufferAddress +
+                                4ull * sizeof(CompactSlotHeaderHost));
+                    }
+                    recordVPTRestirSpatialPass(
+                        cmd, width, height,
+                        /*skipLeadingBarrier=*/true, /*skipTrailingBarrier=*/true);
+                    if(tcWave.active)
+                    {
+                        VkMemoryBarrier spatialToCaustic{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                        spatialToCaustic.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                        spatialToCaustic.dstAccessMask =
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                        vkCmdPipelineBarrier(
+                            cmd,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0u, 1u, &spatialToCaustic, 0u, nullptr, 0u, nullptr);
+                        recordTcHardcoreMode0(cmd, tcWave);
+                    }
+                    else
+                    {
+                        VkMemoryBarrier spatialToCaustic{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                        spatialToCaustic.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                        spatialToCaustic.dstAccessMask =
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                        vkCmdPipelineBarrier(
+                            cmd,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0u, 1u, &spatialToCaustic, 0u, nullptr, 0u, nullptr);
+                        recordTranslucentCausticPass(cmd, width, height, false);
+                    }
                 }
-                if(giBounces > 0u)
+                else
                 {
-                    ScopedVkDebugLabel k2iTraceLabel(cmd, "K2-I-Trace");
-                    vkCmdBindPipeline(
-                        cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                        g_k2iPipeline);
-                    vkCmdBindDescriptorSets(
-                        cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                        g_rayTracingPipelineLayout, 0u, 1u,
-                        &g_rayTracingDescriptorSet, 0u, nullptr);
-                    traceIndirect(
-                        cmd, &g_k2iRaygenRegion, &g_k2iMissRegion,
-                        &g_k2iHitRegion, &g_k2iCallableRegion,
-                        g_k2iCompactBufferAddress +
-                            4ull * sizeof(CompactSlotHeaderHost));
-
-                    VkMemoryBarrier traceToCompose{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-                    traceToCompose.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                    traceToCompose.dstAccessMask =
+                    if(tcWave.active)
+                    {
+                        recordTcHardcoreMode0(cmd, tcWave);
+                    }
+                    else
+                    {
+                        const bool sharcResolvedInCaustic = recordTranslucentCausticPass(
+                            cmd, width, height,
+                            kSHARC_RESOLVE_CAUSTIC_OVERLAP && sharcActive && !sharcWave2Resolve);
+                        if(sharcActive && !sharcWave2Resolve && !sharcResolvedInCaustic)
+                        {
+                            recordSharcResolveImpl(cmd, k1k2BarrierDone, false);
+                        }
+                    }
+                    rtCheckpoint(cmd, "k1k2:trace-k2i");
+                    if(giBounces > 0u)
+                    {
+                        ScopedVkDebugLabel k2iTraceLabel(cmd, "K2-I-Trace");
+                        vkCmdBindPipeline(
+                            cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                            g_k2iPipeline);
+                        vkCmdBindDescriptorSets(
+                            cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                            g_rayTracingPipelineLayout, 0u, 1u,
+                            &g_rayTracingDescriptorSet, 0u, nullptr);
+                        traceIndirect(
+                            cmd, &g_k2iRaygenRegion, &g_k2iMissRegion,
+                            &g_k2iHitRegion, &g_k2iCallableRegion,
+                            g_k2iCompactBufferAddress +
+                                4ull * sizeof(CompactSlotHeaderHost));
+                    }
+                }
+                if(tcWave.active || restirWave3Overlap || giBounces > 0u)
+                {
+                    VkMemoryBarrier wave3ToCompose{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    wave3ToCompose.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                    wave3ToCompose.dstAccessMask =
                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
                     vkCmdPipelineBarrier(
                         cmd,
-                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                        (giBounces > 0u ? VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR : 0u) |
+                            ((tcWave.active || restirWave3Overlap)
+                                 ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                 : 0u),
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        0u, 1u, &traceToCompose, 0u, nullptr, 0u, nullptr);
+                        0u, 1u, &wave3ToCompose, 0u, nullptr, 0u, nullptr);
                 }
                 recordK2iComposePass(cmd, width, height);
                 writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_K2I);
@@ -5251,6 +7266,7 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                         0u, 1u, &k1k2Barrier, 0u, nullptr, 0u, nullptr);
                 }
 
+                recordTranslucentCausticPass(cmd, width, height);
                 rtCheckpoint(cmd, "k1k2:trace-k2i");
                 if(giBounces > 0u)
                 {
@@ -5282,6 +7298,12 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
 
         if(k2ThreeSplitEnabled())
         {
+            vkCmdPipelineBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                0u, 1u, &k1k2Barrier, 0u, nullptr, 0u, nullptr);
+
             if(g_k2sunPipeline == VK_NULL_HANDLE ||
                g_k2locPipeline == VK_NULL_HANDLE ||
                g_k2iPipeline == VK_NULL_HANDLE)
@@ -5361,6 +7383,12 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
             return true;
         }
 
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+            0u, 1u, &k1k2Barrier, 0u, nullptr, 0u, nullptr);
+
         if(g_k2dPipeline == VK_NULL_HANDLE || g_k2iPipeline == VK_NULL_HANDLE)
         {
             return false;
@@ -5418,6 +7446,12 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
         }
         return true;
     }
+
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+        0u, 1u, &k1k2Barrier, 0u, nullptr, 0u, nullptr);
 
     if(logTrace) RTLog("[K1/K2] pre bind-k2");
 

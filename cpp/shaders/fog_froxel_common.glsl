@@ -147,7 +147,7 @@ float fogPhaseShaftBroad(float cosTheta, float g)
 // Screen-space interleaved gradient noise for sub-slice Z dithering.
 float fogInterleavedGradientNoise(vec2 pixel, uint frame)
 {
-    const vec2 p = pixel + float(frame & 63u) * vec2(5.588238, 5.588238);
+    const vec2 p = pixel + float(frame & 1023u) * vec2(5.588238, 5.588238);
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
@@ -223,22 +223,26 @@ float fogScreenTapDepthWeightEx(
 {
     if(!isSolidGeometry)
     {
+        const float silSoft = mix(0.22, 1.0,
+            smoothstep(maxDistance * 0.15, maxDistance * 0.65, tileMinDist));
         if(tileHasSky > 0.5)
         {
-            return 1.0;
+            return silSoft;
         }
-        return smoothstep(maxDistance * 0.90, maxDistance * 0.99, tileMaxDist);
+        return smoothstep(maxDistance * 0.90, maxDistance * 0.99, tileMaxDist) * silSoft;
     }
     const float farValid = smoothstep(
         lookupDistance * 0.78,
         lookupDistance * 0.97,
         tileMaxDist);
     const float bgExcess = smoothstep(
-        lookupDistance * 1.12 + 0.8,
-        lookupDistance * 1.48 + 3.0,
+        lookupDistance * 1.10 + 0.6,
+        lookupDistance * 1.38 + 2.2,
         tileMinDist);
-    const float nearCompat = mix(1.0, 0.04, bgExcess);
-    return farValid * nearCompat;
+    const float nearCompat = 1.0 - bgExcess;
+    const float silPrefer = mix(0.22, 1.0,
+        smoothstep(lookupDistance * 0.25, lookupDistance * 0.68, tileMinDist));
+    return farValid * nearCompat * silPrefer;
 }
 
 float fogScreenTapDepthWeight(

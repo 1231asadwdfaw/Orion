@@ -12,6 +12,8 @@ layout(binding = 2, set = 0) uniform CameraProperties
     #include "camera_ubo.glsl"
 } cam;
 
+#include "rgen_bsdf_lobe_select.glsl"
+
 layout(binding = 78, set = 0, r8ui) uniform readonly uimage2D sparseActiveMaskImage;
 
 struct PTLandingRecord
@@ -221,7 +223,7 @@ void main()
                         bool needGlossy =
                             (cam.ssHybridParams.z >= 0.5f) &&
                             !glossyDisabledByStage &&
-                            (primaryHitDistance < 160.0 * tierScale);
+                            orionGlossyInRange(primaryHitDistance, tierScale, f0MetalCode);
 
                         const bool needShorelineCheck =
                             needGlossy &&

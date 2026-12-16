@@ -322,8 +322,9 @@ void uploadDeviceLocalBufferOnce(
 
     VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.dstAccessMask =
-        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+    const bool indexOnly = usage == VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    barrier.dstAccessMask = indexOnly ? VK_ACCESS_INDEX_READ_BIT :
+        (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT);
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.buffer = dstBuffer;
@@ -332,7 +333,8 @@ void uploadDeviceLocalBufferOnce(
     vkCmdPipelineBarrier(
         cmd,
         VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        indexOnly ? VK_PIPELINE_STAGE_VERTEX_INPUT_BIT :
+            (VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
         0u, 0u, nullptr, 1u, &barrier, 0u, nullptr
     );
 
@@ -459,21 +461,21 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setPostProcessin
 
     g_postTonemapMode.store(
         std::min(std::max(static_cast<int>(lane(0, 6.0f) + 0.5f), 0), 6));
-    g_postExposureStrength.store(clampf(lane(1, 1.0f), 0.0f, 1.0f));
-    g_postContrast.store(clampf(lane(2, 1.0f), 0.5f, 2.0f));
+    g_postExposureStrength.store(clampf(lane(1, 0.5f), 0.0f, 1.0f));
+    g_postContrast.store(clampf(lane(2, 1.2f), 0.5f, 2.0f));
     g_postSaturation.store(clampf(lane(3, 1.0f), 0.0f, 2.0f));
     g_postGamma.store(clampf(lane(4, 2.2f), 1.6f, 2.8f));
-    g_postBloomStrength.store(clampf(lane(5, 0.0f), 0.0f, 2.0f));
+    g_postBloomStrength.store(clampf(lane(5, 0.3f), 0.0f, 2.0f));
     g_postGainR.store(clampf(lane(6, 1.0f), 0.25f, 2.5f));
     g_postGainG.store(clampf(lane(7, 1.0f), 0.25f, 2.5f));
     g_postGainB.store(clampf(lane(8, 1.0f), 0.25f, 2.5f));
-    g_postSharpenStrength.store(clampf(lane(9, 0.2f), 0.0f, 1.0f));
-    g_colorManageKelvin.store(clampf(lane(10, 6500.0f), 2000.0f, 15000.0f));
-    g_colorManageTint.store(clampf(lane(11, 0.0f), -1.0f, 1.0f));
-    g_hdrReferenceWhiteNits.store(clampf(lane(12, 203.0f), 80.0f, 500.0f));
+    g_postSharpenStrength.store(clampf(lane(9, 0.1f), 0.0f, 1.0f));
+    g_colorManageKelvin.store(clampf(lane(10, 9000.0f), 2000.0f, 15000.0f));
+    g_colorManageTint.store(clampf(lane(11, -0.07f), -1.0f, 1.0f));
+    g_hdrReferenceWhiteNits.store(clampf(lane(12, 302.0f), 80.0f, 500.0f));
     g_hdrPeakNits.store(clampf(lane(13, 1000.0f), 400.0f, 4000.0f));
     g_gamutCompress.store(clampf(lane(14, 0.0f), 0.0f, 1.0f));
-    g_postDitherScale.store(clampf(lane(15, 1.0f), 0.0f, 2.0f));
+    g_postDitherScale.store(clampf(lane(15, 1.05f), 0.0f, 2.0f));
     return JNI_TRUE;
 }
 
@@ -599,7 +601,7 @@ void createCameraUBO() {
         { 0.9000f, 0.9500f, 1.0000f, 2.2000f, 28.0000f, 0.0f },  // 18  beacon 信标              tint
         { 0.3000f, 0.8600f, 1.0000f, 1.5500f, 20.0000f, 0.0f },  // 19  conduit 潮涌核心           tint
         { 0.7200f, 0.3000f, 1.0000f, 1.5000f, 18.0000f, 0.0f },  // 20  nether_portal 地狱门      tint
-        { 0.4600f, 0.8600f, 0.5200f, 0.3600f, 5.0000f, 1.0f },  // 21  glow_lichen 发光地衣       tint
+        { 0.4600f, 0.8600f, 0.5200f, 0.0180f, 1.5000f, 1.0f },  // 21  glow_lichen 发光地衣       tint
         { 0.6400f, 0.4400f, 1.0000f, 0.4000f, 6.0000f, 1.0f },  // 22  amethyst 紫水晶簇          tint
         { 1.0000f, 0.6149f, 0.2200f, 0.5500f, 7.0000f, 1.0f },  // 23  candle 蜡烛              1850K
         { 0.5400f, 0.3200f, 1.0000f, 0.5800f, 8.0000f, 0.0f },  // 24  crying_obsidian 哭泣黑曜石  tint
@@ -747,6 +749,7 @@ void createCameraUBO() {
 
     populateCloudSkyHueParams(ubo->cloudSkyHueParams);
     populateCloudPhysicsParams(ubo->cloudPhysicsParams);
+    populateCloudDensityRandParams(ubo->cloudDensityRandParams);
     populateUeCloudParams(ubo->ueCloudA, ubo->ueCloudB);
 
     {

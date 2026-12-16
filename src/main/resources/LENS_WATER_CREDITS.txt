@@ -1,0 +1,12 @@
+Lens water texture credits
+
+The four height channels in shaders/lens_water.rgba8 come from ambientCG
+by Lennart Demes. Each source is licensed under CC0 1.0.
+https://creativecommons.org/publicdomain/zero/1.0/
+
+R  https://ambientcg.com/view?id=Leaking013C
+G  https://ambientcg.com/view?id=Leaking014A
+B  https://ambientcg.com/view?id=Leaking016C
+A  https://ambientcg.com/view?id=Leaking018C
+
+The 1K displacement channels were range-adjusted and packed as RGBA8.

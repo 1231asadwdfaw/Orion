@@ -51,10 +51,9 @@ import java.util.function.BooleanSupplier;
 /**
  * Orion 内置 3A 远景 LOD 统一调度器（Phase 1：单引擎 5 级光栅架构）。
  * <p>
- * 彻底脱离近场地形 RT TLAS：统一由本调度器驱动 L0–L2 真 3D 贪心合并体素与 L3–L4 表面网格，
+ * 本调度器驱动 L0–L2 真 3D 贪心合并体素与 L3–L4 表面网格，
  * 打包为 8-Byte/Quad 经 {@code NativeVulkan.submitOrionLodColumnQuads} 送入 Vulkan 5
- * 分区 SSBO 池，
- * 并维护 128×128 逐区块原版视距占用掩码，实现零闪动、零黑缝、真纹理平铺远景。
+ * 分区 SSBO 池。近场占用掩码由原生端 recordOrionLodPass 根据当帧地形生成。
  * </p>
  */
 public final class OrionLodManager {
@@ -94,12 +93,6 @@ public final class OrionLodManager {
     private static int flatYSamples = 0;
     private static int flatWaitTicks = 0;
 
-    private static final byte[] CHUNK_MASK_BUF = new byte[128 * 128];
-    private static final byte[] PREV_CHUNK_MASK_BUF = new byte[128 * 128];
-    private static final AtomicBoolean CHUNK_MASK_DIRTY = new AtomicBoolean(true);
-    private static int lastMaskCenterCx = Integer.MIN_VALUE;
-    private static int lastMaskCenterCz = Integer.MIN_VALUE;
-
     private static volatile boolean workersStarted = false;
     private static volatile GenContext currentGenContext = null;
 
@@ -113,6 +106,11 @@ public final class OrionLodManager {
     private static int lastPlanChunkX = Integer.MIN_VALUE;
     private static int lastPlanChunkZ = Integer.MIN_VALUE;
     private static boolean planIncomplete = false;
+    // 环带边界依赖精确 X/Z。只复用相同位置的完整规划，保留移动时的原有调度。
+    private static double lastPlanX = Double.NaN;
+    private static double lastPlanZ = Double.NaN;
+    private static int lastPlanVanillaRd = -1;
+    private static long lastPlanGenEpoch = -1L;
     private static final AtomicInteger LOGGED_NEAR = new AtomicInteger(0);
     private static final AtomicInteger LOGGED_FAR = new AtomicInteger(0);
     private static final AtomicInteger LOGGED_ERR = new AtomicInteger(0);
@@ -181,7 +179,6 @@ public final class OrionLodManager {
         if (!RTXSettingsConfig.isBuiltinLodEnabled() || DhBridge.active() || VoxyCompat.available()) {
             return;
         }
-        CHUNK_MASK_DIRTY.set(true);
         long key = ChunkPos.pack(chunkX, chunkZ);
         if (PENDING_LIVE_SET.size() >= MAX_PENDING_REAL_CHUNKS) {
             return;
@@ -238,10 +235,6 @@ public final class OrionLodManager {
         calibratedFlatTopY = Integer.MIN_VALUE;
         calibratedGrassTintRgb = 0x91BD59;
         flatWaitTicks = 0;
-        lastMaskCenterCx = Integer.MIN_VALUE;
-        lastMaskCenterCz = Integer.MIN_VALUE;
-        Arrays.fill(PREV_CHUNK_MASK_BUF, (byte) 0);
-        CHUNK_MASK_DIRTY.set(true);
         LOGGED_NEAR.set(0);
         LOGGED_FAR.set(0);
         LOGGED_ERR.set(0);
@@ -340,16 +333,14 @@ public final class OrionLodManager {
                 planIncomplete = true;
             }
         }
-        // 1. 每帧更新 128x128 逐区块原版占用掩码（仅内部 4 邻全就绪区块置 1，消除边界闪烁与 DLSS-RR 滞留）
-        updateVanillaChunkMask(level, cameraPos, vanillaRd);
 
-        // 2. 轻量捕获实时区块 3D 快照（<= 300 us）+ 校验超平坦地面高度
+        // 轻量捕获实时区块 3D 快照（<= 300 us）+ 校验超平坦地面高度
         if ((frameCounter % 20L) == 1L) {
             enqueueNearbyLoadedChunks(level, cameraPos, vanillaRd);
         }
         captureLiveChunks(level, cameraPos, vanillaRd, dimKind);
 
-        // 3. 确保单人上下文与 3 后台线程就绪，按 L4->L0 排程
+        // 确保单人上下文与后台线程就绪，按 LOD 排程
         ensureGenWorkersStarted();
         ensureSingleplayerGenContext(mc, level, dimKind, seaLevel, minY, level.getHeight());
 
@@ -358,41 +349,6 @@ public final class OrionLodManager {
             flatWaitTicks++;
         } else {
             scheduleColumnsIfNeeded(level, cameraPos, maxDistChunks, vanillaRd, quality);
-        }
-    }
-
-    private static void updateVanillaChunkMask(ClientLevel level, Vec3 cam, int vanillaRd) {
-        final int camCx = ((int) Math.floor(cam.x)) >> 4;
-        final int camCz = ((int) Math.floor(cam.z)) >> 4;
-        if (camCx == lastMaskCenterCx && camCz == lastMaskCenterCz
-                && !CHUNK_MASK_DIRTY.getAndSet(false) && (frameCounter & 15L) != 0L) {
-            return;
-        }
-        final ClientChunkCache cache = level.getChunkSource();
-        Arrays.fill(CHUNK_MASK_BUF, (byte) 0);
-
-        final int r = Math.min(60, vanillaRd + 2);
-        for (int dz = -r; dz <= r; dz++) {
-            final int cz = camCz + dz;
-            final int rowOff = (cz & 127) << 7;
-            for (int dx = -r; dx <= r; dx++) {
-                final int cx = camCx + dx;
-                if (cache.getChunk(cx, cz, ChunkStatus.FULL, false) != null
-                        && cache.getChunk(cx - 1, cz, ChunkStatus.FULL, false) != null
-                        && cache.getChunk(cx + 1, cz, ChunkStatus.FULL, false) != null
-                        && cache.getChunk(cx, cz - 1, ChunkStatus.FULL, false) != null
-                        && cache.getChunk(cx, cz + 1, ChunkStatus.FULL, false) != null) {
-                    CHUNK_MASK_BUF[rowOff | (cx & 127)] = (byte) 1;
-                }
-            }
-        }
-
-        if (camCx != lastMaskCenterCx || camCz != lastMaskCenterCz
-                || !Arrays.equals(CHUNK_MASK_BUF, PREV_CHUNK_MASK_BUF)) {
-            System.arraycopy(CHUNK_MASK_BUF, 0, PREV_CHUNK_MASK_BUF, 0, CHUNK_MASK_BUF.length);
-            lastMaskCenterCx = camCx;
-            lastMaskCenterCz = camCz;
-            NativeVulkan.updateOrionLodChunkMask(camCx, camCz, CHUNK_MASK_BUF);
         }
     }
 
@@ -588,6 +544,14 @@ public final class OrionLodManager {
         }
         final int curCx = ((int) Math.floor(cam.x)) >> 4;
         final int curCz = ((int) Math.floor(cam.z)) >> 4;
+        final long genEpoch = GEN_EPOCH.get();
+        // 世界、图集、LOD 设置变更会重置 lastPlanChunkX/Z；驱逐回报会置 planIncomplete。
+        // 队列被消费不会删除 GEN_SCHEDULED_KEYS，静止时无需再遍历所有列或锁两条队列。
+        if (!planIncomplete && lastPlanChunkX != Integer.MIN_VALUE && lastPlanChunkZ != Integer.MIN_VALUE
+                && genEpoch == lastPlanGenEpoch && vanillaRd == lastPlanVanillaRd
+                && cam.x == lastPlanX && cam.z == lastPlanZ) {
+            return;
+        }
         final boolean moved = Math.abs(curCx - lastPlanChunkX) >= 2 || Math.abs(curCz - lastPlanChunkZ) >= 2;
         final int totalQueued = NEAR_QUEUE.size() + FAR_QUEUE.size();
         if (!moved && !(planIncomplete && totalQueued < 256) && totalQueued > 32) {
@@ -614,14 +578,16 @@ public final class OrionLodManager {
             });
         }
 
-        final long genEpoch = GEN_EPOCH.get();
         planIncomplete = false;
 
         // 远景通道 (L2 -> L3 -> L4 目标环带，近距优先) 与近中景通道 (L1 -> L0 兄妹聚簇) 独立队列排程，互不阻塞
         final int[] lodOrder = { 2, 3, 4, 1, 0 };
         for (int lod : lodOrder) {
             final PriorityBlockingQueue<ColTask> dstQueue = (lod <= 1) ? NEAR_QUEUE : FAR_QUEUE;
-            if (dstQueue.size() >= MAX_PENDING_COLUMNS_PER_LANE) {
+            // 仅渲染线程入队，工作线程只会取走或清空任务。可用槽位因此是保守下界，
+            // 用尽时再加锁读取队列长度，避免对每个候选列调用 PriorityBlockingQueue.size()。
+            int freeSlots = MAX_PENDING_COLUMNS_PER_LANE - dstQueue.size();
+            if (freeSlots <= 0) {
                 planIncomplete = true;
                 continue;
             }
@@ -638,12 +604,9 @@ public final class OrionLodManager {
             final int camColZ = Math.floorDiv((int) Math.floor(cam.z), colBlocks);
             final int colR = Math.max(1, (int) Math.ceil((ringMax + colBlocks) / colBlocks));
 
+            scanColumns:
             for (int dz = -colR; dz <= colR; dz++) {
                 for (int dx = -colR; dx <= colR; dx++) {
-                    if (dstQueue.size() >= MAX_PENDING_COLUMNS_PER_LANE) {
-                        planIncomplete = true;
-                        break;
-                    }
                     final int colX = camColX + dx;
                     final int colZ = camColZ + dz;
                     final double minX = (double) colX * colBlocks;
@@ -678,13 +641,21 @@ public final class OrionLodManager {
                     final long packedKey = packColKey(lod, colX, colZ);
                     if (GEN_SCHEDULED_KEYS.add(packedKey)) {
                         dstQueue.offer(new ColTask(ctx.epoch, genEpoch, lod, colX, colZ, sortDistSq, dSq, ctx));
+                        if (--freeSlots == 0) {
+                            freeSlots = MAX_PENDING_COLUMNS_PER_LANE - dstQueue.size();
+                            if (freeSlots <= 0) {
+                                planIncomplete = true;
+                                break scanColumns;
+                            }
+                        }
                     }
-                }
-                if (dstQueue.size() >= MAX_PENDING_COLUMNS_PER_LANE) {
-                    break;
                 }
             }
         }
+        lastPlanX = cam.x;
+        lastPlanZ = cam.z;
+        lastPlanVanillaRd = vanillaRd;
+        lastPlanGenEpoch = genEpoch;
     }
 
     private static final double[] DH_UNIT_BLOCKS = { 64.0, 128.0, 192.0, 256.0, 320.0 };
@@ -1050,10 +1021,20 @@ public final class OrionLodManager {
                     final int tTop = hitVis.topTile();
                     final int tint = hitVis.tintMode();
                     if (mat == OrionLodBlockAtlas.MAT_WATER) {
+                        int waterBlocks = 1;
+                        int scanY = hitWy - 1;
+                        while (scanY >= minY && waterBlocks < 16
+                                && live.getVisual(lx, scanY, lz).materialByte() == OrionLodBlockAtlas.MAT_WATER) {
+                            waterBlocks++;
+                            scanY--;
+                        }
                         matId[idx] = 1;
                         tileId[idx] = tTop >= 0 ? tTop : (waterTile >= 0 ? waterTile : 4095);
                         rgb[idx] = live.waterRgb;
-                        wdArr[idx] = 4;
+                        wdArr[idx] = (byte) ((waterBlocks <= 2) ? 1
+                                : ((waterBlocks <= 5) ? 2
+                                : ((waterBlocks <= 9) ? 4
+                                : ((waterBlocks <= 18) ? 8 : 12))));
                     } else if (mat == OrionLodBlockAtlas.MAT_LEAVES || tint == OrionLodBlockAtlas.TINT_FOLIAGE) {
                         matId[idx] = 2;
                         tileId[idx] = tTop >= 0 ? tTop : 4095;
@@ -1236,7 +1217,9 @@ public final class OrionLodManager {
                     wdArr[idx] = 15;
                 } else {
                     matId[idx] = (byte) ((rawMat == OrionLodColorPalette.MAT_ICE_SNOW) ? 3 : 0);
-                    tileId[idx] = (rawMat == OrionLodColorPalette.MAT_OPAQUE && g > r && g > b && grassTile >= 0)
+                    final boolean isGrassColor = (rawMat == OrionLodColorPalette.MAT_OPAQUE)
+                            && (g >= b + 20) && (g * 100 >= r * 88) && (r <= 215);
+                    tileId[idx] = (isGrassColor && grassTile >= 0)
                             ? grassTile
                             : 4095;
                     rgb[idx] = (r << 16) | (g << 8) | b;
@@ -1257,7 +1240,7 @@ public final class OrionLodManager {
                 }
                 if (tileId[idx] == grassTile && (grassSideTile >= 0 || dirtTile >= 0 || stoneTile >= 0)) {
                     sideTile[idx] = grassSideTile >= 0 ? grassSideTile : (dirtTile >= 0 ? dirtTile : stoneTile);
-                    sideRgb[idx] = 0xFFFFFF;
+                    sideRgb[idx] = rgb[idx];
                 } else {
                     sideTile[idx] = 4095;
                     sideRgb[idx] = (sr << 16) | (sg << 8) | sb;

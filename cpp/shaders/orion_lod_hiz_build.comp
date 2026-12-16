@@ -1,0 +1,55 @@
+#version 460
+
+// ============================================================================
+// Orion Built-in Far-Field LOD - Conservative Reverse-Z Min-Depth Hi-Z Builder
+//
+// Mip 0 downsamples previous frame's g_dlssDepthImage (R32_SFLOAT, Reverse-Z:
+// larger = nearer, 0.0 = sky/far). Subsequent mips downsample mip k-1 -> mip k.
+// Odd source dimensions sample the trailing extra border row/column so no
+// occluder gap or missed pixel can ever cause false occlusion.
+// ============================================================================
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r32f) uniform readonly image2D uSrcDepth;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D uDstDepth;
+
+layout(push_constant) uniform HiZBuildPush {
+    uvec4 pcDims; // x = srcW, y = srcH, z = dstW, w = dstH
+};
+
+void main()
+{
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    if (dst.x >= int(pcDims.z) || dst.y >= int(pcDims.w)) {
+        return;
+    }
+
+    ivec2 srcMax = ivec2(int(pcDims.x) - 1, int(pcDims.y) - 1);
+    ivec2 base = dst * 2;
+    int x0 = min(base.x, srcMax.x);
+    int x1 = min(base.x + 1, srcMax.x);
+    int y0 = min(base.y, srcMax.y);
+    int y1 = min(base.y + 1, srcMax.y);
+
+    float d = min(
+        min(imageLoad(uSrcDepth, ivec2(x0, y0)).r, imageLoad(uSrcDepth, ivec2(x1, y0)).r),
+        min(imageLoad(uSrcDepth, ivec2(x0, y1)).r, imageLoad(uSrcDepth, ivec2(x1, y1)).r)
+    );
+
+    bool extraX = ((pcDims.x & 1u) != 0u) && (dst.x == int(pcDims.z) - 1) && (base.x + 2 <= srcMax.x);
+    bool extraY = ((pcDims.y & 1u) != 0u) && (dst.y == int(pcDims.w) - 1) && (base.y + 2 <= srcMax.y);
+    if (extraX) {
+        int x2 = base.x + 2;
+        d = min(d, min(imageLoad(uSrcDepth, ivec2(x2, y0)).r, imageLoad(uSrcDepth, ivec2(x2, y1)).r));
+    }
+    if (extraY) {
+        int y2 = base.y + 2;
+        d = min(d, min(imageLoad(uSrcDepth, ivec2(x0, y2)).r, imageLoad(uSrcDepth, ivec2(x1, y2)).r));
+    }
+    if (extraX && extraY) {
+        d = min(d, imageLoad(uSrcDepth, ivec2(base.x + 2, base.y + 2)).r);
+    }
+
+    imageStore(uDstDepth, dst, vec4(d, 0.0, 0.0, 0.0));
+}

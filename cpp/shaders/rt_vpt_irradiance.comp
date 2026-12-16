@@ -1,7 +1,23 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
+// 2026-12-13 R8-1: 面缓存烘焙提速开关（0=回退旧 4-subPoint + 96 步固定 DDA）。
+#ifndef VLI_IRRADIANCE_R8_OPT
+#define VLI_IRRADIANCE_R8_OPT 1
+#endif
+// 2026-12-16 Batch 4 Lossless Opt: shared-memory 8-candidate hoisting (64 threads per WG
+// share the exact same page since SURFACE_FACE_WORDS=24576=384*64) + pre-seeded section
+// memo (eliminates 87.5% of faceIsExposed hash lookups) + early break on zero-padded tail.
+#ifndef VLI_IRRADIANCE_R12_SHARED_OPT
+#define VLI_IRRADIANCE_R12_SHARED_OPT 1
+#endif
+
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#if VLI_IRRADIANCE_R12_SHARED_OPT
+shared uvec4 s_candEntry[8];
+shared vec4  s_candColorRange[8]; // rgb = color * baseScale * guideFilter, w = range
+#endif
 
 layout(binding = 2, set = 0) uniform CameraProperties {
     #include "camera_ubo.glsl"
@@ -9,6 +25,7 @@ layout(binding = 2, set = 0) uniform CameraProperties {
 
 // 光源档案表：色温/发射色、满级亮度、基础传播距离（与 rgen、雾共用一份）。
 #include "local_light_profile.glsl"
+#include "guide_filter.glsl"
 
 const uint TABLE_CAPACITY = 8192u;
 const uint SOURCE_WORDS = 4096u;
@@ -342,7 +359,12 @@ vec3 transmissionToEmitter(vec3 origin, ivec3 targetBlock)
     if(step.y == 0) tMax.y = 1.0e30;
     if(step.z == 0) tMax.z = 1.0e30;
 
+#if VLI_IRRADIANCE_R8_OPT
+    int maxSteps = min(96, int(ceil(maxDistance * 1.75)) + 4);
+    for(int traversal = 0; traversal < maxSteps; ++traversal)
+#else
     for(int traversal = 0; traversal < 96; ++traversal)
+#endif
     {
         int axis = tMax.x < tMax.y
             ? (tMax.x < tMax.z ? 0 : 2)
@@ -405,12 +427,21 @@ vec3 solveDirectIrradiance(uint receiverPage, vec3 receiverPos, vec3 receiverNor
         candidateIndex < CANDIDATES_PER_PAGE;
         ++candidateIndex)
     {
+#if VLI_IRRADIANCE_R12_SHARED_OPT
+        uvec4 candidate = s_candEntry[candidateIndex];
+        uint emission = candidate.w & 15u;
+        if(emission == 0u)
+        {
+            break;
+        }
+#else
         uvec4 candidate = candidatePages.entries[candidateBase + candidateIndex];
         uint emission = candidate.w & 15u;
         if(emission == 0u)
         {
             continue;
         }
+#endif
 
         ivec3 emitterBlock = ivec3(candidate.xyz);
         vec3 toLight = vec3(emitterBlock) + vec3(0.5) - receiverPos;
@@ -424,10 +455,18 @@ vec3 solveDirectIrradiance(uint receiverPage, vec3 receiverPos, vec3 receiverNor
         float emissionLevel = float(emission);
         // 2026-10-31：档案 id 扩到 5 bit（bits 4..8），距离/亮度改按档案。
         uint typeCode = (candidate.w >> 4u) & 31u;
+#if VLI_IRRADIANCE_R12_SHARED_OPT
+        float lRange = s_candColorRange[candidateIndex].w;
+        if(distanceToLight > lRange)
+        {
+            continue;
+        }
+#else
         if(distanceToLight > localLightRange(typeCode, emissionLevel))
         {
             continue;
         }
+#endif
 
         vec3 lightDirection = toLight / distanceToLight;
         float receiverCosine = max(dot(receiverNormal, lightDirection), 0.0);
@@ -447,6 +486,16 @@ vec3 solveDirectIrradiance(uint receiverPage, vec3 receiverPos, vec3 receiverNor
         }
         glassTransmission = saturateGlassTransmission(glassTransmission);
 
+#if VLI_IRRADIANCE_R12_SHARED_OPT
+        float rangeFade = 1.0 - smoothstep(
+            lRange * LOCAL_FADE_START_FRACTION,
+            lRange,
+            distanceToLight
+        );
+        float attenScale = localDistanceAttenuation(distanceToLight) * rangeFade;
+        irradiance += s_candColorRange[candidateIndex].rgb *
+            (attenScale * receiverCosine) * glassTransmission;
+#else
         float radianceScale =
             3.2 *
             0.78 *
@@ -454,8 +503,12 @@ vec3 solveDirectIrradiance(uint receiverPage, vec3 receiverPos, vec3 receiverNor
             localLightProfileBrightness(typeCode, emissionLevel) *
             localDistanceAttenuation(distanceToLight) *
             localRangeFade(distanceToLight, typeCode, emissionLevel);
-        irradiance += emitterColor(typeCode) * radianceScale * receiverCosine *
+        uint tip;
+        vec3 color = emitterColor(typeCode);
+        if(emissionLevel <= 11.0 && readVoxel(emitterBlock, tip)) color *= guideFilter(tip);
+        irradiance += color * radianceScale * receiverCosine *
             glassTransmission;
+#endif
     }
 
     return irradiance;
@@ -616,9 +669,53 @@ void solveSurfaceFace(uint invocation)
         return;
     }
 
+#if VLI_IRRADIANCE_R12_SHARED_OPT
+    // SURFACE_FACE_WORDS (24576) is an exact multiple of local_size_x (64),
+    // so every lane in the workgroup belongs to the same page.
+    if(gl_LocalInvocationID.x < CANDIDATES_PER_PAGE)
+    {
+        uint ci = gl_LocalInvocationID.x;
+        uvec4 cand = candidatePages.entries[page * CANDIDATES_PER_PAGE + ci];
+        s_candEntry[ci] = cand;
+        uint em = cand.w & 15u;
+        if(em != 0u)
+        {
+            float emLvl = float(em);
+            uint tc = (cand.w >> 4u) & 31u;
+            float lRange = localLightRange(tc, emLvl);
+            float baseScale = 3.2 * 0.78 * localLightIntensity() *
+                localLightProfileBrightness(tc, emLvl);
+            vec3 col = emitterColor(tc);
+            uint tip;
+            if(emLvl <= 11.0 && readVoxel(ivec3(cand.xyz), tip))
+            {
+                col *= guideFilter(tip);
+            }
+            s_candColorRange[ci] = vec4(col * baseScale, lRange);
+        }
+        else
+        {
+            s_candColorRange[ci] = vec4(0.0);
+        }
+    }
+    barrier();
+#endif
+
     uint voxelIndex = faceEntry / DIRECTION_COUNT;
     uint faceIndex = faceEntry % DIRECTION_COUNT;
     uint surfaceAddress = page * SURFACE_FACE_WORDS + faceEntry;
+#if VLI_IRRADIANCE_R8_OPT
+    // 候选列表按分数降序排列，首槽发射等级为 0 等价于整页 5x5x5 邻域无任何光源。
+#if VLI_IRRADIANCE_R12_SHARED_OPT
+    if((s_candEntry[0].w & 15u) == 0u)
+#else
+    if((candidatePages.entries[page * CANDIDATES_PER_PAGE].w & 15u) == 0u)
+#endif
+    {
+        surfacePages.words[surfaceAddress] = 0u;
+        return;
+    }
+#endif
     uint source = pages.words[page * PAGE_WORDS + voxelIndex];
     uint emission = (source >> 2u) & 15u;
     if(!vliVoxelOccupied(source) || emission != 0u)
@@ -627,6 +724,13 @@ void solveSurfaceFace(uint invocation)
         return;
     }
 
+#if VLI_IRRADIANCE_R12_SHARED_OPT
+    // Pre-seed section memo with current page so 87.5% of faceIsExposed reads &
+    // initial DDA steps skip hash table lookup completely.
+    g_memoSection = section;
+    g_memoPage = page;
+    g_memoPageValid = true;
+#endif
     ivec3 localBlock = ivec3(
         int(voxelIndex & 15u),
         int(voxelIndex >> 8u),
@@ -641,6 +745,16 @@ void solveSurfaceFace(uint invocation)
     }
 
     vec3 facePosition = vec3(worldBlock) + vec3(0.5) + faceNormal * 0.501;
+#if VLI_IRRADIANCE_R12_SHARED_OPT
+    g_memoSection = section;
+    g_memoPage = page;
+    g_memoPageValid = true;
+#endif
+#if VLI_IRRADIANCE_R8_OPT
+    // 主表面不透明材质已关闭 VPT_LOCAL_EXACT_DIRECT_ON_PRIMARY，面缓存仅服务于
+    // 柔和的次级弹射与水/玻璃接收面，无需 4-subPoint 4x 亚体素超采样。
+    vec3 directIrradiance = solveDirectIrradiance(page, facePosition, faceNormal);
+#else
     ivec3 tangentA = abs(faceNormal.x) > 0.5 ? ivec3(0, 1, 0) : ivec3(1, 0, 0);
     ivec3 tangentB = abs(faceNormal.z) > 0.5 ? ivec3(0, 1, 0) : ivec3(0, 0, 1);
     bool lateralOccluder = false;
@@ -680,6 +794,7 @@ void solveSurfaceFace(uint invocation)
     {
         directIrradiance = solveDirectIrradiance(page, facePosition, faceNormal);
     }
+#endif
     surfacePages.words[surfaceAddress] = packRGB(directIrradiance);
 }
 

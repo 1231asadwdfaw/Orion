@@ -1,0 +1,639 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// ===========================================================================
+// rr_camera_fx.comp —— 2026-12-09 镜头与后处理效果（输出分辨率，display post 之前）
+//
+// 输入 g_dlssOutputImage（已含 bloom / 远带云，线性采样）+ 场景深度（最近邻），
+// 输出 g_cameraFxImage；display post 的 binding 0 切到本输出。
+// 全部开关为 0 时宿主不跑本 pass。
+//
+// 开关制（0 = 关，1 = 开；湿润与热浪由环境因子连续调制）：
+//   1. 热浪 / 雨镜：屏幕空间线性折射（只改后续采样位置，带湿润高光）；
+//   2. 相机运动模糊：世界点 / 天空方向经 viewInverse → 上一帧 prevViewProj 重投影，
+//      8 tap IGN 抖动 + 双边深度拒绝，只糊相机运动，不糊静止物体；
+//   3. 景深：16 tap Vogel 圆盘 + 严格前景遮挡保护（锐利前景不渗入模糊背景）；
+//   4. 边缘色差：径向平方色散（准星零偏移，边缘自然 R/B 分离）；
+//   5. 镜头光晕 + 独立镜头污渍：主世界太阳 5 点云透穿可见性 + 软边缘渐隐 +
+//      5 层光学鬼影 + 独立静态有机污渍层（太阳 + 屏幕高光双重照亮）。
+// 胶片颗粒在 rr_display_post 的输出抖动处（显示域，亮度加权）。
+// ===========================================================================
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(set = 0, binding = 1) uniform sampler2D fxScene;
+layout(set = 0, binding = 2) uniform sampler2D fxDepth;
+layout(set = 0, binding = 3) uniform sampler2D lensWater;
+
+layout(rgba16f, set = 0, binding = 4) uniform writeonly image2D fxOutput;
+
+#include "post_display_ubo.glsl"
+#include "sky_model_common.glsl"
+
+layout(push_constant) uniform CamFxPush
+{
+    ivec4 dims;   // xy = 输出尺寸
+} pc;
+
+#ifndef CAMFX_DOF_ENABLE
+#define CAMFX_DOF_ENABLE 1
+#endif
+#ifndef CAMFX_MOTION_BLUR_ENABLE
+#define CAMFX_MOTION_BLUR_ENABLE 1
+#endif
+#ifndef CAMFX_ABERRATION_ENABLE
+#define CAMFX_ABERRATION_ENABLE 1
+#endif
+#ifndef CAMFX_HEAT_ENABLE
+#define CAMFX_HEAT_ENABLE 1
+#endif
+#ifndef CAMFX_WET_ENABLE
+#define CAMFX_WET_ENABLE 1
+#endif
+#ifndef CAMFX_FLARE_ENABLE
+#define CAMFX_FLARE_ENABLE 1
+#endif
+#ifndef CAMFX_DIRT_ENABLE
+#define CAMFX_DIRT_ENABLE 1
+#endif
+
+const float CAMFX_TAU = 6.28318530718;
+
+// 2026-12-14 Perf Opt: Compute 5-tap sun visibility probe once per 8x8 workgroup
+// into shared memory (64x fewer identical texture reads across 2.55M output pixels).
+// Rollback: -DCAMFX_WG_SHARED_SUN_OPT=0.
+#ifndef CAMFX_WG_SHARED_SUN_OPT
+#define CAMFX_WG_SHARED_SUN_OPT 1
+#endif
+
+#if CAMFX_WG_SHARED_SUN_OPT
+shared vec2  s_camFxSunUv;
+shared vec3  s_camFxSunTint;
+shared float s_camFxFlareEnergy;
+#endif
+
+float camFxHash12(vec2 p)
+{
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float camFxIGN(vec2 px, float frame)
+{
+    const vec2 jittered = px + vec2(fract(frame * 0.61803398875) * 64.0,
+                                    fract(frame * 0.38196601125) * 64.0);
+    return fract(52.9829189 * fract(dot(jittered, vec2(0.06711056, 0.00583715))));
+}
+
+float camFxValueNoise(vec2 p)
+{
+    const vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    const float a = camFxHash12(i);
+    const float b = camFxHash12(i + vec2(1.0, 0.0));
+    const float c = camFxHash12(i + vec2(0.0, 1.0));
+    const float d = camFxHash12(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// Four CC0 ambientCG height fields. Reconstruct slopes at display resolution
+// so the highlights and refracted background follow the same irregular edge.
+vec3 lensProfile(vec2 uv, vec4 channels)
+{
+    const vec2 dx = vec2(0.85 / 1024.0, 0.0);
+    float l = dot(textureLod(lensWater, uv - dx, 0.0), channels);
+    float r = dot(textureLod(lensWater, uv + dx, 0.0), channels);
+    float u = dot(textureLod(lensWater, uv - dx.yx, 0.0), channels);
+    float d = dot(textureLod(lensWater, uv + dx.yx, 0.0), channels);
+    return vec3(r - l, d - u, (l + r + u + d) * 0.25);
+}
+
+vec3 camFxSampleScene(vec2 uv)
+{
+    return max(textureLod(fxScene, clamp(uv, vec2(0.0), vec2(1.0)), 0.0).rgb, vec3(0.0));
+}
+
+// 抖动补偿的就近深度取样（与 volumetric_cloud_composite::farBandVisibility 同约定）。
+float camFxRawDepth(vec2 uv)
+{
+    const ivec2 dSize = textureSize(fxDepth, 0);
+    if(dSize.x <= 0 || dSize.y <= 0)
+    {
+        return 0.0;
+    }
+    const vec2 pos = uv * vec2(dSize) - post.viewFxLight.zw - 0.5;
+    const ivec2 px = clamp(ivec2(floor(pos + 0.5)), ivec2(0), dSize - ivec2(1));
+    return texelFetch(fxDepth, px, 0).r;
+}
+
+float camFxDistance(vec2 uv, float depthValue)
+{
+    if(depthValue <= 1.0e-5)
+    {
+        return 1.0e30;
+    }
+    vec2 ndc = uv * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    const vec4 q = post.viewFxProjInverse * vec4(ndc, depthValue, 1.0);
+    if(abs(q.w) <= 1.0e-6)
+    {
+        return 1.0e30;
+    }
+    return length(q.xyz / q.w);
+}
+
+// 校准版薄透镜相对 CoC：对焦距离处为 0，近景/远景平滑过渡。
+float camFxCoc(float d, float focus)
+{
+    if(d >= 1.0e29)
+    {
+        return clamp(1.0 / max(focus * 0.08, 0.25), 0.0, 1.0);
+    }
+    const float f = clamp(focus, 0.6, 200.0);
+    const float apertureScale = clamp(10.0 / (f + 4.0), 0.18, 1.35);
+    return clamp(abs(d - f) / max(d, 0.5) * apertureScale, 0.0, 1.0);
+}
+
+void main()
+{
+    const ivec2 size = pc.dims.xy;
+    const vec2 fSize = vec2(size);
+#if CAMFX_WG_SHARED_SUN_OPT
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        s_camFxSunUv = vec2(-10.0);
+        s_camFxSunTint = vec3(1.0, 0.92, 0.78);
+        s_camFxFlareEnergy = 0.0;
+        const bool flareOn0 =
+#if CAMFX_FLARE_ENABLE
+            (post.camFxLens.y > 0.5);
+#else
+            false;
+#endif
+        const bool dirtOn0 =
+#if CAMFX_DIRT_ENABLE
+            (post.camFxLens.z > 0.5);
+#else
+            false;
+#endif
+        if((flareOn0 || dirtOn0) && cam.weatherParams.z < 1.5)
+        {
+            const vec3 sunDir = sunDirection();
+            if(sunDir.y > -0.04)
+            {
+                const vec3 viewSun = mat3(cam.viewMatrix) * sunDir;
+                const vec4 sunClip = cam.projectionMatrix * vec4(viewSun, 0.0);
+                if(sunClip.w > 1.0e-6)
+                {
+                    const vec2 sunNdc = sunClip.xy / sunClip.w;
+                    const vec2 sunUv = vec2(sunNdc.x * 0.5 + 0.5, 0.5 - sunNdc.y * 0.5);
+                    s_camFxSunUv = sunUv;
+                    const float edgeFade =
+                        smoothstep(-0.20, 0.05, sunUv.x) * (1.0 - smoothstep(0.95, 1.20, sunUv.x)) *
+                        smoothstep(-0.20, 0.05, sunUv.y) * (1.0 - smoothstep(0.95, 1.20, sunUv.y));
+                    if(edgeFade > 1.0e-3)
+                    {
+                        const vec2 cSunUv = clamp(sunUv, vec2(0.002), vec2(0.998));
+                        const vec2 tapOff = vec2(0.007 * (fSize.y / max(fSize.x, 1.0)), 0.007);
+                        float visCount = 0.0;
+                        vec3 sunRadSum = vec3(0.0);
+                        for(int s = 0; s < 5; ++s)
+                        {
+                            vec2 off = vec2(0.0);
+                            if(s == 1) off = vec2(-tapOff.x, -tapOff.y);
+                            else if(s == 2) off = vec2(tapOff.x, -tapOff.y);
+                            else if(s == 3) off = vec2(-tapOff.x, tapOff.y);
+                            else if(s == 4) off = vec2(tapOff.x, tapOff.y);
+                            const vec2 tuv = clamp(cSunUv + off, vec2(0.001), vec2(0.999));
+                            const float sd = camFxRawDepth(tuv);
+                            if(sd <= 1.0e-5 || camFxDistance(tuv, sd) > 350.0)
+                            {
+                                visCount += 1.0;
+                                sunRadSum += camFxSampleScene(tuv);
+                            }
+                        }
+                        if(visCount > 0.5)
+                        {
+                            const vec3 sunRadAvg = sunRadSum / visCount;
+                            const float sunLuma = dot(sunRadAvg, vec3(0.2126, 0.7152, 0.0722));
+                            if(sunLuma > 0.02)
+                            {
+                                const float vis = visCount * 0.2;
+                                const float weatherFade = 1.0 - clamp(cam.weatherParams.x, 0.0, 1.0) * 0.85;
+                                const float horizonFade = smoothstep(-0.04, 0.06, sunDir.y);
+                                s_camFxFlareEnergy = (sunLuma / (sunLuma + 2.5)) * 1.25 *
+                                                     vis * edgeFade * weatherFade * horizonFade;
+                                s_camFxSunTint = normalize(max(sunRadAvg, vec3(1.0e-3)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+#endif
+
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if(p.x >= size.x || p.y >= size.y)
+    {
+        return;
+    }
+
+    const vec2 uv = (vec2(p) + 0.5) / fSize;
+    const float resScale = fSize.y / 1080.0;
+    const float t = post.camFxAux.z;
+    const float ign = camFxIGN(vec2(p), post.camFxAux.y);
+
+    const float centerDepth = camFxRawDepth(uv);
+    const float centerDist = camFxDistance(uv, centerDepth);
+
+    // ------------------------------------------------------------------
+    // 1. 屏幕空间折射：热浪 + 雨镜
+    // ------------------------------------------------------------------
+    vec2 warp = vec2(0.0);
+    float wetGlint = 0.0;
+
+#if CAMFX_HEAT_ENABLE
+    const float heat = (post.camFxDof.w > 0.5) ? clamp(post.camFxAux.x, 0.0, 1.0) : 0.0;
+    if(heat > 1.0e-3)
+    {
+        const vec2 q = uv * fSize / (42.0 * resScale);
+        const float gate = smoothstep(3.0, 20.0, min(centerDist, 200.0));
+        // top-down Vulkan UV：+t 使对流波纹向上蒸腾
+        const float n1 = sin(q.y * 2.9 + t * 2.6 + sin(q.x * 2.1 + t * 0.9) * 1.4);
+        const float n2 = sin(q.x * 2.5 - t * 1.9 + sin(q.y * 1.8 + t * 1.1) * 1.2);
+        const float n3 = sin(q.y * 5.7 + t * 4.3 + q.x * 3.1) * 0.45;
+        warp += vec2(n1 + n3, n2 - n3 * 0.6) * (3.0 * resScale * heat * gate / fSize);
+    }
+#endif
+
+    // A broken sheet drains off the lens before the last beads evaporate.
+    // Time is in seconds since the eye emerged, independent of rain settings.
+    float remaining = clamp(post.viewFxFogColor.w, 0.0, 3.2);
+    float rainWet = 0.0;
+#if CAMFX_WET_ENABLE
+    rainWet = clamp(post.camFxLens.x, 0.0, 1.0);
+#endif
+    float sheet = 0.0;
+    float bead = 0.0;
+    float lip = 0.0;
+    if(remaining > 0.0 || rainWet > 0.001)
+    {
+        vec2 q = (uv - 0.5) * vec2(fSize.x / fSize.y, 1.0);
+        float peripheral = smoothstep(0.07, 0.51, length(q));
+        float age = 3.2 - remaining;
+        float residual = 0.0;
+        vec2 wetSeed = vec2(0.0);
+        vec2 slope = vec2(0.0);
+        vec2 lensOffset = vec2(0.0);
+        if(remaining > 0.0)
+        {
+            // Fixed seed per crossing. The lip retreats faster through thin
+            // patches, with the longer streaks draining at a different speed.
+            vec2 seed = fract(vec2(0.373, 0.617) * (t - age));
+            wetSeed = seed * (1.0 - smoothstep(0.0, 0.01, rainWet));
+            vec2 flowUv = q * vec2(0.44, 0.52) + seed;
+            float fall = age * (0.13 + 0.14 * smoothstep(0.0, 1.0, age));
+            vec3 run = lensProfile(flowUv - vec2(0.0, fall), vec4(0.0, 0.0, 0.78, 0.22));
+            float pool = textureLod(lensWater, vec2(flowUv.x, seed.y + 0.42), 0.0).b;
+            float breakUp = camFxValueNoise(vec2(q.x * 6.0 + seed.x * 12.0, age * 1.3));
+            float boundary = -0.22 + 1.60 * smoothstep(0.0, 0.37, age)
+                - 0.19 * pool - 0.09 * peripheral + 0.16 * (breakUp - 0.5);
+            float delta = uv.y - boundary + 0.025 * run.z;
+            float below = smoothstep(-0.018, 0.018, delta);
+            lip = (1.0 - smoothstep(0.0, 0.023, abs(delta))) * (0.45 + 0.55 * breakUp);
+            float hold = 0.28 + 0.53 * uv.y + 0.55 * peripheral + 0.73 * run.z;
+            float veil = 1.0 - smoothstep(0.12, hold, age);
+            sheet = mix(veil * (0.18 + 0.82 * run.z), 0.82, below);
+            residual = (1.0 - below) * (1.0 - smoothstep(0.18, 3.2, age));
+            slope += run.xy * (0.40 * below + 0.95 * veil);
+            lensOffset = vec2(run.x * 5.0 * sheet, 6.0 * lip + 3.0 * (run.z - 0.25) * sheet);
+        }
+
+        // Adhered beads stay fixed, with groups fading in and out locally.
+        // Narrow tracks travel down separately and clear beads as they pass.
+        float wet = max(rainWet, residual);
+        if(wet > 0.001)
+        {
+            vec2 beadUv = q * 0.43 + vec2(0.47, 0.52) + wetSeed;
+            float arrivals = camFxValueNoise(q * 7.0 + vec2(t * 0.24, -t * 0.39));
+            vec3 drops = lensProfile(beadUv, vec4(1.0, 0.0, 0.0, 0.0));
+            vec2 trailUv = q * vec2(0.54, 0.66) + vec2(0.28, 0.76 - t * 0.072);
+            vec3 trails = lensProfile(trailUv, vec4(0.0, 1.0, 0.0, 0.0));
+            float presence = smoothstep(0.12, 0.52, drops.z + 0.4 * (arrivals - 0.5));
+            float adhesion = wet * mix(0.34, 1.0, peripheral) * presence *
+                (1.0 - smoothstep(0.03, 0.26, trails.z));
+            slope += drops.xy * adhesion + trails.xy * (wet * 0.83);
+            bead = clamp(drops.z * adhesion + trails.z * wet, 0.0, 1.0);
+        }
+        // Keep refraction finite on the steepest drop edges and avoid additive
+        // white dots in dark scenes. All distortion happens before the scene tap.
+        vec2 bounded = slope * inversesqrt(1.0 + 3.0 * dot(slope, slope));
+        warp += (lensOffset + bounded * 23.0) * resScale / fSize;
+        wetGlint = max(0.0, dot(bounded, vec2(-0.45, -1.0))) + 0.32 * lip;
+    }
+
+    const vec2 sUv = clamp(uv + warp, vec2(0.0), vec2(1.0));
+    vec3 color = camFxSampleScene(sUv);
+
+    // ------------------------------------------------------------------
+    // 2. 相机运动模糊（独立阶段，修复 NDC Y 翻转 + 天空重投影 + IGN 抖动）
+    // ------------------------------------------------------------------
+#if CAMFX_MOTION_BLUR_ENABLE
+    if(post.camFxDof.y > 0.5 && cam.historyValid != 0u)
+    {
+        vec2 ndc = uv * 2.0 - 1.0;
+        ndc.y = -ndc.y;
+
+        vec4 prevClip = vec4(0.0);
+        if(centerDepth > 1.0e-5)
+        {
+            const vec4 viewPos4 = post.viewFxProjInverse * vec4(ndc, centerDepth, 1.0);
+            if(abs(viewPos4.w) > 1.0e-6)
+            {
+                const vec3 viewPos = viewPos4.xyz / viewPos4.w;
+                const vec3 worldPos = (post.viewFxViewInverse * vec4(viewPos, 1.0)).xyz;
+                prevClip = post.viewFxPrevViewProj * vec4(worldPos, 1.0);
+            }
+        }
+        else
+        {
+            const vec4 viewDir4 = post.viewFxProjInverse * vec4(ndc, 1.0, 1.0);
+            const vec3 viewDir = normalize(abs(viewDir4.w) > 1.0e-6
+                ? (viewDir4.xyz / viewDir4.w)
+                : viewDir4.xyz);
+            const vec3 worldDir = normalize(mat3(post.viewFxViewInverse) * viewDir);
+            prevClip = post.viewFxPrevViewProj * vec4(worldDir, 0.0);
+        }
+
+        if(prevClip.w > 1.0e-5)
+        {
+            const vec2 prevNdc = prevClip.xy / prevClip.w;
+            const vec2 prevUv = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+            vec2 vel = (uv - prevUv) * fSize;
+            const float vlen = length(vel);
+            // 过滤微抖与传送跳变
+            if(vlen > 0.75 && vlen < fSize.x * 0.35)
+            {
+                const float maxPx = 36.0 * resScale;
+                vel *= min(1.0, maxPx / (vlen * 0.55)) * 0.55;
+                vec3 mbAcc = color;
+                float mbWeight = 1.0;
+                const int mbTaps = 8;
+                for(int i = 0; i < mbTaps; ++i)
+                {
+                    const float u = (float(i) + ign) / float(mbTaps) - 0.5;
+                    const vec2 tuv = clamp(sUv + vel * u / fSize, vec2(0.0), vec2(1.0));
+                    const float dTap = camFxDistance(tuv, camFxRawDepth(tuv));
+                    float tol = 1.0;
+                    if(centerDist < 1.0e29)
+                    {
+                        tol = (dTap >= 1.0e29) ? 0.0
+                            : (1.0 - smoothstep(0.03 * centerDist, 0.25 * centerDist,
+                                                abs(dTap - centerDist)));
+                    }
+                    else
+                    {
+                        tol = (dTap >= 1.0e29) ? 1.0 : 0.0;
+                    }
+                    mbAcc += camFxSampleScene(tuv) * tol;
+                    mbWeight += tol;
+                }
+                color = mbAcc / max(mbWeight, 1.0e-4);
+            }
+        }
+    }
+#endif
+
+    // ------------------------------------------------------------------
+    // 3. 景深（独立阶段，16 tap Vogel 圆盘 + 严格前景保护）
+    // ------------------------------------------------------------------
+#if CAMFX_DOF_ENABLE
+    if(post.camFxDof.x > 0.5)
+    {
+        const float focus = (post.camFxAux.w > 0.05) ? post.camFxAux.w : 24.0;
+        const float maxCoc = 10.5 * resScale;
+        const float centerCoc = camFxCoc(centerDist, focus);
+        if(centerCoc > 0.02)
+        {
+            vec3 dofAcc = color;
+            float dofWeight = 1.0;
+            const int dofTaps = 16;
+            const float jitterAng = ign * CAMFX_TAU;
+            for(int i = 0; i < dofTaps; ++i)
+            {
+                const float fi = float(i) + 0.5;
+                const float rNorm = sqrt(fi / float(dofTaps));
+                const float r = rNorm * centerCoc * maxCoc;
+                const float ang = fi * 2.39996323 + jitterAng;
+                const vec2 tuv = clamp(sUv + vec2(cos(ang), sin(ang)) * (r / fSize),
+                    vec2(0.0), vec2(1.0));
+                const float dTap = camFxDistance(tuv, camFxRawDepth(tuv));
+                const float tapCoc = camFxCoc(dTap, focus);
+
+                // 严格前景保护：若采样点明显比中心更靠近相机，仅当该前景本身也模糊到能覆盖
+                // 当前采样半径时才接受，防止锐利前景渗入模糊背景产生光晕。
+                float w = 1.0;
+                if(dTap < centerDist - 0.12 * min(centerDist, 50.0))
+                {
+                    w = smoothstep(rNorm * centerCoc - 0.06, rNorm * centerCoc + 0.06, tapCoc);
+                }
+                dofAcc += camFxSampleScene(tuv) * w;
+                dofWeight += w;
+            }
+            color = dofAcc / max(dofWeight, 1.0e-4);
+        }
+    }
+#endif
+
+    // ------------------------------------------------------------------
+    // 4. 边缘色差（径向平方色散，准星零偏移，叠加在 DoF/MB 结果之上）
+    // ------------------------------------------------------------------
+#if CAMFX_ABERRATION_ENABLE
+    if(post.camFxDof.z > 0.5)
+    {
+        const vec2 d = uv - vec2(0.5);
+        const vec2 caShift = d * (dot(d, d) * 0.012);
+        if(dot(caShift, caShift) > 1.0e-10)
+        {
+            const vec3 baseLin = camFxSampleScene(sUv);
+            const float dR = camFxSampleScene(sUv + caShift).r - baseLin.r;
+            const float dB = camFxSampleScene(sUv - caShift).b - baseLin.b;
+            color = max(vec3(color.r + dR, color.g, color.b + dB), vec3(0.0));
+        }
+    }
+#endif
+
+    // ------------------------------------------------------------------
+    // 5. 镜头光晕 + 独立镜头污渍
+    // ------------------------------------------------------------------
+    const bool flareOn =
+#if CAMFX_FLARE_ENABLE
+        (post.camFxLens.y > 0.5);
+#else
+        false;
+#endif
+    const bool dirtOn =
+#if CAMFX_DIRT_ENABLE
+        (post.camFxLens.z > 0.5);
+#else
+        false;
+#endif
+
+    if(flareOn || dirtOn)
+    {
+#if CAMFX_WG_SHARED_SUN_OPT
+        const vec2 sunUv = s_camFxSunUv;
+        const vec3 sunTint = s_camFxSunTint;
+        const float flareEnergy = s_camFxFlareEnergy;
+#else
+        vec2 sunUv = vec2(-10.0);
+        vec3 sunTint = vec3(1.0, 0.92, 0.78);
+        float flareEnergy = 0.0;
+
+        // 太阳光晕仅在主世界且太阳高于地平线附近时激活
+        if(cam.weatherParams.z < 1.5)
+        {
+            const vec3 sunDir = sunDirection();
+            if(sunDir.y > -0.04)
+            {
+                const vec3 viewSun = mat3(cam.viewMatrix) * sunDir;
+                const vec4 sunClip = cam.projectionMatrix * vec4(viewSun, 0.0);
+                if(sunClip.w > 1.0e-6)
+                {
+                    const vec2 sunNdc = sunClip.xy / sunClip.w;
+                    sunUv = vec2(sunNdc.x * 0.5 + 0.5, 0.5 - sunNdc.y * 0.5);
+                    const float edgeFade =
+                        smoothstep(-0.20, 0.05, sunUv.x) * (1.0 - smoothstep(0.95, 1.20, sunUv.x)) *
+                        smoothstep(-0.20, 0.05, sunUv.y) * (1.0 - smoothstep(0.95, 1.20, sunUv.y));
+
+                    if(edgeFade > 1.0e-3)
+                    {
+                        const vec2 cSunUv = clamp(sunUv, vec2(0.002), vec2(0.998));
+                        const vec2 tapOff = vec2(0.007 * (fSize.y / max(fSize.x, 1.0)), 0.007);
+                        float visCount = 0.0;
+                        vec3 sunRadSum = vec3(0.0);
+
+                        for(int s = 0; s < 5; ++s)
+                        {
+                            vec2 off = vec2(0.0);
+                            if(s == 1) off = vec2(-tapOff.x, -tapOff.y);
+                            else if(s == 2) off = vec2(tapOff.x, -tapOff.y);
+                            else if(s == 3) off = vec2(-tapOff.x, tapOff.y);
+                            else if(s == 4) off = vec2(tapOff.x, tapOff.y);
+
+                            const vec2 tuv = clamp(cSunUv + off, vec2(0.001), vec2(0.999));
+                            const float sd = camFxRawDepth(tuv);
+                            // 远云会写 depthImage，只有近中景几何体遮挡太阳
+                            if(sd <= 1.0e-5 || camFxDistance(tuv, sd) > 350.0)
+                            {
+                                visCount += 1.0;
+                                sunRadSum += camFxSampleScene(tuv);
+                            }
+                        }
+
+                        if(visCount > 0.5)
+                        {
+                            const vec3 sunRadAvg = sunRadSum / visCount;
+                            const float sunLuma = dot(sunRadAvg, vec3(0.2126, 0.7152, 0.0722));
+                            if(sunLuma > 0.02)
+                            {
+                                const float vis = visCount * 0.2;
+                                const float weatherFade = 1.0 - clamp(cam.weatherParams.x, 0.0, 1.0) * 0.85;
+                                const float horizonFade = smoothstep(-0.04, 0.06, sunDir.y);
+                                flareEnergy = (sunLuma / (sunLuma + 2.5)) * 1.25 *
+                                              vis * edgeFade * weatherFade * horizonFade;
+                                sunTint = normalize(max(sunRadAvg, vec3(1.0e-3)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
+
+        const vec2 aspectScale = vec2(fSize.x / max(fSize.y, 1.0), 1.0);
+        const vec2 dSun = (uv - sunUv) * aspectScale;
+
+        if(flareOn && flareEnergy > 1.0e-4)
+        {
+            const float sunDist = length(dSun);
+            const float halo = exp(-sunDist * 3.8) * 0.28;
+            const float streak = exp(-abs(dSun.y) * 42.0) * exp(-abs(dSun.x) * 3.2) * 0.14;
+            vec3 ghosts = vec3(0.0);
+
+            for(int k = 0; k < 5; ++k)
+            {
+                float tk = 0.65;
+                vec3 gTint = vec3(1.0, 0.90, 0.75);
+                if(k == 1)      { tk = 1.25; gTint = vec3(0.85, 0.96, 1.05); }
+                else if(k == 2) { tk = 1.85; gTint = vec3(1.05, 0.88, 0.95); }
+                else if(k == 3) { tk = 2.50; gTint = vec3(0.82, 1.02, 0.92); }
+                else if(k == 4) { tk = 3.20; gTint = vec3(1.08, 0.92, 0.78); }
+
+                const vec2 gPos = sunUv + (vec2(0.5) - sunUv) * tk;
+                const vec2 gd = (uv - gPos) * aspectScale;
+                const float radius = 0.018 + float(k) * 0.012;
+                const float ring = exp(-length(gd) / radius) * (0.11 - float(k) * 0.015);
+                ghosts += gTint * ring;
+            }
+
+            color += sunTint * (flareEnergy * (halo + streak)) +
+                     sunTint * ghosts * flareEnergy;
+        }
+
+        if(dirtOn)
+        {
+            // 静态有机镜头污渍（无时间滚动、无方块锯齿）：3 层平滑噪声 + 柔和尘斑
+            const vec2 duv = uv * aspectScale;
+            const float smudge = camFxValueNoise(duv * 4.5 + vec2(1.7, 3.1)) * 0.50 +
+                                 camFxValueNoise(duv * 10.5 + vec2(7.3, 2.9)) * 0.32 +
+                                 camFxValueNoise(duv * 23.0 + vec2(13.1, 5.7)) * 0.18;
+            const float spots = pow(camFxValueNoise(duv * 34.0 + vec2(19.4, 8.2)), 3.0) * 0.55;
+            const float dirtMask = smoothstep(0.46, 0.86, smudge) * 0.65 + spots;
+
+            if(dirtMask > 1.0e-3)
+            {
+                // 双重照亮：1) 太阳宽光晕（即使关闭镜头光晕也生效）
+                vec3 dirtIllum = vec3(0.0);
+                if(flareEnergy > 1.0e-4)
+                {
+                    dirtIllum += sunTint * (exp(-length(dSun) * 1.45) * flareEnergy * 0.55);
+                }
+                // 2) 屏幕局部高亮散射（5 tap 大半径提取画面高光，火把/岩浆/发光方块也能照亮污渍）
+                const vec2 dOff = vec2(0.045 * (fSize.y / max(fSize.x, 1.0)), 0.045);
+                vec3 brightAcc = vec3(0.0);
+                for(int b = 0; b < 5; ++b)
+                {
+                    vec2 bo = vec2(0.0);
+                    if(b == 1) bo = vec2(-dOff.x, -dOff.y);
+                    else if(b == 2) bo = vec2(dOff.x, -dOff.y);
+                    else if(b == 3) bo = vec2(-dOff.x, dOff.y);
+                    else if(b == 4) bo = vec2(dOff.x, dOff.y);
+                    const vec3 s = camFxSampleScene(sUv + bo);
+                    brightAcc += max(s - vec3(0.65), vec3(0.0));
+                }
+                brightAcc *= 0.2;
+                dirtIllum += brightAcc / (brightAcc + vec3(2.0)) * 0.55;
+
+                color += dirtIllum * dirtMask;
+            }
+        }
+    }
+
+    if(remaining > 0.0 || rainWet > 0.001)
+    {
+        color *= mix(vec3(1.0), vec3(0.73, 0.89, 0.96), sheet);
+        color *= 1.0 - 0.10 * lip - 0.08 * bead + 0.36 * wetGlint;
+    }
+
+    imageStore(fxOutput, p, vec4(color, 1.0));
+}

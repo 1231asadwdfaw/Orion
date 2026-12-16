@@ -268,13 +268,11 @@ bool isVoxyEmissive = isVoxyLod && (voxyLodMarker < -1.5);
                     voxyHitPosition.xz,
                     voxyHitPosition.y
                 );
-            fixedNormal = dot(voxyWave.normal, geoNormal) < 0.0
-                ? -voxyWave.normal
-                : voxyWave.normal;
-            if(dot(fixedNormal, rayDirection) > 0.0)
-            {
-                fixedNormal = -fixedNormal;
-            }
+            fixedNormal = clampWaterWaveNormalForRay(
+                voxyWave.normal,
+                geoNormal,
+                rayDirection
+            );
         }
         vec3 voxyAlbedo = voxyLodAlbedoTiled(
             voxyMipShade,
@@ -377,15 +375,11 @@ bool isVoxyEmissive = isVoxyLod && (voxyLodMarker < -1.5);
                     dhHitPosition.y
                 );
 
-            dhNormal =
-                dot(dhWave.normal, geoNormal) < 0.0
-                    ? -dhWave.normal
-                    : dhWave.normal;
-
-            if(dot(dhNormal, rayDirection) > 0.0)
-            {
-                dhNormal = -dhNormal;
-            }
+            dhNormal = clampWaterWaveNormalForRay(
+                dhWave.normal,
+                geoNormal,
+                rayDirection
+            );
         }
 
         payload.hitDistance = hitT;
@@ -1447,8 +1441,11 @@ if(isWaterMaterial && abs(geoNormal.y) > 0.5)
         );
     float waveWeight = smoothstep(0.55, 0.88, abs(geoNormal.y));
     vec3 blendedWaveNormal = normalize(mix(geoNormal, waterWave.normal, waveWeight));
-    fixedNormal = dot(blendedWaveNormal, geoNormal) < 0.0
-        ? -blendedWaveNormal : blendedWaveNormal;
+    fixedNormal = clampWaterWaveNormalForRay(
+        blendedWaveNormal,
+        geoNormal,
+        rayDirection
+    );
 
 #if WATER_FIELD_DEBUG
     // =====================================================

@@ -64,10 +64,19 @@ float vptWhiteNoise(uvec2 pixelCoord, uint temporalIdx, uint seed)
 // 与 Remix 一致：不做 min(x, 1-1/255) 钳制 —— 那是 getNextSampleBlueNoise
 // 的 RNG 口径，不是 per-pixel rate 的口径。
 // =====================================================
+#ifndef BLUENOISE_64_CYCLE_DECORR
+#define BLUENOISE_64_CYCLE_DECORR 1
+#endif
 float vptSparseBlueNoiseThreshold(uvec2 pixelCoord, uint frameIdx)
 {
+#if BLUENOISE_64_CYCLE_DECORR
+    const uint cycle = frameIdx >> 6u;
+    const uint x = (pixelCoord.x + cycle * 47u) & 127u;
+    const uint y = (pixelCoord.y + cycle * 79u) & 127u;
+#else
     const uint x = pixelCoord.x & 127u;
     const uint y = pixelCoord.y & 127u;
+#endif
     const uint layer = frameIdx & 63u;
     const uint byteIndex = 16384u * layer + 128u * y + x;
     const uint word = glassBlueNoise.words[byteIndex >> 2u];
@@ -127,15 +136,12 @@ float haltonValue(
 vec2 getDLSSFrameJitter(
     uint frameIndex
 ) {
-    const uint PHASE_COUNT = 32u;
-
-    uint sequenceIndex =
-        (frameIndex % PHASE_COUNT) + 1u;
-
-    return vec2(
-        haltonValue(sequenceIndex, 2u),
-        haltonValue(sequenceIndex, 3u)
-    ) - vec2(0.5);
+    // 2026-12-11 RR 画质包: 消费宿主按当前超分倍率动态计算的单一真源抖动
+    //（3x Ultra Perf = 72 相位，未降噪档 = 0），非当前帧回退到上一帧真实快照。
+    if (frameIndex == cam.frameCount) {
+        return cam.cloudLightParams.xy;
+    }
+    return cam.historyParams.xy;
 }
 
 vec3 sampleHemisphereCosine(vec3 normal, inout uint state) {
@@ -219,6 +225,37 @@ float ggxVNDFMaskingG1(float NdotV, float roughness) {
     float a2 = alpha * alpha;
     float nv = max(NdotV, 1.0e-5);
     return (2.0 * nv) / (nv + sqrt(a2 + (1.0 - a2) * nv * nv));
+}
+
+// 2026-12-06 Item 9: Heitz 2018 anisotropic GGX VNDF half-vector sampling (0 local arrays).
+vec3 sampleGGXVNDFAniso(vec3 normal, vec3 T, vec3 B, vec3 viewDir, float ax, float ay, vec2 u) {
+    float aX = max(ax, 0.001);
+    float aY = max(ay, 0.001);
+    vec3 Ve = vec3(dot(viewDir, T), dot(viewDir, B), max(dot(viewDir, normal), 1.0e-4));
+    vec3 Vh = normalize(vec3(aX * Ve.x, aY * Ve.y, Ve.z));
+
+    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    vec3 T1 = lensq > 0.0
+        ? vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq)
+        : vec3(1.0, 0.0, 0.0);
+    vec3 T2 = cross(Vh, T1);
+
+    float r = sqrt(clamp(u.x, 0.0, 0.999999));
+    float phi = 6.2831853 * u.y;
+    float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    float s = 0.5 * (1.0 + Vh.z);
+    t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
+
+    vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+    vec3 Ne = normalize(vec3(aX * Nh.x, aY * Nh.y, max(0.0, Nh.z)));
+    return normalize(T * Ne.x + B * Ne.y + normal * Ne.z);
+}
+
+float ggxVNDFMaskingG1Aniso(float NdotV, float TdotV, float BdotV, float ax, float ay) {
+    float nv = max(NdotV, 1.0e-5);
+    float a2v = (ax * TdotV) * (ax * TdotV) + (ay * BdotV) * (ay * BdotV);
+    return (2.0 * nv) / (nv + sqrt(a2v + nv * nv));
 }
 
 // 软化太阳方向采样（用于柔和阴影）

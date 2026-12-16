@@ -61,33 +61,25 @@ float getTransparentProfileTransmission(int transparentProfile)
     return 1.0;
 }
 
-// Orion subsurface_weight: the share of transmitted light that leaves the
-// back face as a Lambert diffuse lobe (frosted / translucent-body scattering)
-// rather than a straight sheet transmission.  Ice, slime and honey are the
-// bodies that should scatter; clear and stained glass stay thin-sheet.
-//
-// Reserved for a follow-up that adds a real back-face Lambert scattering lobe.
-// The straight camera path has no BSDF sampling framework, so a correct
-// subsurface lobe needs an extra hemisphere trace per translucent pixel; that
-// cost is deferred until the transport rewrite lands.
-#if 0
+// Fraction of extinguished light represented by the diffuse ambient source.
+// Only dense bodies scatter. Clear and dyed panes remain specular.
 float getTransparentProfileSubsurfaceWeight(int transparentProfile)
 {
     if(transparentProfile == 2)
     {
-        return 0.55;   // ice: frosted, strong back-scatter
+        return 0.40;   // ice: frosted, strong back-scatter
     }
     if(transparentProfile == 3)
     {
-        return 0.70;   // slime: dense translucent gel
+        return 0.48;   // slime: dense translucent gel
     }
     if(transparentProfile == 4)
     {
-        return 0.80;   // honey: thickest, most diffuse
+        return 0.55;   // honey: thickest, most diffuse
     }
     return 0.0;        // clear/stained/tinted glass: pure thin-sheet
 }
-#endif
+
 
 // =====================================================
 // Glass optical model (straight-through).
@@ -377,4 +369,28 @@ vec3 applyLocalGlassTint(vec3 radiance, vec3 transmittance)
     }
 
     return glassApplyStainedTint(radiance, transmittance);
+}
+float sssBoxExit(vec3 p,vec3 l,vec3 cell,out vec3 face)
+{
+    vec3 v=mix(l,vec3(1e-7),lessThan(abs(l),vec3(1e-7)));
+    vec3 d=(cell+step(vec3(0),v)-p)/v;
+    vec3 m=mix(d,vec3(1e6),lessThan(abs(l),vec3(1e-7)));
+    face=m.x<=min(m.y,m.z)?vec3(sign(v.x),0,0):
+         m.y<=m.z?vec3(0,sign(v.y),0):vec3(0,0,sign(v.z));
+    return max(0.0,min(m.x,min(m.y,m.z)));
+}
+
+bool sssDenseVolume(uint word)
+{
+    uint tag=word>>27u;
+    return (word&63u)==2u && tag>=3u && tag<=5u;
+}
+
+// Inspect the adjacent voxel only. Optical absorption and refraction still
+// use the original full path through the medium.
+bool sssVolumeContinues(vec3 p,vec3 l)
+{
+    vec3 face;
+    float d=sssBoxExit(p,l,floor(p),face);
+    return sssDenseVolume(vliReadSourceVoxel(ivec3(floor(p+l*(d+0.004)))));
 }

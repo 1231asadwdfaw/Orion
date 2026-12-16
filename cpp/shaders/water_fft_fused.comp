@@ -3,7 +3,7 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, rg32f) uniform image2DArray waterFftState;
-layout(set = 0, binding = 1, rgba16f) uniform image2D waterFftSlope;
+layout(set = 0, binding = 1, rgba16f) uniform image2DArray waterFftSlope;
 
 #include "water_fft_common.glsl"
 
@@ -25,10 +25,23 @@ void main()
 
     if(fftPush.axis == 0)
     {
-        s_fft[t] = waterFftEvolvedSpectrum(
-            waterFftGridIndex(uvec2(waterFftBitReverse(t), lineIdx)));
-        s_fft[tHi] = waterFftEvolvedSpectrum(
-            waterFftGridIndex(uvec2(waterFftBitReverse(tHi), lineIdx)));
+        const vec2 g0 = waterFftGridIndex(uvec2(waterFftBitReverse(t), lineIdx));
+        const vec2 g1 = waterFftGridIndex(uvec2(waterFftBitReverse(tHi), lineIdx));
+        if(fftPush.mode == WATER_FFT_MODE_CLASSIC_ENH_SLOPE)
+        {
+            s_fft[t] = waterFftClassicEnhancedPackedSpectrum(g0, false);
+            s_fft[tHi] = waterFftClassicEnhancedPackedSpectrum(g1, false);
+        }
+        else if(fftPush.mode == WATER_FFT_MODE_CLASSIC_ENH_JAC)
+        {
+            s_fft[t] = waterFftClassicEnhancedPackedSpectrum(g0, true);
+            s_fft[tHi] = waterFftClassicEnhancedPackedSpectrum(g1, true);
+        }
+        else
+        {
+            s_fft[t] = waterFftEvolvedSpectrum(g0);
+            s_fft[tHi] = waterFftEvolvedSpectrum(g1);
+        }
     }
     else
     {

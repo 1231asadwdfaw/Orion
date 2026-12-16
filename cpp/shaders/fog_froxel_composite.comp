@@ -60,7 +60,7 @@ void accumFogCompositeNeighbor(
         return;
     }
     // Foreground silhouette protection: reject pure background neighbors behind this slice.
-    if(cMin <= d1 + 0.5 && nMin > d1 + 1.0)
+    if(d0 < cMin && cMin <= d1 + 0.5 && nMin > d1 + 1.0)
     {
         return;
     }
@@ -74,13 +74,14 @@ void accumFogCompositeNeighbor(
     {
         return;
     }
+    const float silWeightMod = (cMin > d1 + 1.0 && nMin < d0 - 1.0) ? 0.35 : 1.0;
     const float nLum = dot(ncell.rgb, vec3(0.2126, 0.7152, 0.0722));
     const float lumDiff = abs(nLum - centerLum);
     const float lumScale = (nLum > centerLum)
         ? max(centerLum * 0.65 + 0.006, 0.006)
         : max(min(centerLum, nLum) * 1.4 + 0.012, 0.012);
     const float sigDiff = abs(ncell.a - centerSigma) / max(centerSigma + 0.008, 0.008);
-    const float w = baseWeight * exp(-sigDiff * 3.5 - lumDiff / lumScale);
+    const float w = baseWeight * silWeightMod * exp(-sigDiff * 3.5 - lumDiff / lumScale);
     sum += ncell * w;
     wSum += w;
 }

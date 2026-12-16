@@ -359,6 +359,11 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_initDeviceHandlesNat
             << std::endl;
         createWaterCausticMapResources();
 
+        std::cout
+            << "[WATER VOLUME LUT] create neural multi-scattering 3D LUT"
+            << std::endl;
+        createWaterVolumeLutResources();
+
 #if 0
         std::cout
             << "[WATER FOAM] create persistent foam map"

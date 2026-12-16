@@ -20,6 +20,7 @@ import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -199,6 +200,10 @@ public final class OrionVoxelLodMesher {
         final Map<OrionLodBlockAtlas.BlockVisual, Short> palIndex = new HashMap<>(64);
         palIndex.put(OrionLodBlockAtlas.BlockVisual.AIR, (short) 0);
 
+        // Palette indices belong to this capture only. Never share them across
+        // workers, chunks or atlas reloads. A zero index can still contribute light.
+        record CaptureState(short paletteIndex, int lightFamily) {}
+        final var states = new IdentityHashMap<BlockState, CaptureState>(64);
         final short[][] secBlocks = new short[secCount][];
         boolean anyNonAir = false;
         final int[] lightFamCounts = new int[7];
@@ -224,27 +229,35 @@ public final class OrionVoxelLodMesher {
                         if (bs.isAir()) {
                             continue;
                         }
-                        final boolean unlit = bs.hasProperty(BlockStateProperties.LIT)
-                                && !bs.getValue(BlockStateProperties.LIT);
-                        final String bKey = BuiltInRegistries.BLOCK.getKey(bs.getBlock()).toString();
-                        final int lf = OrionLodBlockAtlas.lightColorFamilyForBlock(bKey, unlit);
-                        if (lf >= 0 && lf < 7) {
+                        CaptureState state = states.get(bs);
+                        if (state == null) {
+                            final boolean unlit = bs.hasProperty(BlockStateProperties.LIT)
+                                    && !bs.getValue(BlockStateProperties.LIT);
+                            final String bKey = BuiltInRegistries.BLOCK.getKey(bs.getBlock()).toString();
+                            final int family = OrionLodBlockAtlas.lightColorFamilyForBlock(bKey, unlit);
+                            final OrionLodBlockAtlas.BlockVisual vis = OrionLodBlockAtlas.resolve(bKey, unlit);
+                            short index = 0;
+                            if (vis.materialByte() != OrionLodBlockAtlas.MAT_AIR) {
+                                final Short known = palIndex.get(vis);
+                                if (known != null) {
+                                    index = known;
+                                } else if (palette.size() < 32767) {
+                                    index = (short) palette.size();
+                                    palette.add(vis);
+                                    palIndex.put(vis, index);
+                                }
+                            }
+                            state = new CaptureState(index, family);
+                            states.put(bs, state);
+                        }
+                        final int lf = state.lightFamily();
+                        if (lf >= 0 && lf < lightFamCounts.length) {
                             lightFamCounts[lf]++;
                         }
-                        final OrionLodBlockAtlas.BlockVisual vis = OrionLodBlockAtlas.resolve(bKey, unlit);
-                        if (vis.materialByte() == OrionLodBlockAtlas.MAT_AIR) {
+                        if (state.paletteIndex() == 0) {
                             continue;
                         }
-                        Short idx = palIndex.get(vis);
-                        if (idx == null) {
-                            if (palette.size() >= 32767) {
-                                continue;
-                            }
-                            idx = (short) palette.size();
-                            palette.add(vis);
-                            palIndex.put(vis, idx);
-                        }
-                        arr[(ly << 8) | (lz << 4) | lx] = idx;
+                        arr[(ly << 8) | (lz << 4) | lx] = state.paletteIndex();
                         secNonAir = true;
                     }
                 }
@@ -859,7 +872,7 @@ public final class OrionVoxelLodMesher {
             if (cur.tintMode() == OrionLodBlockAtlas.TINT_WATER) return waterRgb;
             return cur.fallbackRgb();
         }
-        if (cur.topTintOnly() && faceDir != 0) {
+        if (cur.topTintOnly() && faceDir == 1) {
             return 0xFFFFFF;
         }
         return switch (cur.tintMode()) {
@@ -1053,6 +1066,59 @@ public final class OrionVoxelLodMesher {
         };
     }
 
+    private static final int[] HORIZON_DX = {1, -1, 0, 0, 1, 1, -1, -1};
+    private static final int[] HORIZON_DZ = {0, 0, 1, -1, 1, -1, 1, -1};
+    private static final float[] HORIZON_DIAG = {1.0f, 1.0f, 1.0f, 1.0f, 1.4142135f, 1.4142135f, 1.4142135f, 1.4142135f};
+    private static final int[] HORIZON_RADII = {1, 3, 6};
+
+    private static int computeHorizonSkyAo4(int[] skyHorizonY, int lx, int lz, int worldY, int xzStep, int faceDir) {
+        if (faceDir == 1) {
+            return 8;
+        }
+        if (skyHorizonY == null) {
+            return 15;
+        }
+        final int nrmX = (faceDir == 2) ? 1 : (faceDir == 3 ? -1 : 0);
+        final int nrmZ = (faceDir == 4) ? 1 : (faceDir == 5 ? -1 : 0);
+        float occSum = 0.0f;
+        float wSum = 0.0f;
+        final int refY = worldY + 1;
+        for (int dir = 0; dir < 8; dir++) {
+            final int dx = HORIZON_DX[dir];
+            final int dz = HORIZON_DZ[dir];
+            float maxSlope = 0.0f;
+            final float stepScale = xzStep * HORIZON_DIAG[dir];
+            for (int ri = 0; ri < 3; ri++) {
+                final int r = HORIZON_RADII[ri];
+                final int nx = lx + dx * r;
+                final int nz = lz + dz * r;
+                if (nx < 0 || nx >= 32 || nz < 0 || nz >= 32) {
+                    break;
+                }
+                final int dh = skyHorizonY[(nz << 5) | nx] - refY;
+                if (dh > 0) {
+                    final float slope = dh / (r * stepScale);
+                    if (slope > maxSlope) {
+                        maxSlope = slope;
+                    }
+                }
+            }
+            final float dirOcc = (maxSlope > 0.0f) ? (maxSlope / (maxSlope + 0.85f)) : 0.0f;
+            float w = 1.0f;
+            if (faceDir >= 2) {
+                final int align = dx * nrmX + dz * nrmZ;
+                w = (align > 0) ? 1.35f : ((align < 0) ? 0.35f : 0.90f);
+            }
+            occSum += dirOcc * w;
+            wSum += w;
+        }
+        final float occ = (wSum > 0.0f) ? (occSum / wSum) : 0.0f;
+        if (occ < 0.12f) return 15;
+        if (occ < 0.30f) return 12;
+        if (occ < 0.50f) return 9;
+        return 5;
+    }
+
     private static void writeQuad8B(
             ByteArrayOutputStream out,
             int lx, int ly, int lz,
@@ -1235,6 +1301,7 @@ public final class OrionVoxelLodMesher {
         // 深层封闭洞穴剔除（仿 Voxy）：仅保留每列最高不透明地表及其 4 邻域最低值 -5 格以上，
         // 彻底消去地下 y=-64..地表的隐蔽洞穴网格（Quad 数直降 70%~85%）。
         int[] minVisibleY = null;
+        int[] skyHorizonY = null;
         if (dimKind == 0 && anyChunk && !isFlat) {
             final int[] groundY = new int[1024];
             Arrays.fill(groundY, minY);
@@ -1280,6 +1347,7 @@ public final class OrionVoxelLodMesher {
                 }
             }
             minVisibleY = new int[1024];
+            skyHorizonY = groundY;
             final int caveCullCap = seaLevel - 8;
             for (int lz = 0; lz < dim; lz++) {
                 for (int lx = 0; lx < dim; lx++) {
@@ -1471,10 +1539,8 @@ public final class OrionVoxelLodMesher {
             for (int faceDir = 0; faceDir < 6; faceDir++) {
                 final int shaderDir = toShaderFaceDir(faceDir);
                 final int skyAo4 = switch (faceDir) {
-                    case 0 -> 15; // +Y
-                    case 1 -> 9;  // -Y
-                    case 2, 3 -> 13; // +-X
-                    default -> 14;   // +-Z
+                    case 0, 2, 3, 4, 5 -> 15; // +Y & sides (actual NdotL & sky hemisphere handle shading)
+                    default -> 10; // -Y
                 };
 
                 for (int d = 0; d < dim; d++) {
@@ -1552,7 +1618,26 @@ public final class OrionVoxelLodMesher {
                                 colorFam = 0;
                             }
                             final int lightBin;
-                            if (curMat == 4) {
+                            if (curMat == 1) {
+                                if (faceDir == 0) {
+                                    int wy = y - 1;
+                                    int waterVox = 1;
+                                    while (wy >= 0 && waterVox < 16
+                                            && grid[(wy * dim + z) * dim + x].materialByte() == OrionLodBlockAtlas.MAT_WATER) {
+                                        waterVox++;
+                                        wy--;
+                                    }
+                                    final int depthBlocks = (wy < 0)
+                                            ? Math.max(waterVox * yStep, 16)
+                                            : (waterVox * yStep);
+                                    lightBin = (depthBlocks <= 2) ? 1
+                                            : ((depthBlocks <= 5) ? 2
+                                            : ((depthBlocks <= 9) ? 4
+                                            : ((depthBlocks <= 18) ? 8 : 12)));
+                                } else {
+                                    lightBin = 8;
+                                }
+                            } else if (curMat == 4) {
                                 lightBin = 15;
                             } else if (faceLight >= 10) {
                                 lightBin = 8 + colorFam;
@@ -1570,13 +1655,17 @@ public final class OrionVoxelLodMesher {
                             final int cellWater = (cellChunk != null) ? cellChunk.waterRgb
                                     : ((fallbackWaterRgb32 != null && fallbackWaterRgb32[cellIdx2d] != 0) ? fallbackWaterRgb32[cellIdx2d] : waterRgb);
                             final int tint = resolveTint(cur, faceDir, tileId, cellGrass, cellFoliage, cellWater);
+                            final int faceSkyAo4 = (curMat == 1 || curMat == 4)
+                                    ? 15
+                                    : computeHorizonSkyAo4(skyHorizonY, x, z, sliceBaseY + y * yStep, xzStep, faceDir);
                             final int mIdx = v * dim + u;
                             maskVis[mIdx] = cur;
                             maskKey[mIdx] = 1L
                                     | ((long) (tileId & 0xFFFF) << 1)
                                     | ((long) (tint & 0xFFFFFF) << 17)
                                     | ((long) (cur.materialByte() & 0x1F) << 49)
-                                    | ((long) (lightBin & 0xF) << 54);
+                                    | ((long) (lightBin & 0xF) << 54)
+                                    | ((long) (faceSkyAo4 & 0xF) << 58);
                         }
                     }
 
@@ -1607,8 +1696,9 @@ public final class OrionVoxelLodMesher {
                             final int tileId = vis.tileForFace(faceDir);
                             final int tint = (int) ((key >>> 17) & 0xFFFFFFL);
                             final int lightBin = (int) ((key >>> 54) & 0xFL);
+                            final int mergedSkyAo4 = (skyHorizonY != null) ? (int) ((key >>> 58) & 0xFL) : skyAo4;
                             final int matId = mapMatIdForShader(vis);
-                            final int aux4 = (matId == 1) ? 8 : lightBin;
+                            final int aux4 = lightBin;
                             final boolean doubleSided = (matId == 2);
                             final ByteArrayOutputStream out = (matId == 1) ? watOut : opaOut;
 
@@ -1620,7 +1710,7 @@ public final class OrionVoxelLodMesher {
                             } else {
                                 qx = u; qy = v; qz = d;
                             }
-                            writeQuad8B(out, qx, qy, qz, w, h, shaderDir, skyAo4, tileId, tint, matId, aux4, doubleSided);
+                            writeQuad8B(out, qx, qy, qz, w, h, shaderDir, mergedSkyAo4, tileId, tint, matId, aux4, doubleSided);
                             u += w;
                         }
                     }
@@ -1725,7 +1815,7 @@ public final class OrionVoxelLodMesher {
         final int[] dxArr = {1, -1, 0, 0};
         final int[] dzArr = {0, 0, 1, -1};
         final int[] sFaceArr = {0, 1, 4, 5};
-        final int[] aoArr = {13, 13, 14, 14};
+        final int[] aoArr = {15, 15, 15, 15};
 
         for (int z = 0; z < gridDim; z++) {
             for (int x = 0; x < gridDim; x++) {

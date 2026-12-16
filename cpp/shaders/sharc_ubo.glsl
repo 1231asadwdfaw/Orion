@@ -117,7 +117,7 @@ SharcResolveParameters sharcBuildResolveParameters()
     resolveParameters.cameraPositionPrev = cam.prevViewInverse[3].xyz;
     resolveParameters.accumulationFrameNum = 10u;
     resolveParameters.responsiveFrameNum = 16u;
-    resolveParameters.staleFrameNumMax = 32u;
+    resolveParameters.staleFrameNumMax = 128u;
     resolveParameters.frameIndex = cam.frameCount;
     return resolveParameters;
 }

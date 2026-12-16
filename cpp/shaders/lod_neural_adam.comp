@@ -69,6 +69,44 @@ void main()
             wInfer = nnWeights.w[idx];
         }
 
+        if(idx >= LOD_NN_MLP_PARAMS)
+        {
+            vec2 mv = nnAdam.mv[idx];
+            float w = nnWeights.w[idx];
+            if(gFix == 0 && abs(mv.x) < 1.0e-6)
+            {
+                if(abs(w) < 1.0e-5 && abs(wInfer) < 1.0e-5)
+                {
+                    return;
+                }
+                w *= 0.9995;
+                nnWeights.w[idx] = w;
+                float ema = mix(wInfer, w, 0.06);
+                nnInferWeights.w[idx] = (isnan(ema) || isinf(ema)) ? 0.0 : clamp(ema, -1.5, 1.5);
+                return;
+            }
+            float grad = (float(gFix) / LOD_NN_GRAD_SCALE) / float(valid);
+            mv.x = 0.92 * mv.x + 0.08 * grad;
+            mv.y = 0.995 * mv.y + 0.005 * grad * grad;
+            float s = float(min(step, 200u));
+            float mHat = mv.x / max(1.0 - pow(0.92, s), 1.0e-4);
+            float vHat = mv.y / max(1.0 - pow(0.995, s), 1.0e-4);
+            float lr = 0.008;
+            float wd = 2.0e-3;
+            w = w * (1.0 - lr * wd) - lr * mHat / (sqrt(max(vHat, 0.0)) + 1.0e-5);
+            if(isnan(w) || isinf(w))
+            {
+                w = 0.0;
+                mv = vec2(0.0);
+            }
+            w = clamp(w, -1.5, 1.5);
+            nnWeights.w[idx] = w;
+            nnAdam.mv[idx] = mv;
+            float ema = mix(wInfer, w, 0.06);
+            nnInferWeights.w[idx] = (isnan(ema) || isinf(ema)) ? 0.0 : clamp(ema, -1.5, 1.5);
+            return;
+        }
+
         float grad = (float(gFix) / LOD_NN_GRAD_SCALE) / float(valid);
 
         vec2 mv = nnAdam.mv[idx];

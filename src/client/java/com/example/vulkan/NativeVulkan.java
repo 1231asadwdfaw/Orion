@@ -24,6 +24,7 @@ public final class NativeVulkan {
             float cameraFar,
             float cameraFov,
             float overworldTimePhase,
+            float lunarOrbitPhase,
             float rainLevel,
             float thunderLevel,
             float dimensionCode,
@@ -92,7 +93,7 @@ public final class NativeVulkan {
             int spriteRectCount
     );
 
-    public static native void beginEntityFrame();
+    public static native void beginEntityFrameAt(float captureX, float captureY, float captureZ);
 
     /**
      * 2026-10-09 运动矢量（DLSS-RR）：{@code motionPointer} 是**可选**的位移通道，
@@ -159,6 +160,40 @@ public final class NativeVulkan {
      */
     public static native boolean setAuroraFlowSpeed(float value);
     /**
+     * 2026-12-06 Item 13: 寒冷/雪地群系低温系数 [0,1]，写入 CameraUBO.auroraParams.w，
+     * 驱动高度场填缝积雪与结霜覆层（热源自动融化）。
+     */
+    public static native boolean setBiomeColdFactor(float value);
+    /**
+     * 2026-12-06 原版视觉效果：本帧原版 {@code FogRenderer.setupFog} 的环境雾。
+     * mode 0 无 / 1 岩浆 / 2 细雪 / 3 失明·黑暗；start/end 单位格（FogData.environmentalStart/End）；
+     * rgba = FogData.color（原版显示码值）。消费方 rr_display_post（显示码值空间）。
+     */
+    public static native boolean setVanillaViewFog(
+            int mode, float start, float end, float r, float g, float b, float a);
+    /**
+     * 2026-12-06 原版视觉效果：本帧原版光照图的夜视强度 / 黑暗脉动 / Boss 压暗
+     * （LightmapRenderState 的 nightVisionEffectIntensity / darknessEffectScale /
+     * bossOverlayWorldDarkening）。夜视进 RT 环境底光，后两项进 rr_display_post。
+     */
+    public static native boolean setVanillaLightEffects(
+            float nightVision, float darkness, float bossDarkening);
+    /**
+     * 2026-12-06 镜头与后处理效果（设置页「镜头效果」组，全部 0..1，0 = 该效果关）。
+     * 消费方 cpp/shaders/rr_camera_fx.comp（景深/运动模糊/色差/热浪/雨镜/光晕/污渍）
+     * 与 rr_display_post.comp（胶片颗粒）。
+     */
+    public static native boolean setCameraFxParams(
+            float dof, float motionBlur, float aberration, float heatHaze,
+            float wetLens, float lensFlare, float lensDirt, float filmGrain);
+    /**
+     * 2026-12-06 镜头效果状态：自动对焦距离（米，0 = 无目标）、环境热浪因子
+     * （下界 / 镜头附近有岩浆时为 1）与雨镜湿度（雨强 / 出水残留，0..1）。
+     * 由 VulkanCameraMixin 每帧计算。
+     */
+    public static native boolean setCameraFxState(
+            float focusDistance, float heatFactor, float wetFactor);
+    /**
      * 2026-11-02 屏幕空间降级链：SSPT 射程，单位区块 [0,12]。
      * 写进 CameraUBO.ssHybridParams.x（0 = 关，宿主不建图/不建管线/不 dispatch）。
      * 消费方 cpp/shaders/ss_hybrid.comp：屏幕空间路径追踪替换该半径内的间接光项。
@@ -189,7 +224,8 @@ public final class NativeVulkan {
      * 打开后 ss_hybrid 按「相机到表面」的距离分档（≤6 RT / 6~8 SSPT / >8 SSR），
      * rgen 的漫反射弹射次数也按距离分档（≤4 用设定值，4~6 只 1 弹）。
      */
-    public static native boolean setPerformanceMode(boolean enabled);
+
+
     public static native boolean uploadVoxyLodAtlas(byte[] pixels, int size, int mipLevels);
 
     public static native void updateAtlas(long imageView, long sampler, int colorVkFormat);
@@ -245,6 +281,16 @@ public final class NativeVulkan {
     );
 
     public static native float getPOMDepth();
+
+    /**
+     * 2026-12-06 材质反射焦散强度 [0,2]（0 = 关，零性能开销）。
+     * 写入 CameraUBO.waterWaveParams.w，同时控制临水水波反射焦散与金属/光滑面反射焦散。
+     */
+    public static native boolean setMaterialReflectCausticStrength(
+            float value
+    );
+
+    public static native float getMaterialReflectCausticStrength();
 
     /**
      * 2026-10-18 视差高度场采样（设置界面按钮）。
@@ -355,6 +401,10 @@ public final class NativeVulkan {
     );
 
     public static native float getLocalLightIntensity();
+
+    public static native boolean setLocalLightShapeShadow(boolean enabled);
+
+    public static native boolean getLocalLightShapeShadow();
 
     public static native boolean setSunVisualSettings(
             float diskLuminance,
@@ -514,6 +564,9 @@ public final class NativeVulkan {
     public static native float getCloudDriftSpeedMul();
     public static native boolean setCloudMorphMode(int value);
     public static native int getCloudMorphMode();
+    public static native boolean setUdsSkyCloudMode(int value);
+    public static native int getUdsSkyCloudMode();
+    public static native boolean setUdwWeatherParams(int preset, float transitionSeconds);
     public static native boolean setCloudAnvilStrength(float value);
     public static native float getCloudAnvilStrength();
     public static native boolean setCloudWaveDeckStrength(float value);
@@ -545,6 +598,16 @@ public final class NativeVulkan {
     public static native int getCloudTemporalMode();
 
     public static native boolean setCloudClusterBreakup(float value);
+
+    public static native boolean setCloudCurvature(float value);
+
+    public static native float getCloudCurvature();
+
+    public static native boolean setCloudLayer2Params(float coverage, float density, float startH, float scale);
+
+    public static native boolean setCloudBacklitSilverLining(float value);
+
+    public static native float getCloudBacklitSilverLining();
 
     public static native boolean setCloudOnlineResidual(float value);
 
@@ -652,6 +715,17 @@ public final class NativeVulkan {
 
     public static native boolean getCloudFadeFollowsRrMode();
 
+    /**
+     * 2026-12-10 每朵云密度随机（CameraUBO.cloudDensityRandParams）。
+     * enabled = 开关；minDensity = 随机下限（0.10..5.0，上限固定 5.0）。
+     * 打开后每朵云在 [minDensity, 5.0] 之间独立取密度，关闭逐位回旧档。
+     */
+    public static native boolean setCloudDensityRandom(boolean enabled, float minDensity);
+
+    public static native boolean getCloudDensityRandomEnabled();
+
+    public static native float getCloudDensityRandomMin();
+
     /** 批次3：水体观感四件套（waterParams）。见 WaterParamsSettings.toParamArray()。 */
     public static native boolean setWaterParams(float[] params);
 
@@ -662,8 +736,7 @@ public final class NativeVulkan {
             float coverage,
             float density,
             float detailStrength,
-            float windSpeed,
-            float evolution,
+
             int quality,
             float size,
             float distribution,
@@ -1124,6 +1197,9 @@ public final class NativeVulkan {
     /** 撤掉全部 DH 远场节（关开关 / 换世界）。 */
     public static native void clearDhLodSections();
 
+    /** 仅在设备创建时同步已请求的间接绘制特性。 */
+    public static native void setOrionLodMultiDraw(boolean enabled);
+
     /** 配置内置自研远景 LOD（不依赖 DH/Voxy）。 */
     public static native void configureOrionLod(
             boolean enabled, int maxDistanceChunks,
@@ -1264,10 +1340,12 @@ public final class NativeVulkan {
 
                 for (Path source : stream.filter(Files::isRegularFile).toList()) {
 
+                    // 2026-12-15: 保留相对路径（shaders/uds/*.bin 等子目录）。
+                    // 原先用 getFileName() 平铺会把 uds/*.bin 解到 shaders/ 根，
+                    // C++ 读取 shaders/uds/... 失败 ⇒ UDS 云天气回退旧 Orion。
+                    final Path relative = shaderRoot.relativize(source);
                     final Path target =
-                            targetDir.resolve(
-                                    source.getFileName().toString()
-                            );
+                            targetDir.resolve(relative.toString());
 
                     boolean needsCopy = true;
 
@@ -1281,7 +1359,10 @@ public final class NativeVulkan {
                     }
 
                     if (needsCopy) {
-                        Files.createDirectories(targetDir);
+                        final Path parent = target.getParent();
+                        if (parent != null) {
+                            Files.createDirectories(parent);
+                        }
                         Files.copy(
                                 source,
                                 target,
@@ -1924,8 +2005,37 @@ public final class NativeVulkan {
         } catch (UnsatisfiedLinkError ignored) {
         }
 
+        // 2026-12-05：降噪器选择（0 = DLSS RR / 1 = NRD 实验 / 2 = 关闭未降噪）。
+        final int savedDenoiserMode =
+                RTXSettingsConfig.getDenoiserMode();
+        try {
+            if (setDenoiserMode(savedDenoiserMode)) {
+                System.out.println(
+                        "[RTX CONFIG] Restored denoiserMode="
+                                + savedDenoiserMode
+                );
+            }
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+
         final float savedAmbient =
                 RTXSettingsConfig.getNoDirectLightAmbient();
+
+        // 2026-12-06 镜头与后处理效果（0 = 关；旧存档缺键 ⇒ 出厂值）。
+        try {
+            if (setCameraFxParams(
+                    RTXSettingsConfig.getCamFxDof(),
+                    RTXSettingsConfig.getCamFxMotionBlur(),
+                    RTXSettingsConfig.getCamFxAberration(),
+                    RTXSettingsConfig.getCamFxHeatHaze(),
+                    RTXSettingsConfig.getCamFxWetLens(),
+                    RTXSettingsConfig.getCamFxLensFlare(),
+                    RTXSettingsConfig.getCamFxLensDirt(),
+                    RTXSettingsConfig.getCamFxFilmGrain())) {
+                System.out.println("[RTX CONFIG] Restored cameraFx params");
+            }
+        } catch (UnsatisfiedLinkError ignored) {
+        }
 
 
         if(setNoDirectLightAmbient(
@@ -1963,6 +2073,23 @@ public final class NativeVulkan {
             System.err.println(
                     "[RTX CONFIG] Failed to restore POM depth="
                             + savedPOMDepth
+            );
+        }
+
+        final float savedMaterialReflectCaustic =
+                RTXSettingsConfig.getMaterialReflectCausticStrength();
+        if(setMaterialReflectCausticStrength(savedMaterialReflectCaustic))
+        {
+            System.out.println(
+                    "[RTX CONFIG] Restored material reflect caustic="
+                            + savedMaterialReflectCaustic
+            );
+        }
+        else
+        {
+            System.err.println(
+                    "[RTX CONFIG] Failed to restore material reflect caustic="
+                            + savedMaterialReflectCaustic
             );
         }
 
@@ -2037,6 +2164,12 @@ public final class NativeVulkan {
                 RTXSettingsConfig.getLocalLightMaxDistance()
         )) {
             System.err.println("[RTX CONFIG] Failed to restore local light max distance");
+        }
+
+        if(!setLocalLightShapeShadow(
+                RTXSettingsConfig.isLocalLightShapeShadowEnabled()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore local light shape shadow");
         }
 
         RTXSettingsConfig.SunVisualSettings sunVisuals =
@@ -2121,18 +2254,9 @@ public final class NativeVulkan {
         )) {
             System.err.println("[RTX CONFIG] Failed to restore RT glossy switch");
         }
-        // 2026-11-15「性能模式」：SSR 区块下限（性能模式 8，否则 12）。
-        if(!setSsHybridFloor(
-                RTXSettingsConfig.isPerformanceMode()
-                        ? RTXSettingsConfig.PERF_MODE_SSR_FLOOR_CHUNKS
-                        : 12.0f
-        )) {
+        // 2026-12-10：性能模式 UI 已删除，SSR 区块下限固定回 12。
+        if(!setSsHybridFloor(12.0f)) {
             System.err.println("[RTX CONFIG] Failed to restore SS hybrid floor");
-        }
-        if(!setPerformanceMode(
-                RTXSettingsConfig.isPerformanceMode()
-        )) {
-            System.err.println("[RTX CONFIG] Failed to restore performance mode");
         }
         if(!setCloudSunReddening(
                 RTXSettingsConfig.getCloudSunReddening()
@@ -2224,6 +2348,17 @@ public final class NativeVulkan {
         )) {
             System.err.println("[RTX CONFIG] Failed to restore cloud morph mode");
         }
+        if(!setUdsSkyCloudMode(
+                RTXSettingsConfig.getUdsSkyCloudMode()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore UDS sky/cloud mode");
+        }
+        if(!setUdwWeatherParams(
+                RTXSettingsConfig.getUdwWeatherPreset(),
+                RTXSettingsConfig.getUdwTransitionSeconds()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore UDW weather params");
+        }
         if(!setCloudAnvilStrength(
                 RTXSettingsConfig.getCloudAnvilStrength()
         )) {
@@ -2279,6 +2414,24 @@ public final class NativeVulkan {
         )) {
             System.err.println("[RTX CONFIG] Failed to restore cloud cluster breakup");
         }
+        if(!setCloudCurvature(
+                RTXSettingsConfig.getCloudCurvature()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud curvature");
+        }
+        if(!setCloudLayer2Params(
+                RTXSettingsConfig.getCloudLayer2Coverage(),
+                RTXSettingsConfig.getCloudLayer2Density(),
+                RTXSettingsConfig.getCloudLayer2StartH(),
+                RTXSettingsConfig.getCloudLayer2Scale()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud layer2 params");
+        }
+        if(!setCloudBacklitSilverLining(
+                RTXSettingsConfig.getCloudBacklitSilverLining()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud backlit silver lining");
+        }
         if(!setCloudOnlineResidual(
                 RTXSettingsConfig.getCloudOnlineResidual()
         )) {
@@ -2332,6 +2485,12 @@ public final class NativeVulkan {
                 RTXSettingsConfig.isCloudFadeFollowsRrMode()
         )) {
             System.err.println("[RTX CONFIG] Failed to restore cloud far fade mode");
+        }
+        if(!setCloudDensityRandom(
+                RTXSettingsConfig.isCloudDensityRandomEnabled(),
+                RTXSettingsConfig.getCloudDensityRandomMin()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore cloud density random settings");
         }
         if(!setWaterParams(
                 RTXSettingsConfig.getWaterParamsSettings().toParamArray()
@@ -2501,8 +2660,7 @@ public final class NativeVulkan {
                 clouds.coverage(),
                 clouds.density(),
                 clouds.detailStrength(),
-                clouds.windSpeed(),
-                clouds.evolution(),
+
                 clouds.quality(),
                 clouds.size(),
                 clouds.distribution(),
@@ -2682,6 +2840,10 @@ public final class NativeVulkan {
     public static native boolean setSRMode(int mode);
     public static native boolean setCustomUpscalePercent(int percent);
     public static native int getCustomUpscalePercent();
+
+    // 2026-12-05：降噪器选择（0 = DLSS RR / 1 = NRD 实验 / 2 = 关闭未降噪）。
+    public static native boolean setDenoiserMode(int mode);
+    public static native int getDenoiserMode();
 
 
     public static native boolean beginStreamlineFrame();

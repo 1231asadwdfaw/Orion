@@ -52,6 +52,7 @@ const uint RT_STATE_GLASS_BIT         = 1u << 7u;
 const uint RT_STATE_GLASS_BOTTOM_BIT  = 1u << 8u;
 const uint RT_STATE_PROFILE_SHIFT     = 9u;
 const uint RT_STATE_CLEAR_GLASS_BIT   = 1u << 12u;
+const uint RT_STATE_GLASS_HANDOFF_BIT = 1u << 13u;
 const uint RT_STATE_PARTICLE_BIT      = 1u << 16u;
 const uint RT_STATE_GI_NO_POM_BIT     = 1u << 17u;
 const uint RT_STATE_FOLIAGE_BIT       = 1u << 18u;
@@ -109,12 +110,7 @@ float haltonValue(uint index, uint base)
 
 vec2 getDLSSFrameJitter(uint frameIndex)
 {
-    const uint PHASE_COUNT = 32u;
-    uint sequenceIndex = (frameIndex % PHASE_COUNT) + 1u;
-    return vec2(
-        haltonValue(sequenceIndex, 2u),
-        haltonValue(sequenceIndex, 3u)
-    ) - vec2(0.5);
+    return (frameIndex == cam.frameCount) ? cam.cloudLightParams.xy : cam.historyParams.xy;
 }
 
 shared uint s_wgWaterCount;
@@ -147,7 +143,8 @@ void main()
         if(rtSampleThisPixel)
         {
             vec2 dbgMotion = vec2(0.0);
-            if(ptLandingLoad(linearIdx, dbgMotion))
+            bool isGlassHandoff = false;
+            if(ptLandingLoadWithGlassFlag(linearIdx, dbgMotion, isGlassHandoff))
             {
                 const vec2 frameJitter = getDLSSFrameJitter(cam.frameCount);
                 const vec2 pixelCenter = vec2(pixelCoord) + vec2(0.5) + frameJitter;
@@ -164,10 +161,22 @@ void main()
                     : vec3(0.0, 0.0, -1.0);
                 const vec4 worldDir = cam.viewInverse * vec4(rayDir, 0.0);
 
-                resolveHitMaterial(origin.xyz, worldDir.xyz);
+                vec3 resolveOrigin = origin.xyz;
+                vec3 resolveDir = worldDir.xyz;
+                if(isGlassHandoff)
+                {
+                    const GlassHandoffRecord gh = glassHandoffRecords[linearIdx];
+                    resolveOrigin = gh.a.xyz;
+                    resolveDir = gh.b.xyz;
+                }
+                resolveHitMaterial(resolveOrigin, resolveDir);
                 if(g_hitVertexMaterialId > 0.2 && g_hitVertexMaterialId < 0.45)
                 {
                     payload.state |= RT_STATE_FOLIAGE_BIT;
+                }
+                if(isGlassHandoff)
+                {
+                    payload.state |= RT_STATE_GLASS_HANDOFF_BIT;
                 }
                 matReuseStore(linearIdx);
                 wroteValidMatReuse = true;

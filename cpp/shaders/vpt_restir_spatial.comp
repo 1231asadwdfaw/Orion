@@ -3,11 +3,23 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+// 2026-12-16 Batch 5 ReSTIR DI Spatial Opt + RR Decorrelation:
+//   - Eliminate all 10 local spill arrays (funcArr 10 -> 0) via 1-pass streaming Pairwise MIS
+//   - Early-exit inactive sparse pixels via sparseActiveMaskImage before 64B SSBO reads
+//   - 1-entry section page memo in voxel DDA & visible-face weights (-90% hash lookups)
+//   - Tighter RR-friendly spatial disc (20/14 px) + roughness/metallic compatibility guard
+//   - Exact Smith-GGX correlated visibility + scalar x^5 Fresnel matching rgen_local_lights
+// Rollback: -DVPT_RESTIR_SPATIAL_STREAM_OPT=0.
+#ifndef VPT_RESTIR_SPATIAL_STREAM_OPT
+#define VPT_RESTIR_SPATIAL_STREAM_OPT 1
+#endif
+
 layout(binding = 2, set = 0) uniform CameraProperties {
     #include "camera_ubo.glsl"
 } cam;
 
 #include "local_light_profile.glsl"
+#include "guide_filter.glsl"
 #define GLASS_TINT_NO_DDA 1
 #include "glass_tint_common.glsl"
 
@@ -61,6 +73,8 @@ layout(std430, binding = 88, set = 0) readonly buffer PTLandingSSBO
 {
     PTLandingRecord ptLandingRecords[];
 };
+
+layout(binding = 78, set = 0, r8ui) uniform readonly uimage2D sparseActiveMaskImage;
 
 layout(binding = 89, set = 0, rgba16f) uniform image2D k2DirectImage;
 
@@ -216,24 +230,41 @@ bool vliLookupSectionPage(ivec3 sectionCoord, out uint pageIndex)
 
 bool vptReadSourceVoxel(ivec3 worldBlock, out uint source)
 {
-    ivec3 sectionCoord = ivec3(
-        vliFloorDiv(worldBlock.x, 16),
-        vliFloorDiv(worldBlock.y, 16),
-        vliFloorDiv(worldBlock.z, 16)
-    );
+    ivec3 sectionCoord = worldBlock >> 4;
     uint pageIndex;
     if(!vliLookupSectionPage(sectionCoord, pageIndex))
     {
         source = 0u;
         return false;
     }
-    ivec3 local = ivec3(
-        vliPositiveMod(worldBlock.x, 16),
-        vliPositiveMod(worldBlock.y, 16),
-        vliPositiveMod(worldBlock.z, 16)
-    );
+    ivec3 local = worldBlock & 15;
     uint index = uint(local.x) + 16u * (uint(local.z) + 16u * uint(local.y));
     source = vliPagesBuffer.words[pageIndex * VLI_PAGE_WORDS + index];
+    return true;
+}
+
+bool vptReadSourceVoxelMemo(
+    ivec3 worldBlock,
+    inout ivec3 memoSec,
+    inout uint memoPage,
+    inout bool memoValid,
+    out uint source
+)
+{
+    ivec3 sectionCoord = worldBlock >> 4;
+    if(any(notEqual(sectionCoord, memoSec)))
+    {
+        memoSec = sectionCoord;
+        memoValid = vliLookupSectionPage(sectionCoord, memoPage);
+    }
+    if(!memoValid)
+    {
+        source = 0u;
+        return false;
+    }
+    ivec3 local = worldBlock & 15;
+    uint index = uint(local.x) + 16u * (uint(local.z) + 16u * uint(local.y));
+    source = vliPagesBuffer.words[memoPage * VLI_PAGE_WORDS + index];
     return true;
 }
 
@@ -272,6 +303,10 @@ bool vptSpatialVoxelBlocked(vec3 origin, vec3 target, ivec3 emitterBlock)
         stepDir.z != 0 ? abs(nextBoundary.z - startPos.z) * invDir.z : 1.0e30
     );
 
+    ivec3 memoSec = ivec3(0x7fffffff);
+    uint memoPage = 0u;
+    bool memoValid = false;
+
     for(int iter = 0; iter < 36; ++iter)
     {
         float nextT = min(tMax.x, min(tMax.y, tMax.z));
@@ -300,7 +335,7 @@ bool vptSpatialVoxelBlocked(vec3 origin, vec3 target, ivec3 emitterBlock)
             break;
         }
         uint source;
-        if(!vptReadSourceVoxel(cell, source))
+        if(!vptReadSourceVoxelMemo(cell, memoSec, memoPage, memoValid, source))
         {
             return false;
         }
@@ -314,8 +349,8 @@ bool vptSpatialVoxelBlocked(vec3 origin, vec3 target, ivec3 emitterBlock)
 
 vec3 fresnelSchlick(float cosTheta, vec3 F0)
 {
-    vec3 x = vec3(1.0) - vec3(clamp(cosTheta, 0.0, 1.0));
-    vec3 x2 = x * x;
+    float x = 1.0 - clamp(cosTheta, 0.0, 1.0);
+    float x2 = x * x;
     return F0 + (vec3(1.0) - F0) * ((x2 * x2) * x);
 }
 
@@ -329,19 +364,13 @@ float distributionGGX(vec3 N, vec3 H, float roughness)
     return a2 / max(SPATIAL_PI * denom * denom, 1.0e-6);
 }
 
-float geometrySchlickGGX(float NdotX, float roughness)
+float visibilitySmithGGXCorrelated(float NdotV, float NdotL, float roughness)
 {
-    float r = roughness + 1.0;
-    float k = (r * r) / 8.0;
-    return NdotX / (NdotX * (1.0 - k) + k);
-}
-
-float geometrySmith(vec3 N, vec3 V, vec3 L, float roughness)
-{
-    float NdotV = max(dot(N, V), 0.0);
-    float NdotL = max(dot(N, L), 0.0);
-    return geometrySchlickGGX(NdotV, roughness) *
-           geometrySchlickGGX(NdotL, roughness);
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float ggxV = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
+    float ggxL = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
+    return 0.5 / max(ggxV + ggxL, 1.0e-5);
 }
 
 float ggxEavgApprox(float perceptualRoughness)
@@ -389,8 +418,8 @@ vec3 spatialDynamicLightBRDF(
 
     vec3 F = fresnelSchlick(VdotH, f0);
     float D = distributionGGX(N, H, specularRoughness);
-    float G = geometrySmith(N, V, L, specularRoughness);
-    vec3 specular = ((D * G * F) / max(4.0 * NdotV * NdotL, 1.0e-4)) *
+    float visTerm = visibilitySmithGGXCorrelated(NdotV, NdotL, specularRoughness);
+    vec3 specular = (D * visTerm * F) *
         multiscatterEnergyCompensation(f0, specularRoughness);
 
     vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
@@ -416,13 +445,17 @@ void vptEmitterVisibleFaceWeights(
     posW = vec3(0.0);
     negW = vec3(0.0);
 
+    ivec3 memoSec = ivec3(0x7fffffff);
+    uint memoPage = 0u;
+    bool memoValid = false;
+
     if(hitPos.x > bMax.x + slabEps)
     {
         vec3 d = hitPos - vec3(bMax.x, bCenter.y, bCenter.z);
         float w = max(d.x / max(length(d), 1.0e-5), 1.0e-4);
         rawPosW.x = w;
         uint adjSrc = 0u;
-        if(!vptReadSourceVoxel(emitterBlock + ivec3(1, 0, 0), adjSrc) || ((adjSrc & 3u) != 1u))
+        if(!vptReadSourceVoxelMemo(emitterBlock + ivec3(1, 0, 0), memoSec, memoPage, memoValid, adjSrc) || ((adjSrc & 3u) != 1u))
         {
             posW.x = w;
         }
@@ -433,7 +466,7 @@ void vptEmitterVisibleFaceWeights(
         float w = max(d.x / max(length(d), 1.0e-5), 1.0e-4);
         rawNegW.x = w;
         uint adjSrc = 0u;
-        if(!vptReadSourceVoxel(emitterBlock + ivec3(-1, 0, 0), adjSrc) || ((adjSrc & 3u) != 1u))
+        if(!vptReadSourceVoxelMemo(emitterBlock + ivec3(-1, 0, 0), memoSec, memoPage, memoValid, adjSrc) || ((adjSrc & 3u) != 1u))
         {
             negW.x = w;
         }
@@ -445,7 +478,7 @@ void vptEmitterVisibleFaceWeights(
         float w = max(d.y / max(length(d), 1.0e-5), 1.0e-4);
         rawPosW.y = w;
         uint adjSrc = 0u;
-        if(!vptReadSourceVoxel(emitterBlock + ivec3(0, 1, 0), adjSrc) || ((adjSrc & 3u) != 1u))
+        if(!vptReadSourceVoxelMemo(emitterBlock + ivec3(0, 1, 0), memoSec, memoPage, memoValid, adjSrc) || ((adjSrc & 3u) != 1u))
         {
             posW.y = w;
         }
@@ -456,7 +489,7 @@ void vptEmitterVisibleFaceWeights(
         float w = max(d.y / max(length(d), 1.0e-5), 1.0e-4);
         rawNegW.y = w;
         uint adjSrc = 0u;
-        if(!vptReadSourceVoxel(emitterBlock + ivec3(0, -1, 0), adjSrc) || ((adjSrc & 3u) != 1u))
+        if(!vptReadSourceVoxelMemo(emitterBlock + ivec3(0, -1, 0), memoSec, memoPage, memoValid, adjSrc) || ((adjSrc & 3u) != 1u))
         {
             negW.y = w;
         }
@@ -468,7 +501,7 @@ void vptEmitterVisibleFaceWeights(
         float w = max(d.z / max(length(d), 1.0e-5), 1.0e-4);
         rawPosW.z = w;
         uint adjSrc = 0u;
-        if(!vptReadSourceVoxel(emitterBlock + ivec3(0, 0, 1), adjSrc) || ((adjSrc & 3u) != 1u))
+        if(!vptReadSourceVoxelMemo(emitterBlock + ivec3(0, 0, 1), memoSec, memoPage, memoValid, adjSrc) || ((adjSrc & 3u) != 1u))
         {
             posW.z = w;
         }
@@ -479,7 +512,7 @@ void vptEmitterVisibleFaceWeights(
         float w = max(d.z / max(length(d), 1.0e-5), 1.0e-4);
         rawNegW.z = w;
         uint adjSrc = 0u;
-        if(!vptReadSourceVoxel(emitterBlock + ivec3(0, 0, -1), adjSrc) || ((adjSrc & 3u) != 1u))
+        if(!vptReadSourceVoxelMemo(emitterBlock + ivec3(0, 0, -1), memoSec, memoPage, memoValid, adjSrc) || ((adjSrc & 3u) != 1u))
         {
             negW.z = w;
         }
@@ -686,7 +719,9 @@ bool vptSpatialFullContributionAt(
         localLightProfileBrightness(typeCode, emissionLevel) *
         vptLocalLightDistanceAttenuation(distToLight) *
         vptLocalLightRangeFade(distToLight, typeCode, emissionLevel);
-    contribution = localLightProfileColor(typeCode) * scale * angularWeight * brdfTerm;
+    contribution = localLightProfileColor(typeCode) * flameIntensity(typeCode, emitterBlock) * scale * angularWeight * brdfTerm;
+    uint tip;
+    if(emission <= 11u && vptReadSourceVoxel(emitterBlock, tip)) contribution *= guideFilter(tip);
     return max(contribution.r, max(contribution.g, contribution.b)) > 0.0;
 }
 
@@ -732,6 +767,19 @@ void main()
     {
         return;
     }
+
+#if VPT_RESTIR_SPATIAL_STREAM_OPT
+    if(cam.sparseParams.y > 0.0 && cam.sparseParams.y < 100.0)
+    {
+        const ivec2 blockCoord = ivec2(pixelCoord.x >> 2, pixelCoord.y >> 1);
+        const uint bitIndex = (uint(pixelCoord.y & 1) << 2u) | uint(pixelCoord.x & 3);
+        const uint maskVal = imageLoad(sparseActiveMaskImage, blockCoord).r;
+        if(((maskVal >> bitIndex) & 1u) == 0u)
+        {
+            return;
+        }
+    }
+#endif
 
     uint pixelLinear = uint(pixelCoord.y) * spatialParams.x + uint(pixelCoord.x);
     uint slotCount = ptLandingSlotCount();
@@ -805,10 +853,182 @@ void main()
     pcgHash(rngState);
 
     int numNeighbors = (cM < 2.0) ? 3 : 2;
-    float radius = (cM < 2.0) ? 28.0 : 24.0;
     float posEps = min(max(0.35, 0.04 * camDist), 1.0);
     float rotAngle = rand01(rngState) * 6.2831853;
 
+    vec3 winnerSample = cSample;
+    uint winnerEmission = cEmission;
+    uint winnerTypeCode = cTypeCode;
+    vec3 winnerTrans = cTrans;
+    float finalW = 0.0;
+
+#if VPT_RESTIR_SPATIAL_STREAM_OPT
+    // 1-pass streaming Pairwise MIS (zero local arrays, zero spill) + tighter
+    // RR-friendly radius (20/14 px) + material roughness/metallic guard.
+    const float radius = (cM < 2.0) ? 20.0 : 14.0;
+    const float invK = 1.0 / float(numNeighbors);
+    const float cMOverK = cM * invK;
+    const ivec3 cBlock = ivec3(floor(cSample));
+    float mC = 0.0;
+    float totalWeight = 0.0;
+    float winnerTargetPdf = 0.0;
+
+    for(int t = 0; t < numNeighbors; ++t)
+    {
+        float angle = rotAngle + float(t) * 2.39996323;
+        float r = radius * sqrt((float(t) + rand01(rngState)) / float(numNeighbors));
+        ivec2 nbCoord = pixelCoord + ivec2(int(round(cos(angle) * r)), int(round(sin(angle) * r)));
+        if(nbCoord.x < 0 || nbCoord.x >= width || nbCoord.y < 0 || nbCoord.y >= height ||
+           all(equal(nbCoord, pixelCoord)))
+        {
+            if(cValid) mC += invK;
+            continue;
+        }
+
+        uint nbLinear = uint(nbCoord.y) * spatialParams.x + uint(nbCoord.x);
+        VPTDirectHistory nbHist = readCurrHistory(nbLinear);
+        if(nbHist.hitPositionAndValid.w < 1.5 || nbHist.hitPositionAndValid.y < 0.5)
+        {
+            if(cValid) mC += invK;
+            continue;
+        }
+
+        vec3 nbRawRecvN = nbHist.reservoirNormalAndPadding.xyz;
+        if(dot(nbRawRecvN, nbRawRecvN) <= 1.0e-8)
+        {
+            if(cValid) mC += invK;
+            continue;
+        }
+        vec3 nbRecvN = normalize(nbRawRecvN);
+        vec3 nbHitPos = nbHist.normalAndPadding.xyz;
+        vec3 delta = nbHitPos - cHitPos;
+        if(dot(delta, delta) > posEps * posEps ||
+           abs(dot(delta, cRecvN)) > 0.05 ||
+           dot(nbRecvN, cRecvN) < 0.94)
+        {
+            if(cValid) mC += invK;
+            continue;
+        }
+
+        PTLandingRecord nbRec = ptLandingRecords[nbLinear * slotCount];
+        if(nbRec.a.x <= 0.5 || (nbRec.c.w >> 24u) != 0x5au)
+        {
+            if(cValid) mC += invK;
+            continue;
+        }
+
+        vec3 nAlbedo, nF0, nN, nGeomFace;
+        float nRoughness, nMetallic;
+        bool nGeomKnown, nActive;
+        unpackSpatialMaterial(
+            nbRec.c, nAlbedo, nRoughness, nF0, nMetallic, nN, nGeomKnown, nGeomFace, nActive
+        );
+        // Material compatibility guard: prevent glossy surfaces from inheriting
+        // diffuse-lobe reservoir weights (eliminates specular ReSTIR fireflies under RR).
+        if(cF0.x >= 0.0 && nF0.x >= 0.0)
+        {
+            if(abs(nRoughness - cRoughness) > 0.35 || abs(nMetallic - cMetallic) > 0.5)
+            {
+                if(cValid) mC += invK;
+                continue;
+            }
+        }
+
+        float nbW = max(nbHist.hitPositionAndValid.x, 0.0);
+        float nbM = clamp(nbHist.hitPositionAndValid.y, 1.0, 4.0);
+        uint nbPackedId = uint(nbHist.radianceAndSampleCount.w + 0.5);
+        uint nbEm = nbPackedId >> 5u;
+        uint nbTc = nbPackedId & 31u;
+        vec3 nbSamp = nbHist.radianceAndSampleCount.xyz;
+        ivec3 nbBlock = ivec3(floor(nbSamp));
+        bool nbSampleOk = false;
+        float targetAtC = 0.0;
+        if(nbW > 0.0 && nbEm > 0u)
+        {
+            vec3 nbEmitterCenter = vec3(nbBlock) + vec3(0.5);
+            targetAtC = vptSpatialProxyTarget(
+                cHitPos, cN, cViewDir, cAlbedoLuma, cSpecGain,
+                cGeomKnown, cGeomFace, nbEmitterCenter, nbEm, nbTc
+            );
+            if(targetAtC > 1.0e-6 &&
+               !vptSpatialVoxelBlocked(cHitPos, nbSamp, nbBlock))
+            {
+                nbSampleOk = true;
+            }
+        }
+
+        if(nbSampleOk)
+        {
+            float nbTargetSelf = max(nbHist.normalAndPadding.w, 1.0e-6);
+            float alphaI = (nbM * nbTargetSelf) /
+                max(nbM * nbTargetSelf + cMOverK * targetAtC, 1.0e-12);
+            float wI = (invK * alphaI) * targetAtC * nbW;
+            if(wI > 0.0)
+            {
+                totalWeight += wI;
+                if(rand01(rngState) * totalWeight < wI)
+                {
+                    winnerSample = nbSamp;
+                    winnerEmission = nbEm;
+                    winnerTypeCode = nbTc;
+                    winnerTrans = vptUnpackTransmittance24(nbHist.hitPositionAndValid.z);
+                    winnerTargetPdf = targetAtC;
+                }
+            }
+        }
+
+        if(cValid)
+        {
+            vec3 toCamN = camPos - nbHitPos;
+            float nCamDist = length(toCamN);
+            vec3 nViewDir = nCamDist > 1.0e-6 ? (toCamN / nCamDist) : vec3(0.0, 1.0, 0.0);
+            float nAlbedoLuma = max(dot(max(nAlbedo, vec3(0.0)), luminanceWeights), 0.04);
+            float nSpecGain = (nF0.x >= 0.0)
+                ? (max(max(nF0.r, max(nF0.g, nF0.b)), 0.04) *
+                   (1.0 - clamp(nRoughness, 0.0, 1.0)) * 0.5)
+                : 0.0;
+            float targetYc = vptSpatialProxyTarget(
+                nbHitPos, nN, nViewDir, nAlbedoLuma, nSpecGain,
+                nGeomKnown, nGeomFace, cEmitterCenter, cEmission, cTypeCode
+            );
+            if(targetYc > 1.0e-6)
+            {
+                bool sameVisibleBlock = nbSampleOk && all(equal(nbBlock, cBlock));
+                if(!sameVisibleBlock &&
+                   vptSpatialVoxelBlocked(nbHitPos, cSample, cBlock))
+                {
+                    targetYc = 0.0;
+                }
+            }
+            float alphaIc = (nbM * targetYc) /
+                max(nbM * targetYc + cMOverK * cTargetPdf, 1.0e-12);
+            mC += invK * (1.0 - alphaIc);
+        }
+    }
+
+    if(cValid && mC > 0.0)
+    {
+        float wC = mC * cTargetPdf * cW;
+        if(wC > 0.0)
+        {
+            totalWeight += wC;
+            if(rand01(rngState) * totalWeight < wC)
+            {
+                winnerSample = cSample;
+                winnerEmission = cEmission;
+                winnerTypeCode = cTypeCode;
+                winnerTrans = cTrans;
+                winnerTargetPdf = cTargetPdf;
+            }
+        }
+    }
+
+    if(totalWeight > 0.0 && winnerTargetPdf > 1.0e-8)
+    {
+        finalW = min(totalWeight / winnerTargetPdf, 20.0);
+    }
+#else
+    float radius = (cM < 2.0) ? 28.0 : 24.0;
     bool nHasSample[3];
     vec3 nSample[3];
     uint nEmission[3];
@@ -929,12 +1149,6 @@ void main()
         geomCount++;
     }
 
-    vec3 winnerSample = cSample;
-    uint winnerEmission = cEmission;
-    uint winnerTypeCode = cTypeCode;
-    vec3 winnerTrans = cTrans;
-    float finalW = 0.0;
-
     if(geomCount == 0)
     {
         if(cValid)
@@ -999,6 +1213,7 @@ void main()
             finalW = min(totalWeight / winnerTargetPdf, 20.0);
         }
     }
+#endif
 
     if(finalW > 0.0 && winnerEmission > 0u)
     {

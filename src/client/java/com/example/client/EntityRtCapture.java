@@ -80,6 +80,7 @@ public final class EntityRtCapture {
         final boolean atlasMaterial;
         final boolean emissive;
         final boolean mapGeometry;
+        final boolean enchanted;
 
         RenderTypeMeta(
                 String typeName,
@@ -91,7 +92,7 @@ public final class EntityRtCapture {
                 boolean destroyOverlay,
                 boolean atlasMaterial,
                 boolean emissive,
-                boolean mapGeometry) {
+                boolean mapGeometry, boolean enchanted) {
             this.typeName = typeName;
             this.sampler0 = sampler0;
             this.customTexture = customTexture;
@@ -102,6 +103,7 @@ public final class EntityRtCapture {
             this.atlasMaterial = atlasMaterial;
             this.emissive = emissive;
             this.mapGeometry = mapGeometry;
+            this.enchanted = enchanted;
         }
     }
 
@@ -153,7 +155,8 @@ public final class EntityRtCapture {
         }
         meta = new RenderTypeMeta(
                 typeName, sampler0, texture, dropReason,
-                endPortal, bannerPattern, destroyOverlay, atlasMaterial, emissive, mapGeometry);
+                endPortal, bannerPattern, destroyOverlay, atlasMaterial, emissive, mapGeometry,
+                resolveSampler(renderType, "GlintSampler") != null);
         if (RENDER_TYPE_META_CACHE.size() >= RENDER_TYPE_META_CAP) {
             RENDER_TYPE_META_CACHE.clear();
         }
@@ -327,7 +330,7 @@ public final class EntityRtCapture {
     }
 
     /**
-     * 打开实体帧窗口，**幂等**（每帧恰恰一次原生 {@code beginEntityFrame()}）。
+     * 打开实体帧窗口，**幂等**（每帧恰恰一次原生 {@link NativeVulkan#beginEntityFrameAt}）。
      *
      * <p>⚠ 2026-10-25 修正（旧注释与 26.3 源码不符）：26.3 的实际顺序是
      * {@code GameRenderer.renderLevel()} → {@code levelRenderer.render(...)}（世界）
@@ -355,7 +358,7 @@ public final class EntityRtCapture {
             pruneEntityMotionTrackers();
         }
         beginFrame();
-        NativeVulkan.beginEntityFrame();
+        NativeVulkan.beginEntityFrameAt(cameraWorldX, cameraWorldY, cameraWorldZ);
     }
 
     private static boolean handPhase;
@@ -679,6 +682,20 @@ public final class EntityRtCapture {
                     return null;
                 });
         return (net.minecraft.client.renderer.SubmitNodeCollector) self[0];
+    }
+
+    // Clear native bindings before TextureManager releases old companion views.
+    // A reload with no maps would otherwise compare equal to the zeroed Java cache.
+    public static void invalidateAtlasTextures() {
+        for (int i = 0; i < MAX_TEXTURE_SLOTS && entityPbrNativeAvailable; ++i) {
+            if (publishedEntityNormalViews[i] == 0L && publishedEntitySpecularViews[i] == 0L) continue;
+            try {
+                NativeVulkan.updateEntityPbrTexture(i + 1, 0L, 0L, 0L, 0L);
+            } catch (UnsatisfiedLinkError staleNative) {
+                entityPbrNativeAvailable = false;
+            }
+        }
+        invalidateTextureCache();
     }
 
     /** 世界切换/重载后调用：未来若干帧内强制重新发布实体与粒子贴图。 */
@@ -1292,6 +1309,7 @@ public final class EntityRtCapture {
         }
         if (textureSlot != 0) {
             ActiveBatch batch = acquireBatch(textureSlot, localPlayerProxy, false);
+            batch.enchanted = meta.enchanted;
             batch.diagHand = handBatch;
             boolean thirdPersonPlayer = false;
             if (!localPlayerProxy && !handBatch
@@ -1577,22 +1595,21 @@ public final class EntityRtCapture {
     public static void setHandCameraState(
             float[] curViewRotColMajor,
             float[] curViewInvColMajor,
+            net.minecraft.world.phys.Vec3 captureOrigin,
             float worldFovDeg,
             float hudFovDeg) {
         if (curViewRotColMajor == null || curViewRotColMajor.length < 16
-                || curViewInvColMajor == null || curViewInvColMajor.length < 16) {
+                || curViewInvColMajor == null || curViewInvColMajor.length < 16
+                || captureOrigin == null) {
             return;
         }
         System.arraycopy(handCurViewInv, 0, handPrevViewInv, 0, 16);
         System.arraycopy(curViewRotColMajor, 0, handCurViewRot, 0, 16);
         System.arraycopy(curViewInvColMajor, 0, handCurViewInv, 0, 16);
 
-        prevCameraWorldX = cameraWorldX;
-        prevCameraWorldY = cameraWorldY;
-        prevCameraWorldZ = cameraWorldZ;
-        cameraWorldX = curViewInvColMajor[12];
-        cameraWorldY = curViewInvColMajor[13];
-        cameraWorldZ = curViewInvColMajor[14];
+        // Vanilla subtracts CameraRenderState.pos when it submits world entities.
+        // The RT inverse view also includes the translation from view/hurt bob.
+        setCameraOrigin((float) captureOrigin.x, (float) captureOrigin.y, (float) captureOrigin.z);
 
         float clampedWorldFov = (Float.isFinite(worldFovDeg) && worldFovDeg >= 10.0f && worldFovDeg <= 150.0f)
                 ? worldFovDeg : 70.0f;
@@ -1784,9 +1801,9 @@ public final class EntityRtCapture {
         final boolean handCameraMoved = HAND_CAMERA_MV && batch.diagHand
                 && handCameraStateValid
                 && prevCameraRotationValid
-                && (Math.abs(prevCameraWorldX - cameraWorldX) > 1.0e-6f
-                        || Math.abs(prevCameraWorldY - cameraWorldY) > 1.0e-6f
-                        || Math.abs(prevCameraWorldZ - cameraWorldZ) > 1.0e-6f);
+                && (Math.abs(handPrevViewInv[12] - handCurViewInv[12]) > 1.0e-6f
+                        || Math.abs(handPrevViewInv[13] - handCurViewInv[13]) > 1.0e-6f
+                        || Math.abs(handPrevViewInv[14] - handCurViewInv[14]) > 1.0e-6f);
 
         long motionPointer = 0L;
         final long motionStartNanos =
@@ -1877,6 +1894,18 @@ public final class EntityRtCapture {
             final float[] positionStore = batch.vertexHistoryPositions(motionFloats);
             final boolean needMotion = useVertexHistory || batch.hasPoseDelta;
             if (needMotion || positionStore != null) {
+                // Convert capture-relative motion to RT view-relative motion. The hit shaders
+                // add the previous-minus-current RT view origin to recover world motion.
+                final float rebaseX = (prevCameraWorldX - handPrevViewInv[12])
+                        - (cameraWorldX - handCurViewInv[12]);
+                final float rebaseY = (prevCameraWorldY - handPrevViewInv[13])
+                        - (cameraWorldY - handCurViewInv[13]);
+                final float rebaseZ = (prevCameraWorldZ - handPrevViewInv[14])
+                        - (cameraWorldZ - handCurViewInv[14]);
+                final boolean rebaseMotion = rebaseX != 0.0f || rebaseY != 0.0f || rebaseZ != 0.0f;
+                final boolean viewOriginMoved = handPrevViewInv[12] != handCurViewInv[12]
+                        || handPrevViewInv[13] != handCurViewInv[13]
+                        || handPrevViewInv[14] != handCurViewInv[14];
                 final ByteBuffer motion = needMotion ? batch.motionScratchFor(motionFloats) : null;
                 final ByteBuffer positions = batch.buffer;
                 final float[] delta = batch.poseDelta;
@@ -1888,8 +1917,8 @@ public final class EntityRtCapture {
                     final float pz = positions.getFloat(offset + 8);
                     if (needMotion) {
                         float mx;
-                        final float my;
-                        final float mz;
+                        float my;
+                        float mz;
                         if (useVertexHistory) {
                             final int motionIndex = vertex * 3;
                             mx = positionStore[motionIndex] - px;
@@ -1900,7 +1929,16 @@ public final class EntityRtCapture {
                             my = delta[4] * px + delta[5] * py + delta[6] * pz + delta[7] - py;
                             mz = delta[8] * px + delta[9] * py + delta[10] * pz + delta[11] - pz;
                         }
-                        anyMotion |= mx != 0.0F || my != 0.0F || mz != 0.0F;
+                        if (rebaseMotion) {
+                            mx += rebaseX;
+                            my += rebaseY;
+                            mz += rebaseZ;
+                            if (viewOriginMoved && mx == 0.0f && my == 0.0f && mz == 0.0f) {
+                                // The hit shaders reserve zero for missing motion.
+                                mx = 1.0e-6f;
+                            }
+                        }
+                        anyMotion |= mx != 0.0f || my != 0.0f || mz != 0.0f;
                         motion.putFloat(mx).putFloat(my).putFloat(mz);
                     }
                     if (positionStore != null) {
@@ -3184,7 +3222,11 @@ public final class EntityRtCapture {
         return victim + 1;
     }
 
+    private static final boolean[] frameSkin = new boolean[MAX_TEXTURE_SLOTS];
     private static void assignTextureClass(int index, Identifier texture) {
+        String path = texture == null ? "" : texture.getPath();
+        frameSkin[index] = path.startsWith("skins/") || path.startsWith("textures/entity/player/")
+                || path.matches("textures/entity/(pig|piglin|villager|zombie|hoglin|zombified_piglin)/[^/]+[.]png");
         final int materialClass = isUncutoutTexture(texture)
                 ? MATERIAL_CLASS_UNCUTOUT
                 : classifyEntityMaterial(texture);
@@ -3329,7 +3371,9 @@ public final class EntityRtCapture {
             return;
         }
 
-        Identifier[] siblings = resolveEntityPbrSiblings(albedoTexture);
+        Identifier[] siblings = ItemEquipmentPbr.supports(albedoTexture)
+                ? ItemEquipmentPbr.maps(albedoTexture) : resolveEntityPbrSiblings(albedoTexture);
+        if (siblings == null) return;
         Identifier normalId = siblings[0];
         Identifier specularId = siblings[1];
 
@@ -3510,6 +3554,7 @@ public final class EntityRtCapture {
         customBatch.positionOnlyCapture = meta.mapGeometry || flameGeometry;
         customBatch.flameGeometry = flameGeometry;
         customBatch.atlasMaterial = atlasMaterial;
+        customBatch.enchanted = meta.enchanted;
         customBatch.customItemKey = pendingCustomItemKey;
         if (pendingCustomItemKey != null) {
             customBatch.vertexHistory = customItemVertexHistories;
@@ -3796,6 +3841,7 @@ public final class EntityRtCapture {
         private Object vertexHistoryKey;
         // 2026-11-26：物品（custom）批次的身份键 —— 「换物品就收批」与逐顶点历史共用。
         private Object customItemKey;
+        private boolean enchanted;
         // 逐顶点历史的容量上限：模型批次沿用 32；物品批次共用一张大表（展示框墙可有
         // 上百件），单独放大，避免整表被频繁 clear 导致历史反复失效。
         private int vertexHistoryMaxKeys = ENTITY_VERTEX_HISTORY_MAX_KEYS;
@@ -3814,6 +3860,7 @@ public final class EntityRtCapture {
             this.localPlayerProxy = localPlayerProxy;
             this.thirdPersonLocalPlayer = false;
             this.emissive = emissive;
+            this.enchanted = false;
             this.diagHand = false;
             this.projectiveUv = false;
             this.positionOnlyCapture = false;
@@ -4119,6 +4166,15 @@ public final class EntityRtCapture {
 
             final int materialClass =
                     frameTextureClasses[textureSlot - 1];
+            // Bit 3 is per draw. 0..6 + 8 still rounds to the original texture slot.
+            // Preserve the special class 7 coverage contract in any-hit.
+            // Negative fractional code keeps round(slot) unchanged. No Armour/glint alias.
+            if (!enchanted && !emissive && materialClass == MATERIAL_CLASS_DEFAULT && frameSkin[textureSlot - 1]) {
+                return textureSlot - 1.0f / MATERIAL_CLASS_SCALE;
+            }
+            if (enchanted && materialClass != MATERIAL_CLASS_UNCUTOUT) {
+                return textureSlot + (materialClass | 8) / MATERIAL_CLASS_SCALE;
+            }
 
 
             return materialClass <= 0

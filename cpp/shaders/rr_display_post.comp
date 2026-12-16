@@ -63,12 +63,24 @@ void colorProbeSample(vec3 raw, vec3 beforeClamp, vec3 finalCode, ivec2 p)
 }
 
 shared vec4 s_tile[18 * 18];
+#if POST_FUSED_LENS_FLARE_SHARED_R10
+shared vec4 s_flareSunTintEnergy;
+#endif
 
 void main()
 {
     const ivec2 size = imageSize(rrSceneImage);
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     const float sharpness = clamp(display.sharpness, 0.0, 1.0);
+
+#if POST_FUSED_LENS_FLARE_SHARED_R10
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        s_flareSunTintEnergy = postEvalFusedLensFlareSun(size);
+    }
+    barrier();
+    const vec4 flareSun = s_flareSunTintEnergy;
+#endif
 
     if(sharpness <= 1.0e-4)
     {
@@ -77,10 +89,15 @@ void main()
             return;
         }
         vec4 scene = imageLoad(rrSceneImage, p);
-        vec3 outRgb = postDisplayTransform(scene.rgb, p, size);
+#if POST_FUSED_LENS_FLARE_SHARED_R10
+        vec3 sceneWithBloom = postAddFusedLensFlareCached(postAddFusedBloom(scene.rgb, p, size), p, size, flareSun);
+#else
+        vec3 sceneWithBloom = postAddFusedLensFlare(postAddFusedBloom(scene.rgb, p, size), p, size);
+#endif
+        vec3 outRgb = postDisplayTransform(sceneWithBloom, p, size);
         const vec3 beforeClamp = outRgb;
-        outRgb = clamp(outRgb + postOutputDither(uvec2(p)), vec3(0.0), vec3(1.0));
-        colorProbeSample(scene.rgb, beforeClamp, outRgb, p);
+        outRgb = clamp(outRgb + postOutputDither(uvec2(p), outRgb), vec3(0.0), vec3(1.0));
+        colorProbeSample(sceneWithBloom, beforeClamp, outRgb, p);
         imageStore(rrPostWriteImage, p, vec4(outRgb, scene.a));
         return;
     }
@@ -92,7 +109,12 @@ void main()
         const ivec2 local = ivec2(int(i % 18u), int(i / 18u));
         const ivec2 sc = clamp(tileOrigin + local, ivec2(0), maxCoord);
         vec4 raw = imageLoad(rrSceneImage, sc);
-        vec3 disp = clamp(postDisplayTransform(raw.rgb, sc, size), vec3(0.0), vec3(1.0));
+#if POST_FUSED_LENS_FLARE_SHARED_R10
+        vec3 rawWithBloom = postAddFusedLensFlareCached(postAddFusedBloom(raw.rgb, sc, size), sc, size, flareSun);
+#else
+        vec3 rawWithBloom = postAddFusedLensFlare(postAddFusedBloom(raw.rgb, sc, size), sc, size);
+#endif
+        vec3 disp = clamp(postDisplayTransform(rawWithBloom, sc, size), vec3(0.0), vec3(1.0));
         s_tile[i] = vec4(disp, raw.a);
     }
     barrier();
@@ -127,8 +149,8 @@ void main()
 
     vec3 outRgb = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
     const vec3 beforeClamp = outRgb;
-    outRgb = clamp(outRgb + postOutputDither(uvec2(p)), vec3(0.0), vec3(1.0));
+    outRgb = clamp(outRgb + postOutputDither(uvec2(p), outRgb), vec3(0.0), vec3(1.0));
     if((display.flags & 1) != 0)
-        colorProbeSample(imageLoad(rrSceneImage, p).rgb, beforeClamp, outRgb, p);
+        colorProbeSample(postAddFusedBloom(imageLoad(rrSceneImage, p).rgb, p, size), beforeClamp, outRgb, p);
     imageStore(rrPostWriteImage, p, vec4(outRgb, center.a));
 }

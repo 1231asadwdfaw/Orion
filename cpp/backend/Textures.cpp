@@ -597,6 +597,30 @@ bool pbrSpriteMipEnabled()
     return cached;
 }
 
+// ============================================================================
+// 2026-12-06 Item 10: Toksvig Normal-Variance Mip Baking -> Specular AA
+//
+// Zero runtime shader cost: during normalAtlas mip generation (uploadPBRAtlases
+// always uploads normalAtlas first, then specularAtlas), compute the 2x2 average
+// 3D normal length |N_avg| per sprite texel and accumulate Toksvig roughness
+// variance sigma^2 = (1 - |N_avg|) / max(|N_avg|, 0.25) across mip levels.
+// When specularAtlas generates mip levels >= 1, fold that variance directly
+// into LabPBR perceptual smoothness (r' = sqrt(min(1, r^2 + sigma^2))).
+// Freed immediately after specularAtlas upload completes (zero steady-state RAM).
+// ============================================================================
+static std::vector<std::vector<float>> s_toksvigNormalMipVariance;
+static uint32_t s_toksvigBaseWidth = 0u;
+static uint32_t s_toksvigBaseHeight = 0u;
+static bool s_toksvigNormalMipCaptureActive = false;
+
+static void decodeLabPbrNormal3D(const uint8_t* p, float& nx, float& ny, float& nz)
+{
+    nx = (static_cast<float>(p[0]) * (1.0f / 255.0f)) * 2.0f - 1.0f;
+    ny = (static_cast<float>(p[1]) * (1.0f / 255.0f)) * 2.0f - 1.0f;
+    const float xy2 = nx * nx + ny * ny;
+    nz = (xy2 < 1.0f) ? std::sqrt(1.0f - xy2) : 0.0f;
+}
+
 // 单级：按 sprite 矩形做 2x2 box，再把矩形外扩 1 圈填边缘。
 void pbrDownsampleLevelBySprite(
     const uint8_t* prev, uint32_t prevW, uint32_t prevH,
@@ -606,6 +630,31 @@ void pbrDownsampleLevelBySprite(
     bool isSpecular)
 {
     written.assign(size_t(curW) * size_t(curH), 0u);
+
+    const bool captureToksvig =
+        !isSpecular && s_toksvigNormalMipCaptureActive && level >= 1u;
+    if (captureToksvig)
+    {
+        if (s_toksvigNormalMipVariance.size() <= level)
+        {
+            s_toksvigNormalMipVariance.resize(level + 1u);
+        }
+        s_toksvigNormalMipVariance[level].assign(size_t(curW) * size_t(curH), 0.0f);
+    }
+    const bool applyToksvig =
+        isSpecular &&
+        level >= 1u &&
+        level < s_toksvigNormalMipVariance.size() &&
+        s_toksvigNormalMipVariance[level].size() == size_t(curW) * size_t(curH);
+
+    const float* prevVar =
+        (captureToksvig && level >= 2u &&
+         (level - 1u) < s_toksvigNormalMipVariance.size() &&
+         s_toksvigNormalMipVariance[level - 1u].size() == size_t(prevW) * size_t(prevH))
+            ? s_toksvigNormalMipVariance[level - 1u].data()
+            : nullptr;
+    float* curVar = captureToksvig ? s_toksvigNormalMipVariance[level].data() : nullptr;
+    const float* specVar = applyToksvig ? s_toksvigNormalMipVariance[level].data() : nullptr;
 
     for (const PbrSpriteRect& rect : g_pbrSpriteRects)
     {
@@ -632,12 +681,18 @@ void pbrDownsampleLevelBySprite(
                 const uint32_t sx0 = std::min(prevW - 1u, (rx + x) * 2u);
                 const uint32_t sx1 = std::min(prevW - 1u, sx0 + 1u);
 
-                const uint8_t* p00 = prev + (size_t(sy0) * prevW + sx0) * 4u;
-                const uint8_t* p10 = prev + (size_t(sy0) * prevW + sx1) * 4u;
-                const uint8_t* p01 = prev + (size_t(sy1) * prevW + sx0) * 4u;
-                const uint8_t* p11 = prev + (size_t(sy1) * prevW + sx1) * 4u;
+                const size_t i00 = size_t(sy0) * prevW + sx0;
+                const size_t i10 = size_t(sy0) * prevW + sx1;
+                const size_t i01 = size_t(sy1) * prevW + sx0;
+                const size_t i11 = size_t(sy1) * prevW + sx1;
 
-                uint8_t* d = cur + (size_t(ry + y) * curW + (rx + x)) * 4u;
+                const uint8_t* p00 = prev + i00 * 4u;
+                const uint8_t* p10 = prev + i10 * 4u;
+                const uint8_t* p01 = prev + i01 * 4u;
+                const uint8_t* p11 = prev + i11 * 4u;
+
+                const size_t dstIdx = size_t(ry + y) * curW + (rx + x);
+                uint8_t* d = cur + dstIdx * 4u;
 
                 for (uint32_t c = 0u; c < 3u; ++c)
                 {
@@ -645,6 +700,38 @@ void pbrDownsampleLevelBySprite(
                         uint32_t(p00[c]) + uint32_t(p10[c]) +
                         uint32_t(p01[c]) + uint32_t(p11[c]);
                     d[c] = static_cast<uint8_t>((sum + 2u) / 4u);
+                }
+
+                if (captureToksvig)
+                {
+                    float nx0, ny0, nz0, nx1, ny1, nz1, nx2, ny2, nz2, nx3, ny3, nz3;
+                    decodeLabPbrNormal3D(p00, nx0, ny0, nz0);
+                    decodeLabPbrNormal3D(p10, nx1, ny1, nz1);
+                    decodeLabPbrNormal3D(p01, nx2, ny2, nz2);
+                    decodeLabPbrNormal3D(p11, nx3, ny3, nz3);
+                    const float ax = 0.25f * (nx0 + nx1 + nx2 + nx3);
+                    const float ay = 0.25f * (ny0 + ny1 + ny2 + ny3);
+                    const float az = 0.25f * (nz0 + nz1 + nz2 + nz3);
+                    const float len = std::min(1.0f, std::sqrt(ax * ax + ay * ay + az * az));
+                    const float stepVar = (len < 0.9999f)
+                        ? std::clamp((1.0f - len) / std::max(len, 0.25f), 0.0f, 0.35f)
+                        : 0.0f;
+                    const float inheritedVar = prevVar
+                        ? 0.25f * (prevVar[i00] + prevVar[i10] + prevVar[i01] + prevVar[i11])
+                        : 0.0f;
+                    curVar[dstIdx] = std::min(0.45f, inheritedVar + stepVar);
+                }
+                else if (applyToksvig)
+                {
+                    const float v = specVar[dstIdx];
+                    if (v > 1.0e-4f)
+                    {
+                        const float s0 = static_cast<float>(d[0]) * (1.0f / 255.0f);
+                        const float r0 = (1.0f - s0) * (1.0f - s0);
+                        const float r1 = std::sqrt(std::min(1.0f, r0 * r0 + v * 0.65f));
+                        const float s1 = std::clamp(1.0f - std::sqrt(r1), 0.0f, 1.0f);
+                        d[0] = static_cast<uint8_t>(std::lround(s1 * 255.0f));
+                    }
                 }
 
                 const uint32_t sumA =
@@ -661,7 +748,7 @@ void pbrDownsampleLevelBySprite(
                     d[3] = static_cast<uint8_t>((sumA + 2u) / 4u);
                 }
 
-                written[size_t(ry + y) * curW + (rx + x)] = 1u;
+                written[dstIdx] = 1u;
             }
         }
     }
@@ -700,7 +787,8 @@ void pbrDownsampleLevelBySprite(
                     continue;
                 }
 
-                if (written[size_t(y) * curW + size_t(x)] != 0u)
+                const size_t dstPadIdx = size_t(y) * curW + size_t(x);
+                if (written[dstPadIdx] != 0u)
                 {
                     continue;
                 }
@@ -714,13 +802,18 @@ void pbrDownsampleLevelBySprite(
                         ? int32_t(ry)
                         : (y >= int32_t(ry + ch - 1u) ? int32_t(ry + ch - 1u) : y);
 
-                const uint8_t* s = cur + (size_t(cy) * curW + size_t(cx)) * 4u;
-                uint8_t* d = cur + (size_t(y) * curW + size_t(x)) * 4u;
+                const size_t srcPadIdx = size_t(cy) * curW + size_t(cx);
+                const uint8_t* s = cur + srcPadIdx * 4u;
+                uint8_t* d = cur + dstPadIdx * 4u;
 
                 d[0] = s[0];
                 d[1] = s[1];
                 d[2] = s[2];
                 d[3] = s[3];
+                if (curVar)
+                {
+                    curVar[dstPadIdx] = curVar[srcPadIdx];
+                }
             }
         }
     }
@@ -2043,14 +2136,28 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_uploadPBRAtlases(
 
         void* normalPixels = reinterpret_cast<void*>(normalPtr);
         void* specularPixels = reinterpret_cast<void*>(specularPtr);
+        s_toksvigNormalMipVariance.clear();
+        s_toksvigBaseWidth = static_cast<uint32_t>(width);
+        s_toksvigBaseHeight = static_cast<uint32_t>(height);
+        s_toksvigNormalMipCaptureActive = true;
         s_pbrUploadIsSpecular = false;
         g_pbrBc7AllowForNextUpload = pbrBc7PartEnabled(true);
         uploadTextureToVRAM(normalPixels, static_cast<uint32_t>(width), static_cast<uint32_t>(height), g_normalAtlasImage, g_normalAtlasMemory, g_normalAtlasView);
+        s_toksvigNormalMipCaptureActive = false;
 
+        const size_t toksvigLevels = s_toksvigNormalMipVariance.size() > 1u
+            ? (s_toksvigNormalMipVariance.size() - 1u) : 0u;
         s_pbrUploadIsSpecular = true;
         g_pbrBc7AllowForNextUpload = pbrBc7PartEnabled(false);
         uploadTextureToVRAM(specularPixels, static_cast<uint32_t>(width), static_cast<uint32_t>(height), g_specularAtlasImage, g_specularAtlasMemory, g_specularAtlasView);
         s_pbrUploadIsSpecular = false;
+        s_toksvigNormalMipVariance.clear();
+        s_toksvigNormalMipVariance.shrink_to_fit();
+        if (toksvigLevels > 0u)
+        {
+            RTLog("[PBR TOKSVIG] baked normal-map variance into " +
+                  std::to_string(toksvigLevels) + " specular mip levels");
+        }
 
         g_pbrAtlasesDirty = true;
 

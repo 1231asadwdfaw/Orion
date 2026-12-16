@@ -19,7 +19,7 @@ import java.util.zip.InflaterInputStream;
  */
 public final class OrionLodQuadCache {
 
-    private static final int MAGIC = 0x4F4C443D; // 'OLD=' (v13, true light colors)
+    private static final int MAGIC = 0x4F4C443E; // 'OLD>' (v14, biome grass_block_side, real water depth, unbiased skyAo4)
     private static final int REGION_SHIFT = 3;   // 8x8 columns per region
     private static final int REGION_MASK = (1 << REGION_SHIFT) - 1;
     private static final int MAX_MEM_REGIONS = 128;

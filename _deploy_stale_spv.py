@@ -336,19 +336,31 @@ def collect_targets():
     add('foliage_sway.comp', 'foliage_sway.comp.spv', [])
     add('vpt_light_grid_build.comp', 'vpt_light_grid_build.comp.spv', [])
     add('vpt_restir_spatial.comp', 'vpt_restir_spatial.comp.spv', [])
+    add('vpt_restir_inactive_carry.comp', 'vpt_restir_inactive_carry.comp.spv', [])
     add('vpt_sparse_compact.comp', 'vpt_sparse_compact.comp.spv', [])
     add('vpt_k2loc_compact.comp', 'vpt_k2loc_compact.comp.spv', [])
+    add('water_volume_lut.comp', 'water_volume_lut.comp.spv', [])
     add('orion_lod.frag', 'orion_lod_solid.frag.spv', ['-DORION_LOD_SOLID_NO_DISCARD=1'])
+    add('glass_optics.comp', 'glass_optics.comp.spv', [])
+    add('translucent_caustic_analytic.comp', 'translucent_caustic_analytic.comp.spv', [])
+    add('translucent_caustic_prep.comp', 'translucent_caustic_prep.comp.spv', [])
+    add('translucent_caustic_neural_sms.comp', 'translucent_caustic_neural_sms.comp.spv', [])
     add('vpt_k1_glass_compact.comp', 'vpt_k1_glass_compact.comp.spv', [])
     add('vpt_sharc_compact.comp', 'vpt_sharc_compact.comp.spv', [])
     add('vpt_k2_mega_compact.comp', 'vpt_k2_mega_compact.comp.spv', [])
     add('rt_k2_mat_resolve.comp', 'rt_k2_mat_resolve.comp.spv', [])
     add('aces2_bake_lut.comp', 'aces2_bake_lut.comp.spv', [])
+    add('cloud_gi_dome_filter.comp', 'cloud_gi_dome_filter.comp.spv', [])
+    add('fog_online_residual.comp', 'fog_online_residual.comp.spv', [])
+    add('rr_local_tonemap.comp', 'rr_local_tonemap.comp.spv', [])
     # 2026-11-30 Hillaire LUT 体系（透过率 256x64 + 多次散射 32x32），替代 Bruneton 输入。
     add('sky_hil_transmittance.comp', 'sky_hil_transmittance.comp.spv', [])
     add('sky_hil_multiscatter.comp', 'sky_hil_multiscatter.comp.spv', [])
     add('orion_lod.vert', 'orion_lod.vert.spv', [])
+    add('orion_lod_shadow.vert', 'orion_lod_shadow.vert.spv', [])
     add('orion_lod.frag', 'orion_lod.frag.spv', [])
+    add('orion_lod_hiz_build.comp', 'orion_lod_hiz_build.comp.spv', [])
+    add('orion_lod_hiz_cull.comp', 'orion_lod_hiz_cull.comp.spv', [])
     # rr_display_post.comp 由第 1) 节按源文件自动发现（SDR + HDR10 共用，RCAS 融合）。
 
     # 4) 半分辨率 GI 变体：同一份源码 + -DGI_HALFRES=1。
@@ -356,6 +368,10 @@ def collect_targets():
 
     # 5) POM 用途分级变体：同一份源码 + -DPOM_DEFERRED_ONLY=1。
     add('rt_test.rchit', 'rt_test_pomdeferred.rchit.spv', ['-DPOM_DEFERRED_ONLY=1'])
+
+    # 5.5) 2026-12-05 Q1-C：NRD 全屏降噪 prepare / composite。
+    add('nrd_prepare.comp', 'nrd_prepare.comp.spv', [])
+    add('nrd_composite.comp', 'nrd_composite.comp.spv', [])
 
     # 6) K1/K2 两趟拆分变体。
     for spv_name in ('rt_test_k1.rgen.spv',

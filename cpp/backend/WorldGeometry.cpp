@@ -28,6 +28,25 @@ namespace
     uint64_t s_terrainInstCacheHits = 0u;
     uint64_t s_terrainInstCacheMisses = 0u;
 
+    // 2026-12-13 R9-2: 增量维护 orderedSections（按需 O(K log N) 同步本帧增删/重拟合的地形键，
+    // 并行保存纯值键表 s_orderedSectionKeys 避免解引用已删指针），消除飞行期每帧 1.85~2.64ms 全表扫描排序。
+    // 同时将 pCap 持锁上限从 2.0ms 压至 1.0ms。回退：置 kWorldGeomOrdAndCapR9Opt = false。
+    constexpr bool kWorldGeomOrdAndCapR9Opt = true;
+    constexpr double kSectionCaptureLockBudgetR9Ms = 1.0;
+    std::vector<uint64_t> s_orderedSectionKeys;
+    std::unordered_set<uint64_t> s_pendingOrderedErasedTerrainKeys;
+    std::unordered_set<uint64_t> s_pendingOrderedUpsertedTerrainKeys;
+    uint64_t s_trackedOrderedBlasSerial = 0u;
+    bool s_pendingOrderedNeedsLodRescan = false;
+    uint64_t s_ordIncrementalHits = 0u;
+
+    inline bool isLodBlasSectionKey(uint64_t key)
+    {
+        const uint64_t spatialKey = key & SPATIAL_SECTION_KEY_MASK;
+        return ((key & VOXY_LOD_RESERVED_Y) == VOXY_LOD_RESERVED_Y) ||
+               isDhLodSpatialKey(spatialKey);
+    }
+
     inline uint64_t mixU64(uint64_t h, uint64_t v)
     {
         h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
@@ -238,8 +257,20 @@ bool rebuildWorldGeometry(
             // 每一帧"补回 → 下一帧又被驱逐"，永久乒乓：那圈几何反复进出 TLAS，
             // 表现为太阳阴影/远景色块逐帧抖。这里按同一 shrink 计算，
             // 补回 72 < 驱逐 90，留 18 格带宽（> 一个 Section 的 16 格）。
-            const float rehydrateRadius = vramEvictKeepRadius() *
+            static constexpr bool kVRAM_EMERGENCY_CEILING_OPT = true;
+            const double curVramRatio =
+                (g_vramGovernor.budgetMb > 0.0)
+                    ? (g_vramGovernor.usedMb / g_vramGovernor.budgetMb)
+                    : 0.0;
+            const bool vramEmergency =
+                kVRAM_EMERGENCY_CEILING_OPT && (curVramRatio >= 0.94);
+
+            float rehydrateRadius = vramEvictKeepRadius() *
                 (g_vramGovernor.over ? (1.0f - 0.25f) : 1.0f);
+            if(vramEmergency)
+            {
+                rehydrateRadius = std::min(rehydrateRadius, 128.0f);
+            }
             const float rehydrateRadiusSq = rehydrateRadius * rehydrateRadius;
 
             const size_t rehydrateQuota = vramRehydratePerPass();
@@ -609,20 +640,57 @@ bool rebuildWorldGeometry(
                 }
                 std::sort(captureOrder.begin(), captureOrder.end());
 
+                // 2026-12-16 Terrain Anti-Starvation Fix: Measure capture lock budget strictly
+                // on terrain sections (not dynamic entity capture time) and guarantee >= 4 terrain
+                // captures per frame so heavy entity scenes can never starve chunk loading to 0.
+                static constexpr bool kTERRAIN_ANTI_STARVATION_OPT = true;
+                bool terrainCapTimerStarted = false;
+                std::chrono::steady_clock::time_point terrainCapStart{};
+                size_t terrainCapturedCount = 0u;
                 size_t capturedCount = 0u;
                 for(size_t orderIndex = 0u; orderIndex < captureOrder.size(); ++orderIndex)
                 {
                     const size_t captureIndex = captureOrder[orderIndex];
                     const bool isDynCap = isDynamicSpatialKey(sectionUpdates[captureIndex].first);
-                    if(orderIndex != 0u && !isDynCap)
+                    if(!isDynCap)
                     {
-                        const double captureElapsedMs =
-                            std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - perfL10RebuildStart
-                            ).count();
-                        if(captureElapsedMs >= std::min(sectionRebuildTimeBudgetMs(), SECTION_CAPTURE_LOCK_BUDGET_MS))
+                        if(kTERRAIN_ANTI_STARVATION_OPT)
                         {
-                            break;
+                            if(!terrainCapTimerStarted)
+                            {
+                                terrainCapTimerStarted = true;
+                                terrainCapStart = std::chrono::steady_clock::now();
+                            }
+                            if(terrainCapturedCount >= 4u)
+                            {
+                                const double terrainCapElapsedMs =
+                                    std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - terrainCapStart
+                                    ).count();
+                                const double captureLockBudgetMs =
+                                    kWorldGeomOrdAndCapR9Opt
+                                        ? std::min(SECTION_CAPTURE_LOCK_BUDGET_MS, kSectionCaptureLockBudgetR9Ms)
+                                        : SECTION_CAPTURE_LOCK_BUDGET_MS;
+                                if(terrainCapElapsedMs >= std::min(sectionRebuildTimeBudgetMs(), captureLockBudgetMs))
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        else if(orderIndex != 0u)
+                        {
+                            const double captureElapsedMs =
+                                std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - perfL10RebuildStart
+                                ).count();
+                            const double captureLockBudgetMs =
+                                kWorldGeomOrdAndCapR9Opt
+                                    ? std::min(SECTION_CAPTURE_LOCK_BUDGET_MS, kSectionCaptureLockBudgetR9Ms)
+                                    : SECTION_CAPTURE_LOCK_BUDGET_MS;
+                            if(captureElapsedMs >= std::min(sectionRebuildTimeBudgetMs(), captureLockBudgetMs))
+                            {
+                                break;
+                            }
                         }
                     }
 
@@ -637,6 +705,10 @@ bool rebuildWorldGeometry(
                     sectionUpdates[captureIndex].second = captureArenaCommit(split);
                     returnSectionSplitToPool(std::move(split));
                     ++capturedCount;
+                    if(!isDynCap)
+                    {
+                        ++terrainCapturedCount;
+                    }
                 }
 
                 if(capturedCount < captureOrder.size())
@@ -1075,10 +1147,15 @@ bool rebuildWorldGeometry(
 
         g_sectionBLAS.clear();
         ++g_terrainBlasMutationSerial;
+        g_sectionBlasTopologyVersion.fetch_add(1u, std::memory_order_relaxed);
         s_trackedDynamicBlasKeys.clear();
         s_trackedDynamicBlasValid = false;
         s_cachedOrderedTerrainValid = false;
         s_cachedTerrainInstancesValid = false;
+        s_orderedSectionKeys.clear();
+        s_pendingOrderedErasedTerrainKeys.clear();
+        s_pendingOrderedUpsertedTerrainKeys.clear();
+        s_pendingOrderedNeedsLodRescan = false;
     }
 
 
@@ -1180,19 +1257,30 @@ bool rebuildWorldGeometry(
             g_sectionRebuildContinueFrame =
                 g_perfL10FrameSerial + SECTION_REBUILD_CONTINUE_FRAMES;
             g_sectionRebuildBatchCap = std::max<size_t>(
-                1u,
+                8u,
                 g_sectionRebuildBatchCap / 2u
             );
         };
 
-    // 2026-11-26 (Batch AB): Per-frame & distance OMM GPU budget gate.
-    // Beyond 48 blocks from the camera or when a section/frame exceeds budget, cutout
+    // 2026-11-26 (Batch AB) + 2026-12-13 (R9-4): Per-frame & distance OMM GPU budget gate.
+    // Beyond 32 blocks (R9-4, previously 48) or when a section/frame exceeds budget, cutout
     // geometry builds immediately via the clean anyHit fallback (no mid-section requeue).
-    constexpr float kOmmMaxDistanceBlocks = 48.0f;
+    // 回退：置 kOmmBudgetR9Opt = false 恢复 48m / 2次 / 256KB。
+    constexpr bool kOmmBudgetR9Opt = true;
+    constexpr float kOmmMaxDistanceBlocks = kOmmBudgetR9Opt ? 32.0f : 48.0f;
     constexpr float kOmmMaxDistanceSq = kOmmMaxDistanceBlocks * kOmmMaxDistanceBlocks;
-    constexpr uint32_t kMaxOmmBuildsPerFrame = 2u;
-    constexpr size_t kMaxOmmBytesPerFrame = 256u * 1024u;
+    constexpr uint32_t kMaxOmmBuildsPerFrame = kOmmBudgetR9Opt ? 1u : 2u;
+    constexpr size_t kMaxOmmBytesPerFrame = kOmmBudgetR9Opt ? (128u * 1024u) : (256u * 1024u);
     constexpr size_t kMaxSingleSectionOmmBytes = 512u * 1024u;
+    // 2026-12-13 R8-5: 高频翻动区块 OMM 防抖（30 帧内重复重建的热区暂走安全 anyHit，
+    // 消除静态视角下 0.20~0.35 ms 的 GPU gOmm 反复构筑）。回退：置 false。
+    constexpr bool kOmmHotSectionDebounceOpt = true;
+    constexpr uint64_t kOmmHotDebounceWindowFrames = 30u;
+    static std::unordered_map<uint64_t, uint64_t> s_ommSectionLastRebuildFrame;
+    if(forceReset || s_ommSectionLastRebuildFrame.size() > 8192u)
+    {
+        s_ommSectionLastRebuildFrame.clear();
+    }
 
     const CameraUBO* ommCamUbo =
         g_cameraUboMapped != nullptr
@@ -1224,6 +1312,14 @@ bool rebuildWorldGeometry(
     double bldClassSumMs = 0.0;
     uint64_t bldClassCalls = 0u;
     uint64_t bldUpdateCount = 0u;
+
+    // 2026-12-16 Terrain Anti-Starvation Fix: Separate terrain build time & staging bytes
+    // from dynamic entity uploads so heavy entity staging (>6MB) never requeues all terrain chunks.
+    static constexpr bool kTERRAIN_BUILD_ANTI_STARVE_OPT = true;
+    bool terrainBuildTimerStarted = false;
+    std::chrono::steady_clock::time_point terrainBuildStart{};
+    VkDeviceSize terrainStagingBaseBytes = 0u;
+    size_t terrainBuiltCount = 0u;
 
     for(size_t sectionUpdateIndex = 0u;
         sectionUpdateIndex < sectionUpdates.size();
@@ -1285,15 +1381,43 @@ bool rebuildWorldGeometry(
            !isDynamicSpatialKey(update.first))
         {
             constexpr VkDeviceSize kMaxStagingBytesPerFrame = 6ull * 1024ull * 1024ull;
-            const double rebuildElapsedMs =
-                std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - perfL10RebuildStart
-                ).count();
-            if(rebuildElapsedMs >= sectionRebuildBudgetMs ||
-               totalStagingBytes >= kMaxStagingBytesPerFrame)
+            if(kTERRAIN_BUILD_ANTI_STARVE_OPT)
             {
-                requeueSectionsFrom(sectionUpdateIndex);
-                break;
+                if(!terrainBuildTimerStarted)
+                {
+                    terrainBuildTimerStarted = true;
+                    terrainBuildStart = std::chrono::steady_clock::now();
+                    terrainStagingBaseBytes = totalStagingBytes;
+                }
+                const VkDeviceSize terrainStagingBytes =
+                    (totalStagingBytes >= terrainStagingBaseBytes)
+                        ? (totalStagingBytes - terrainStagingBaseBytes)
+                        : 0u;
+                const double terrainElapsedMs =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - terrainBuildStart
+                    ).count();
+                if(terrainBuiltCount >= 4u &&
+                   (terrainElapsedMs >= sectionRebuildBudgetMs ||
+                    terrainStagingBytes >= kMaxStagingBytesPerFrame))
+                {
+                    requeueSectionsFrom(sectionUpdateIndex);
+                    break;
+                }
+                ++terrainBuiltCount;
+            }
+            else
+            {
+                const double rebuildElapsedMs =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - perfL10RebuildStart
+                    ).count();
+                if(rebuildElapsedMs >= sectionRebuildBudgetMs ||
+                   totalStagingBytes >= kMaxStagingBytesPerFrame)
+                {
+                    requeueSectionsFrom(sectionUpdateIndex);
+                    break;
+                }
             }
         }
 
@@ -1378,8 +1502,16 @@ bool rebuildWorldGeometry(
                         else
                         {
                             ++g_terrainBlasMutationSerial;
+                            ++s_trackedOrderedBlasSerial;
+                            s_pendingOrderedUpsertedTerrainKeys.erase(classKey);
+                            s_pendingOrderedErasedTerrainKeys.insert(classKey);
+                            if(isLodBlasSectionKey(classKey))
+                            {
+                                s_pendingOrderedNeedsLodRescan = true;
+                            }
                         }
                         g_sectionBLAS.erase(old);
+                        g_sectionBlasTopologyVersion.fetch_add(1u, std::memory_order_relaxed);
                         hadPreviousSection = false;
                     };
 
@@ -1481,12 +1613,24 @@ bool rebuildWorldGeometry(
                             if(!isDynamicSpatialKey(classKey))
                             {
                                 ++g_terrainBlasMutationSerial;
+                                ++s_trackedOrderedBlasSerial;
+                                s_pendingOrderedErasedTerrainKeys.erase(classKey);
+                                s_pendingOrderedUpsertedTerrainKeys.insert(classKey);
                             }
                             RTSectionAS& refitSection = refitEntry->second;
 
                             if(dynamicBucketMatch)
                             {
                                 bool needInPlaceBuild = false;
+                                // 2026-12-16 Single-Digit FPS Fix: When ANY triangles are added/removed in a
+                                // dynamic entity/particle bucket, vertex indices shift across unrelated entities.
+                                // Refitting (MODE_UPDATE) after index shifts explodes BVH internal AABBs across the
+                                // entire map, slowing all RT rays 8x-20x. Force MODE_BUILD on any count change,
+                                // on large dynamic buckets (>2048 tris), or every 8 frames (false = rollback).
+                                static constexpr bool kDYN_BLAS_REFIT_SAFE_BUILD = true;
+                                const bool isAggDynamicClass =
+                                    isEntityRtLayerKey(classKey) ||
+                                    classKey == PARTICLE_RT_LAYER_KEY;
                                 if(refitSection.hasDynamicRing)
                                 {
                                     const uint32_t prevSlot = refitSection.activeDynamicSlot;
@@ -1501,10 +1645,21 @@ bool rebuildWorldGeometry(
                                         (newTriangleCount >= prevActive)
                                             ? (newTriangleCount - prevActive)
                                             : (prevActive - newTriangleCount);
-                                    needInPlaceBuild =
-                                        !refitSection.dynamicRing[prevSlot].everBuilt ||
-                                        (refitSection.refitGeneration >= 64u) ||
-                                        (triDelta * 4u > std::max(prevActive, 16u));
+                                    if(kDYN_BLAS_REFIT_SAFE_BUILD && isAggDynamicClass)
+                                    {
+                                        needInPlaceBuild =
+                                            !refitSection.dynamicRing[prevSlot].everBuilt ||
+                                            (newTriangleCount != prevActive) ||
+                                            (newTriangleCount > 2048u) ||
+                                            (refitSection.refitGeneration >= 8u);
+                                    }
+                                    else
+                                    {
+                                        needInPlaceBuild =
+                                            !refitSection.dynamicRing[prevSlot].everBuilt ||
+                                            (refitSection.refitGeneration >= 64u) ||
+                                            (triDelta * 4u > std::max(prevActive, 16u));
+                                    }
                                 }
                                 else
                                 {
@@ -1513,9 +1668,19 @@ bool rebuildWorldGeometry(
                                         (newTriangleCount >= prevActive)
                                             ? (newTriangleCount - prevActive)
                                             : (prevActive - newTriangleCount);
-                                    needInPlaceBuild =
-                                        (refitSection.refitGeneration >= 64u) ||
-                                        (triDelta * 4u > std::max(prevActive, 16u));
+                                    if(kDYN_BLAS_REFIT_SAFE_BUILD && isAggDynamicClass)
+                                    {
+                                        needInPlaceBuild =
+                                            (newTriangleCount != prevActive) ||
+                                            (newTriangleCount > 2048u) ||
+                                            (refitSection.refitGeneration >= 8u);
+                                    }
+                                    else
+                                    {
+                                        needInPlaceBuild =
+                                            (refitSection.refitGeneration >= 64u) ||
+                                            (triDelta * 4u > std::max(prevActive, 16u));
+                                    }
                                 }
 
                                 if(needInPlaceBuild)
@@ -1530,7 +1695,13 @@ bool rebuildWorldGeometry(
                                     refitSection.pendingInPlaceRebuild = false;
                                     ++refitSection.refitGeneration;
                                 }
+                                const bool wasZeroTri = (refitSection.activeTriangleCount == 0u);
+                                const bool nowZeroTri = (newTriangleCount == 0u);
                                 refitSection.activeTriangleCount = newTriangleCount;
+                                if(wasZeroTri != nowZeroTri)
+                                {
+                                    g_sectionBlasTopologyVersion.fetch_add(1u, std::memory_order_relaxed);
+                                }
                             }
                             else
                             {
@@ -1656,6 +1827,7 @@ bool rebuildWorldGeometry(
                     {
                         throw std::runtime_error("duplicate Section BLAS key");
                     }
+                    g_sectionBlasTopologyVersion.fetch_add(1u, std::memory_order_relaxed);
 
                     if(isDynamicSpatialKey(classKey))
                     {
@@ -1664,6 +1836,13 @@ bool rebuildWorldGeometry(
                     else
                     {
                         ++g_terrainBlasMutationSerial;
+                        ++s_trackedOrderedBlasSerial;
+                        s_pendingOrderedErasedTerrainKeys.erase(classKey);
+                        s_pendingOrderedUpsertedTerrainKeys.insert(classKey);
+                        if(isLodBlasSectionKey(classKey))
+                        {
+                            s_pendingOrderedNeedsLodRescan = true;
+                        }
                     }
 
                     RTSectionAS& insertedSection =
@@ -1869,8 +2048,22 @@ bool rebuildWorldGeometry(
                (planClassBits == SECTION_AS_CLASS_OMM ||
                 planClassBits == SECTION_AS_CLASS_OMM_LEAVES))
             {
+                bool isHotChurnSection = false;
+                if constexpr (kOmmHotSectionDebounceOpt)
+                {
+                    auto lastIt = s_ommSectionLastRebuildFrame.find(plan.classKey);
+                    if(!forceReset &&
+                       lastIt != s_ommSectionLastRebuildFrame.end() &&
+                       g_perfL10FrameSerial >= lastIt->second &&
+                       (g_perfL10FrameSerial - lastIt->second) <= kOmmHotDebounceWindowFrames)
+                    {
+                        isHotChurnSection = true;
+                    }
+                    s_ommSectionLastRebuildFrame[plan.classKey] = g_perfL10FrameSerial;
+                }
                 const size_t ommBytes = effectiveOmmInput->data.size();
                 const bool allowOmm =
+                    !isHotChurnSection &&
                     sectionWithinOmmRange &&
                     ommBytes <= kMaxSingleSectionOmmBytes &&
                     ommSectionsCreatedThisFrame < kMaxOmmBuildsPerFrame &&
@@ -2335,6 +2528,233 @@ bool rebuildWorldGeometry(
     const bool cachedSectionListTruncated =
         orderedSections.size() != s_orderedSectionsCount;
 
+    const size_t pendingTerrainDeltaCount =
+        s_pendingOrderedErasedTerrainKeys.size() +
+        s_pendingOrderedUpsertedTerrainKeys.size();
+
+    bool usedIncrementalOrd = false;
+    if(kWorldGeomOrdAndCapR9Opt &&
+       s_sectionRoleCacheEnabled &&
+       s_trackedDynamicBlasValid &&
+       s_cachedOrderedTerrainValid &&
+       !cachedSectionListTruncated &&
+       !s_orderedHadSlotFailure &&
+       !s_pendingOrderedNeedsLodRescan &&
+       !s_cachedHasAnyLodInBlas &&
+       orderedSections.size() == s_orderedSectionKeys.size() &&
+       g_terrainBlasMutationSerial == s_trackedOrderedBlasSerial &&
+       pendingTerrainDeltaCount <= 64u)
+    {
+        for(const uint64_t erasedKey : s_pendingOrderedErasedTerrainKeys)
+        {
+            auto keyIt = std::lower_bound(
+                s_orderedSectionKeys.begin(),
+                s_orderedSectionKeys.end(),
+                erasedKey
+            );
+            if(keyIt != s_orderedSectionKeys.end() && *keyIt == erasedKey)
+            {
+                const size_t idx =
+                    static_cast<size_t>(keyIt - s_orderedSectionKeys.begin());
+                s_orderedSectionKeys.erase(keyIt);
+                orderedSections.erase(
+                    orderedSections.begin() + static_cast<std::ptrdiff_t>(idx)
+                );
+            }
+        }
+        s_pendingOrderedErasedTerrainKeys.clear();
+
+        for(const uint64_t upsertKey : s_pendingOrderedUpsertedTerrainKeys)
+        {
+            auto blasIt = g_sectionBLAS.find(upsertKey);
+            if(blasIt == g_sectionBLAS.end())
+            {
+                auto keyIt = std::lower_bound(
+                    s_orderedSectionKeys.begin(),
+                    s_orderedSectionKeys.end(),
+                    upsertKey
+                );
+                if(keyIt != s_orderedSectionKeys.end() && *keyIt == upsertKey)
+                {
+                    const size_t idx =
+                        static_cast<size_t>(keyIt - s_orderedSectionKeys.begin());
+                    s_orderedSectionKeys.erase(keyIt);
+                    orderedSections.erase(
+                        orderedSections.begin() + static_cast<std::ptrdiff_t>(idx)
+                    );
+                }
+                continue;
+            }
+            RTSectionAS* section = &blasIt->second;
+            if(section->blas == VK_NULL_HANDLE ||
+               section->blasAddress == 0 ||
+               section->vertexAddress == 0)
+            {
+                throw std::runtime_error(
+                    "Section AS map contains an incomplete entry"
+                );
+            }
+            if(!ensureSectionVertexAddressSlot(*section))
+            {
+                s_orderedHadSlotFailure = true;
+                auto keyIt = std::lower_bound(
+                    s_orderedSectionKeys.begin(),
+                    s_orderedSectionKeys.end(),
+                    upsertKey
+                );
+                if(keyIt != s_orderedSectionKeys.end() && *keyIt == upsertKey)
+                {
+                    const size_t idx =
+                        static_cast<size_t>(keyIt - s_orderedSectionKeys.begin());
+                    s_orderedSectionKeys.erase(keyIt);
+                    orderedSections.erase(
+                        orderedSections.begin() + static_cast<std::ptrdiff_t>(idx)
+                    );
+                }
+                continue;
+            }
+            writeSectionRoleSlot(*section);
+            auto keyIt = std::lower_bound(
+                s_orderedSectionKeys.begin(),
+                s_orderedSectionKeys.end(),
+                upsertKey
+            );
+            const size_t idx =
+                static_cast<size_t>(keyIt - s_orderedSectionKeys.begin());
+            if(keyIt != s_orderedSectionKeys.end() && *keyIt == upsertKey)
+            {
+                orderedSections[idx] = section;
+            }
+            else
+            {
+                s_orderedSectionKeys.insert(keyIt, upsertKey);
+                orderedSections.insert(
+                    orderedSections.begin() + static_cast<std::ptrdiff_t>(idx),
+                    section
+                );
+            }
+        }
+        s_pendingOrderedUpsertedTerrainKeys.clear();
+
+        for(const uint64_t dynKey : s_trackedDynamicBlasKeys)
+        {
+            const auto dynIt = g_sectionBLAS.find(dynKey);
+            if(dynIt == g_sectionBLAS.end())
+            {
+                continue;
+            }
+            uint64_t entryHash = 0xcbf29ce484222325ull;
+            entryHash = (entryHash ^ dynIt->first) * 0x100000001b3ull;
+            entryHash =
+                (entryHash ^
+                 static_cast<uint64_t>(
+                     reinterpret_cast<uintptr_t>(&dynIt->second))) *
+                0x100000001b3ull;
+            entryHash =
+                (entryHash ^
+                 static_cast<uint64_t>(dynIt->second.blasAddress)) *
+                0x100000001b3ull;
+            entryHash =
+                (entryHash ^
+                 static_cast<uint64_t>(dynIt->second.vertexAddress)) *
+                0x100000001b3ull;
+            entryHash =
+                (entryHash ^
+                 static_cast<uint64_t>(dynIt->second.triangleCount)) *
+                0x100000001b3ull;
+
+            dynamicFingerprintNow += entryHash;
+            ++dynamicCountNow;
+            s_dynamicSectionsScratch.push_back(&dynIt->second);
+        }
+        std::sort(
+            s_dynamicSectionsScratch.begin(),
+            s_dynamicSectionsScratch.end(),
+            [](const RTSectionAS* a, const RTSectionAS* b)
+            {
+                return a->sectionKey < b->sectionKey;
+            }
+        );
+
+        const bool incDynamicUnchanged =
+            dynamicCountNow == s_orderedDynamicCount &&
+            dynamicFingerprintNow == s_orderedDynamicFingerprint;
+        if(!incDynamicUnchanged)
+        {
+            size_t writeIdx = 0u;
+            for(size_t readIdx = 0u; readIdx < s_orderedSectionKeys.size(); ++readIdx)
+            {
+                if(!isDynamicSpatialKey(s_orderedSectionKeys[readIdx]))
+                {
+                    if(writeIdx != readIdx)
+                    {
+                        s_orderedSectionKeys[writeIdx] = s_orderedSectionKeys[readIdx];
+                        orderedSections[writeIdx] = orderedSections[readIdx];
+                    }
+                    ++writeIdx;
+                }
+            }
+            s_orderedSectionKeys.resize(writeIdx);
+            orderedSections.resize(writeIdx);
+
+            for(RTSectionAS* section : s_dynamicSectionsScratch)
+            {
+                if(section->blas == VK_NULL_HANDLE ||
+                   section->blasAddress == 0 ||
+                   section->vertexAddress == 0)
+                {
+                    throw std::runtime_error(
+                        "Section AS map contains an incomplete entry"
+                    );
+                }
+                if(!ensureSectionVertexAddressSlot(*section))
+                {
+                    s_orderedHadSlotFailure = true;
+                    continue;
+                }
+                writeSectionRoleSlot(*section);
+                auto keyIt = std::lower_bound(
+                    s_orderedSectionKeys.begin(),
+                    s_orderedSectionKeys.end(),
+                    section->sectionKey
+                );
+                const size_t idx =
+                    static_cast<size_t>(keyIt - s_orderedSectionKeys.begin());
+                s_orderedSectionKeys.insert(keyIt, section->sectionKey);
+                orderedSections.insert(
+                    orderedSections.begin() + static_cast<std::ptrdiff_t>(idx),
+                    section
+                );
+            }
+        }
+
+        if(s_orderedHadSlotFailure || orderedSections.size() == g_sectionBLAS.size())
+        {
+            hasAnyLodInBlas = s_cachedHasAnyLodInBlas;
+            s_orderedSectionsRevision = sectionRevisionNow;
+            s_cachedTerrainBlasSerial = g_terrainBlasMutationSerial;
+            s_orderedDynamicCount = dynamicCountNow;
+            s_orderedDynamicFingerprint = dynamicFingerprintNow;
+            s_orderedSectionsCount = orderedSections.size();
+            s_orderedTerrainCount =
+                (orderedSections.size() >= dynamicCountNow)
+                    ? (orderedSections.size() - dynamicCountNow)
+                    : 0u;
+            ++s_ordIncrementalHits;
+            ++s_dynFastPathHits;
+            usedIncrementalOrd = true;
+        }
+        else
+        {
+            // Size mismatch safety net: fall through to full resync.
+            s_dynamicSectionsScratch.clear();
+            dynamicCountNow = 0u;
+            dynamicFingerprintNow = 0xcbf29ce484222325ull;
+        }
+    }
+
+    if(!usedIncrementalOrd)
+    {
     const bool canUseDynamicOnlyRoleScan =
         s_sectionRoleCacheEnabled &&
         s_trackedDynamicBlasValid &&
@@ -2474,17 +2894,44 @@ bool rebuildWorldGeometry(
         // Splice out old ENTITY_RT_SPATIAL_KEY pointers, update slots for dynamic entries
         // only, and insert in sorted sectionKey order without re-sorting terrain or calling
         // rebuildLodCoverage(orderedSections).
-        orderedSections.erase(
-            std::remove_if(
-                orderedSections.begin(),
-                orderedSections.end(),
-                [](const RTSectionAS* section)
+        if(s_orderedSectionKeys.size() == orderedSections.size())
+        {
+            size_t writeIdx = 0u;
+            for(size_t readIdx = 0u; readIdx < s_orderedSectionKeys.size(); ++readIdx)
+            {
+                if(!isDynamicSpatialKey(s_orderedSectionKeys[readIdx]))
                 {
-                    return isDynamicSpatialKey(section->sectionKey);
+                    if(writeIdx != readIdx)
+                    {
+                        s_orderedSectionKeys[writeIdx] = s_orderedSectionKeys[readIdx];
+                        orderedSections[writeIdx] = orderedSections[readIdx];
+                    }
+                    ++writeIdx;
                 }
-            ),
-            orderedSections.end()
-        );
+            }
+            s_orderedSectionKeys.resize(writeIdx);
+            orderedSections.resize(writeIdx);
+        }
+        else
+        {
+            orderedSections.erase(
+                std::remove_if(
+                    orderedSections.begin(),
+                    orderedSections.end(),
+                    [](const RTSectionAS* section)
+                    {
+                        return isDynamicSpatialKey(section->sectionKey);
+                    }
+                ),
+                orderedSections.end()
+            );
+            s_orderedSectionKeys.clear();
+            s_orderedSectionKeys.reserve(orderedSections.size());
+            for(const RTSectionAS* sec : orderedSections)
+            {
+                s_orderedSectionKeys.push_back(sec->sectionKey);
+            }
+        }
 
         for(const RTSectionAS* dyn : s_dynamicSectionsScratch)
         {
@@ -2518,16 +2965,18 @@ bool rebuildWorldGeometry(
 
             writeSectionRoleSlot(*section);
 
-            auto insertPos = std::lower_bound(
-                orderedSections.begin(),
-                orderedSections.end(),
-                section,
-                [](const RTSectionAS* a, const RTSectionAS* b)
-                {
-                    return a->sectionKey < b->sectionKey;
-                }
+            auto keyIt = std::lower_bound(
+                s_orderedSectionKeys.begin(),
+                s_orderedSectionKeys.end(),
+                section->sectionKey
             );
-            orderedSections.insert(insertPos, section);
+            const size_t idx =
+                static_cast<size_t>(keyIt - s_orderedSectionKeys.begin());
+            s_orderedSectionKeys.insert(keyIt, section->sectionKey);
+            orderedSections.insert(
+                orderedSections.begin() + static_cast<std::ptrdiff_t>(idx),
+                section
+            );
             ++activeDynamicCount;
         }
 
@@ -2573,6 +3022,8 @@ bool rebuildWorldGeometry(
 
     orderedSections.clear();
     orderedSections.reserve(s_orderedKeyPtrScratch.size());
+    s_orderedSectionKeys.clear();
+    s_orderedSectionKeys.reserve(s_orderedKeyPtrScratch.size());
 
     for(const auto& kv : s_orderedKeyPtrScratch)
     {
@@ -2596,9 +3047,14 @@ bool rebuildWorldGeometry(
 
         writeSectionRoleSlot(*section);
         orderedSections.push_back(section);
+        s_orderedSectionKeys.push_back(kv.first);
     }
 
     s_orderedSectionsCount = orderedSections.size();
+    s_trackedOrderedBlasSerial = g_terrainBlasMutationSerial;
+    s_pendingOrderedErasedTerrainKeys.clear();
+    s_pendingOrderedUpsertedTerrainKeys.clear();
+    s_pendingOrderedNeedsLodRescan = false;
 
 
         static bool s_lodCoverageClearedWhenEmpty = false;
@@ -2615,6 +3071,7 @@ bool rebuildWorldGeometry(
             rebuildLodCoverage({});
         }
     } // end of sectionSetChanged
+    } // end of !usedIncrementalOrd
 
     rtxPreCmdAfterOrdered = std::chrono::steady_clock::now();
 
@@ -3065,12 +3522,25 @@ bool rebuildWorldGeometry(
             : static_cast<size_t>(3000u);
     }();
 
+    // 2026-12-16 Single-Digit FPS Fix: Hard emergency VRAM ceiling (>=94% budget)
+    // overrides the 3000 nonResident soft guard so VRAM never crosses 100% into WDDM PCIe paging.
+    static constexpr bool kVRAM_EMERGENCY_CEILING_OPT = true;
+    const double curVramRatio =
+        (g_vramGovernor.budgetMb > 0.0)
+            ? (g_vramGovernor.usedMb / g_vramGovernor.budgetMb)
+            : 0.0;
+    const bool vramEmergency =
+        kVRAM_EMERGENCY_CEILING_OPT && (curVramRatio >= 0.94);
+    const bool vramCritical =
+        kVRAM_EMERGENCY_CEILING_OPT && (curVramRatio >= 0.98);
+
     const bool nonResidentSaturated =
+        !vramEmergency &&
         sNonResidentGuard > 0u &&
         g_nonResidentSections.size() > sNonResidentGuard;
 
     if(vramGovernorMode() >= 2 &&
-       (g_vramGovernor.over || sectionCountPressure) &&
+       (g_vramGovernor.over || vramEmergency || sectionCountPressure) &&
        evictDue &&
        !nonResidentSaturated &&
        !orderedSections.empty())
@@ -3083,24 +3553,25 @@ bool rebuildWorldGeometry(
         // 0.25 ⇒ ±120 格，漏光带从 64 格缩到 40 格，且只多保留一圈 Section。
         constexpr float VRAM_EVICT_SHRINK_SHADOW = 0.25f;
 
-        const double overRatio =
-            g_vramGovernor.budgetMb > 0.0
-                ? g_vramGovernor.usedMb / g_vramGovernor.budgetMb
-                : 0.0;
+        const double overRatio = curVramRatio;
 
         const float overageT = 1.0f;
 
         (void)overRatio;
 
         // 非 over（段数驱动）时用固定的保留半径，且不缩阴影盒。
-        const float keepRadius = g_vramGovernor.over
+        float keepRadius = (g_vramGovernor.over || vramEmergency)
             ? vramEvictKeepRadius() *
                   (1.0f - VRAM_EVICT_SHRINK_RADIUS * overageT)
             : sSectionKeepRadius;
+        if(vramEmergency)
+        {
+            keepRadius = std::min(keepRadius, 144.0f);
+        }
         const float evictRadius = keepRadius * VRAM_EVICT_HYSTERESIS;
         const float evictRadiusSq = evictRadius * evictRadius;
 
-        const float shadowKeepScale = g_vramGovernor.over
+        const float shadowKeepScale = (g_vramGovernor.over || vramEmergency)
             ? (1.0f - VRAM_EVICT_SHRINK_SHADOW * overageT)
             : 1.0f;
 
@@ -3225,7 +3696,8 @@ bool rebuildWorldGeometry(
                         }
                     }
 
-                    if(!frustumOutside)
+                    if(!frustumOutside &&
+                       !(vramCritical && distanceSq > (288.0f * 288.0f)))
                     {
                         continue;
                     }
@@ -3257,8 +3729,11 @@ bool rebuildWorldGeometry(
             const std::chrono::steady_clock::time_point evictSortEnd =
                 std::chrono::steady_clock::now();
 
+            const size_t evictBatchCap = vramEmergency
+                ? std::max<size_t>(vramEvictPerPass(), 64u)
+                : vramEvictPerPass();
             const size_t evictQuota =
-                std::min(candidates.size(), vramEvictPerPass());
+                std::min(candidates.size(), evictBatchCap);
 
             std::unordered_set<uint64_t> victims;
             victims.reserve(evictQuota);
@@ -3293,18 +3768,41 @@ bool rebuildWorldGeometry(
 
             const size_t evictVictimCount = victims.size();
 
-            orderedSections.erase(
-                std::remove_if(
-                    orderedSections.begin(),
-                    orderedSections.end(),
-                    [&victims](const RTSectionAS* section)
+            if(s_orderedSectionKeys.size() == orderedSections.size())
+            {
+                size_t writeIdx = 0u;
+                for(size_t readIdx = 0u; readIdx < s_orderedSectionKeys.size(); ++readIdx)
+                {
+                    if(victims.count(
+                           s_orderedSectionKeys[readIdx] & SPATIAL_SECTION_KEY_MASK) == 0u)
                     {
-                        return victims.count(
-                            section->sectionKey & SPATIAL_SECTION_KEY_MASK) != 0u;
+                        if(writeIdx != readIdx)
+                        {
+                            s_orderedSectionKeys[writeIdx] = s_orderedSectionKeys[readIdx];
+                            orderedSections[writeIdx] = orderedSections[readIdx];
+                        }
+                        ++writeIdx;
                     }
-                ),
-                orderedSections.end()
-            );
+                }
+                s_orderedSectionKeys.resize(writeIdx);
+                orderedSections.resize(writeIdx);
+            }
+            else
+            {
+                orderedSections.erase(
+                    std::remove_if(
+                        orderedSections.begin(),
+                        orderedSections.end(),
+                        [&victims](const RTSectionAS* section)
+                        {
+                            return victims.count(
+                                section->sectionKey & SPATIAL_SECTION_KEY_MASK) != 0u;
+                        }
+                    ),
+                    orderedSections.end()
+                );
+            }
+            s_orderedSectionsCount = orderedSections.size();
 
             const std::chrono::steady_clock::time_point evictRemoveEnd =
                 std::chrono::steady_clock::now();
@@ -3321,9 +3819,17 @@ bool rebuildWorldGeometry(
                     else
                     {
                         ++g_terrainBlasMutationSerial;
+                        ++s_trackedOrderedBlasSerial;
+                        s_pendingOrderedErasedTerrainKeys.erase(it->first);
+                        s_pendingOrderedUpsertedTerrainKeys.erase(it->first);
+                        if(isLodBlasSectionKey(it->first))
+                        {
+                            s_pendingOrderedNeedsLodRescan = true;
+                        }
                     }
                     retireSectionAS(it->second);
                     it = g_sectionBLAS.erase(it);
+                    g_sectionBlasTopologyVersion.fetch_add(1u, std::memory_order_relaxed);
                 }
                 else
                 {
@@ -3842,6 +4348,17 @@ bool rebuildWorldGeometry(
             if(geometryClass != SECTION_AS_CLASS_HAND)
             {
                 instance.mask &= static_cast<uint8_t>(~0x30u);
+            }
+            // 2026-12-16 Single-Digit FPS Fix: Reserve bit 0x40 strictly for static world
+            // geometry + glass/water (clear 0x40 on dynamic Entity/Particle/LocalPlayer/Hand).
+            // All existing masks (0xcf/0xcd/0xff/0x18/0x08/0x02/0x20/0x01) are unaffected,
+            // while caustic rayQueries using 0x40u hardware-cull dynamic entity BLASes!
+            if(geometryClass == SECTION_AS_CLASS_ENTITY ||
+               geometryClass == SECTION_AS_CLASS_PARTICLE ||
+               geometryClass == SECTION_AS_CLASS_LOCAL_PLAYER ||
+               geometryClass == SECTION_AS_CLASS_HAND)
+            {
+                instance.mask &= static_cast<uint8_t>(~0x40u);
             }
 
             if(geometryClass == SECTION_AS_CLASS_OPAQUE)
@@ -5037,12 +5554,19 @@ bool rebuildWorldGeometry(
     }
     const auto rtxRecAfterBlas = std::chrono::steady_clock::now();
 
+    const uint64_t terrainBlasSerialBeforeCompact = g_terrainBlasMutationSerial;
     std::vector<BlasCompactedAddressRemap> blasCompactedRemaps;
-    if(recordPendingBlasCompactions(
-           cmd,
-           blasCompactedRemaps,
-           rebuiltSectionCount > 1u) &&
-       !blasCompactedRemaps.empty())
+    const bool compactedAnyBlas = recordPendingBlasCompactions(
+        cmd,
+        blasCompactedRemaps,
+        rebuiltSectionCount > 1u
+    );
+    if(g_terrainBlasMutationSerial > terrainBlasSerialBeforeCompact)
+    {
+        s_trackedOrderedBlasSerial +=
+            (g_terrainBlasMutationSerial - terrainBlasSerialBeforeCompact);
+    }
+    if(compactedAnyBlas && !blasCompactedRemaps.empty())
     {
         for(VkAccelerationStructureInstanceKHR& inst : instances)
         {

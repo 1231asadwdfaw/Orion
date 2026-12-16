@@ -46,7 +46,7 @@ const float WATER_CAUSTIC_RIPPLE_LENS = 0.35;
 // 上面那段注释自己也承认"斜视时比正视远一点"，32 显然收得太狠）。
 // ⇒ 回 96（注释里给的"旧档"值），保留 >96 那一段的降本。
 //   · 再收一档：48    · 恒开：1.0e9    · 彻底回旧档：96（当前值）
-const float WATER_CAUSTIC_MAX_DISTANCE = 96.0;
+// WATER_CAUSTIC_MAX_DISTANCE moved to rgen_water_caustic_pattern.glsl
 
 // ===========================================================================
 // 2026-11-20：**太阳掠射角钳制（水底焦散）** —— 用户指认的回归项。
@@ -79,10 +79,7 @@ const float WATER_CAUSTIC_MAX_DISTANCE = 96.0;
 // 需要 A/B 时置 1。
 #define WATER_CAUSTIC_GRAZING_CLAMP 0
 #endif
-const float WATER_CAUSTIC_GRAZING_LO = 0.10;
-const float WATER_CAUSTIC_GRAZING_HI = 0.34;
-const float WATER_CAUSTIC_GRAZING_MAX_BLEND = 0.85;
-const float WATER_CAUSTIC_GRAZING_LOD_BOOST = 2.0;
+// WATER_CAUSTIC_GRAZING_* moved to rgen_water_caustic_pattern.glsl
 
 // 2026-11-21 水体性能优先 + 光学画质升级（每项独立可摘除开关）
 #ifndef WATER_VOLUME_INSCATTER_V2
@@ -113,18 +110,7 @@ bool  g_waterEntrySunValid = false;
 vec3  g_waterEntrySunTransmittance = vec3(1.0);
 float g_waterEntryCloudShadow = 1.0;
 
-// 0 = 太阳充足（逐位旧行为），1 = 完全掠射（图案溶解到未扰动）。
-float causticGrazingBlend(float refractedSunY)
-{
-#if WATER_CAUSTIC_GRAZING_CLAMP
-    return (1.0 - smoothstep(
-        WATER_CAUSTIC_GRAZING_LO,
-        WATER_CAUSTIC_GRAZING_HI,
-        refractedSunY)) * WATER_CAUSTIC_GRAZING_MAX_BLEND;
-#else
-    return 0.0;
-#endif
-}
+// causticGrazingBlend() moved to rgen_water_caustic_pattern.glsl
 
 // The caustic map's own normal: the natural bands plus the interaction field
 // with only its state/border mask.  It deliberately does *not* apply the
@@ -272,14 +258,29 @@ vec3 evaluateWaterCrestBacklit(
     // Physical wave-crest forward transmission cone (~18-25° half-angle): active at low sun
     // when viewing waves toward the sun azimuth, tinted by biome water scatter color.
     float phaseBacklit = pow(clamp(cosViewSun, 0.0, 1.0), 12.0);
+#if WATER_HEIGHT_OPTICS
+    // A raised, backlit crest can transmit through its lip even over deep
+    // water. Keep existing sun visibility, cloud, phase and Fresnel gates.
+    if(phaseBacklit > 0.001)
+    {
+        float crestHeight = waterOpticalHeight(waterSurfacePos.xz,
+            length(waterSurfacePos - cam.viewInverse[3].xyz));
+        float lip = smoothstep(0.0, 0.15, crestHeight);
+        thickness = mix(thickness, min(thickness, 0.55), 0.60 * lip);
+        phaseBacklit *= 1.0 + 0.42 * lip;
+    }
+#endif
     vec3 transmitted = waterScatterColorAt(waterSurfacePos.xz) *
         exp(-waterAbsorptionColorAt(waterSurfacePos.xz) * thickness * 1.5);
     vec3 sunRadiance =
         getTimeDrivenSkyLightColor() *
         getTimeDrivenSkyLightRadianceScale();
 
+    // Lift only the thin, sun-facing transmitted edge; retain the biome tint.
+    float lipLight = smoothstep(0.0, 0.22, backlitFace) *
+        (1.0 - smoothstep(0.55, 3.0, thickness)) * smoothstep(0.0, 0.08, getTimeDrivenSunElevation());
     return sunRadiance * backlitFace * phaseBacklit * transmitted *
-        strength * 0.45;
+        mix(vec3(1.0), vec3(1.04, 1.42, 1.30), lipLight) * strength * 0.45;
 #else
     float phaseBacklit = pow(clamp(cosViewSun, 0.0, 1.0), 700.0);
 
@@ -432,32 +433,7 @@ vec3 evaluateWaterCrestBacklit(
 // 纹素尺寸 = 平铺周期 / 1024（宿主 WATER_CAUSTIC_MAP_RESOLUTION，2026-11-15
 // 起真的是 1024 —— 之前宿主是 512 而这里按 1024 算，LOD 白高 1 级，白送
 // 一层 mip 模糊）。RT 阶段 texture() 的隐式 LOD 未定义 ⇒ 采样点一律显式给级。
-float waterCausticMapLodFromProj(
-    vec3 receiverPos,
-    float rayDistance,
-    float projScale)
-{
-    if(projScale <= 0.0)
-    {
-        return 0.0;
-    }
-    const float tilePeriod = max(cam.waterFftParams.x, 1.0e-3);
-    const float texelWorld = tilePeriod / 1024.0;
-    // 2026-11-16（用户反馈「焦散要线线分明」）：偏置 -0.75 → -1.0，中景再多
-    // 保一级不进 mip 模糊，线条在更远的距离仍保持锐利；最远景仍由 maxLod
-    // 兜底抗闪。回退 = 改回 -0.75。远景焦散出现闪烁就把这里往回收。
-    const float lodBias = -1.0;
-    const float maxLod = 6.0;
-    vec3 toCam = receiverPos - cam.viewInverse[3].xyz;
-    float dist = max(length(toCam), 1.0e-3);
-    float noV = max(abs(toCam.y) / dist, 0.04);
-    float worldPerPixel = max(rayDistance, 1.0e-3) / (projScale * noV);
-    // 锐化：偏置 -0.75 级并把上限收到 6（原 10），近中景更锐，下界 0 保住薄膜纹。
-    return clamp(
-        log2(max(worldPerPixel / texelWorld, 1.0e-4)) + lodBias,
-        0.0,
-        maxLod);
-}
+// waterCausticMapLodFromProj() moved to rgen_water_caustic_pattern.glsl
 
 vec3 evaluatePrimaryWaterReceiverCaustics(
     vec3 waterSurfacePosition,
@@ -587,9 +563,10 @@ vec3 evaluatePrimaryWaterReceiverCaustics(
         8.0);
 #endif
 #if WATER_CAUSTIC_DEPTH_FOCUS
-    // Deep water broadens caustic focus bands smoothly via mip chain; shallow-to-mid stays crisp.
-    float depthFocusLodBoost = smoothstep(2.2, 10.5, waterDepth) * 2.2;
-    causticMapLod = min(causticMapLod + depthFocusLodBoost, 8.0);
+    // 2026-12-06: Delay depth softening to 4.5..14.0 blocks so shallow pools, rivers,
+    // and reefs stay razor-sharp with crisp woven caustic filaments.
+    float depthFocusLodBoost = smoothstep(4.5, 14.0, waterDepth) * 1.35;
+    causticMapLod = min(causticMapLod + depthFocusLodBoost, 6.5);
 #endif
 
     // 地图不可用（模块软失败 / FFT 关闭）时退回 1.0 = 未扰动波前，与旧
@@ -623,9 +600,9 @@ vec3 evaluatePrimaryWaterReceiverCaustics(
             const vec2 sunHorizDir = horizLen > 1.0e-3
                 ? (receiverToSun.xz / horizLen)
                 : vec2(0.70710678, 0.70710678);
-            const float depthDispScale = clamp(waterDepth * 0.45, 0.15, 1.8);
+            const float depthDispScale = clamp(waterDepth * 0.48, 0.18, 2.0);
             const vec2 dispersionUv =
-                sunHorizDir * (0.65 * depthDispScale * causticTexelUv);
+                sunHorizDir * (0.95 * depthDispScale * causticTexelUv);
             naturalDensity3 = vec3(
                 textureLod(waterCausticMap, causticUv + dispersionUv, causticMapLod).r,
                 textureLod(waterCausticMap, causticUv, causticMapLod).r,
@@ -636,6 +613,40 @@ vec3 evaluatePrimaryWaterReceiverCaustics(
             float monoDensity = textureLod(waterCausticMap, causticUv, causticMapLod).r;
             naturalDensity3 = vec3(monoDensity);
         }
+
+        // 2026-12-06 清晰双尺度蜂窝光网叠加（零额外射线，仅 1 次热缓存 2D 采样）：
+        // 128 格平铺主焦散图给大波汇聚；再叠加一层旋转 27°、2.65× 高频同步漂移的
+        // 细密波纹焦散网，在浅中景拉出清澈泳池/珊瑚礁般的丝丝分明交叉网格感。
+#ifndef WATER_CAUSTIC_CRISP_FILAMENT_MESH
+#define WATER_CAUSTIC_CRISP_FILAMENT_MESH 1
+#endif
+#if WATER_CAUSTIC_CRISP_FILAMENT_MESH
+        if(receiverRayDistance < 42.0)
+        {
+            const float meshFade = (1.0 - smoothstep(18.0, 42.0, receiverRayDistance)) *
+                (1.0 - smoothstep(5.0, 12.0, waterDepth));
+            if(meshFade > 0.01)
+            {
+                // Rotate by ~27 deg and counter-drift slightly so two wave trains weave crisp cells
+                const vec2 rotUv = vec2(
+                    causticUv.x * 0.8910 - causticUv.y * 0.4540,
+                    causticUv.x * 0.4540 + causticUv.y * 0.8910
+                ) * 2.65 - causticDrift * 1.45;
+                const float fineLod = max(causticMapLod - 0.35, 0.0);
+                const float fineRaw = textureLod(waterCausticMap, rotUv, fineLod).r;
+                // Carve dark cell troughs and sharpen intersecting bright filaments
+                const float fineFilament = clamp(
+                    0.55 + max(fineRaw - 0.85, 0.0) * 1.15,
+                    0.35,
+                    2.60);
+                const vec3 baseFocus = max(naturalDensity3 - vec3(0.75), vec3(0.0));
+                const vec3 wovenDensity =
+                    mix(vec3(0.35), vec3(1.0) + baseFocus * fineFilament * 1.28,
+                        clamp(max(naturalDensity3.g, fineRaw) * 0.85, 0.0, 1.0));
+                naturalDensity3 = mix(naturalDensity3, wovenDensity, meshFade * 0.78);
+            }
+        }
+#endif
 #else
         const float causticTilePeriod = max(cam.waterFftParams.x, 1.0e-3);
         const vec2 causticUv = causticReceiverPlaneXZ / causticTilePeriod;
@@ -772,17 +783,17 @@ vec3 evaluatePrimaryWaterReceiverCaustics(
             causticDispersion);
     }
 
-    vec3 causticFocus = max(naturalDensity3 - 1.0, vec3(0.0));
-    causticFocus *= 0.88 + 0.24 * causticFocus;
+    vec3 causticFocus = max(naturalDensity3 - 0.92, vec3(0.0));
+    causticFocus *= 0.82 + 0.34 * causticFocus;
 
 #ifndef WATER_CAUSTIC_LINE_SHARPEN_HP
-#define WATER_CAUSTIC_LINE_SHARPEN_HP 135
+#define WATER_CAUSTIC_LINE_SHARPEN_HP 155
 #endif
 #if WATER_CAUSTIC_DEPTH_FOCUS
-    float shallowRamp = smoothstep(0.06, 0.38, waterDepth);
+    float shallowRamp = smoothstep(0.06, 0.35, waterDepth);
     float focusSweetSpot =
-        smoothstep(0.45, 1.4, waterDepth) * (1.0 - smoothstep(3.5, 8.0, waterDepth));
-    float focusGamma = mix(1.12, 1.45, focusSweetSpot);
+        smoothstep(0.35, 1.2, waterDepth) * (1.0 - smoothstep(4.5, 10.0, waterDepth));
+    float focusGamma = mix(1.25, 1.62, focusSweetSpot);
     causticFocus = pow(causticFocus, vec3(focusGamma)) * shallowRamp;
 #elif WATER_CAUSTIC_LINE_SHARPEN_HP > 100
     causticFocus =

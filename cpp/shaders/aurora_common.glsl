@@ -98,6 +98,63 @@ vec3 auroraRaymarch(vec3 rd, float strength, float time)
     return col.rgb * (AURORA_GAIN * strength);
 }
 
+float udsAuroraHash21(vec2 p)
+{
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float udsAuroraNoise2D(vec2 p)
+{
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = udsAuroraHash21(i);
+    float b = udsAuroraHash21(i + vec2(1.0, 0.0));
+    float c = udsAuroraHash21(i + vec2(0.0, 1.0));
+    float d = udsAuroraHash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float udsAuroraFbm2(vec2 p)
+{
+    float v = udsAuroraNoise2D(p) * 0.65;
+    v += udsAuroraNoise2D(p * 2.07 + vec2(13.7, -7.3)) * 0.35;
+    return v;
+}
+
+// UE5 UDS Aurora.uasset dual-scrolling difference curtain algorithm (ZERO arrays)
+vec3 udsAuroraRaymarch(vec3 rd, float strength, float time)
+{
+    vec2 baseUv = rd.xz / max(rd.y + 0.14, 0.10) * 0.42;
+    const int STEPS = 10;
+    const float SCALE_PER_STEP = 0.055;
+    const float AURORA_POWER = 4.2;
+    float dither = auroraDither(rd) * 0.85;
+    vec2 mov1 = vec2(time * 0.045, -time * 0.025);
+    vec2 mov2 = vec2(-time * 0.032, time * 0.038);
+
+    vec3 col = vec3(0.0);
+    for(int i = 0; i < STEPS; ++i)
+    {
+        float fi = float(i) + dither;
+        float frac = clamp(fi / float(STEPS), 0.0, 1.0);
+        vec2 testUv = baseUv * (1.0 + SCALE_PER_STEP * fi);
+        float s1 = udsAuroraFbm2(testUv + mov1);
+        float s2 = udsAuroraFbm2(testUv * 0.85 + mov2);
+        float ridge = pow(clamp(1.0 - abs(s1 - s2) * 1.65, 0.0, 1.0), AURORA_POWER);
+        float w = ridge * (1.2 - frac) * (1.0 - frac);
+        vec3 bandCol = mix(
+            mix(vec3(0.08, 0.96, 0.44), vec3(0.06, 0.72, 0.88), smoothstep(0.0, 0.55, frac)),
+            vec3(0.58, 0.16, 0.92),
+            smoothstep(0.45, 1.0, frac));
+        col += bandCol * w;
+    }
+    float horizonMask = smoothstep(0.02, 0.24, rd.y) * smoothstep(0.95, 0.25, rd.y);
+    return col * (horizonMask * 0.28 * strength);
+}
+
 // 该视线方向上的极光辐射（0 = 不画）。sunElevation < 0 表示太阳在地平线下。
 // 签名与门控语义被三个消费者共用，改动必须同时验证 rmiss / comp / rgen。
 vec3 evaluateAurora(vec3 rayDir, float sunElevation)
@@ -123,6 +180,10 @@ vec3 evaluateAurora(vec3 rayDir, float sunElevation)
         return vec3(0.0);
     }
     float time = float(cam.frameCount) * AURORA_TIME_PER_FRAME * cam.auroraParams.z;
+    if(cam.skyModelParams.x > 0.5)
+    {
+        return udsAuroraRaymarch(rayDir, gate * AURORA_EXPOSURE, time);
+    }
     return auroraRaymarch(rayDir, gate * AURORA_EXPOSURE, time);
 }
 

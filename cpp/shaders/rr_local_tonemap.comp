@@ -1,0 +1,324 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// ============================================================================
+// Low-Res Neural Local Tone Mapping (32 x 18 Bilateral Spatial-Luma MLP)
+//
+// 1 workgroup (16x16 = 256 threads) evaluates all 32x18 = 576 coarse cells,
+// runs calibrated 8 -> 16 (SiLU) -> 16 (+res, SiLU) -> 4 MLP (R2 > 0.966),
+// applies 3x3 bilateral spatial smoothing + temporal EMA. ZERO local arrays.
+// ============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0, set = 0, rgba16f) uniform readonly image2D sceneIn;
+layout(binding = 1, set = 0) readonly buffer AeState
+{
+    float exposureEV;
+    float targetEV;
+    float avgLogLuma;
+    uint sampleCount;
+    float cloudWhite;
+};
+layout(binding = 3, set = 0) uniform sampler2D depthIn;
+layout(binding = 4, set = 0, rgba16f) uniform image2D localTmImg;
+
+#include "post_display_ubo.glsl"
+
+layout(push_constant) uniform LocalTmPush
+{
+    uvec4 pc; // x=bypassNeutral, y=resetHistory, z=depthValid, w=frameCount
+};
+
+const vec3 LTM_LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+const vec4 LTM_W0_0_A = vec4(-0.416662, 0.141429, 0.156970, -0.235544);
+const vec4 LTM_W0_0_B = vec4(0.348505, -0.322063, 0.203809, 0.056384);
+const vec4 LTM_W0_1_A = vec4(-0.162957, -0.228154, -0.356616, 0.207097);
+const vec4 LTM_W0_1_B = vec4(0.136066, -0.350929, -0.222636, 0.328717);
+const vec4 LTM_W0_2_A = vec4(0.208013, -0.494692, -0.479484, -0.261539);
+const vec4 LTM_W0_2_B = vec4(-0.122875, -0.455829, 0.076808, -0.308999);
+const vec4 LTM_W0_3_A = vec4(0.629449, 0.523782, -0.097728, 0.158318);
+const vec4 LTM_W0_3_B = vec4(-0.216675, -0.539777, -0.180174, -0.554520);
+const vec4 LTM_W0_4_A = vec4(-0.080361, -0.107366, 0.318178, 0.092052);
+const vec4 LTM_W0_4_B = vec4(0.722989, 0.027593, -0.057640, 0.126277);
+const vec4 LTM_W0_5_A = vec4(-0.241317, 0.011070, 0.210224, 0.218874);
+const vec4 LTM_W0_5_B = vec4(0.350409, -0.084216, -0.159917, -0.207591);
+const vec4 LTM_W0_6_A = vec4(0.299651, 0.016807, 0.087064, -0.013558);
+const vec4 LTM_W0_6_B = vec4(-0.065512, -0.230292, 0.281966, 0.217359);
+const vec4 LTM_W0_7_A = vec4(-0.200992, 0.712886, -0.789368, 0.007340);
+const vec4 LTM_W0_7_B = vec4(0.107687, -0.115375, -0.010786, 0.211661);
+const vec4 LTM_W0_8_A = vec4(0.089099, 0.380765, 0.379413, 0.541351);
+const vec4 LTM_W0_8_B = vec4(0.194958, -0.577628, -0.027956, -0.195905);
+const vec4 LTM_W0_9_A = vec4(-0.297144, -0.417403, -0.384208, 0.194553);
+const vec4 LTM_W0_9_B = vec4(0.433728, -0.058919, 0.145986, 0.048626);
+const vec4 LTM_W0_10_A = vec4(-0.167499, -0.229504, 0.367549, 0.312320);
+const vec4 LTM_W0_10_B = vec4(0.297686, -0.042494, -0.208434, -0.136363);
+const vec4 LTM_W0_11_A = vec4(0.018879, 0.045827, 0.318031, -0.055319);
+const vec4 LTM_W0_11_B = vec4(0.301422, 0.295061, 0.038692, 0.372314);
+const vec4 LTM_W0_12_A = vec4(0.262457, -0.276010, -0.196339, 0.053228);
+const vec4 LTM_W0_12_B = vec4(-0.011302, -0.142425, -0.118625, -0.129575);
+const vec4 LTM_W0_13_A = vec4(0.097389, 0.293225, 0.374728, -0.254863);
+const vec4 LTM_W0_13_B = vec4(-0.330515, -0.086874, 0.003664, -0.383960);
+const vec4 LTM_W0_14_A = vec4(0.158626, 0.000390, -0.135272, 0.532320);
+const vec4 LTM_W0_14_B = vec4(-0.305698, -0.161988, -0.012348, -0.255336);
+const vec4 LTM_W0_15_A = vec4(0.260134, -0.147783, 0.249892, 0.005954);
+const vec4 LTM_W0_15_B = vec4(-0.156840, -0.110892, 0.213660, -0.197124);
+const vec4 LTM_B0_0 = vec4(-0.081083, -0.065883, 0.004596, -0.040274);
+const vec4 LTM_B0_1 = vec4(-0.193681, -0.106048, -0.061555, 0.017100);
+const vec4 LTM_B0_2 = vec4(-0.111241, 0.034889, -0.067561, -0.103884);
+const vec4 LTM_B0_3 = vec4(-0.102202, 0.013087, 0.003718, -0.096839);
+const vec4 LTM_W1_0_0 = vec4(-0.357493, 0.117401, 0.029830, 0.222067);
+const vec4 LTM_W1_0_1 = vec4(-0.140319, -0.317390, -0.345768, -0.268163);
+const vec4 LTM_W1_0_2 = vec4(-0.151693, 0.331338, -0.431662, -0.398561);
+const vec4 LTM_W1_0_3 = vec4(0.177312, 0.479206, -0.132966, 0.223987);
+const vec4 LTM_W1_1_0 = vec4(0.139298, 0.024218, 0.329773, -0.053997);
+const vec4 LTM_W1_1_1 = vec4(0.199366, 0.325378, 0.234706, -0.527665);
+const vec4 LTM_W1_1_2 = vec4(0.408574, -0.244180, 0.028438, 0.166532);
+const vec4 LTM_W1_1_3 = vec4(0.242562, 0.301969, 0.300184, 0.072327);
+const vec4 LTM_W1_2_0 = vec4(-0.366777, 0.163624, 0.130721, -0.456874);
+const vec4 LTM_W1_2_1 = vec4(0.451654, -0.299159, -0.091138, -1.025038);
+const vec4 LTM_W1_2_2 = vec4(-0.201753, 0.239425, -0.084154, -0.431736);
+const vec4 LTM_W1_2_3 = vec4(-0.231422, -0.267181, 0.184995, -0.125313);
+const vec4 LTM_W1_3_0 = vec4(-0.426762, -0.137917, -0.286823, -0.594891);
+const vec4 LTM_W1_3_1 = vec4(-0.273246, -0.355492, -0.455249, -0.565812);
+const vec4 LTM_W1_3_2 = vec4(-0.069372, 0.183235, 0.044062, -0.354344);
+const vec4 LTM_W1_3_3 = vec4(0.069008, -0.179735, -0.452325, -0.110794);
+const vec4 LTM_W1_4_0 = vec4(0.373792, -0.112325, 0.060252, 0.695761);
+const vec4 LTM_W1_4_1 = vec4(-0.557021, -0.251485, 0.099212, 0.185082);
+const vec4 LTM_W1_4_2 = vec4(-0.633826, -0.245597, -0.551079, 0.002276);
+const vec4 LTM_W1_4_3 = vec4(0.181849, -0.341014, 0.110674, 0.066843);
+const vec4 LTM_W1_5_0 = vec4(0.056424, -0.293674, 0.193173, -0.364601);
+const vec4 LTM_W1_5_1 = vec4(-0.145832, -0.269557, 0.168893, 0.301268);
+const vec4 LTM_W1_5_2 = vec4(-0.468963, -0.128229, -0.158442, -0.263794);
+const vec4 LTM_W1_5_3 = vec4(-0.007854, 0.362649, -0.061489, -0.221974);
+const vec4 LTM_W1_6_0 = vec4(-0.165203, -0.018829, -0.146214, 0.120496);
+const vec4 LTM_W1_6_1 = vec4(0.025533, 0.285181, -0.137289, -0.025180);
+const vec4 LTM_W1_6_2 = vec4(-0.215807, 0.103131, -0.067327, -0.093394);
+const vec4 LTM_W1_6_3 = vec4(-0.019172, -0.350708, -0.167261, 0.232952);
+const vec4 LTM_W1_7_0 = vec4(-0.064335, 0.235334, 0.259694, 0.027167);
+const vec4 LTM_W1_7_1 = vec4(0.146773, -0.460854, 0.113078, -0.194214);
+const vec4 LTM_W1_7_2 = vec4(0.004123, -0.066854, -0.184582, 0.129098);
+const vec4 LTM_W1_7_3 = vec4(0.224378, -0.447015, 0.221478, -0.183014);
+const vec4 LTM_W1_8_0 = vec4(0.136640, 0.547959, 0.148961, 0.044042);
+const vec4 LTM_W1_8_1 = vec4(0.280435, -0.191917, -0.172978, 0.453177);
+const vec4 LTM_W1_8_2 = vec4(0.242433, 0.229417, 0.519821, 0.433057);
+const vec4 LTM_W1_8_3 = vec4(0.392790, 0.343612, -0.234072, 0.030780);
+const vec4 LTM_W1_9_0 = vec4(-0.220176, 0.060744, -0.030642, 0.244076);
+const vec4 LTM_W1_9_1 = vec4(-0.032496, -0.042834, -0.054850, 0.355800);
+const vec4 LTM_W1_9_2 = vec4(-0.009219, -0.592977, 0.216430, 0.380931);
+const vec4 LTM_W1_9_3 = vec4(0.240971, 0.208745, -0.279871, 0.284580);
+const vec4 LTM_W1_10_0 = vec4(-0.438519, -0.172708, 0.038312, -0.307114);
+const vec4 LTM_W1_10_1 = vec4(-0.406111, -0.223185, -0.348028, 0.067432);
+const vec4 LTM_W1_10_2 = vec4(-0.339935, 0.381491, 0.001557, -0.405906);
+const vec4 LTM_W1_10_3 = vec4(0.163855, 0.351861, -0.386252, -0.024661);
+const vec4 LTM_W1_11_0 = vec4(0.169901, 0.075461, -0.293300, -0.439349);
+const vec4 LTM_W1_11_1 = vec4(-0.228707, 0.203399, 0.236379, -0.300496);
+const vec4 LTM_W1_11_2 = vec4(0.100083, 0.567872, 0.118653, -0.493297);
+const vec4 LTM_W1_11_3 = vec4(0.231795, -0.395271, 0.443304, -0.302869);
+const vec4 LTM_W1_12_0 = vec4(0.270841, 0.454260, -0.085092, -0.015473);
+const vec4 LTM_W1_12_1 = vec4(0.130969, -0.141247, 0.341606, -0.626744);
+const vec4 LTM_W1_12_2 = vec4(0.026996, 0.644475, 0.054804, -0.135334);
+const vec4 LTM_W1_12_3 = vec4(0.241831, -0.507204, 0.257053, -0.105415);
+const vec4 LTM_W1_13_0 = vec4(0.114550, -0.690792, -0.218277, -0.341921);
+const vec4 LTM_W1_13_1 = vec4(0.166589, 0.037107, -0.304461, -0.367381);
+const vec4 LTM_W1_13_2 = vec4(0.324239, 0.393636, -0.048112, -0.140630);
+const vec4 LTM_W1_13_3 = vec4(0.205279, -0.490379, -0.334091, 0.290459);
+const vec4 LTM_W1_14_0 = vec4(-0.095983, 0.343851, -0.308805, 0.056318);
+const vec4 LTM_W1_14_1 = vec4(-0.131898, 0.044757, 0.154560, 0.253567);
+const vec4 LTM_W1_14_2 = vec4(0.413116, 0.217634, -0.132172, -0.422322);
+const vec4 LTM_W1_14_3 = vec4(0.219357, 0.066591, 0.459852, -0.386809);
+const vec4 LTM_W1_15_0 = vec4(0.190318, -0.400283, 0.174893, -0.025621);
+const vec4 LTM_W1_15_1 = vec4(-0.989955, -0.109683, -0.344632, -0.097024);
+const vec4 LTM_W1_15_2 = vec4(-0.184048, -0.652643, -0.516583, -0.382435);
+const vec4 LTM_W1_15_3 = vec4(0.012895, 0.211563, 0.047715, -0.396847);
+const vec4 LTM_B1_0 = vec4(-0.012519, -0.052347, 0.046079, 0.039251);
+const vec4 LTM_B1_1 = vec4(-0.003696, -0.036763, -0.042138, -0.019210);
+const vec4 LTM_B1_2 = vec4(-0.039848, 0.034213, -0.034832, -0.035193);
+const vec4 LTM_B1_3 = vec4(0.038057, 0.020579, 0.028834, -0.001021);
+const vec4 LTM_W2_0_0 = vec4(0.090339, 0.390021, 0.645116, 0.241034);
+const vec4 LTM_W2_0_1 = vec4(-0.277176, 0.009109, 0.102133, 0.150138);
+const vec4 LTM_W2_0_2 = vec4(-0.112662, -0.259427, -0.021762, 0.363491);
+const vec4 LTM_W2_0_3 = vec4(0.067268, 0.392537, -0.037839, -0.136672);
+const vec4 LTM_W2_1_0 = vec4(-0.072540, -0.200122, -0.069039, -0.281485);
+const vec4 LTM_W2_1_1 = vec4(-0.099999, -0.165975, -0.135571, -0.229339);
+const vec4 LTM_W2_1_2 = vec4(0.095079, 0.194068, 0.005516, 0.064144);
+const vec4 LTM_W2_1_3 = vec4(0.053677, -0.203307, 0.337950, 0.030364);
+const vec4 LTM_W2_2_0 = vec4(-0.208298, -0.194212, -0.117361, -0.225773);
+const vec4 LTM_W2_2_1 = vec4(0.233287, -0.084936, 0.035648, -0.139452);
+const vec4 LTM_W2_2_2 = vec4(0.169521, 0.120395, -0.364813, -0.168672);
+const vec4 LTM_W2_2_3 = vec4(0.332577, -0.149015, -0.243271, -0.440178);
+const vec4 LTM_B2 = vec4(0.019864, 0.002197, 0.038655, 0.000000);
+
+vec4 ltmSilu4(vec4 z)
+{
+    vec4 zc = clamp(z, vec4(-16.0), vec4(16.0));
+    return zc / (vec4(1.0) + exp(-zc));
+}
+
+vec3 evalLocalTmMlp(vec4 x0, vec4 x1)
+{
+    vec4 h0_0 = ltmSilu4(vec4(
+        dot(LTM_W0_0_A, x0) + dot(LTM_W0_0_B, x1),
+        dot(LTM_W0_1_A, x0) + dot(LTM_W0_1_B, x1),
+        dot(LTM_W0_2_A, x0) + dot(LTM_W0_2_B, x1),
+        dot(LTM_W0_3_A, x0) + dot(LTM_W0_3_B, x1)) + LTM_B0_0);
+    vec4 h0_1 = ltmSilu4(vec4(
+        dot(LTM_W0_4_A, x0) + dot(LTM_W0_4_B, x1),
+        dot(LTM_W0_5_A, x0) + dot(LTM_W0_5_B, x1),
+        dot(LTM_W0_6_A, x0) + dot(LTM_W0_6_B, x1),
+        dot(LTM_W0_7_A, x0) + dot(LTM_W0_7_B, x1)) + LTM_B0_1);
+    vec4 h0_2 = ltmSilu4(vec4(
+        dot(LTM_W0_8_A, x0) + dot(LTM_W0_8_B, x1),
+        dot(LTM_W0_9_A, x0) + dot(LTM_W0_9_B, x1),
+        dot(LTM_W0_10_A, x0) + dot(LTM_W0_10_B, x1),
+        dot(LTM_W0_11_A, x0) + dot(LTM_W0_11_B, x1)) + LTM_B0_2);
+    vec4 h0_3 = ltmSilu4(vec4(
+        dot(LTM_W0_12_A, x0) + dot(LTM_W0_12_B, x1),
+        dot(LTM_W0_13_A, x0) + dot(LTM_W0_13_B, x1),
+        dot(LTM_W0_14_A, x0) + dot(LTM_W0_14_B, x1),
+        dot(LTM_W0_15_A, x0) + dot(LTM_W0_15_B, x1)) + LTM_B0_3);
+
+    vec4 h1_0 = ltmSilu4(vec4(
+        dot(LTM_W1_0_0, h0_0) + dot(LTM_W1_0_1, h0_1) + dot(LTM_W1_0_2, h0_2) + dot(LTM_W1_0_3, h0_3),
+        dot(LTM_W1_1_0, h0_0) + dot(LTM_W1_1_1, h0_1) + dot(LTM_W1_1_2, h0_2) + dot(LTM_W1_1_3, h0_3),
+        dot(LTM_W1_2_0, h0_0) + dot(LTM_W1_2_1, h0_1) + dot(LTM_W1_2_2, h0_2) + dot(LTM_W1_2_3, h0_3),
+        dot(LTM_W1_3_0, h0_0) + dot(LTM_W1_3_1, h0_1) + dot(LTM_W1_3_2, h0_2) + dot(LTM_W1_3_3, h0_3)) + LTM_B1_0) + h0_0;
+    vec4 h1_1 = ltmSilu4(vec4(
+        dot(LTM_W1_4_0, h0_0) + dot(LTM_W1_4_1, h0_1) + dot(LTM_W1_4_2, h0_2) + dot(LTM_W1_4_3, h0_3),
+        dot(LTM_W1_5_0, h0_0) + dot(LTM_W1_5_1, h0_1) + dot(LTM_W1_5_2, h0_2) + dot(LTM_W1_5_3, h0_3),
+        dot(LTM_W1_6_0, h0_0) + dot(LTM_W1_6_1, h0_1) + dot(LTM_W1_6_2, h0_2) + dot(LTM_W1_6_3, h0_3),
+        dot(LTM_W1_7_0, h0_0) + dot(LTM_W1_7_1, h0_1) + dot(LTM_W1_7_2, h0_2) + dot(LTM_W1_7_3, h0_3)) + LTM_B1_1) + h0_1;
+    vec4 h1_2 = ltmSilu4(vec4(
+        dot(LTM_W1_8_0, h0_0) + dot(LTM_W1_8_1, h0_1) + dot(LTM_W1_8_2, h0_2) + dot(LTM_W1_8_3, h0_3),
+        dot(LTM_W1_9_0, h0_0) + dot(LTM_W1_9_1, h0_1) + dot(LTM_W1_9_2, h0_2) + dot(LTM_W1_9_3, h0_3),
+        dot(LTM_W1_10_0, h0_0) + dot(LTM_W1_10_1, h0_1) + dot(LTM_W1_10_2, h0_2) + dot(LTM_W1_10_3, h0_3),
+        dot(LTM_W1_11_0, h0_0) + dot(LTM_W1_11_1, h0_1) + dot(LTM_W1_11_2, h0_2) + dot(LTM_W1_11_3, h0_3)) + LTM_B1_2) + h0_2;
+    vec4 h1_3 = ltmSilu4(vec4(
+        dot(LTM_W1_12_0, h0_0) + dot(LTM_W1_12_1, h0_1) + dot(LTM_W1_12_2, h0_2) + dot(LTM_W1_12_3, h0_3),
+        dot(LTM_W1_13_0, h0_0) + dot(LTM_W1_13_1, h0_1) + dot(LTM_W1_13_2, h0_2) + dot(LTM_W1_13_3, h0_3),
+        dot(LTM_W1_14_0, h0_0) + dot(LTM_W1_14_1, h0_1) + dot(LTM_W1_14_2, h0_2) + dot(LTM_W1_14_3, h0_3),
+        dot(LTM_W1_15_0, h0_0) + dot(LTM_W1_15_1, h0_1) + dot(LTM_W1_15_2, h0_2) + dot(LTM_W1_15_3, h0_3)) + LTM_B1_3) + h0_3;
+
+    float o0 = dot(LTM_W2_0_0, h1_0) + dot(LTM_W2_0_1, h1_1) + dot(LTM_W2_0_2, h1_2) + dot(LTM_W2_0_3, h1_3) + LTM_B2.x;
+    float o1 = dot(LTM_W2_1_0, h1_0) + dot(LTM_W2_1_1, h1_1) + dot(LTM_W2_1_2, h1_2) + dot(LTM_W2_1_3, h1_3) + LTM_B2.y;
+    float o2 = dot(LTM_W2_2_0, h1_0) + dot(LTM_W2_2_1, h1_1) + dot(LTM_W2_2_2, h1_2) + dot(LTM_W2_2_3, h1_3) + LTM_B2.z;
+    return vec3(clamp(o0, -0.45, 0.55), clamp(o1, 0.0, 0.35), clamp(o2, 0.0, 0.45));
+}
+
+shared vec4 s_ltm[18][32];
+shared float s_logL[18][32];
+
+void main()
+{
+    uint tid = gl_LocalInvocationIndex;
+    ivec2 imgSize = imageSize(sceneIn);
+    float totalEV = exposureEV + post.exposureParams.x;
+    float expScale = exp2(clamp(totalEV, -12.0, 12.0));
+    float globalLogL = avgLogLuma + totalEV;
+    ivec2 depthSize = textureSize(depthIn, 0);
+
+    for(uint idx = tid; idx < 576u; idx += 256u)
+    {
+        int cx = int(idx & 31u);
+        int cy = int(idx >> 5u);
+        if(pc.x != 0u || imgSize.x <= 0 || imgSize.y <= 0)
+        {
+            s_ltm[cy][cx] = vec4(0.0);
+            s_logL[cy][cx] = 0.0;
+            continue;
+        }
+
+        float sumLog = 0.0;
+        float sumLogSq = 0.0;
+        float shadowCnt = 0.0;
+        float hlCnt = 0.0;
+        float skyCnt = 0.0;
+        float peakLog = -8.0;
+
+        for(int sy = 0; sy < 4; ++sy)
+        {
+            for(int sx = 0; sx < 4; ++sx)
+            {
+                vec2 uv = vec2(
+                    (float(cx) + (float(sx) + 0.5) * 0.25) / 32.0,
+                    (float(cy) + (float(sy) + 0.5) * 0.25) / 18.0);
+                ivec2 p = clamp(ivec2(uv * vec2(imgSize)), ivec2(0), imgSize - ivec2(1));
+                vec3 rgb = max(imageLoad(sceneIn, p).rgb, vec3(0.0));
+                if(any(isnan(rgb)) || any(isinf(rgb))) rgb = vec3(0.0);
+                float yEx = dot(rgb, LTM_LUMA) * expScale;
+                float l = clamp(log2(max(yEx, 1.0e-4)), -10.0, 10.0);
+                sumLog += l;
+                sumLogSq += l * l;
+                peakLog = max(peakLog, l);
+                if(yEx < 0.08) shadowCnt += 1.0;
+                if(yEx > 1.20) hlCnt += 1.0;
+                if(pc.z != 0u && depthSize.x > 0 && depthSize.y > 0)
+                {
+                    ivec2 dp = clamp(ivec2(uv * vec2(depthSize)), ivec2(0), depthSize - ivec2(1));
+                    if(texelFetch(depthIn, dp, 0).r <= 1.0e-5) skyCnt += 1.0;
+                }
+            }
+        }
+
+        float meanLog = sumLog * (1.0 / 16.0);
+        float varLog = max(sumLogSq * (1.0 / 16.0) - meanLog * meanLog, 0.0);
+        float stdLog = sqrt(varLog);
+        vec4 x0 = vec4(
+            clamp(meanLog / 6.0, -1.0, 1.0),
+            clamp((meanLog - globalLogL) / 4.0, -1.0, 1.0),
+            clamp(stdLog / 2.5, 0.0, 1.0),
+            shadowCnt * (1.0 / 16.0));
+        vec4 x1 = vec4(
+            hlCnt * (1.0 / 16.0),
+            skyCnt * (1.0 / 16.0),
+            clamp(totalEV / 4.0, -1.0, 1.0),
+            clamp(max(peakLog, 0.0) / 6.0, 0.0, 1.0));
+        vec3 pred = evalLocalTmMlp(x0, x1);
+        // 2026-12-11：暗场景/夜晚衰减局部色调映射的暗部正向提亮（保留高光压缩 pred.z），
+        // 避免全局 AE 提亮后 LTM 再把黑夜和深阴影二次洗亮 +0.35~0.43 EV；白天高反差不变。
+        float ltmDarkSuppress = 1.0 - smoothstep(-3.2, -5.8, avgLogLuma) * 0.78;
+        float ltmEvSuppress = 1.0 - smoothstep(0.55, 1.65, totalEV) * 0.75;
+        float darkLiftScale = max(0.15, min(ltmDarkSuppress, ltmEvSuppress));
+        if(pred.x > 0.0) pred.x *= darkLiftScale;
+        pred.y *= darkLiftScale;
+        s_ltm[cy][cx] = vec4(pred, meanLog);
+        s_logL[cy][cx] = meanLog;
+    }
+    barrier();
+
+    for(uint idx = tid; idx < 576u; idx += 256u)
+    {
+        int cx = int(idx & 31u);
+        int cy = int(idx >> 5u);
+        if(pc.x != 0u)
+        {
+            imageStore(localTmImg, ivec2(cx, cy), vec4(0.0));
+            continue;
+        }
+
+        float centerLog = s_logL[cy][cx];
+        vec3 acc = vec3(0.0);
+        float wSum = 0.0;
+        for(int dy = -1; dy <= 1; ++dy)
+        {
+            int ny = clamp(cy + dy, 0, 17);
+            for(int dx = -1; dx <= 1; ++dx)
+            {
+                int nx = clamp(cx + dx, 0, 31);
+                float dL = s_logL[ny][nx] - centerLog;
+                float w = exp(-dL * dL * 1.15);
+                acc += s_ltm[ny][nx].rgb * w;
+                wSum += w;
+            }
+        }
+        vec4 smoothed = vec4(acc / max(wSum, 1.0e-4), centerLog);
+        vec4 prev = (pc.y != 0u) ? smoothed : imageLoad(localTmImg, ivec2(cx, cy));
+        if(any(isnan(prev)) || any(isinf(prev))) prev = smoothed;
+        vec4 outVal = mix(prev, smoothed, (pc.y != 0u) ? 1.0 : 0.12);
+        outVal.x = clamp(outVal.x, -0.45, 0.55);
+        outVal.y = clamp(outVal.y, 0.0, 0.35);
+        outVal.z = clamp(outVal.z, 0.0, 0.45);
+        imageStore(localTmImg, ivec2(cx, cy), outVal);
+    }
+}

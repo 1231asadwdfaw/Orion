@@ -217,6 +217,8 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_cleanup(JNIEnv*,jcla
 
         // 2026-11-05 B：K1/K2 拆分资源
         destroyK1LandingBuffer();
+        destroyGlassHandoffBuffer();
+        destroyTranslucentCausticResources();
         // P2 跨腿材质复用中转 buffer（binding 94）
         destroyMatReuseBuffer();
         destroyK2iCompactResources();
@@ -430,6 +432,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_cleanup(JNIEnv*,jcla
         destroyEntityPbrFallbackResources();
         destroyWaterCausticResources();
         destroyWaterCausticMapResources();
+        destroyWaterVolumeLutResources();
 #if 0
         destroyWaterFoamResources();
 #endif
@@ -462,6 +465,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_cleanup(JNIEnv*,jcla
 
         g_sectionBLAS.clear();
         ++g_terrainBlasMutationSerial;
+        g_sectionBlasTopologyVersion.fetch_add(1u, std::memory_order_relaxed);
 
         destroyBlasCompactionResources();
         destroyGeomGpuTimestampResources();
@@ -511,6 +515,9 @@ destroySharcUpdatePipeline();
 
         }
         destroyRcasResources();
+        destroyLocalToneMapResources();
+        destroyCameraFxResources();
+        destroyCameraFxPipeline();
         destroyBloomResources();
         if(g_bloomSampler != VK_NULL_HANDLE)
         {
@@ -798,6 +805,28 @@ destroySharcUpdatePipeline();
             );
 
             g_aeStateMemory =
+                VK_NULL_HANDLE;
+        }
+
+        if(g_aeNeuralWeightsBuffer)
+        {
+            vkDestroyBuffer(
+                g_device,
+                g_aeNeuralWeightsBuffer,
+                nullptr
+            );
+            g_aeNeuralWeightsBuffer =
+                VK_NULL_HANDLE;
+        }
+
+        if(g_aeNeuralWeightsMemory)
+        {
+            vkFreeMemory(
+                g_device,
+                g_aeNeuralWeightsMemory,
+                nullptr
+            );
+            g_aeNeuralWeightsMemory =
                 VK_NULL_HANDLE;
         }
 

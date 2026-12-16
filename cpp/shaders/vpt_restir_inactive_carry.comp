@@ -1,0 +1,629 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// 2026-12-16 Batch 6: Zero-ray Compute pass for ReSTIR DI inactive-pixel temporal
+// reservoir carryover + spatial material packing (enableRtxdiReuseForInactivePixels).
+// Runs in Wave 2 CONCURRENTLY with K2-Loc-NEE (which now launches ONLY the ~30%
+// active sparse pixels instead of 100% of screen pixels -> ~3.3x fewer RT threads).
+// Strictly zero local arrays (funcArr=0), zero ray tracing, bit-exact proxy target
+// and receiver validation matching rt_test.rgen::evaluateVPTDirectLightReservoirTail.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 2, set = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+#include "local_light_profile.glsl"
+
+const uint VLI_PAGE_TABLE_CAPACITY = 8192u;
+const uint VLI_PAGE_WORDS = 4096u;
+const float LOCAL_LIGHT_ENERGY_SCALE = 0.35;
+const float VPT_LOCAL_MAX_DISTANCE = 30.0;
+const float VPT_LOCAL_FADE_START_FRACTION = 0.40;
+const float BSDF_LOCAL_DIFFUSE_SCALE = 0.92;
+const float VPT_DIRECT_WRS_HISTORY_LENGTH = 4.0;
+const float VPT_DIRECT_WRS_NORMAL_COSINE = 0.80;
+const float VPT_SCREEN_POSITION_EPSILON = 0.35;
+const float VPT_SCREEN_JITTER_MATCH_PIXELS = 0.75;
+const uint RT_STATE_GLASS_HANDOFF_BIT = 1u << 13u;
+
+layout(std430, binding = 22, set = 0) readonly buffer PageTable
+{
+    uint words[];
+} vliPageTableBuffer;
+
+layout(std430, binding = 23, set = 0) readonly buffer VLIPagesBuffer
+{
+    uint words[];
+} vliPagesBuffer;
+
+struct VPTDirectHistory
+{
+    vec4 radianceAndSampleCount;
+    vec4 hitPositionAndValid;
+    vec4 normalAndPadding;
+    vec4 reservoirNormalAndPadding;
+};
+
+layout(std430, binding = 26, set = 0) buffer VPTDirectHistoryBuffer0
+{
+    VPTDirectHistory entries[];
+} vptDirectHistoryBuffer0;
+
+layout(std430, binding = 27, set = 0) buffer VPTDirectHistoryBuffer1
+{
+    VPTDirectHistory entries[];
+} vptDirectHistoryBuffer1;
+
+layout(binding = 78, set = 0, r8ui) uniform readonly uimage2D sparseActiveMaskImage;
+
+struct PTLandingRecord
+{
+    vec4 a;
+    uvec4 b;
+    uvec4 c;
+    vec4 d;
+};
+
+layout(std430, binding = 88, set = 0) buffer PTLandingSSBO
+{
+    PTLandingRecord ptLandingRecords[];
+};
+
+struct MatReuseRecord
+{
+    uvec4 a;
+    uvec4 b;
+};
+
+layout(std430, binding = 94, set = 0) readonly buffer MatReuseSSBO
+{
+    MatReuseRecord matReuseRecords[];
+};
+
+struct GlassHandoffRecord
+{
+    vec4 a;
+    vec4 b;
+    vec4 c;
+    vec4 d;
+};
+
+layout(std430, binding = 110, set = 0) readonly buffer GlassHandoffSSBO
+{
+    GlassHandoffRecord glassHandoffRecords[];
+};
+
+layout(push_constant) uniform CarryPush
+{
+    uvec4 params; // x = width, y = height
+};
+
+uint ptLandingSlotCount()
+{
+    return uint(max(1, int(clamp(cam.rtSampleParams.x, 0.5, 4.0) + 0.5)));
+}
+
+VPTDirectHistory vptReadPrevHistory(uint index)
+{
+    return (cam.historyReadIndex == 0u)
+        ? vptDirectHistoryBuffer0.entries[index]
+        : vptDirectHistoryBuffer1.entries[index];
+}
+
+void vptWriteCurrHistory(uint index, VPTDirectHistory val)
+{
+    if(cam.historyReadIndex == 0u)
+    {
+        vptDirectHistoryBuffer1.entries[index] = val;
+    }
+    else
+    {
+        vptDirectHistoryBuffer0.entries[index] = val;
+    }
+}
+
+void vptInvalidateCurrHistory(uint index)
+{
+    if(cam.historyReadIndex == 0u)
+    {
+        vptDirectHistoryBuffer1.entries[index].hitPositionAndValid.w = 0.0;
+    }
+    else
+    {
+        vptDirectHistoryBuffer0.entries[index].hitPositionAndValid.w = 0.0;
+    }
+}
+
+vec3 ptOctDecode(vec2 e)
+{
+    vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
+    if(v.z < 0.0)
+    {
+        vec2 sgn = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * sgn;
+    }
+    float l = dot(v, v);
+    return l > 1.0e-8 ? v * inversesqrt(l) : vec3(0.0, 1.0, 0.0);
+}
+
+vec2 ptOctEncode(vec3 n)
+{
+    vec3 v = n / max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-8);
+    if(v.z < 0.0)
+    {
+        vec2 sgn = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * sgn;
+    }
+    return clamp(v.xy, vec2(-1.0), vec2(1.0));
+}
+
+uint ptEncodeAxisFace(vec3 faceN)
+{
+    if(dot(faceN, faceN) < 0.25)
+    {
+        return 6u;
+    }
+    vec3 a = abs(faceN);
+    if(a.x >= a.y && a.x >= a.z) return faceN.x > 0.0 ? 0u : 1u;
+    if(a.y >= a.z) return faceN.y > 0.0 ? 2u : 3u;
+    return faceN.z > 0.0 ? 4u : 5u;
+}
+
+vec3 unpackAlbedoUnorm(uint p)
+{
+    uint e = p >> 24u;
+    vec3 rgb = unpackUnorm4x8(p).rgb;
+    if(e == 0u)
+    {
+        return rgb;
+    }
+    return rgb * exp2(float(int(e) - 128) * 0.125);
+}
+
+uint vliHash32(ivec3 sectionCoord)
+{
+    uint h = uint(sectionCoord.x) * 0x8da6b343u;
+    h ^= uint(sectionCoord.y) * 0xd8163841u;
+    h ^= uint(sectionCoord.z) * 0xcb1ab31fu;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return h;
+}
+
+bool vliLookupSectionPage(ivec3 sectionCoord, out uint pageIndex)
+{
+    uint slot = vliHash32(sectionCoord) & (VLI_PAGE_TABLE_CAPACITY - 1u);
+    for(uint probe = 0u; probe < VLI_PAGE_TABLE_CAPACITY; ++probe)
+    {
+        uint base = slot * 4u;
+        uint pagePlusOne = vliPageTableBuffer.words[base + 3u];
+        if(pagePlusOne == 0u)
+        {
+            pageIndex = 0u;
+            return false;
+        }
+        if(
+            int(vliPageTableBuffer.words[base + 0u]) == sectionCoord.x &&
+            int(vliPageTableBuffer.words[base + 1u]) == sectionCoord.y &&
+            int(vliPageTableBuffer.words[base + 2u]) == sectionCoord.z
+        )
+        {
+            pageIndex = pagePlusOne - 1u;
+            return true;
+        }
+        slot = (slot + 1u) & (VLI_PAGE_TABLE_CAPACITY - 1u);
+    }
+    pageIndex = 0u;
+    return false;
+}
+
+bool vptReadSourceVoxel(ivec3 worldBlock, out uint source)
+{
+    ivec3 sectionCoord = worldBlock >> 4;
+    uint pageIndex;
+    if(!vliLookupSectionPage(sectionCoord, pageIndex))
+    {
+        source = 0u;
+        return false;
+    }
+    ivec3 local = worldBlock & 15;
+    uint index = uint(local.x) + 16u * (uint(local.z) + 16u * uint(local.y));
+    source = vliPagesBuffer.words[pageIndex * VLI_PAGE_WORDS + index];
+    return true;
+}
+
+bool vptValidateCachedEmitterVoxel(vec3 candidateSample, uint cachedEmission, uint cachedTypeCode)
+{
+    if(cachedEmission == 0u)
+    {
+        return false;
+    }
+    ivec3 emitterBlock = ivec3(floor(candidateSample));
+    uint sourceWord = 0u;
+    if(!vptReadSourceVoxel(emitterBlock, sourceWord))
+    {
+        return false;
+    }
+    uint liveEmission = (sourceWord >> 2u) & 15u;
+    uint liveTypeCode = (sourceWord >> 6u) & 31u;
+    return liveEmission == cachedEmission && liveTypeCode == cachedTypeCode;
+}
+
+vec3 vptGeometricFaceNormalFromRayFast(vec3 hitPos, vec3 rayDirection)
+{
+    vec3 direction = normalize(rayDirection);
+    ivec3 blockOutside = ivec3(floor(hitPos - direction * 1.0e-3));
+    ivec3 blockInside = ivec3(floor(hitPos + direction * 1.0e-3));
+    ivec3 delta = blockInside - blockOutside;
+    int crossCount = int(delta.x != 0) + int(delta.y != 0) + int(delta.z != 0);
+    if(crossCount == 0)
+    {
+        return vec3(0.0);
+    }
+    if(crossCount == 1)
+    {
+        if(delta.x != 0) return vec3(delta.x > 0 ? -1.0 : 1.0, 0.0, 0.0);
+        if(delta.y != 0) return vec3(0.0, delta.y > 0 ? -1.0 : 1.0, 0.0);
+        return vec3(0.0, 0.0, delta.z > 0 ? -1.0 : 1.0);
+    }
+    vec3 f = fract(hitPos);
+    vec3 dPlane = min(f, vec3(1.0) - f);
+    if(delta.x != 0 && (delta.y == 0 || dPlane.x <= dPlane.y) && (delta.z == 0 || dPlane.x <= dPlane.z))
+    {
+        return vec3(delta.x > 0 ? -1.0 : 1.0, 0.0, 0.0);
+    }
+    if(delta.y != 0 && (delta.z == 0 || dPlane.y <= dPlane.z))
+    {
+        return vec3(0.0, delta.y > 0 ? -1.0 : 1.0, 0.0);
+    }
+    return vec3(0.0, 0.0, delta.z > 0 ? -1.0 : 1.0);
+}
+
+float localLightIntensity()
+{
+    float user = uintBitsToFloat(cam.historyPadding1) - 1.0;
+    return (user >= 0.0 && user <= 16.0) ? user : 1.0;
+}
+
+float vptLocalLightRangeScale()
+{
+    float user = cam.rainWallParams1.w;
+    return (user >= 0.05 && user <= 8.0) ? user : 1.0;
+}
+
+float vptLocalLightRange(uint typeCode, float emissionLevel)
+{
+    float base = localLightProfileBaseRange(typeCode, emissionLevel);
+    return clamp(base * vptLocalLightRangeScale(), 1.5, VPT_LOCAL_MAX_DISTANCE);
+}
+
+float vptLocalLightRangeFade(float distanceToLight, uint typeCode, float emissionLevel)
+{
+    float range = vptLocalLightRange(typeCode, emissionLevel);
+    return 1.0 - smoothstep(
+        range * VPT_LOCAL_FADE_START_FRACTION,
+        range,
+        distanceToLight
+    );
+}
+
+float vptLocalLightDistanceAttenuation(float distanceToLight)
+{
+    return 0.55 / (1.0 + 0.18 * distanceToLight +
+        0.025 * distanceToLight * distanceToLight);
+}
+
+float vptCarryProxyTarget(
+    vec3 hitPos,
+    vec3 N,
+    vec3 viewDir,
+    float albedoLuma,
+    float specProxyGain,
+    bool geomKnown,
+    vec3 geomFace,
+    vec3 emitterCenter,
+    uint emission,
+    uint typeCode
+)
+{
+    if(emission == 0u)
+    {
+        return 0.0;
+    }
+    vec3 toLight = emitterCenter - hitPos;
+    float distSq = dot(toLight, toLight);
+    if(distSq <= 1.0e-6)
+    {
+        return 0.0;
+    }
+    float distanceToLight = sqrt(distSq);
+    float emissionLevel = float(emission);
+    if(distanceToLight > vptLocalLightRange(typeCode, emissionLevel))
+    {
+        return 0.0;
+    }
+    vec3 lightDir = toLight / distanceToLight;
+    float clampedCos = max(dot(N, lightDir), 0.0);
+    if(geomKnown)
+    {
+        clampedCos = min(clampedCos, max(dot(geomFace, lightDir), 0.0));
+    }
+    if(clampedCos <= 0.0 && distanceToLight > 1.5)
+    {
+        return 0.0;
+    }
+    float effCos = max(clampedCos, 0.05);
+
+    float brdfProxy = albedoLuma * BSDF_LOCAL_DIFFUSE_SCALE * effCos;
+    if(specProxyGain > 0.0)
+    {
+        vec3 halfVec = viewDir + lightDir;
+        float halfLen = length(halfVec);
+        if(halfLen > 1.0e-6)
+        {
+            vec3 H = halfVec / halfLen;
+            float ndoth = max(dot(N, H), 0.0);
+            float nh2 = ndoth * ndoth;
+            float nh4 = nh2 * nh2;
+            float nh16 = nh4 * nh4 * nh4 * nh4;
+            brdfProxy += specProxyGain * nh16 * effCos;
+        }
+    }
+
+    float scale = 3.2 * LOCAL_LIGHT_ENERGY_SCALE * localLightIntensity() *
+        localLightProfileBrightness(typeCode, emissionLevel) *
+        vptLocalLightDistanceAttenuation(distanceToLight) *
+        vptLocalLightRangeFade(distanceToLight, typeCode, emissionLevel);
+    vec3 lightColor = localLightProfileColor(typeCode);
+    float lightLuma = max(dot(lightColor, vec3(0.2126, 0.7152, 0.0722)), 1.0e-4);
+    return lightLuma * scale * brdfProxy;
+}
+
+float vptJitterCompensatedPositionEpsilon(vec3 hitPosition, float renderH)
+{
+    vec2 jitterCurrent = cam.cloudLightParams.xy;
+    vec2 jitterPrevious = cam.historyParams.xy;
+    float jitterPixels = max(
+        abs(jitterCurrent.x - jitterPrevious.x),
+        abs(jitterCurrent.y - jitterPrevious.y)
+    );
+    float focalPixels = renderH / (2.0 * max(tan(cam.cameraParams.z * 0.5), 0.05));
+    vec3 cameraForward = normalize(-cam.viewInverse[2].xyz);
+    float hitViewDepth = max(dot(hitPosition - cam.viewInverse[3].xyz, cameraForward), 0.0);
+    return VPT_SCREEN_POSITION_EPSILON +
+        (jitterPixels + VPT_SCREEN_JITTER_MATCH_PIXELS) * hitViewDepth / max(focalPixels, 1.0);
+}
+
+void main()
+{
+    const ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
+    const int width = int(params.x);
+    const int height = int(params.y);
+    if(pixelCoord.x >= width || pixelCoord.y >= height)
+    {
+        return;
+    }
+
+    // Only run on inactive sparse pixels when ReSTIR DI + inactiveReuse are active.
+    if(cam.sparseParams.x < 0.5 || cam.sparseParams.z <= 0.5)
+    {
+        return;
+    }
+    const float sparseRate = cam.sparseParams.y;
+    if(sparseRate <= 0.0 || sparseRate >= 100.0)
+    {
+        return;
+    }
+
+    const ivec2 blockCoord = ivec2(pixelCoord.x >> 2, pixelCoord.y >> 1);
+    const uint bitIndex = (uint(pixelCoord.y & 1) << 2u) | uint(pixelCoord.x & 3);
+    const uint maskVal = imageLoad(sparseActiveMaskImage, blockCoord).r;
+    if(((maskVal >> bitIndex) & 1u) != 0u)
+    {
+        // Active pixels are owned by K2-Loc-NEE.
+        return;
+    }
+
+    const float rtUserSpp = clamp(cam.rtSampleParams.x, 0.5, 4.0);
+    if(rtUserSpp < 1.0 &&
+       (((uint(pixelCoord.x) + uint(pixelCoord.y)) & 1u) != (cam.frameCount & 1u)))
+    {
+        return;
+    }
+
+    const uint linearIdx = uint(pixelCoord.y) * params.x + uint(pixelCoord.x);
+    const uint slotCount = ptLandingSlotCount();
+    const uint landingIdx = linearIdx * slotCount;
+    if(ptLandingRecords[landingIdx].a.x <= 0.5)
+    {
+        return;
+    }
+
+    const MatReuseRecord mr = matReuseRecords[linearIdx];
+    if(cam.matReuseAb.x == 0u || ((mr.b.w >> 24u) != ((cam.frameCount % 255u) + 1u)))
+    {
+        // Rare fallback pixels are handled by K2-Loc-NEE.
+        return;
+    }
+    const uint hitClass = (mr.a.y >> 3u) & 0x3u;
+    if(hitClass == 1u)
+    {
+        return;
+    }
+
+    const float primaryHitDistance = max(uintBitsToFloat(mr.a.x), 0.0);
+    const bool isGlassHandoff = (mr.a.y & RT_STATE_GLASS_HANDOFF_BIT) != 0u;
+
+    vec3 rayOrigin;
+    vec3 rayDir;
+    if(isGlassHandoff)
+    {
+        const GlassHandoffRecord gh = glassHandoffRecords[linearIdx];
+        rayOrigin = gh.a.xyz;
+        rayDir = gh.b.xyz;
+    }
+    else
+    {
+        const vec2 jitter = cam.cloudLightParams.xy;
+        const vec2 inUV = (vec2(pixelCoord) + vec2(0.5) + jitter) / vec2(float(width), float(height));
+        vec2 ndc = inUV * 2.0 - 1.0;
+        ndc.y = -ndc.y;
+        const vec4 target = cam.projInverse * vec4(ndc.x, ndc.y, 1.0, 1.0);
+        const vec3 viewTarget = abs(target.w) > 1.0e-6 ? (target.xyz / target.w) : target.xyz;
+        const float vtLenSq = dot(viewTarget, viewTarget);
+        const vec3 rayDirView = vtLenSq > 1.0e-12
+            ? viewTarget * inversesqrt(vtLenSq)
+            : vec3(0.0, 0.0, -1.0);
+        rayOrigin = cam.viewInverse[3].xyz;
+        rayDir = normalize((cam.viewInverse * vec4(rayDirView, 0.0)).xyz);
+    }
+
+    // Must match rgen_main_body.glsl:1764 (geometric hitPos without parallaxRayTravel).
+    const vec3 hitPos = rayOrigin + rayDir * primaryHitDistance;
+    const vec3 N = ptOctDecode(unpackSnorm2x16(mr.b.x));
+    const vec3 geomFace = vptGeometricFaceNormalFromRayFast(hitPos, rayDir);
+    const bool geomKnown = dot(geomFace, geomFace) > 0.25;
+    const vec3 receiverNormal = geomKnown ? normalize(geomFace) : N;
+
+    const vec3 camPos = cam.viewInverse[3].xyz;
+    const vec3 toCam = camPos - hitPos;
+    const float camDist = length(toCam);
+    const vec3 viewDir = camDist > 1.0e-6 ? (toCam / camDist) : vec3(0.0, 1.0, 0.0);
+
+    const vec3 albedo = unpackAlbedoUnorm(mr.a.z);
+    const vec2 rf = unpackHalf2x16(mr.a.w);
+    const float roughness = clamp(rf.x, 0.05, 1.0);
+    const int f0MetalCode = int(round(clamp(rf.y, 0.0, 1.0) * 255.0));
+    const bool isMetal = (f0MetalCode >= 230);
+    const float metallic = isMetal ? 1.0 : 0.0;
+    const vec3 f0 = isMetal ? albedo : vec3(float(f0MetalCode) / 255.0);
+
+    const vec3 luminanceWeights = vec3(0.2126, 0.7152, 0.0722);
+    const float albedoLuma = max(dot(max(albedo, vec3(0.0)), luminanceWeights), 0.04);
+    const float specProxyGain = max(max(f0.r, max(f0.g, f0.b)), 0.04) *
+        (1.0 - clamp(roughness, 0.0, 1.0)) * 0.5;
+
+    bool hasHistory = false;
+    float hM = 0.0;
+    float hW = 0.0;
+    float hTargetAtCurr = 0.0;
+    float histSampleAge = 0.0;
+    vec3 hSample = vec3(0.0);
+    uint hEmission = 0u;
+    uint hTypeCode = 0u;
+    float hPackedTrans = uintBitsToFloat(0x3f800000u | 255u | (255u << 8u) | (127u << 16u));
+
+    if(cam.historyValid != 0u)
+    {
+        vec4 prevClip = cam.prevViewProj * vec4(hitPos, 1.0);
+        if(prevClip.w > 1.0e-5)
+        {
+            vec2 ndc = prevClip.xy / prevClip.w;
+            vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if(all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0))))
+            {
+                ivec2 prevPx = clamp(ivec2(floor(uv * vec2(float(width), float(height)))),
+                                     ivec2(0), ivec2(width - 1, height - 1));
+                uint prevIdx = uint(prevPx.y) * params.x + uint(prevPx.x);
+                VPTDirectHistory probe = vptReadPrevHistory(prevIdx);
+                if(probe.hitPositionAndValid.w >= 1.5 && probe.hitPositionAndValid.y >= 0.5)
+                {
+                    float posEps = vptJitterCompensatedPositionEpsilon(hitPos, float(height));
+                    float planeEps = clamp(0.015 * camDist, 0.05, 0.25);
+                    vec3 delta = probe.normalAndPadding.xyz - hitPos;
+                    vec3 rawHistN = probe.reservoirNormalAndPadding.xyz;
+                    float histNLenSq = dot(rawHistN, rawHistN);
+                    if(dot(delta, delta) <= posEps * posEps &&
+                       abs(dot(delta, receiverNormal)) <= planeEps &&
+                       histNLenSq > 1.0e-8 &&
+                       dot(rawHistN * inversesqrt(histNLenSq), receiverNormal) >= VPT_DIRECT_WRS_NORMAL_COSINE)
+                    {
+                        float candW = max(probe.hitPositionAndValid.x, 0.0);
+                        float candM = clamp(probe.hitPositionAndValid.y, 1.0, VPT_DIRECT_WRS_HISTORY_LENGTH);
+                        uint hPackedId = uint(probe.radianceAndSampleCount.w + 0.5);
+                        uint candEm = hPackedId >> 5u;
+                        uint candTc = hPackedId & 31u;
+                        vec3 candSample = probe.radianceAndSampleCount.xyz;
+                        bool voxelOk = (candW <= 0.0) ||
+                            vptValidateCachedEmitterVoxel(candSample, candEm, candTc);
+                        if(voxelOk)
+                        {
+                            if(candW > 0.0 && candEm > 0u)
+                            {
+                                vec3 candCenter = floor(candSample) + vec3(0.5);
+                                float targetNow = vptCarryProxyTarget(
+                                    hitPos, N, viewDir, albedoLuma, specProxyGain,
+                                    geomKnown, geomFace, candCenter, candEm, candTc
+                                );
+                                if(targetNow > 1.0e-6)
+                                {
+                                    hasHistory = true;
+                                    hSample = candSample;
+                                    hEmission = candEm;
+                                    hTypeCode = candTc;
+                                    hTargetAtCurr = targetNow;
+                                    hW = min(candW, 20.0);
+                                    histSampleAge = clamp(probe.reservoirNormalAndPadding.w, 0.0, 32.0);
+                                    float stagCap = max(
+                                        1.0,
+                                        VPT_DIRECT_WRS_HISTORY_LENGTH /
+                                            (1.0 + 0.65 * max(histSampleAge - 1.0, 0.0)));
+                                    hM = min(candM, stagCap);
+                                    hPackedTrans = probe.hitPositionAndValid.z;
+                                }
+                            }
+                            else
+                            {
+                                hasHistory = true;
+                                hW = 0.0;
+                                hM = min(candM, 2.0);
+                                hTargetAtCurr = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if(hasHistory)
+    {
+        float storedM = (hW > 0.0) ? min(hM, VPT_DIRECT_WRS_HISTORY_LENGTH) : min(hM, 2.0);
+        float storedAge = (hW > 0.0 && hEmission > 0u)
+            ? min(histSampleAge + 1.0, 32.0)
+            : 0.0;
+        VPTDirectHistory outHist;
+        outHist.radianceAndSampleCount = vec4(hSample, float((hEmission << 5u) | hTypeCode));
+        outHist.hitPositionAndValid = vec4(hW, storedM, hPackedTrans, 3.0);
+        outHist.normalAndPadding = vec4(hitPos, hTargetAtCurr);
+        outHist.reservoirNormalAndPadding = vec4(receiverNormal, storedAge);
+        vptWriteCurrHistory(linearIdx, outHist);
+
+        if(cam.sparseParams.x >= 1.5)
+        {
+            uint faceCode = ptEncodeAxisFace(geomFace);
+            vec3 safeN = dot(N, N) > 1.0e-8 ? normalize(N) : vec3(0.0, 1.0, 0.0);
+            uvec4 packedC;
+            packedC.x = packUnorm4x8(vec4(clamp(albedo, 0.0, 1.0), clamp(roughness, 0.0, 1.0)));
+            packedC.y = packUnorm4x8(vec4(clamp(max(f0, vec3(0.0)), 0.0, 1.0), clamp(metallic, 0.0, 1.0)));
+            packedC.z = packSnorm2x16(ptOctEncode(safeN));
+            packedC.w = faceCode | 8u | (0x5au << 24u); // hasPbr=true, pixelActive=false
+            ptLandingRecords[landingIdx].c = packedC;
+        }
+        else
+        {
+            ptLandingRecords[landingIdx].c.w = 0u;
+        }
+    }
+    else
+    {
+        vptInvalidateCurrHistory(linearIdx);
+        ptLandingRecords[landingIdx].c.w = 0u;
+    }
+}

@@ -24,6 +24,15 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform usampler2DArray causticAccum;
 layout(r16f, set = 0, binding = 1) uniform writeonly image2DArray causticOutput;
+layout(std140, set = 0, binding = 2) uniform WaterCausticNeuralWeights
+{
+    uvec4 W0[32];
+    uvec4 b0[2];
+    uvec4 W1[32];
+    uvec4 b1[2];
+    uvec4 W2[8];
+    uvec4 b2[1];
+} causticNn;
 
 layout(push_constant) uniform WaterCausticMapPush
 {
@@ -31,25 +40,40 @@ layout(push_constant) uniform WaterCausticMapPush
     vec4 params;         // w = 解析强度（百分之一，100 = 1.0）
 } pc;
 
-const uint CAUSTIC_RESOLUTION = 1024u;
-const int RES_I = 1024;
+#include "water_caustic_mlp_common.glsl"
 
-// 5×5 二项核（[1 4 6 4 1]ᵀ × [1 4 6 4 1] / 256）：可分离、C1、无负数。
-const float KERNEL[5] = float[](1.0, 4.0, 6.0, 4.0, 1.0);
+#ifndef WATER_CAUSTIC_NEURAL_RESOLVE
+#define WATER_CAUSTIC_NEURAL_RESOLVE 1
+#endif
+// 2026-12-14 HPWater 焦散重做：新波面模式（pc.params.w > 0.5）改用 HPWater 亮度保边 À-trous
+// 3x3 滤波替代旧 Phillips 噪声谱 MLP，消除碎颗粒同时保留圆润液态焦散网丝。回退：置 0。
+#ifndef WATER_CAUSTIC_HP_RESOLVE
+#define WATER_CAUSTIC_HP_RESOLVE 1
+#endif
 
-uint loadWrapped(ivec2 p, int layer)
+float causticLogEncode(float v)
 {
-    const ivec2 wrapped = ivec2(
-        (p.x % RES_I + RES_I) % RES_I,
-        (p.y % RES_I + RES_I) % RES_I);
-    return texelFetch(causticAccum, ivec3(wrapped, layer), 0).r;
+    return clamp(log2(1.0 + max(v, 0.0)) / 3.5, 0.0, 1.0);
 }
 
-// 软膝压缩：knee 以下线性（斜率 1），knee 以上单调、C1、向 ceiling 渐近。
-float compressDensity(float raw)
+const uint CAUSTIC_RESOLUTION = 1024u;
+const int RES_I = 1024;
+const int RES_MASK = 1023;
+
+// 2026-12-06 清晰网格焦散 resolve：
+// 配合 2x2 亚像素定点泼溅（1 光子 = 16），把原来的 5x5 宽模糊（25 次采样）
+// 收紧为 3x3 中心锐利核（9 次采样，带宽降 64%！）+ 非锐化亮脊增强（Unsharp Ridge），
+// 压深暗谷并锐化蜂窝光丝边缘。
+uint loadWrapped(ivec2 p, int layer)
 {
-    const float KNEE = 2.0;
-    const float CEILING = 6.0;
+    return texelFetch(causticAccum, ivec3(p.x & RES_MASK, p.y & RES_MASK, layer), 0).r;
+}
+
+// 软膝压缩：HPWater 模式略抬高 knee=2.8 / ceiling=10.0 保住液态焦散亮丝 HDR 锋利高光。
+float compressDensity(float raw, bool hpMode)
+{
+    const float KNEE = hpMode ? 2.8 : 2.4;
+    const float CEILING = hpMode ? 10.0 : 8.0;
     if(raw <= KNEE)
     {
         return raw;
@@ -68,21 +92,106 @@ void main()
         return;
     }
 
-    float sum = 0.0;
-    float weightSum = 0.0;
-    for(int j = 0; j < 5; ++j)
+    const float cC  = float(loadWrapped(texel, layer));
+    const float cL  = float(loadWrapped(texel + ivec2(-1,  0), layer));
+    const float cR  = float(loadWrapped(texel + ivec2( 1,  0), layer));
+    const float cD  = float(loadWrapped(texel + ivec2( 0, -1), layer));
+    const float cU  = float(loadWrapped(texel + ivec2( 0,  1), layer));
+    const float cDL = float(loadWrapped(texel + ivec2(-1, -1), layer));
+    const float cDR = float(loadWrapped(texel + ivec2( 1, -1), layer));
+    const float cUL = float(loadWrapped(texel + ivec2(-1,  1), layer));
+    const float cUR = float(loadWrapped(texel + ivec2( 1,  1), layer));
+
+    const float vC  = cC  * (1.0 / 16.0);
+    const float vL  = cL  * (1.0 / 16.0);
+    const float vR  = cR  * (1.0 / 16.0);
+    const float vD  = cD  * (1.0 / 16.0);
+    const float vU  = cU  * (1.0 / 16.0);
+    const float vDL = cDL * (1.0 / 16.0);
+    const float vDR = cDR * (1.0 / 16.0);
+    const float vUL = cUL * (1.0 / 16.0);
+    const float vUR = cUR * (1.0 / 16.0);
+    const float ringMean = (2.0 * (vL + vR + vD + vU) + (vDL + vDR + vUL + vUR)) * (1.0 / 12.0);
+
+    const bool hpMode = (pc.params.w > 0.5);
+    float resolvedRaw = 0.0;
+
+#if WATER_CAUSTIC_HP_RESOLVE
+    if(hpMode)
     {
-        for(int i = 0; i < 5; ++i)
+        // HPWater À-trous 亮度保边滤波（对照 HPWaterCausticCompute.compute::AtrousDenoiseFirst）：
+        // 亮度权重压制跨亮丝渗色，平滑光子泼溅残余颗粒，平水 v==1 恒为精确 1.0。
+        const float invSigma = 1.0 / max(0.45 + 0.55 * vC, 0.45);
+        const float wC  = 4.0;
+        const float wL  = 2.0 * exp(-abs(vL  - vC) * invSigma);
+        const float wR  = 2.0 * exp(-abs(vR  - vC) * invSigma);
+        const float wD  = 2.0 * exp(-abs(vD  - vC) * invSigma);
+        const float wU  = 2.0 * exp(-abs(vU  - vC) * invSigma);
+        const float wDL = 1.0 * exp(-abs(vDL - vC) * invSigma);
+        const float wDR = 1.0 * exp(-abs(vDR - vC) * invSigma);
+        const float wUL = 1.0 * exp(-abs(vUL - vC) * invSigma);
+        const float wUR = 1.0 * exp(-abs(vUR - vC) * invSigma);
+        const float wSum = wC + wL + wR + wD + wU + wDL + wDR + wUL + wUR;
+        const float hpAvg =
+            (vC * wC + vL * wL + vR * wR + vD * wD + vU * wU +
+             vDL * wDL + vDR * wDR + vUL * wUL + vUR * wUR) / max(wSum, 1.0e-4);
+        resolvedRaw = max(hpAvg + (vC - ringMean) * 0.28, 0.0);
+    }
+    else
+#endif
+    {
+        // 紧致 3x3 中心加权平均（归一化：权重和 20 × 定点因子 16 = 320）
+        const float sharpAvg =
+            (cC * 8.0 + (cL + cR + cD + cU) * 2.0 + (cDL + cDR + cUL + cUR) * 1.0) * (1.0 / 320.0);
+        // 周边均值（不含中心）用于非锐化网格亮脊反差增强
+        const float ringAvg =
+            ((cL + cR + cD + cU) * 2.0 + (cDL + cDR + cUL + cUR) * 1.0) * (1.0 / 192.0);
+        resolvedRaw = max(sharpAvg + (sharpAvg - ringAvg) * 0.55, 0.0);
+
+#if WATER_CAUSTIC_NEURAL_RESOLVE
         {
-            const float w = KERNEL[i] * KERNEL[j];
-            sum += float(loadWrapped(texel + ivec2(i - 2, j - 2), layer)) * w;
-            weightSum += w;
+            const float crossMean = 0.25 * (vL + vR + vD + vU);
+            const float diagMean  = 0.25 * (vDL + vDR + vUL + vUR);
+            const float localMax  = max(vC, max(max(max(vL, vR), max(vD, vU)), max(max(vDL, vDR), max(vUL, vUR))));
+            const float localMin  = min(vC, min(min(min(vL, vR), min(vD, vU)), min(min(vDL, vDR), min(vUL, vUR))));
+            const float localMean = (vC + vL + vR + vD + vU + vDL + vDR + vUL + vUR) * (1.0 / 9.0);
+            const float d0 = vC - localMean, d1 = vL - localMean, d2 = vR - localMean;
+            const float d3 = vD - localMean, d4 = vU - localMean, d5 = vDL - localMean;
+            const float d6 = vDR - localMean, d7 = vUL - localMean, d8 = vUR - localMean;
+            const float localStd = sqrt((d0*d0 + d1*d1 + d2*d2 + d3*d3 + d4*d4 + d5*d5 + d6*d6 + d7*d7 + d8*d8) * (1.0 / 9.0));
+            const float ridgeCurv = -((vL + vR - 2.0 * vC) + (vD + vU - 2.0 * vC)) * 0.25 / max(localMean + 0.35, 0.35);
+
+            const vec4 in0 = vec4(causticLogEncode(vC), causticLogEncode(crossMean), causticLogEncode(diagMean), causticLogEncode(localMax));
+            const vec4 in1 = vec4(
+                causticLogEncode(localMin),
+                clamp((vC - crossMean) / max(crossMean + 0.35, 0.35), -1.0, 1.0),
+                clamp((crossMean - diagMean) / max(diagMean + 0.35, 0.35), -1.0, 1.0),
+                clamp(localStd / max(localMean + 0.35, 0.35), 0.0, 1.5));
+            const vec4 in2 = vec4(
+                clamp((vR - vL) / max(crossMean + 0.35, 0.35), -1.0, 1.0),
+                clamp((vU - vD) / max(crossMean + 0.35, 0.35), -1.0, 1.0),
+                clamp((vUR - vDL) / max(diagMean + 0.35, 0.35), -1.0, 1.0),
+                clamp((vUL - vDR) / max(diagMean + 0.35, 0.35), -1.0, 1.0));
+            const vec4 in3 = vec4(
+                clamp(pc.sunDirection.y, 0.0, 1.0),
+                clamp(abs(pc.sunDirection.x), 0.0, 1.0),
+                clamp(abs(pc.sunDirection.z), 0.0, 1.0),
+                clamp(ridgeCurv, -1.0, 1.0));
+
+            float sharpW, ridgeBoost, troughScale, hdrScale;
+            evalWaterCausticMLP4(in0, in1, in2, in3, sharpW, ridgeBoost, troughScale, hdrScale);
+            if(sharpW == sharpW && ridgeBoost == ridgeBoost && troughScale == troughScale && hdrScale == hdrScale)
+            {
+                const float baseMix = mix(crossMean, vC, sharpW);
+                resolvedRaw = clamp(baseMix * troughScale + max(vC - ringMean, 0.0) * ridgeBoost, 0.0, 16.0) * hdrScale;
+            }
         }
+#endif
     }
 
-    const float density = compressDensity(sum / weightSum);
+    const float density = compressDensity(resolvedRaw, hpMode);
     imageStore(
         causticOutput,
         ivec3(texel, layer),
-        vec4(max(density, 0.20), 0.0, 0.0, 1.0));
+        vec4(max(density, 0.05), 0.0, 0.0, 1.0));
 }

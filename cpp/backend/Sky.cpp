@@ -3,6 +3,16 @@
 
 #include "OrionInternal.h"
 #include "TrackingHooks.h"
+#include "SkyNeuralWeights.h"
+#include "SkyNeuralWeightsUds.h"
+#include <algorithm>
+#include <cmath>
+
+static VkBuffer g_skyNeuralWeightsBuffer = VK_NULL_HANDLE;
+static VkDeviceMemory g_skyNeuralWeightsMemory = VK_NULL_HANDLE;
+static VkBuffer g_skyNeuralWeightsUdsBuffer = VK_NULL_HANDLE;
+static VkDeviceMemory g_skyNeuralWeightsUdsMemory = VK_NULL_HANDLE;
+static int g_skyAppliedUdsMode = -1;
 
 VkImage g_hilTransmittanceImage = VK_NULL_HANDLE;
 VkDeviceMemory g_hilTransmittanceMemory = VK_NULL_HANDLE;
@@ -312,7 +322,7 @@ void recordAerialLutInternal(VkCommandBuffer cmd)
 
 // Dirty-tracking state for runtime LUTs
 constexpr float SKY_LUT_PHASE_EPS = 3.2e-4f;
-constexpr uint32_t SKY_LUT_MAX_STALE_FRAMES = 6u;
+constexpr uint32_t SKY_LUT_MAX_STALE_FRAMES = 12u;
 
 bool g_skyLutValid = false;
 float g_skyLutPhase = 0.0f;
@@ -321,6 +331,16 @@ uint32_t g_skyLutStaleFrames = 0u;
 
 bool g_atmoMediumValid = false;
 uint64_t g_atmoMediumHash = 0ull;
+
+} // namespace
+
+void invalidateSkyLuts()
+{
+    g_skyLutValid = false;
+    g_atmoMediumValid = false;
+}
+
+namespace {
 
 uint64_t fnvFoldBytes(uint64_t hash, const void* data, size_t size)
 {
@@ -340,6 +360,32 @@ uint64_t atmoMediumParamHash(const CameraUBO* ubo)
     hash = fnvFoldBytes(hash, &ubo->atmoParams0[0], sizeof(float) * 2u);
     hash = fnvFoldBytes(hash, &ubo->atmoParams0[3], sizeof(float));
     hash = fnvFoldBytes(hash, &ubo->atmoParams2[0], sizeof(float) * 2u);
+    const uint32_t isUds = (ubo->skyModelParams[0] > 0.5f) ? 1u : 0u;
+    hash = fnvFoldBytes(hash, &isUds, sizeof(isUds));
+    if(isUds != 0u)
+    {
+        hash = fnvFoldBytes(hash, &ubo->atmoParams0[2], sizeof(float));
+        const float phase = ubo->historyParamsPadding1;
+        const float angle = (phase - std::floor(phase)) * 6.28318530718f;
+        const float sunEl = 0.81915204429f * std::sin(angle);
+        const int32_t qSunEl = static_cast<int32_t>(std::lround(sunEl * 180.0f));
+        const float cc = (ubo->cloudParams[7] >= 0.5f)
+            ? std::clamp(ubo->cloudParams[2], 0.0f, 1.0f) : 0.0f;
+        const int32_t qCc = static_cast<int32_t>(std::lround(cc * 200.0f));
+        const float rainSkyScale = (ubo->skyModelParams[3] > 0.0f)
+            ? ubo->skyModelParams[3] : 1.0f;
+        const float rain = std::clamp(ubo->weatherParams[0] * rainSkyScale, 0.0f, 1.0f);
+        const float thunder = std::clamp(ubo->weatherParams[1], 0.0f, 1.0f);
+        const float dust = std::clamp(ubo->skyModelParams[1], 0.0f, 1.0f);
+        const int32_t qRain = static_cast<int32_t>(std::lround(rain * 100.0f));
+        const int32_t qThunder = static_cast<int32_t>(std::lround(thunder * 100.0f));
+        const int32_t qDust = static_cast<int32_t>(std::lround(dust * 100.0f));
+        hash = fnvFoldBytes(hash, &qSunEl, sizeof(qSunEl));
+        hash = fnvFoldBytes(hash, &qCc, sizeof(qCc));
+        hash = fnvFoldBytes(hash, &qRain, sizeof(qRain));
+        hash = fnvFoldBytes(hash, &qThunder, sizeof(qThunder));
+        hash = fnvFoldBytes(hash, &qDust, sizeof(qDust));
+    }
     return hash;
 }
 
@@ -349,6 +395,8 @@ uint64_t skyLutParamHash(const CameraUBO* ubo)
     hash = fnvFoldBytes(hash, ubo->skyParams, sizeof(ubo->skyParams));
     hash = fnvFoldBytes(hash, ubo->skyModelParams, sizeof(ubo->skyModelParams));
     hash = fnvFoldBytes(hash, ubo->weatherParams, sizeof(ubo->weatherParams));
+    hash = fnvFoldBytes(hash, &ubo->cloudParams[2], sizeof(float));
+    hash = fnvFoldBytes(hash, &ubo->cloudParams[7], sizeof(float));
     hash = fnvFoldBytes(hash, ubo->auroraParams, sizeof(ubo->auroraParams));
     hash = fnvFoldBytes(hash, ubo->moonParams, sizeof(ubo->moonParams));
     hash = fnvFoldBytes(hash, ubo->atmoParams0, sizeof(ubo->atmoParams0));
@@ -375,12 +423,16 @@ bool skyLutNeedsRebuild(const CameraUBO* ubo)
     }
     const float rainAmount = std::fabs(ubo->weatherParams[0]);
     const float thunderAmount = std::fabs(ubo->weatherParams[1]);
-    float auroraAmount = 0.0f;
-    for(int i = 0; i < 4; ++i)
-    {
-        auroraAmount += std::fabs(ubo->auroraParams[i]);
-    }
-    if(rainAmount > 1.0e-3f || thunderAmount > 1.0e-3f || auroraAmount > 1.0e-3f)
+    // 2026-12-10 Round 2A #4: 与 aurora_common.glsl 严格对齐——仅主世界夜间
+    // (sunEl < 0.06) 且 auroraStrength*brightness > 0.001 时极光才会绘制，
+    // 避免 auroraFlowSpeed/coldBiomeFactor 导致大白天每帧强制重烘天空 LUT。
+    const float phase = ubo->historyParamsPadding1;
+    const float angle = (phase - std::floor(phase)) * 6.28318530718f;
+    const float sunEl = 0.81915204429f * std::sin(angle);
+    const bool isOverworld = (std::fabs(ubo->weatherParams[2] - 1.0f) < 0.25f);
+    const float auroraStrength = ubo->auroraParams[0] * ubo->auroraParams[1];
+    const bool auroraVisible = isOverworld && (auroraStrength > 1.0e-3f) && (sunEl < 0.06f);
+    if(rainAmount > 1.0e-3f || thunderAmount > 1.0e-3f || auroraVisible)
     {
         return true;
     }
@@ -702,7 +754,7 @@ void createSkyAtmosphereResources()
     check(vkCreateSampler(g_device, &samplerInfo, nullptr, &g_skyAtmosphereSampler),
         "sky atmosphere sampler create failed");
 
-    VkDescriptorSetLayoutBinding bindings[8]{};
+    VkDescriptorSetLayoutBinding bindings[9]{};
     bindings[0] = { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u,
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     bindings[1] = { 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
@@ -719,20 +771,22 @@ void createSkyAtmosphereResources()
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     bindings[7] = { 7u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    bindings[8] = { 8u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u,
+        VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     static_assert(
-        sizeof(bindings) / sizeof(bindings[0]) == 8u,
+        sizeof(bindings) / sizeof(bindings[0]) == 9u,
         "sky atmosphere set layout: update this assert with bindings[]"
     );
     VkDescriptorSetLayoutCreateInfo layoutInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
     };
-    layoutInfo.bindingCount = 8u;
+    layoutInfo.bindingCount = 9u;
     layoutInfo.pBindings = bindings;
     check(vkCreateDescriptorSetLayout(g_device, &layoutInfo, nullptr,
         &g_skyAtmosphereSetLayout), "sky atmosphere set layout failed");
 
     VkDescriptorPoolSize poolSizes[3] = {
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2u },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5u }
     };
@@ -770,7 +824,7 @@ void createSkyAtmosphereResources()
     hilInfos[1].imageView = g_hilMultiScatterView;
     hilInfos[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     hilInfos[2].sampler = g_hilLutSampler;
-    hilInfos[2].imageView = g_hilMultiScatterView;
+    hilInfos[2].imageView = g_skyAerialView;
     hilInfos[2].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     VkDescriptorImageInfo starMapInfo{};
     starMapInfo.imageView = g_starMapTextureView != VK_NULL_HANDLE
@@ -784,7 +838,28 @@ void createSkyAtmosphereResources()
     endSkyAtlasInfo.sampler = g_endSkyAtlasSampler != VK_NULL_HANDLE
         ? g_endSkyAtlasSampler : g_atlasSampler;
     endSkyAtlasInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkWriteDescriptorSet writes[8] = {
+    if(g_skyNeuralWeightsBuffer == VK_NULL_HANDLE)
+    {
+        const SkyNeuralWeightsUbo skyWeights = getTrainedSkyNeuralWeights();
+        uploadDeviceLocalBufferOnce(&skyWeights, sizeof(SkyNeuralWeightsUbo),
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            g_skyNeuralWeightsBuffer, g_skyNeuralWeightsMemory);
+    }
+    if(g_skyNeuralWeightsUdsBuffer == VK_NULL_HANDLE)
+    {
+        const SkyNeuralWeightsUdsUbo udsSkyWeights = getTrainedUdsSkyNeuralWeights();
+        uploadDeviceLocalBufferOnce(&udsSkyWeights, sizeof(SkyNeuralWeightsUdsUbo),
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            g_skyNeuralWeightsUdsBuffer, g_skyNeuralWeightsUdsMemory);
+    }
+    const int wantUds = (g_udsSkyCloudMode.load() == 1) ? 1 : 0;
+    g_skyAppliedUdsMode = wantUds;
+    VkDescriptorBufferInfo skyNnInfo{};
+    skyNnInfo.buffer = wantUds ? g_skyNeuralWeightsUdsBuffer : g_skyNeuralWeightsBuffer;
+    skyNnInfo.offset = 0u;
+    skyNnInfo.range = sizeof(SkyNeuralWeightsUbo);
+
+    VkWriteDescriptorSet writes[9] = {
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
             g_skyAtmosphereDescriptorSet, 0u, 0u, 1u,
             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &cameraInfo, nullptr },
@@ -808,9 +883,12 @@ void createSkyAtmosphereResources()
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &starMapInfo, nullptr, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
             g_skyAtmosphereDescriptorSet, 7u, 0u, 1u,
-            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &endSkyAtlasInfo, nullptr, nullptr }
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &endSkyAtlasInfo, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+            g_skyAtmosphereDescriptorSet, 8u, 0u, 1u,
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &skyNnInfo, nullptr }
     };
-    vkUpdateDescriptorSets(g_device, 8u, writes, 0u, nullptr);
+    vkUpdateDescriptorSets(g_device, 9u, writes, 0u, nullptr);
 
     updateSkyRayDescriptors();
     RTLog("[SKY] equirectangular SkyView targets created (256x128)");
@@ -867,6 +945,33 @@ void recordSkyAtmosphere(VkCommandBuffer cmd)
     }
 
     const CameraUBO* skyLutUbo = static_cast<const CameraUBO*>(g_cameraUboMapped);
+
+    const int wantUdsSky = (g_udsSkyCloudMode.load() == 1) ? 1 : 0;
+    if(wantUdsSky != g_skyAppliedUdsMode && g_skyAtmosphereDescriptorSet != VK_NULL_HANDLE)
+    {
+        FGDeviceWaitIdle(g_device);
+        if(wantUdsSky && g_skyNeuralWeightsUdsBuffer == VK_NULL_HANDLE)
+        {
+            const SkyNeuralWeightsUdsUbo udsSkyWeights = getTrainedUdsSkyNeuralWeights();
+            uploadDeviceLocalBufferOnce(&udsSkyWeights, sizeof(SkyNeuralWeightsUdsUbo),
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                g_skyNeuralWeightsUdsBuffer, g_skyNeuralWeightsUdsMemory);
+        }
+        VkDescriptorBufferInfo skyNnInfo{};
+        skyNnInfo.buffer = (wantUdsSky && g_skyNeuralWeightsUdsBuffer != VK_NULL_HANDLE)
+            ? g_skyNeuralWeightsUdsBuffer : g_skyNeuralWeightsBuffer;
+        skyNnInfo.offset = 0u;
+        skyNnInfo.range = sizeof(SkyNeuralWeightsUbo);
+        VkWriteDescriptorSet writeNn{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+            g_skyAtmosphereDescriptorSet, 8u, 0u, 1u,
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &skyNnInfo, nullptr
+        };
+        vkUpdateDescriptorSets(g_device, 1u, &writeNn, 0u, nullptr);
+        g_skyAppliedUdsMode = wantUdsSky;
+        g_atmoMediumValid = false;
+        g_skyLutValid = false;
+    }
 
     if(skyLutUbo != nullptr)
     {
@@ -947,6 +1052,15 @@ void recordSkyAtmosphere(VkCommandBuffer cmd)
 void destroySkyAtmosphereResources()
 {
     destroyHillaireLutResources();
+    if(g_skyNeuralWeightsBuffer) vkDestroyBuffer(g_device, g_skyNeuralWeightsBuffer, nullptr);
+    if(g_skyNeuralWeightsMemory) vkFreeMemory(g_device, g_skyNeuralWeightsMemory, nullptr);
+    if(g_skyNeuralWeightsUdsBuffer) vkDestroyBuffer(g_device, g_skyNeuralWeightsUdsBuffer, nullptr);
+    if(g_skyNeuralWeightsUdsMemory) vkFreeMemory(g_device, g_skyNeuralWeightsUdsMemory, nullptr);
+    g_skyNeuralWeightsBuffer = VK_NULL_HANDLE;
+    g_skyNeuralWeightsMemory = VK_NULL_HANDLE;
+    g_skyNeuralWeightsUdsBuffer = VK_NULL_HANDLE;
+    g_skyNeuralWeightsUdsMemory = VK_NULL_HANDLE;
+    g_skyAppliedUdsMode = -1;
     if(g_skyAtmospherePipeline) vkDestroyPipeline(g_device, g_skyAtmospherePipeline, nullptr);
     if(g_skyAtmospherePipelineLayout) vkDestroyPipelineLayout(g_device, g_skyAtmospherePipelineLayout, nullptr);
     if(g_skyAtmosphereDescriptorPool) vkDestroyDescriptorPool(g_device, g_skyAtmosphereDescriptorPool, nullptr);

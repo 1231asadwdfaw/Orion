@@ -320,7 +320,7 @@ vec3 evaluateGlassReceiverDeterministicLocalLighting(
         vptLocalLightRangeFade(bestDistance, bestTypeCode, bestEmission);
 
     return
-        vliDecodeEmitterColor(bestTypeCode) *
+        vliDecodeEmitterColor(bestTypeCode) * selectedGuideFilter(bestEmitterBlock, float(bestEmission)) *
         radianceScale *
         NdotL *
         glassVisibility *

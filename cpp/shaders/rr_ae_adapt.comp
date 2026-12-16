@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 
 // ============================================================================
 // rr_ae_adapt.comp —— 自动曝光适应（2026-11-29 重写为 applied-EV 单一语义）
@@ -40,6 +41,27 @@ buffer AeState
 
 layout(binding = 2, set = 0, r32f)
 writeonly uniform image2D dlssExposureImage;
+
+#ifndef RR_AE_NEURAL_RESIDUAL
+#define RR_AE_NEURAL_RESIDUAL 1
+#endif
+
+layout(std140, binding = 3) uniform CameraUBO
+{
+#include "camera_ubo.glsl"
+} cam;
+
+layout(std140, binding = 4) uniform AeNeuralWeights
+{
+    uvec4 W0[32];
+    uvec4 b0[2];
+    uvec4 W1[32];
+    uvec4 b1[2];
+    uvec4 W2[8];
+    uvec4 b2[1];
+} aeNn;
+
+#include "ae_neural_mlp_common.glsl"
 
 layout(push_constant) uniform AeParams
 {
@@ -110,9 +132,29 @@ void main()
     }
 
     uint total = 0u;
+    float rawSum = 0.0;
+    float rawSumSq = 0.0;
+    uint band0 = 0u, band1 = 0u, band2 = 0u, band3 = 0u;
+    uint band4 = 0u, band5 = 0u, band6 = 0u, band7 = 0u;
     for(uint i = 0u; i < AE_BIN_COUNT; ++i)
     {
-        total += bins[i];
+        uint c = bins[i];
+        total += c;
+#if RR_AE_NEURAL_RESIDUAL
+        float fc = float(c);
+        float bc = binCenter(i);
+        rawSum += fc * bc;
+        rawSumSq += fc * bc * bc;
+        uint b = i >> 5u;
+        if(b == 0u) band0 += c;
+        else if(b == 1u) band1 += c;
+        else if(b == 2u) band2 += c;
+        else if(b == 3u) band3 += c;
+        else if(b == 4u) band4 += c;
+        else if(b == 5u) band5 += c;
+        else if(b == 6u) band6 += c;
+        else band7 += c;
+#endif
     }
 
     if(total == 0u)
@@ -128,8 +170,53 @@ void main()
     }
 
     // ---- 修剪平均（排除太阳 / 极暗角）--------------------------------------
-    float lowFrac = clamp(ae.trimLow, 0.0, 0.98);
-    float highFrac = clamp(max(ae.trimHigh, lowFrac), 0.0, 1.0);
+    float aeDeltaKeyEV = 0.0;
+    float aeTrimLowShift = 0.0;
+    float aeTrimHighShift = 0.0;
+    float aeSpeedMul = 1.0;
+
+    float sunAngle = fract(cam.historyParams.w) * 6.28318530718;
+    vec3 sunRaw = vec3(
+        cos(sunAngle),
+        0.81915204429 * sin(sunAngle),
+        0.57357643635 * sin(sunAngle));
+    float sunElev = clamp(sunRaw.y / max(length(sunRaw), 1.0e-5), -1.0, 1.0);
+
+#if RR_AE_NEURAL_RESIDUAL
+    {
+        float invTot = 1.0 / max(float(total), 1.0);
+        vec4 bLo = vec4(band0, band1, band2, band3) * invTot;
+        vec4 bHi = vec4(band4, band5, band6, band7) * invTot;
+        float rawMean = rawSum * invTot;
+        float rawVar = max(0.0, rawSumSq * invTot - rawMean * rawMean);
+        float rawStd = sqrt(rawVar);
+        float meanLogNorm = clamp((rawMean - ae.logMin) / max(ae.logMax - ae.logMin, 1.0e-3), 0.0, 1.0);
+        float stdLogNorm = clamp(rawStd / 4.0, 0.0, 1.5);
+        float bimodalIdx = clamp(
+            4.0 * (bLo.x + bLo.y) * (bHi.z + bHi.w) +
+            2.0 * (bLo.y + bLo.z) * (bHi.y + bHi.z), 0.0, 1.0);
+        float highlightTail = clamp(bHi.z + bHi.w, 0.0, 1.0);
+
+        float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
+        float underwater = float(cam.waterSimState.w != 0u);
+        float isNetherOrEnd = clamp((cam.weatherParams.z - 1.0) * 0.5, 0.0, 1.0);
+
+        vec4 aeRes = evalAeResidualMLP4(
+            bLo, bHi,
+            vec4(meanLogNorm, stdLogNorm, bimodalIdx, highlightTail),
+            vec4(sunElev, rain, underwater, isNetherOrEnd));
+        if(!any(isnan(aeRes)) && !any(isinf(aeRes)))
+        {
+            aeDeltaKeyEV = clamp(aeRes.x, -1.10, 1.10);
+            aeTrimLowShift = clamp(aeRes.y, -0.08, 0.08);
+            aeTrimHighShift = clamp(aeRes.z, -0.08, 0.08);
+            aeSpeedMul = clamp(aeRes.w, 0.65, 1.50);
+        }
+    }
+#endif
+
+    float lowFrac = clamp(ae.trimLow + aeTrimLowShift, 0.02, 0.75);
+    float highFrac = clamp(max(ae.trimHigh + aeTrimHighShift, lowFrac + 0.08), 0.0, 0.99);
 
     uint lowCut = uint(float(total) * lowFrac);
     uint highCut = uint(float(total) * highFrac);
@@ -176,12 +263,51 @@ void main()
     // ---- 闭环目标：applied EV ------------------------------------------------
     // 自动曝光参与度只缩放「测光结果」；用户补偿是显示域 EV，必须原值后置相加，
     // 否则 strength=0.3 时 +1 EV 补偿实际只有 +0.3 EV（滑条名义值与实际不符）。
-    float autoTarget = clamp(ae.keyEV - avgLogLum, ae.minEV, ae.maxEV) * strength;
+    // 2026-12-11 暗视觉压缩：avgLogLum < -3.0 时平滑压低目标 key，防止暗部/黑夜被
+    // 1:1 硬拉回白天的 18% 灰阶；白天正常室外（avgLogLum > -3.0）严格为 0。
+    float darkT = smoothstep(-3.0, -8.0, avgLogLum);
+    float nightFactor = (abs(cam.weatherParams.z - 1.0) < 0.25)
+        ? smoothstep(0.04, -0.14, sunElev)
+        : 0.0;
+    float darkKeyDrop = darkT * (0.55 + 0.55 * nightFactor);
+    // 暗场景中禁止神经残差反向叠加正向提亮（防止黄昏/室内被 MLP 额外抬亮）。
+    float clampedDeltaKeyEV = (darkT > 0.0)
+        ? min(aeDeltaKeyEV, mix(aeDeltaKeyEV, 0.0, smoothstep(-3.0, -4.5, avgLogLum)))
+        : aeDeltaKeyEV;
+
+    // 2026-12-14 亮天空光适应保护（与暗视觉压缩对称）：
+    // 抬头看晴朗蓝天/白云（avgLogLum > -0.25）时，标准 18% 灰测光会把整个天空
+    // 硬压到 -0.9 ~ -1.4 EV（在 ACES2 下发暗发灰）。白天主世界高亮度段平滑抬升
+    // 目标 key（最高 +1.15 EV），保留雪地/直视太阳（avgLogLum > 2.0）防爆白压缩。
+    // 回退：置 AE_SKY_BRIGHT_PROTECT 0。
+#ifndef AE_SKY_BRIGHT_PROTECT
+#define AE_SKY_BRIGHT_PROTECT 1
+#endif
+#if AE_SKY_BRIGHT_PROTECT
+    float dayFactor = (abs(cam.weatherParams.z - 1.0) < 0.25)
+        ? smoothstep(-0.02, 0.14, sunElev)
+        : 0.0;
+    float brightT = smoothstep(-0.25, 1.85, avgLogLum);
+    float brightKeyLift = brightT * dayFactor * 1.15;
+#else
+    float dayFactor = 0.0;
+    float brightT = 0.0;
+    float brightKeyLift = 0.0;
+#endif
+
+    float effectiveKeyEV = ae.keyEV + clampedDeltaKeyEV - darkKeyDrop + brightKeyLift;
+    float autoTarget = clamp(effectiveKeyEV - avgLogLum, ae.minEV, ae.maxEV) * strength;
     float target = autoTarget + ae.manualEV;
 
     // ---- 线性 + 指数两段适应 -------------------------------------------------
     float delta = target - exposureEV;
-    float rate = (delta >= 0.0) ? ae.adaptUpRate : ae.adaptDownRate;
+    float rate = ((delta >= 0.0) ? ae.adaptUpRate : ae.adaptDownRate) * aeSpeedMul;
+#if AE_SKY_BRIGHT_PROTECT
+    if(delta < 0.0 && brightT > 0.0)
+    {
+        rate *= mix(1.0, 0.65, brightT * dayFactor);
+    }
+#endif
     float step = max(rate, 0.0) * max(ae.dtSec, 0.0);
     float transition = max(ae.transitionDistance, 0.05);
 

@@ -741,13 +741,13 @@ currentMapDepth =
 //   =0.5    更弱
 //   =0.016  约等于 2026-10-19 旧口径（一碰就全黑 ⇒ 豹纹）
 #ifndef POM_SELF_SHADOW_FULL_TEXELS
-#define POM_SELF_SHADOW_FULL_TEXELS 0.25
+#define POM_SELF_SHADOW_FULL_TEXELS 0.16
 #endif
 #ifndef POM_RES_ADAPTIVE_SHADOW
 #define POM_RES_ADAPTIVE_SHADOW 1
 #endif
 #ifndef POM_SELF_SHADOW_MIN_DEPTH_FRAC
-#define POM_SELF_SHADOW_MIN_DEPTH_FRAC 0.32
+#define POM_SELF_SHADOW_MIN_DEPTH_FRAC 0.26
 #endif
 
 float tracePOMSelfShadow(

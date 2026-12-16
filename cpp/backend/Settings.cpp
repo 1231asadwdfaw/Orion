@@ -779,7 +779,7 @@ void populateCloudParams(float *params) {
   params[36] = g_fogStartDistance.load();
   params[37] = static_cast<float>(g_fogSunSteps.load());
   params[38] = g_fogRainBoost.load();
-  params[39] = 0.0f; // 2026-10-31：雾浪已删（原 cloudParams9.w）
+  params[39] = std::min(std::max(g_cloudBacklitSilverLining.load(), 0.0f), 2.0f);
   {
     static bool fogParamsDumped = false;
     if (!fogParamsDumped) {
@@ -828,8 +828,8 @@ void populateSkyParams(float *params) {
 }
 
 void populateSkyModelParams(float *params) {
-  params[0] = 0.0f;
-  params[1] = 1.0f;
+  params[0] = (g_udsSkyCloudMode.load() == 1) ? 1.0f : 0.0f;
+  params[1] = 0.0f; // UDW dust factor [0..1] (overwritten per-frame in Frame.cpp)
   params[2] = g_atmoNightAirglowScale.load();
   params[3] = g_skyRainDim.load();
 }
@@ -882,6 +882,11 @@ void applyTimeOfDayAtmoProfile(float *p0, float *p1, float sunPhase01,
                      (1.0f - smoothstepF(0.42f, 0.56f, sunEl)) * clearW;
   const float wMid = smoothstepF(0.28f, 0.56f, sunEl) * clearW;
   const float wNight = smoothstepF(-0.08f, -0.20f, sunEl) * clearW;
+
+  if (g_udsSkyCloudMode.load() == 1) {
+    // UE5 UDS mode: use pure UE5 LUTs & user sliders with zero C++ time-of-day hand-tuning.
+    return;
+  }
 
   const float rayMul = 1.0f + 0.20f * wBlue + 0.08f * wMid - 0.10f * wNight;
   const float mieMul = 1.0f + 0.42f * wDawn + 0.72f * wDusk + 0.14f * wAft -
@@ -1000,19 +1005,15 @@ void populateGroundMistParams(float *params) {
   // 消费方：volumetric_fog.glsl 的 rollingFogDensity（<=0 时回落到默认 1.35）。
   params[6] = std::max(g_fogGroundMistSpeed.load(), 0.0f);
 
-  // 2026-11-11：雨波纹旋钮打包进 godRayParams2.w（=
-  // godRayParams[11]，params[7]）。
-  //   w = size + strength * 8   （size 0.25~4，strength 0~3）
-  // 消费方：rchit_helpers_water.glsl / material_common.glsl 的
-  //         rainImpactRippleGradient（水面与地面共用同一个解析场）。
-  // 这是该 vec4 里唯一空闲的车道（.x/.y 归旧体积光，.z 归平流雾速度）。
-  {
-    const float rippleSize =
-        std::min(std::max(g_rainRippleSize.load(), 0.25f), 4.0f);
-    const float rippleStrength =
-        std::min(std::max(g_rainRippleStrength.load(), 0.0f), 3.0f);
-    params[7] = rippleSize + rippleStrength * 8.0f;
-  }
+  // godRayParams2.w: exact integer codes in 0.05 steps (20 bits).
+  // [0..6] size, [7..12] water, [13..19] ground. No fractional carry.
+  const auto quantizeRain = [](float value, float lo, float hi) {
+    return static_cast<uint32_t>(std::clamp(value,lo,hi)*20.0f + 0.5f);
+  };
+  params[7] = static_cast<float>(
+      quantizeRain(g_rainRippleSize.load(),0.25f,4.0f) |
+      (quantizeRain(g_rainRippleStrength.load(),0.0f,3.0f) << 7u) |
+      (quantizeRain(g_puddleRippleStrength.load(),0.0f,6.0f) << 13u));
 }
 
 // 高层平面云（2026-10-02 清理）：该层已整层退役，参数侧全部移除 ⇒ 这里恒定写 0
@@ -1066,10 +1067,11 @@ void populateCloudMarchParams(float *params) {
 // 允许负值：<0 表示"回落到着色器编译期宏"，供 A/B 用（BoundaryConfidence 除外，
 // 它被钳到 [0,1]，0 本身就是合法的"关闭"）。
 void populateCloudPhiParams(float *params) {
-  params[0] = g_cloudPhiBoundaryConfidence.load();
-  params[1] = g_cloudPhiMsBuildScale.load();
-  params[2] = g_cloudPhiCompress.load();
-  params[3] = g_cloudPhiConeRatio.load();
+  // 2026-12-08：复用无消费死块 CameraUBO.cloudPhiParams 下发 UDS 第二层高空云参数（零 RT 冷编）
+  params[0] = g_cloudLayer2Coverage.load();
+  params[1] = g_cloudLayer2Density.load();
+  params[2] = g_cloudLayer2StartH.load();
+  params[3] = g_cloudLayer2Scale.load();
 }
 
 // 参考重构（2026-10-02）受光逻辑的三个尺度量。4 个 lane 写到
@@ -1094,9 +1096,8 @@ void populateCloudShapeParams(float *params) {
   params[0] = g_cloudBottomSmoothHeight.load();
   params[1] = g_cloudBottomSmoothPow.load();
   params[2] = g_cloudTwoTierThreshold.load();
-  // 2026-11-13 审计 ⑤：原来恒写 0 ⇒ volumetric_clouds_v5.comp:325 读到的永远是
-  // 0。
-  params[3] = g_cloudLightStepErosion.load();
+  // 2026-12-08：复用无消费死车道 cam.cloudShapeParams.w 下发云层球面曲率倍率（1..12，零 RT 冷编）
+  params[3] = g_cloudCurvature.load();
 }
 
 // 参考重构（2026-10-02）物理月光项。4 个 lane 写到 CameraUBO.cloudMoonParams
@@ -1234,6 +1235,15 @@ void populateCloudPhysicsParams(float *params) {
   params[3] = g_cloudPhaseFloor.load();
 }
 
+// 2026-12-10 每朵云密度随机（CameraUBO.cloudDensityRandParams，末尾偏移 3232）。
+// x = 开关，y = 随机下限（滑条值），z = 随机上限（固定 5.0），w = 保留。
+void populateCloudDensityRandParams(float *params) {
+  params[0] = g_cloudDensityRandomEnabled.load() ? 1.0f : 0.0f;
+  params[1] = std::min(std::max(g_cloudDensityRandomMin.load(), 0.10f), 5.0f);
+  params[2] = 5.0f;
+  params[3] = 0.0f;
+}
+
 // 批次3（2026-10-02）水体观感四件套。4 个 lane 写到 CameraUBO.waterParams
 // （偏移 1056 尾块），与 rt_test.rgen 的 waterParams 注释逐字对应。
 void populateWaterParams(float *params) {
@@ -1291,7 +1301,9 @@ void populateWaterWaveParams(float *params) {
   params[0] = g_waterWaveCalibration.load();
   params[1] = g_waterWaveStrength.load();
   params[2] = g_waterWaveBlend.load();
-  params[3] = g_waterReflectCausticStrength.load();
+  // 2026-12-06: waterWaveParams.w repurposed for independent UI slider
+  // "材质反射焦散" (0 = off / 0.00 ms cost, 0.05..2.0 = intensity).
+  params[3] = std::clamp(g_materialReflectCausticStrength.load(), 0.0f, 2.0f);
 }
 
 // 2026-10-14 ROUTE A：写复用后的 waterWaveShapeParams 尾块（详见上方注释）。

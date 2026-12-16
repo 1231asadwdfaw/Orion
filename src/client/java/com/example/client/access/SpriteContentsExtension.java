@@ -8,4 +8,6 @@ public interface SpriteContentsExtension {
 
     NativeImage fabric_getSpecularImage();
     void fabric_setSpecularImage(NativeImage image);
+
+    void fabric_releasePbrImages();
 }

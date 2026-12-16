@@ -1,0 +1,701 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 1, set = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+struct MatReuseRec
+{
+    uvec4 a;
+    uvec4 b;
+};
+
+layout(std430, binding = 5, set = 0) readonly buffer MatReuseSSBO
+{
+    MatReuseRec matReuseRecords[];
+};
+
+layout(std430, binding = 6, set = 0) readonly buffer TranslucentCausticAccumSSBO
+{
+    uint rgb[];
+} causticAccum;
+
+layout(binding = 7, set = 0, rgba16f) uniform image2D k2DirectImage;
+layout(binding = 9, set = 0, rgba16f) uniform image2D rtOutputImage;
+layout(binding = 12, set = 0, rgba16f) uniform readonly image2D prevHistoryImage;
+layout(binding = 13, set = 0, rgba16f) uniform image2D currHistoryImage;
+layout(binding = 14, set = 0, rgba16f) uniform readonly image2D prevHistoryMetaImage;
+layout(binding = 15, set = 0, rgba16f) uniform image2D currHistoryMetaImage;
+
+layout(std430, binding = 11, set = 0) buffer CausticIndirectStateSSBO
+{
+    uint padWords[21636];
+    uvec4 indirectCmds[5];
+    uvec4 persistentState;
+} causticIndirect;
+
+struct TcLanding { vec4 a; uvec4 b; uvec4 c; vec4 d; };
+struct TcGlass { vec4 a; vec4 b; vec4 c; vec4 d; };
+layout(std430,binding=17,set=0) readonly buffer TcLandingBuffer { TcLanding landing[]; };
+layout(std430,binding=18,set=0) buffer TcGlassBuffer { TcGlass glass[]; };
+shared uint s_wgHasCaustic;
+
+layout(push_constant) uniform PushConstants
+{
+    uint fullW;
+    uint fullH;
+    uint halfW;
+    uint halfH;
+    uint matReuseSlots;
+    uint hasNormalAtlas;
+    float strength;
+    float emitterExtent;
+} pc;
+
+vec3 ptOctDecode(vec2 e)
+{
+    vec3 n = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if(n.z < 0.0)
+    {
+        vec2 sgn = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * sgn;
+    }
+    return normalize(n);
+}
+
+vec2 ptOctEncode(vec3 n)
+{
+    const float invL1 = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-6);
+    vec2 p = n.xy * invL1;
+    if(n.z < 0.0)
+    {
+        vec2 sgn = vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+        p = (1.0 - abs(p.yx)) * sgn;
+    }
+    return clamp(p, vec2(-1.0), vec2(1.0));
+}
+
+float haltonValue(uint index, uint base)
+{
+    float f = 1.0;
+    float result = 0.0;
+    uint i = index;
+    while(i > 0u)
+    {
+        f /= float(base);
+        result += f * float(i % base);
+        i /= base;
+    }
+    return result;
+}
+
+vec2 getDLSSFrameJitter(uint frameIndex)
+{
+    return (frameIndex == cam.frameCount) ? cam.cloudLightParams.xy : cam.historyParams.xy;
+}
+
+vec3 unpackAlbedo(uint p)
+{
+    return unpackUnorm4x8(p).rgb;
+}
+
+vec3 readAccumRgb(int hx, int hy)
+{
+    const uint slot = (uint(hy) * pc.halfW + uint(hx)) * 3u;
+    return vec3(
+        float(causticAccum.rgb[slot + 0u]),
+        float(causticAccum.rgb[slot + 1u]),
+        float(causticAccum.rgb[slot + 2u])
+    ) * (1.0 / 1024.0);
+}
+
+// History meta.w: zero invalid, otherwise 1 + 32 * RMS luminance.
+// Keep the validity test and RGBA16F layout. RMS avoids squaring HDR in FP16.
+const vec3 TC_LUMA = vec3(0.2126,0.7152,0.0722);
+float tcMoment(float code)
+{
+    float rms = max(code-1.0,0.0) * (1.0/32.0);
+    return rms*rms;
+}
+
+// Integrate only the photon tracks recorded inside a dielectric. Clear
+// material has very weak scattering; ice, gel and honey reveal more light.
+// The K1 exit and the first-body thickness give a bounded segment estimate;
+// the volume is zero outside the traced medium.
+vec3 tcMediumAt(vec3 p)
+{
+    vec3 q=(p-(floor(cam.viewInverse[3].xyz)-8.0))*8.0-0.5;
+    if(any(lessThan(q,vec3(0))) || any(greaterThanEqual(q,vec3(127)))) return vec3(0);
+    vec3 f=fract(q);
+    ivec3 base=ivec3(q);
+    vec3 rgb=vec3(0);
+    for(int i=0;i<8;++i)
+    {
+        ivec3 off=ivec3(i&1,(i>>1)&1,i>>2);
+        ivec3 c=base+off;
+        uint idx=3u*(pc.halfW*pc.halfH+uint(c.x+128*(c.y+128*c.z)));
+        vec3 w=mix(1.0-f,f,vec3(off));
+        rgb+=vec3(causticAccum.rgb[idx],causticAccum.rgb[idx+1u],causticAccum.rgb[idx+2u])*
+             (w.x*w.y*w.z/4096.0);
+    }
+    vec3 d=min(q,127.0-q);
+    return rgb*smoothstep(0.0,8.0,min(d.x,min(d.y,d.z)));
+}
+
+void tcMediumResolve(uint idx,ivec2 pixel)
+{
+    if(landing[idx].a.x<1.5) return;
+    TcGlass g=glass[idx];
+    if(!(g.a.w>=1.0 && g.a.w<2.0)) return;
+    uint code=floatBitsToUint(g.a.w);
+    uint profile=(code>>1u)&7u;
+    float len=float((code>>20u)&7u)*0.5;
+    if(len<0.01 || profile>4u) return;
+    float exitDist=g.b.w-landing[idx].a.y;
+    if(exitDist<0.0 || exitDist>17.0) return;
+    vec2 screen=(vec2(pixel)+0.5+getDLSSFrameJitter(cam.frameCount))/vec2(pc.fullW,pc.fullH);
+    vec4 v=cam.projInverse*vec4((screen*2.0-1.0)*vec2(1,-1),1,1);
+    vec3 view=normalize(mat3(cam.viewInverse)*v.xyz*sign(v.w==0.0?1.0:v.w));
+    vec3 entry=cam.viewInverse[3].xyz+view*max(exitDist-len,0.0);
+    vec3 delta=g.a.xyz-entry;
+    float path=length(delta);
+    if(!(path>0.02 && path<=len+0.5)) return;
+    int n=clamp(int(ceil(path*10.0)),4,36);
+    vec3 sum=vec3(0);
+    for(int i=0;i<n;++i)
+        sum+=tcMediumAt(entry+delta*((float(i)+0.5)/float(n)));
+    float scatter=profile==0u?0.008:profile==1u?0.012:profile==2u?0.16:profile==3u?0.21:0.24;
+    vec3 light=sum*(scatter*path/(float(n)*12.56637));
+    light*=mix(vec3(1),sqrt(clamp(g.d.rgb,vec3(0),vec3(1))),0.55);
+    light/=1.0+max(max(light.r,light.g),light.b)*2.0;
+    if(!any(isnan(light)) && !any(isinf(light))) glass[idx].c.rgb=g.c.rgb+light;
+}
+
+// A storage image has no filtered fetch. The 5 cross-shaped Catmull-Rom
+// groups expand to four core texels + eight skirt texels, without corners.
+vec4 tcCubic(float x)
+{
+    float a = 1.0-x;
+    return vec4(-0.5*x*a*a, 1.0+x*x*(-2.5+1.5*x),
+                x*(0.5+x*(2.0-1.5*x)), -0.5*x*x*a);
+}
+
+float tcPhaseWeight(float d)
+{
+    float x=abs(d);
+    if(x>=2.0) return 0.0;
+    return x<1.0 ? 1.0+x*x*(1.5*x-2.5) : -0.5*(x-1.0)*(2.0-x)*(2.0-x);
+}
+
+void main()
+{
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        s_wgHasCaustic = 0u;
+    }
+    barrier();
+
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    const bool inBounds = (px.x < pc.fullW && px.y < pc.fullH);
+    bool hq=(pc.hasNormalAtlas&32u)!=0u;
+    const bool resetHistory = ((pc.hasNormalAtlas & 64u) != 0u) || (cam.historyValid == 0u);
+    const bool isSpatialStage = ((pc.hasNormalAtlas & 128u) != 0u);
+    const uint frameTag = (cam.frameCount % 255u) + 1u;
+
+    if(!isSpatialStage)
+    {
+        bool hasCausticVal = false;
+        if(inBounds)
+        {
+            const ivec2 ipx = ivec2(px);
+            const uint recIdx = (px.y * pc.fullW + px.x) * pc.matReuseSlots;
+            const MatReuseRec mr = matReuseRecords[recIdx];
+            if((pc.hasNormalAtlas&544u)==544u && (mr.b.w>>24u)==frameTag)
+                tcMediumResolve(recIdx,ipx);
+            const float centerDist = uintBitsToFloat(mr.a.x);
+            const uint hitClass = (mr.a.y >> 3u) & 0x3u;
+            const bool isOpaqueCenter =
+                ((mr.b.w >> 24u) == frameTag) &&
+                (centerDist > 0.0) &&
+                (centerDist < 64.0) &&
+                (hitClass == 0u);
+            const ivec2 baseHp = ivec2(px);
+
+            if(!isOpaqueCenter)
+            {
+                imageStore(currHistoryImage, ipx, vec4(0.0));
+                imageStore(currHistoryMetaImage, ipx, vec4(0.0));
+            }
+            else
+            {
+                const vec3 centerN = ptOctDecode(unpackSnorm2x16(mr.b.x));
+                const vec2 octN = ptOctEncode(centerN);
+
+                vec3 centerRaw = readAccumRgb(baseHp.x, baseHp.y);
+                const float rawLuma = dot(centerRaw, vec3(0.2126, 0.7152, 0.0722));
+                if(rawLuma > 1.2)
+                {
+                    float nbMax = 0.0;
+                    for(int dy = -1; dy <= 1; ++dy)
+                    {
+                        for(int dx = -1; dx <= 1; ++dx)
+                        {
+                            if(dx == 0 && dy == 0)
+                            {
+                                continue;
+                            }
+                            const int hx = clamp(baseHp.x + dx, 0, int(pc.halfW) - 1);
+                            const int hy = clamp(baseHp.y + dy, 0, int(pc.halfH) - 1);
+                            const uint fx = min(uint(hx), pc.fullW - 1u);
+                            const uint fy = min(uint(hy), pc.fullH - 1u);
+                            const MatReuseRec nbMr = matReuseRecords[(fy * pc.fullW + fx) * pc.matReuseSlots];
+                            if((nbMr.b.w >> 24u) != frameTag)
+                            {
+                                continue;
+                            }
+                            const float nbDist = uintBitsToFloat(nbMr.a.x);
+                            if(nbDist <= 0.0 || (((nbMr.a.y >> 3u) & 0x3u) != 0u))
+                            {
+                                continue;
+                            }
+                            const vec3 nbRgb = readAccumRgb(hx, hy);
+                            nbMax = max(nbMax, dot(nbRgb, vec3(0.2126, 0.7152, 0.0722)));
+                        }
+                    }
+                    if(nbMax < rawLuma * 0.20)
+                    {
+                        const float clampedLuma = max(nbMax * 2.5, 0.45);
+                        centerRaw *= (clampedLuma / rawLuma);
+                    }
+                }
+
+                // 抖动对齐的世界位置重建 + 去抖动屏幕运动向量（与 K2 主路径严格同源）
+                const vec2 resPx = vec2(float(pc.fullW), float(pc.fullH));
+                const vec2 frameJitter = getDLSSFrameJitter(cam.frameCount);
+                const vec2 pUv = (vec2(px) + vec2(0.5) + frameJitter) / resPx;
+                vec2 pNdc = pUv * 2.0 - 1.0;
+                pNdc.y = -pNdc.y;
+                const vec4 pTarget = cam.projInverse * vec4(pNdc.x, pNdc.y, 1.0, 1.0);
+                const vec3 pViewT = abs(pTarget.w) > 1.0e-6 ? (pTarget.xyz / pTarget.w) : pTarget.xyz;
+                const vec3 pRayDirW = normalize((cam.viewInverse * vec4(normalize(pViewT), 0.0)).xyz);
+                const vec3 worldPos = cam.viewInverse[3].xyz + pRayDirW * centerDist;
+
+                // Measure the same signal accumulated below, after isolated outlier rejection.
+                float sampleY = dot(centerRaw, TC_LUMA);
+                float moment = sampleY*sampleY;
+
+                vec3 accumRgb = centerRaw;
+                float nextN = 1.0;
+
+                if(!resetHistory)
+                {
+                    const vec4 curClip = cam.viewProj * vec4(worldPos, 1.0);
+                    const vec4 prevClip = cam.prevViewProj * vec4(worldPos, 1.0);
+                    if(curClip.w > 0.05 && prevClip.w > 0.05)
+                    {
+                        const vec2 curNdc = curClip.xy / curClip.w;
+                        const vec2 prevNdc = prevClip.xy / prevClip.w;
+                        const vec2 deltaPx = (prevNdc - curNdc) * vec2(0.5, -0.5) * resPx;
+                        const float motionPx = length(deltaPx);
+                        const float expectedPrevDist = length(worldPos - cam.prevViewInverse[3].xyz);
+                        const float distTol = max(0.04, expectedPrevDist * 0.006);
+
+                        if(motionPx < 0.02)
+                        {
+                            const vec4 prevMeta = imageLoad(prevHistoryMetaImage, ipx);
+                            if(prevMeta.w > 0.5 &&
+                               abs(prevMeta.x - expectedPrevDist) <= distTol &&
+                               dot(centerN, ptOctDecode(prevMeta.yz)) >= 0.85)
+                            {
+                                const vec4 prevHist = imageLoad(prevHistoryImage, ipx);
+                                if(prevHist.a > 0.5)
+                                {
+                                    nextN = min(prevHist.a + 1.0, 32.0);
+                                    accumRgb = mix(prevHist.rgb, centerRaw, 1.0 / nextN);
+                                    moment = mix(tcMoment(prevMeta.w), moment, 1.0 / nextN);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            const vec2 prevSampleCoord = vec2(px) + deltaPx;
+                            if(prevSampleCoord.x >= -0.5 && prevSampleCoord.x <= float(pc.fullW) - 0.5 &&
+                               prevSampleCoord.y >= -0.5 && prevSampleCoord.y <= float(pc.fullH) - 0.5)
+                            {
+                                const ivec2 baseTap = ivec2(floor(prevSampleCoord));
+                                const vec2 f = clamp(prevSampleCoord - vec2(baseTap), vec2(0.0), vec2(1.0));
+                                vec3 histRgbSum = vec3(0.0);
+                                float histNSum = 0.0;
+                                float momentSum = 0.0;
+                                vec4 wxC = tcCubic(f.x), wyC = tcCubic(f.y);
+                                vec3 low = vec3(65504.0), high = vec3(0.0);
+                                vec4 cubic = vec4(0.0);
+                                float wSum = 0.0;
+
+                                for(int ty = 0; ty <= 1; ++ty)
+                                {
+                                    const float wy = (ty == 0) ? (1.0 - f.y) : f.y;
+                                    const int py = baseTap.y + ty;
+                                    if(py < 0 || py >= int(pc.fullH))
+                                    {
+                                        continue;
+                                    }
+                                    for(int tx = 0; tx <= 1; ++tx)
+                                    {
+                                        const float w = ((tx == 0) ? (1.0 - f.x) : f.x) * wy;
+                                        if(w <= 1.0e-4)
+                                        {
+                                            continue;
+                                        }
+                                        const int pxTap = baseTap.x + tx;
+                                        if(pxTap < 0 || pxTap >= int(pc.fullW))
+                                        {
+                                            continue;
+                                        }
+                                        const ivec2 tapCoord = ivec2(pxTap, py);
+                                        const vec4 tapMeta = imageLoad(prevHistoryMetaImage, tapCoord);
+                                        if(tapMeta.w <= 0.5 ||
+                                           abs(tapMeta.x - expectedPrevDist) > distTol ||
+                                           dot(centerN, ptOctDecode(tapMeta.yz)) < 0.85)
+                                        {
+                                            continue;
+                                        }
+                                        const vec4 tapHist = imageLoad(prevHistoryImage, tapCoord);
+                                        if(tapHist.a <= 0.5)
+                                        {
+                                            continue;
+                                        }
+                                        histRgbSum += tapHist.rgb * w;
+                                        if(hq)
+                                        {
+                                        low = min(low,tapHist.rgb);
+                                        high = max(high,tapHist.rgb);
+                                        float cw = (tx==0 ? wxC.y : wxC.z)*(ty==0 ? wyC.y : wyC.z);
+                                        cubic += vec4(tapHist.rgb,1.0)*cw;
+                                        }
+                                        histNSum += tapHist.a * w;
+                                        momentSum += tcMoment(tapMeta.w) * w;
+                                        wSum += w;
+                                    }
+                                }
+
+                                if(wSum > 0.05)
+                                {
+                                    vec3 reprojRgb = histRgbSum / wSum;
+                                    float reprojMoment = momentSum / wSum;
+                                    // Any missing significant tap falls back to the original
+                                    // depth/normal-tested bilinear estimate. Never reuse a
+                                    // negative lobe from an unrelated receiver.
+                                    if(hq && wSum > 0.99999 && (f.x*(1.0-f.x)+f.y*(1.0-f.y)) > 0.0001)
+                                    {
+                                        bool valid = true;
+                                        for(int i=0; i<8; ++i)
+                                        {
+                                            int row = i & 1;
+                                            int outer = (i & 2)==0 ? -1 : 2;
+                                            bool horizontal = i<4;
+                                            float cx = horizontal ? (outer<0 ? wxC.x : wxC.w)
+                                                                  : (row==0 ? wxC.y : wxC.z);
+                                            float cy = horizontal ? (row==0 ? wyC.y : wyC.z)
+                                                                  : (outer<0 ? wyC.x : wyC.w);
+                                            if(abs(cx*cy)<1.0e-5) continue;
+                                            ivec2 q = baseTap + (horizontal ? ivec2(outer,row) : ivec2(row,outer));
+                                            if(any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,ivec2(pc.fullW,pc.fullH))))
+                                            { valid=false; break; }
+                                            vec4 meta = imageLoad(prevHistoryMetaImage,q);
+                                            if(meta.w<=0.5 || abs(meta.x-expectedPrevDist)>distTol ||
+                                               dot(centerN,ptOctDecode(meta.yz))<0.85)
+                                            { valid=false; break; }
+                                            vec4 h = imageLoad(prevHistoryImage,q);
+                                            if(h.a<=0.5) { valid=false; break; }
+                                            cubic += vec4(h.rgb,1.0)*(cx*cy);
+                                        }
+                                        if(valid && cubic.a>0.5)
+                                        {
+                                            float oldY = dot(reprojRgb,TC_LUMA);
+                                            reprojRgb = clamp(cubic.rgb/cubic.a,low,high);
+                                            // Keep the nonnegative variance of the positive-weight
+                                            // estimate while recentering its mean on the new RGB.
+                                            float newY = dot(reprojRgb,TC_LUMA);
+                                            reprojMoment = max(0.0,reprojMoment-oldY*oldY)+newY*newY;
+                                        }
+                                    }
+                                    const float reprojN = histNSum / wSum;
+                                    float maxN = mix(28.0, 10.0, smoothstep(0.2, 6.0, motionPx));
+                                    if(hq) maxN=mix(20.0,6.0,smoothstep(0.02,0.65,motionPx));
+                                    if(wSum < 0.75)
+                                    {
+                                        maxN = min(maxN, 8.0);
+                                    }
+                                    nextN = min(reprojN + 1.0, maxN);
+                                    accumRgb = mix(reprojRgb, centerRaw, 1.0 / nextN);
+                                    moment = mix(reprojMoment, moment, 1.0 / nextN);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 历史缓冲仅存纯锐利无空间模糊的时域累积结果，杜绝递归模糊
+                float encoded = min(65000.0, 1.0 + 32.0*sqrt(max(moment,0.0)));
+                imageStore(currHistoryMetaImage, ipx, vec4(centerDist,octN,encoded));
+                imageStore(currHistoryImage, ipx, vec4(accumRgb, nextN));
+                hasCausticVal = (max(accumRgb.r, max(accumRgb.g, accumRgb.b)) > 1.0e-4);
+            }
+        }
+        if(hasCausticVal)
+        {
+            atomicOr(s_wgHasCaustic, 1u);
+        }
+        barrier();
+        if(gl_LocalInvocationIndex == 0u && s_wgHasCaustic != 0u)
+        {
+            atomicMax(causticIndirect.indirectCmds[3].x, (pc.fullW + 15u) / 16u);
+            atomicMax(causticIndirect.indirectCmds[3].y, (pc.fullH + 15u) / 16u);
+            atomicMax(causticIndirect.indirectCmds[3].z, 1u);
+            atomicExchange(causticIndirect.persistentState.x, 0u);
+        }
+        return;
+    }
+
+    int radius=hq?4:2;
+    int tile=16+2*radius;
+    {
+        const ivec2 wgBase = ivec2(gl_WorkGroupID.xy * 16u) - ivec2(radius);
+        const ivec2 maxCoord = ivec2(int(pc.fullW) - 1, int(pc.fullH) - 1);
+        bool localNonZero = false;
+        for(uint idx = gl_LocalInvocationIndex; idx < uint(tile*tile); idx += 256u)
+        {
+            const int tx = int(idx % uint(tile));
+            const int ty = int(idx / uint(tile));
+            const ivec2 tp = clamp(wgBase + ivec2(tx, ty), ivec2(0), maxCoord);
+            const vec3 tr = imageLoad(currHistoryImage, tp).rgb;
+            if(max(tr.r, max(tr.g, tr.b)) > 1.0e-4)
+            {
+                localNonZero = true;
+            }
+        }
+        if(localNonZero)
+        {
+            atomicOr(s_wgHasCaustic, 1u);
+        }
+    }
+    barrier();
+    if(s_wgHasCaustic == 0u || !inBounds)
+    {
+        return;
+    }
+
+    const ivec2 ipx = ivec2(px);
+    const uint recIdx = (px.y * pc.fullW + px.x) * pc.matReuseSlots;
+    const MatReuseRec mr = matReuseRecords[recIdx];
+    const float centerDist = uintBitsToFloat(mr.a.x);
+    const uint hitClass = (mr.a.y >> 3u) & 0x3u;
+    const bool isOpaqueCenter =
+        ((mr.b.w >> 24u) == frameTag) &&
+        (centerDist > 0.0) &&
+        (centerDist < 64.0) &&
+        (hitClass == 0u);
+    if(!isOpaqueCenter)
+    {
+        return;
+    }
+
+    const vec3 centerN = ptOctDecode(unpackSnorm2x16(mr.b.x));
+    const vec3 centerAlbedo = unpackAlbedo(mr.a.z);
+    const vec2 rf = unpackHalf2x16(mr.a.w);
+    const int f0Code = int(round(clamp(rf.y, 0.0, 1.0) * 255.0));
+    const float centerMetallic = (f0Code >= 230) ? 1.0 : 0.0;
+
+    // 阶段 1：读取纯时域累积结果并做 5x5 保边联合双边滤波（深度 + 法线 + 亮度）
+    const vec4 centerHist = imageLoad(currHistoryImage, ipx);
+    const vec3 centerRgb = centerHist.rgb;
+    const float centerNCount = centerHist.a;
+    const float centerLuma = dot(centerRgb, vec3(0.2126, 0.7152, 0.0722));
+
+    const float sigmaS = mix(1.65, 1.05, smoothstep(4.0, 48.0, centerNCount));
+    const float inv2Sigma2 = 0.5 / (sigmaS * sigmaS);
+
+    // Compare spatial contrast with temporal uncertainty on the same surface.
+    // Reuse the existing 5x5 footprint. Never feed spatial filtering back.
+    float centerVar = max(tcMoment(imageLoad(currHistoryMetaImage,ipx).w)-centerLuma*centerLuma,0.0);
+    float centerError = sqrt(centerVar/max(centerNCount,1.0));
+    float detailScale = 0.035 + 0.20*centerLuma + 2.0*centerError;
+    // Fixed-grid history -> current jittered RR sample. Use existing
+    // neighbourhood loads for bounded interpolation and line detection.
+    vec2 phase=hq?getDLSSFrameJitter(cam.frameCount):vec2(0);
+    vec4 phaseSum=vec4(0);
+    vec3 phaseLow=centerRgb, phaseHigh=centerRgb;
+    // Fit an ellipse to the same-surface photon distribution, independent
+    // of RR phase. Centered covariance keeps a single off-axis hit round.
+    vec3 metric=vec3(0);
+    float ridge=0.0;
+    if(hq)
+    {
+        vec3 second=vec3(0);
+        vec2 first=vec2(0);
+        float mass=0.0, mass2=0.0;
+        for(int j=-4;j<=4;++j)
+        for(int i=-4;i<=4;++i)
+        {
+            ivec2 p=ipx+ivec2(i,j);
+            if(any(lessThan(p,ivec2(0))) || any(greaterThanEqual(p,ivec2(pc.fullW,pc.fullH)))) continue;
+            vec4 h=imageLoad(currHistoryImage,p);
+            if(h.a<0.5) continue;
+            float energy=max(h.r,max(h.g,h.b));
+            if(energy<=1e-5) continue;
+            vec4 meta=imageLoad(currHistoryMetaImage,p);
+            if(meta.w<0.5 || dot(centerN,ptOctDecode(meta.yz))<0.90) continue;
+            vec2 d=vec2(i,j);
+            float w=sqrt(energy)*exp(-dot(d,d)/18.0-abs(meta.x-centerDist)/max(centerDist*0.006,0.025));
+            mass+=w;
+            mass2+=w*w;
+            first+=d*w;
+            second+=vec3(d.x*d.x,d.y*d.y,d.x*d.y)*w;
+        }
+        vec2 mean=first/max(mass,1e-6);
+        vec3 cov=second/max(mass,1e-6)-vec3(mean.x*mean.x,mean.y*mean.y,mean.x*mean.y);
+        vec2 axis=vec2(cov.x-cov.y,2.0*cov.z);
+        float gap=length(axis);
+        float span=max(cov.x+cov.y,0.0);
+        float effective=mass*mass/max(mass2,1e-9);
+        ridge=smoothstep(0.22,0.66,gap/(span+0.15))*smoothstep(1.6,3.8,0.5*(span+gap))
+             *smoothstep(4.0,10.0,effective);
+        // Projector onto the short axis, in xx, yy, 2xy form.
+        axis/=max(gap,1e-6);
+        metric=vec3(0.5-0.5*axis.x,0.5+0.5*axis.x,-axis.y);
+    }
+    uint links=0u;
+    vec4 stats = vec4(0.0);
+    vec4 detail = vec4(0.0);
+    vec3 sumRgb = vec3(0.0);
+    float sumW = 0.0;
+
+    for(int dy = -radius; dy <= radius; ++dy)
+    {
+        const int ny = ipx.y + dy;
+        if(ny < 0 || ny >= int(pc.fullH))
+        {
+            continue;
+        }
+        for(int dx = -radius; dx <= radius; ++dx)
+        {
+            const int nx = ipx.x + dx;
+            if(nx < 0 || nx >= int(pc.fullW))
+            {
+                continue;
+            }
+            const MatReuseRec nbMr = matReuseRecords[(uint(ny) * pc.fullW + uint(nx)) * pc.matReuseSlots];
+            if((nbMr.b.w >> 24u) != frameTag)
+            {
+                continue;
+            }
+            const float nbDist = uintBitsToFloat(nbMr.a.x);
+            if(nbDist <= 0.0 || (((nbMr.a.y >> 3u) & 0x3u) != 0u))
+            {
+                continue;
+            }
+            const vec3 nbN = ptOctDecode(unpackSnorm2x16(nbMr.b.x));
+            const float wDepth = exp(-abs(nbDist - centerDist) / max(centerDist * 0.006, 0.025));
+            const float wNormal = pow(max(dot(centerN, nbN), 0.0), 16.0);
+            const vec4 nbHistory = imageLoad(currHistoryImage, ivec2(nx, ny));
+            if(nbHistory.a < 0.5) continue;
+            const vec3 nbRgb = nbHistory.rgb;
+            const float nbLuma = dot(nbRgb, vec3(0.2126, 0.7152, 0.0722));
+            float symY=hq?0.5*(nbLuma+centerLuma):centerLuma;
+            const float wLuma = exp(-abs(nbLuma - centerLuma) / max(0.35 + symY * 0.55, 0.25));
+            vec2 offset=vec2(dx,dy)-phase;
+            float r2=dot(offset,offset);
+            float geometry = wDepth*wNormal;
+            if(geometry <= 1.0e-5) continue;
+            float m2 = tcMoment(imageLoad(currHistoryMetaImage,ivec2(nx,ny)).w);
+            float uncertainty = max(m2-nbLuma*nbLuma,0.0)/max(nbHistory.a,1.0);
+            if(hq && geometry>0.20 && abs(dx)<=2 && abs(dy)<=2)
+            {
+                float k=tcPhaseWeight(offset.x)*tcPhaseWeight(offset.y);
+                phaseSum+=vec4(nbRgb,1.0)*k;
+                if(max(abs(offset.x),abs(offset.y))<=1.0)
+                {
+                    phaseLow=min(phaseLow,nbRgb);
+                    phaseHigh=max(phaseHigh,nbRgb);
+                }
+                if(abs(dx)<=1 && abs(dy)<=1 && nbLuma>max(0.35*centerLuma,0.0001))
+                    links|=1u<<uint((dy+1)*3+dx+1);
+            }
+            if(dx*dx+dy*dy<=8) stats += geometry*vec4(nbLuma,nbLuma*nbLuma,uncertainty,1.0);
+            if(hq) detailScale=0.035+0.20*symY+centerError+sqrt(uncertainty);
+            float narrow = geometry*exp(-r2/(2.0*0.58*0.58)-abs(nbLuma-centerLuma)/detailScale);
+            detail += narrow*vec4(nbRgb,1.0);
+            float wSpatial = exp(-r2 * inv2Sigma2);
+            if(hq)
+            {
+                // Share RGB support. Never allow a bright impulse to exclude
+                // all its dark neighbours by a range test against itself.
+                float cross2=clamp(dot(metric,vec3(offset.x*offset.x,offset.y*offset.y,offset.x*offset.y)),0.0,r2);
+                float along=mix(2.25,2.65,ridge);
+                float acrossSigma=mix(2.25,0.72,ridge);
+                wSpatial=exp(-0.5*((r2-cross2)/(along*along)+cross2/(acrossSigma*acrossSigma)));
+            }
+            const float w = wDepth * wNormal * (hq ? 1.0 : wLuma) * wSpatial;
+            if(w <= 1.0e-5)
+            {
+                continue;
+            }
+            sumRgb += nbRgb * w;
+            sumW += w;
+        }
+    }
+
+    vec3 base = sumW > 1.0e-5 ? sumRgb/sumW : centerRgb;
+    vec3 means = stats.xyz/max(stats.w,1.0e-5);
+    float contrast = max(means.y-means.x*means.x,0.0);
+    float floorY = 0.003+0.03*means.x;
+    float confidence = smoothstep(1.35,4.0,contrast/(means.z+floorY*floorY))
+                     * smoothstep(2.0,10.0,centerNCount)
+                     * smoothstep(2.0,6.0,stats.w);
+    if(hq)
+    {
+        float denom=max(means.z,centerError*centerError)+floorY*floorY;
+        float cv2=centerVar/max(centerLuma*centerLuma,1.0e-5);
+        // Opposite neighbours provide stronger evidence than a single
+        // compact photon cluster. Test both axes and both diagonals.
+        bool across=(links&257u)==257u || (links&130u)==130u ||
+                    (links&68u)==68u || (links&40u)==40u;
+        float support=across ? 1.0 : 0.45*smoothstep(2.0,5.0,float(bitCount(links)));
+        float stable=(1.0-smoothstep(0.6,mix(1.2,4.5,support),cv2))
+                    *smoothstep(1.0,5.0,centerNCount)*mix(0.15,1.0,support);
+        confidence=smoothstep(1.35,4.0,contrast/denom)*smoothstep(2.0,6.0,stats.w)*stable;
+        // A single 3x3 splat can satisfy the old opposite-neighbour test.
+        // Only restore sharp phase detail on an extended, stable ridge.
+        confidence*=0.75*ridge;
+    }
+    vec3 fine=detail.rgb/max(detail.a,1.0e-5);
+    if(hq && phaseSum.w>0.85 && phaseSum.w<1.15)
+        fine=mix(fine,clamp(phaseSum.rgb/phaseSum.w,phaseLow,phaseHigh),0.8);
+    vec3 outRgb=mix(base,fine,confidence);
+
+    if(max(outRgb.r, max(outRgb.g, outRgb.b)) <= 1.0e-4)
+    {
+        return;
+    }
+
+    const float luma = dot(outRgb, vec3(0.2126, 0.7152, 0.0722));
+    const float lumaScale = (luma > 1.0e-5) ? (1.0 / (1.0 + luma / 18.0)) : 1.0;
+    const vec3 shapedCaustic = outRgb * lumaScale;
+
+    const vec3 causticLight =
+        shapedCaustic *
+        centerAlbedo *
+        (1.0 - centerMetallic) *
+        0.318309886;
+
+    if(any(greaterThan(causticLight, vec3(1.0e-5))))
+    {
+        const vec4 prev = imageLoad(k2DirectImage, ipx);
+        imageStore(k2DirectImage, ipx, vec4(prev.rgb + causticLight, prev.a));
+    }
+}

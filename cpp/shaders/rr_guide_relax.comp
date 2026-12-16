@@ -46,7 +46,13 @@ layout(push_constant) uniform RRGuideRelaxPush
 #ifndef ORION_GLASS_CAUSTICA_COHERENT_GUIDES
 #define ORION_GLASS_CAUSTICA_COHERENT_GUIDES 1
 #endif
+// 2026-12-16 Fix: Preserve glass delta flag and glassSpecMV even when behind-glass depth == 0
+// (sky/clouds behind glass), and prevent far clouds from wiping glass specular guides.
+#ifndef ORION_RR_GLASS_SKY_GUIDE_FIX
+#define ORION_RR_GLASS_SKY_GUIDE_FIX 1
+#endif
 
+#if !ORION_GLASS_CAUSTICA_COHERENT_GUIDES
 const float NEIGHBOR_EPS = 0.00002;
 const float NEIGHBOR_SCALE = 25.0;
 
@@ -82,11 +88,35 @@ void accumRelaxNeighbor(
 #endif
     normalSpread += v;
 }
+#endif
 
 void main()
 {
     ivec2 extent = ivec2(pc.extent);
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+
+#if ORION_GLASS_CAUSTICA_COHERENT_GUIDES
+    // 2026-12-10 RR 优化包: ORION_GLASS_CAUSTICA_COHERENT_GUIDES=1 下不做邻域
+    // 粗糙度放松，彻底剥离 18x18 shared tile、barrier() 与 4 邻域法线计算，改为单像素直读。
+    if(any(greaterThanEqual(pixel, extent)))
+    {
+        return;
+    }
+
+    float centerDepth = imageLoad(depthImage, pixel).r;
+    vec4 centerNR = imageLoad(normalRoughnessImage, pixel);
+    vec4 centerDiffAlbedo = imageLoad(diffuseAlbedoImage, pixel);
+    vec4 center = vec4(centerNR.xyz, centerDepth > 1.0e-6 ? centerNR.w : 0.0);
+#if ORION_RR_GLASS_SKY_GUIDE_FIX
+    const bool isGlassDelta = (centerDiffAlbedo.a > 0.5);
+    float deltaHere = isGlassDelta ? 1.0 : 0.0;
+#else
+    const bool isGlassDelta = false;
+    float deltaHere = (centerDepth > 1.0e-6) ? centerDiffAlbedo.a : 0.0;
+#endif
+    float roughness = clamp(center.w, 0.0, 1.0);
+    float relaxed = roughness;
+#else
     ivec2 groupBase = ivec2(gl_WorkGroupID.xy) * ivec2(16, 16);
 
     for(uint i = gl_LocalInvocationIndex; i < 18u * 18u;
@@ -117,6 +147,7 @@ void main()
 #if RR_GUIDE_PURIFY_V1
     float centerDepth = imageLoad(depthImage, pixel).r;
 #endif
+    vec4 centerDiffAlbedo = imageLoad(diffuseAlbedoImage, pixel);
 
     float deltaHere = tileDelta[local.x + 18 * local.y];
     float deltaNeighbor = 0.0;
@@ -133,10 +164,6 @@ void main()
     accumRelaxNeighbor(local + ivec2( 0,-1), n0, deltaNeighbor, normalSpread);
     accumRelaxNeighbor(local + ivec2( 0, 1), n0, deltaNeighbor, normalSpread);
 
-#if ORION_GLASS_CAUSTICA_COHERENT_GUIDES
-    float roughness = clamp(center.w, 0.0, 1.0);
-    float relaxed = roughness;
-#else
     float gate = max(deltaHere, deltaNeighbor);
     float relax = clamp((normalSpread - NEIGHBOR_EPS) * NEIGHBOR_SCALE, 0.0, 1.0);
     relax = clamp(relax * pc.relaxScale * gate, 0.0, 1.0);
@@ -163,18 +190,19 @@ void main()
     float specHitDist = imageLoad(specularHitDistanceImage, pixel).r;
 #if ORION_GLASS_CAUSTICA_COHERENT_GUIDES
     const bool glassPixelPreserveSpecMV = (deltaHere > 0.5);
-    vec2 specMV = glassPixelPreserveSpecMV
-        ? imageLoad(specularMotionImage, pixel).rg
-        : primaryMV;
+    bool writeSpecMV = !glassPixelPreserveSpecMV;
+    vec2 specMV = primaryMV;
     const bool allowSpecVirtualMV =
         !glassPixelPreserveSpecMV &&
         (centerDepth > 1.0e-6 && specHitDist > 0.05 && specHitDist < 50000.0 && roughness < 0.35);
 #else
+    bool writeSpecMV = true;
     vec2 specMV = primaryMV;
     const bool allowSpecVirtualMV =
         !(deltaHere > 0.5 && roughness >= 0.05) &&
         (centerDepth > 1.0e-6 && specHitDist > 0.05 && specHitDist < 50000.0 && roughness < 0.35);
 #endif
+    const vec2 uv = (vec2(pixel) + 0.5) / vec2(extent);
     bool needRayReconstruct =
         (pc.farCloudDistance > 0.0) ||
         (pc.fogMaxDistance > 0.0) ||
@@ -186,7 +214,7 @@ void main()
     float sceneDist = 1.0e30;
     if(needRayReconstruct)
     {
-        vec2 ndc = (vec2(pixel) + 0.5) / vec2(extent) * 2.0 - 1.0;
+        vec2 ndc = uv * 2.0 - 1.0;
         ndc.y = -ndc.y;
         vec4 viewHomogeneous = cam.projInverse * vec4(ndc, 1.0, 1.0);
         float viewW = abs(viewHomogeneous.w) > 1.0e-6
@@ -196,8 +224,10 @@ void main()
         worldDirection = normalize((cam.viewInverse * vec4(viewTarget, 0.0)).xyz);
         nearPlane = -viewHomogeneous.z / viewW;
         cosine = max(-viewTarget.z, 1.0e-3);
-        sceneDist = centerDepth > 1.0e-6
-            ? nearPlane / max(centerDepth * cosine, 1.0e-5)
+        // 2026-12-10 RR 优化包: 使用 projInverse 精确反投影线性距离，替代原先
+        // 无限远平面近似，消除中远景镜面虚像 MV 漂移并供雾段直接复用。
+        sceneDist = (centerDepth > 1.0e-6)
+            ? fogSceneDistanceForDepth(uv, centerDepth, cam.projInverse)
             : 1.0e30;
 
         if(allowSpecVirtualMV)
@@ -218,7 +248,11 @@ void main()
     float effectiveDepth = centerDepth;
     float effectiveDist = sceneDist;
     vec4 outNormalRough = vec4(center.xyz, (pc.relaxScale > 0.0) ? relaxed : roughness);
+#if ORION_GLASS_CAUSTICA_COHERENT_GUIDES
+    bool writeNormalRough = false;
+#else
     bool writeNormalRough = (pc.relaxScale > 0.0 && centerDepth > 1.0e-6);
+#endif
     vec4 outDiffAlbedo = vec4(0.0);
     vec4 outSpecAlbedo = vec4(0.0);
     bool writeAlbedo = false;
@@ -226,7 +260,6 @@ void main()
 
     if(pc.farCloudDistance > 0.0)
     {
-        vec2 uv = (vec2(pixel) + 0.5) / vec2(extent);
         vec4 cloudLayer = textureLod(cloudResolvedImage, uv, 0.0);
         float cloudDistance = textureLod(cloudDepthImage, uv, 0.0).r;
         float transmittance = clamp(cloudLayer.a, 0.0, 1.0);
@@ -239,19 +272,23 @@ void main()
                 nearPlane / max(cloudDistance * cosine, 1.0e-3), 0.0, 1.0);
 
 #if RR_GUIDE_PURIFY_V1
+#if ORION_RR_GLASS_SKY_GUIDE_FIX
+            if(!isGlassDelta && (centerDepth <= 1.0e-6 || sceneDist >= cloudDistance))
+#else
             if(centerDepth <= 1.0e-6 || sceneDist >= cloudDistance)
+#endif
 #endif
             {
                 isCloudOverride = true;
                 effectiveDepth = cloudDepth;
                 effectiveDist = cloudDistance;
-                float deltaFlag = imageLoad(diffuseAlbedoImage, pixel).a;
-                outDiffAlbedo = vec4(max(cloudLayer.rgb, vec3(0.0)), deltaFlag);
+                outDiffAlbedo = vec4(max(cloudLayer.rgb, vec3(0.0)), centerDiffAlbedo.a);
                 outSpecAlbedo = vec4(0.0, 0.0, 0.0, 1.0);
                 outNormalRough = vec4(-worldDirection, 1.0);
                 writeAlbedo = true;
                 writeNormalRough = true;
                 outSpecMV = primaryMV;
+                writeSpecMV = true;
                 imageStore(specularHitDistanceImage, pixel,
                     vec4(cloudDistance, 0.0, 0.0, 0.0));
                 imageStore(depthImage, pixel, vec4(cloudDepth, 0.0, 0.0, 0.0));
@@ -268,18 +305,12 @@ void main()
         const float maxDistance = max(pc.fogMaxDistance, 16.0);
         const int layers = max(int(pc.fogLayers + 0.5), 2);
         const float startDistance = clamp(cam.cloudParams9.x, 0.0, maxDistance);
-        const vec2 uv = (vec2(pixel) + 0.5) / vec2(extent);
-        const float evalDistRaw = isCloudOverride
-            ? effectiveDist
-            : fogSceneDistanceForDepth(uv, effectiveDepth, cam.projInverse);
-        const bool isFroxelSolid = (evalDistRaw < maxDistance * 0.96);
+        const float evalDistRaw = effectiveDist;
         const float evalDistance = min(evalDistRaw, maxDistance);
 
         if(evalDistance > startDistance + 1.0e-3)
         {
-            const float lookupDistance = isFroxelSolid
-                ? max(startDistance, evalDistance - 0.14)
-                : evalDistance;
+            const float lookupDistance = max(startDistance, evalDistance - 0.14);
             const float wMin = 0.5 / float(layers);
             const float wMax = (float(layers) - 0.5) / float(layers);
             const float w = clamp(
@@ -298,7 +329,6 @@ void main()
             float wSum = 0.0;
             float bestFallbackScore = -1.0e20;
             vec4 bestFog = vec4(0.0, 0.0, 0.0, 1.0);
-            bool bestSkySafe = false;
 
             for(int oy = 0; oy <= 1; ++oy)
             {
@@ -316,36 +346,22 @@ void main()
                     const float tileMaxDist = (meta.a > 0.5) ? meta.g : maxDistance;
                     const float tileHasSky  = (meta.a > 0.5) ? meta.b : 1.0;
                     const float depthValid = fogScreenTapDepthWeightEx(
-                        lookupDistance, isFroxelSolid, maxDistance,
+                        lookupDistance, true, maxDistance,
                         tileMinDist, tileMaxDist, tileHasSky);
+                    const float farValid = smoothstep(
+                        lookupDistance * 0.78,
+                        lookupDistance * 0.97,
+                        tileMaxDist);
+                    const float fallbackScore =
+                        farValid * 1000.0 - abs(tileMinDist - lookupDistance) + bW * 0.1;
                     const vec2 tapUv = (vec2(cxy) + 0.5) * invFogXy;
                     const vec4 tapFog = textureLod(fogIntegrated, vec3(tapUv, w), 0.0);
                     fogSum += tapFog * (bW * depthValid);
                     wSum += bW * depthValid;
-                    if(isFroxelSolid)
+                    if(fallbackScore > bestFallbackScore)
                     {
-                        const float farValid = smoothstep(
-                            lookupDistance * 0.78,
-                            lookupDistance * 0.97,
-                            tileMaxDist);
-                        const float fallbackScore =
-                            farValid * 1000.0 - abs(tileMinDist - lookupDistance) + bW * 0.1;
-                        if(fallbackScore > bestFallbackScore)
-                        {
-                            bestFallbackScore = fallbackScore;
-                            bestFog = tapFog;
-                        }
-                    }
-                    else
-                    {
-                        const bool isSkySafe = (tileHasSky > 0.5) || (tileMaxDist >= maxDistance * 0.96);
-                        const float fallbackScore = (isSkySafe ? 1000.0 : 0.0) + tileMaxDist + bW * 0.1;
-                        if(fallbackScore > bestFallbackScore)
-                        {
-                            bestFallbackScore = fallbackScore;
-                            bestFog = tapFog;
-                            bestSkySafe = isSkySafe;
-                        }
+                        bestFallbackScore = fallbackScore;
+                        bestFog = tapFog;
                     }
                 }
             }
@@ -366,29 +382,14 @@ void main()
                         const float tileMaxDist = (meta.a > 0.5) ? meta.g : maxDistance;
                         const float tileHasSky  = (meta.a > 0.5) ? meta.b : 1.0;
                         const float depthValid = fogScreenTapDepthWeightEx(
-                            lookupDistance, isFroxelSolid, maxDistance,
+                            lookupDistance, true, maxDistance,
                             tileMinDist, tileMaxDist, tileHasSky);
                         const vec2 tapUv = (vec2(cxy) + 0.5) * invFogXy;
                         const vec4 tapFog = textureLod(fogIntegrated, vec3(tapUv, w), 0.0);
                         const float ringW = 1.0 / (1.0 + float(dx * dx + dy * dy));
                         fogSum += tapFog * (ringW * depthValid);
                         wSum += ringW * depthValid;
-                        if(!isFroxelSolid)
-                        {
-                            const bool isSkySafe = (tileHasSky > 0.5) || (tileMaxDist >= maxDistance * 0.96);
-                            const float fallbackScore = (isSkySafe ? 1000.0 : 0.0) + tileMaxDist;
-                            if(fallbackScore > bestFallbackScore)
-                            {
-                                bestFallbackScore = fallbackScore;
-                                bestFog = tapFog;
-                                bestSkySafe = isSkySafe;
-                            }
-                        }
                     }
-                }
-                if(!isFroxelSolid && wSum <= 1.0e-4 && !bestSkySafe)
-                {
-                    bestFog = vec4(0.0, 0.0, 0.0, 1.0);
                 }
             }
             const vec4 fog = (wSum > 1.0e-4) ? (fogSum / wSum) : bestFog;
@@ -443,7 +444,7 @@ void main()
                 {
                     if(!writeAlbedo)
                     {
-                        outDiffAlbedo = imageLoad(diffuseAlbedoImage, pixel);
+                        outDiffAlbedo = centerDiffAlbedo;
                         outSpecAlbedo = imageLoad(specularAlbedoImage, pixel);
                     }
                     const vec3 fogAlbedo = fogEffectiveGuideAlbedo(cam.fogOpticsParams);
@@ -465,7 +466,12 @@ void main()
                         outNormalRough.w,
                         1.0);
 
+                    if(!writeSpecMV)
+                    {
+                        outSpecMV = imageLoad(specularMotionImage, pixel).rg;
+                    }
                     outSpecMV = mix(primaryMV, outSpecMV, fogT);
+                    writeSpecMV = true;
                     writeAlbedo = true;
                     writeNormalRough = true;
                 }
@@ -474,7 +480,10 @@ void main()
     }
 #endif
 
-    imageStore(specularMotionImage, pixel, vec4(outSpecMV, 0.0, 0.0));
+    if(writeSpecMV)
+    {
+        imageStore(specularMotionImage, pixel, vec4(outSpecMV, 0.0, 0.0));
+    }
     if(writeAlbedo)
     {
         imageStore(diffuseAlbedoImage, pixel, outDiffAlbedo);

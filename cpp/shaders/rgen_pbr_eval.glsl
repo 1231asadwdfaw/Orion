@@ -332,6 +332,133 @@ vec3 fresnelSchlick(
 
 
 // =====================================================
+// 2026-12-05 半成品补完：精确导体 Fresnel（Filament / PBRT 公式）。
+//
+// 只对 230..237 的硬编码 LabPBR (n,k) 生效；238..255 generic metal 与
+// <=229 电介质没有 (n,k)，返回 vec3(-1.0) 哨兵，由调用点退回 Schlick。
+// 零数组、零运行期动态下标：if-else 由编译器展平为常量选择。
+// A/B：-DORION_FRESNEL_CONDUCTOR_EXACT=0 全局退回 Schlick。
+// =====================================================
+#ifndef ORION_FRESNEL_CONDUCTOR_EXACT
+#define ORION_FRESNEL_CONDUCTOR_EXACT 1
+#endif
+
+vec3 fresnelConductorExact(
+    float cosTheta,
+    int code
+)
+{
+    vec3 n = vec3(0.0);
+    vec3 k = vec3(0.0);
+    if(code == 230)
+    {
+        // Iron
+        n = vec3(2.9114, 2.9497, 2.5845);
+        k = vec3(3.0893, 2.9318, 2.7670);
+    }
+    else if(code == 231)
+    {
+        // Gold
+        n = vec3(0.18299, 0.42108, 1.3734);
+        k = vec3(3.4242, 2.3459, 1.7704);
+    }
+    else if(code == 232)
+    {
+        // Aluminum
+        n = vec3(1.3456, 0.96521, 0.61722);
+        k = vec3(7.4746, 6.3995, 5.3031);
+    }
+    else if(code == 233)
+    {
+        // Chrome
+        n = vec3(3.1071, 3.1812, 2.3230);
+        k = vec3(3.3314, 3.3291, 3.1350);
+    }
+    else if(code == 234)
+    {
+        // Copper
+        n = vec3(0.27105, 0.67693, 1.3164);
+        k = vec3(3.6092, 2.6248, 2.2921);
+    }
+    else if(code == 235)
+    {
+        // Lead
+        n = vec3(1.9100, 1.8300, 1.4400);
+        k = vec3(3.5100, 3.4000, 3.1800);
+    }
+    else if(code == 236)
+    {
+        // Platinum
+        n = vec3(2.3757, 2.0847, 1.8453);
+        k = vec3(4.2655, 3.7153, 3.1365);
+    }
+    else if(code == 237)
+    {
+        // Silver
+        n = vec3(0.15943, 0.14512, 0.13547);
+        k = vec3(3.9291, 3.1900, 2.3808);
+    }
+    else
+    {
+        return vec3(-1.0);
+    }
+
+    // 2026-12-05 顾问修正：PBRT / Filament 复折射率导体 Fresnel。
+    // 原实现漏用消光系数 k（写成了纯电介质公式），金/铜正面会算崩。
+    // 本式无 sqrt，k1_glass 与主太阳腿的指令数/寄存器压力同步下降。
+    const float c = clamp(cosTheta, 0.0, 1.0);
+    const float c2 = c * c;
+    const vec3 n2_k2 = n * n + k * k;
+    const vec3 t0 = n2_k2 * c2;
+    const vec3 t1 = 2.0 * n * c;
+    const vec3 rs = (n2_k2 - t1 + vec3(c2)) /
+        max(n2_k2 + t1 + vec3(c2), vec3(1.0e-6));
+    const vec3 rp = (t0 - t1 + vec3(1.0)) /
+        max(t0 + t1 + vec3(1.0), vec3(1.0e-6));
+    return clamp(0.5 * (rs + rp), vec3(0.0), vec3(1.0));
+}
+
+vec3 fresnelConductorOrSchlick(
+    float cosTheta,
+    vec3 f0,
+    int f0MetalCode
+)
+{
+#if ORION_FRESNEL_CONDUCTOR_EXACT
+    vec3 F = fresnelConductorExact(cosTheta, f0MetalCode);
+    return F.x >= 0.0 ? F : fresnelSchlick(cosTheta, f0);
+#else
+    return fresnelSchlick(cosTheta, f0);
+#endif
+}
+
+
+// =====================================================
+// 2026-12-05 顾问裁决：静态清漆的统一二维判据。
+//
+// 太阳路径与本地光路径共用，避免本地光旧阈值（roughness < 0.34）把
+// 普通石头/木板刷成油漆。
+//   1. 仅极光滑表面：smoothness > 0.78（roughness < 0.0484）
+//   2. 仅普通电介质：F0 < 0.08（排除金属 / 钻石 / 高折射率宝石）
+//   3. 排除多孔材质：porosity 越高越不吃清漆
+// =====================================================
+float computeStaticCoatWeight(
+    float roughness,
+    float f0Max,
+    float metallic,
+    float porosity
+)
+{
+    const float smoothness = 1.0 - sqrt(clamp(roughness, 0.0, 1.0));
+    const float smoothMask = clamp((smoothness - 0.78) * 5.0, 0.0, 1.0);
+    const float dielectricMask = (1.0 - clamp(metallic, 0.0, 1.0)) *
+        clamp((0.08 - f0Max) * 25.0, 0.0, 1.0);
+    const float nonPorousMask = 1.0 - clamp(porosity * 2.0, 0.0, 1.0);
+    return smoothMask * dielectricMask * nonPorousMask;
+}
+
+
+// =====================================================
 // PBR-1B - Burley diffuse angular / roughness response
 //
 // Reimplemented for this Vulkan RT path from the same
@@ -665,6 +792,50 @@ vec3 multiscatterEnergyCompensation(
         (1.0 / ggxEavgApprox(perceptualRoughness) - 1.0);
 }
 
+// The local mask has one texel per block. Only inspect a neighbour
+// when the hit is within the optical lip of a block boundary.
+vec3 waterContactNormal(vec3 pos, vec3 n, float distanceToEye)
+{
+    if(distanceToEye >= 18.0 || cam.glassCausticParams.w < 0.5 ||
+       abs(pos.y - cam.waterSimSurfaceAndOrigin.x) > 0.22) return n;
+    vec2 grid = pos.xz - cam.glassCausticParams.xy;
+    vec2 offset = fract(grid) - 0.5;
+    vec2 edge = 0.5 - abs(offset);
+    if(min(edge.x, edge.y) >= 0.085) return n;
+    ivec2 cell = ivec2(floor(grid));
+    ivec2 extent = textureSize(waterBiomeMaskMap, 0);
+    if(any(lessThan(cell, ivec2(1))) || any(greaterThanEqual(cell, extent - 1))) return n;
+    if(texelFetch(waterBiomeMaskMap, cell, 0).a < 0.5) return n;
+    vec2 lip = 1.0 - smoothstep(vec2(0.0), vec2(0.085), edge);
+    ivec2 side = ivec2(sign(offset));
+    if(lip.x > 0.0 && texelFetch(waterBiomeMaskMap, cell + ivec2(side.x, 0), 0).a > 0.5) lip.x = 0.0;
+    if(lip.y > 0.0 && texelFetch(waterBiomeMaskMap, cell + ivec2(0, side.y), 0).a > 0.5) lip.y = 0.0;
+    vec2 bend = -sign(offset) * lip * (0.19 * (1.0 - smoothstep(9.0, 18.0, distanceToEye)));
+    return normalize(n + vec3(bend.x, 0.0, bend.y));
+}
+
+// The reflection walker suppresses both celestial disks. Restore a finite,
+// bounded lobe using its actual reflection direction and the existing shadow.
+vec3 waterCelestialGlint(vec3 reflected, vec3 lightDir, vec3 visibility,
+                         float fresnel, float rain, float farWater)
+{
+    float alignment = dot(reflected, lightDir);
+    if(alignment < 0.975 || lightDir.y <= 0.01 ||
+       max(visibility.x, max(visibility.y, visibility.z)) <= 0.0) return vec3(0.0);
+    float elevation = getTimeDrivenSunElevation();
+    bool moon = elevation < 0.0;
+    float phase = moon ? skyModelMoonPhaseDim(cam.sssParams.z, 0.0) : 1.0;
+    float twilight = moon ? 1.0 - smoothstep(-0.10, -0.015, elevation)
+                          : smoothstep(0.0, 0.08, elevation);
+    float spread = 1.0 + 2.5 * rain + 1.6 * farWater;
+    float d = max(1.0 - alignment, 0.0) / spread;
+    float lobe = (0.80 * exp2(-d * 1220.0) + 0.20 * exp2(-d * 310.0)) / spread;
+    vec3 light = getTimeDrivenSkyLightColorRaw() * getTimeDrivenSkyLightRadianceScale();
+    float energy = min(fresnel, 0.38) * lobe * phase * twilight *
+        (moon ? 4.2 : 1.65) * (1.0 - 0.92 * rain);
+    return visibility * min(light * energy, vec3(moon ? 0.045 : 0.75));
+}
+
 // Primary-water direct sun response.  The visibility query is intentionally
 // shared with opaque sunlight: water under a roof, cliff, or opaque canopy
 // receives no GGX sun glint.  Water-body scattering remains solely on the
@@ -694,6 +865,11 @@ const float WATER_SURFACE_SUN_ROUGHNESS = 0.12;
 // 保证波面把太阳打散之后仍能连成一条而不是散点。
 const float WATER_SURFACE_SUN_APERTURE_COS = 0.978;
 
+// T1: isolate only the additive solar glint on primary and LOD water.
+#ifndef WATER_SURFACE_SUN_GLINT
+#define WATER_SURFACE_SUN_GLINT 0
+#endif
+
 vec3 evaluatePrimaryWaterSunLighting(
     vec3 waterSurfacePosition,
     vec3 waterNormal,
@@ -702,6 +878,9 @@ vec3 evaluatePrimaryWaterSunLighting(
     vec3 sunTransmittance
 )
 {
+#if !WATER_SURFACE_SUN_GLINT
+    return vec3(0.0);
+#else
     const float WATER_F0 = 0.0200593;
 
     vec3 N = normalize(waterNormal);
@@ -760,6 +939,7 @@ vec3 evaluatePrimaryWaterSunLighting(
         NdotL;
 
     return sunSpecular;
+#endif
 }
 
 
@@ -832,7 +1012,8 @@ BsdfTerms evalBSDFTerms(
     float metallic,
     float roughness,
     float NdotV,
-    bool multiscatter
+    bool multiscatter,
+    int f0MetalCode
 )
 {
     // NdotV 必须由调用点传入：合并前各处的下限不同（helper / 本地光 / 远场是
@@ -847,8 +1028,10 @@ BsdfTerms evalBSDFTerms(
     float VdotH =
         max(dot(V, H), 0.0);
 
+    // 2026-12-05：230..237 走精确导体 Fresnel；其余（含 f0MetalCode < 0
+    // 的"未知材质"调用点）保持旧 Schlick，逐位回退。
     vec3 F =
-        fresnelSchlick(VdotH, f0);
+        fresnelConductorOrSchlick(VdotH, f0, f0MetalCode);
 
     float D =
         distributionGGX(N, H, roughness);
@@ -882,4 +1065,396 @@ BsdfTerms evalBSDFTerms(
     terms.kD = (vec3(1.0) - F) * (1.0 - metallic);
     terms.specular = specular;
     return terms;
+}
+
+// =============================================================================
+// 2026-12-06 Material Physics Upgrade Suite (Pure ALU, 0 Local Arrays, 0 Payload Growth)
+// =============================================================================
+
+#ifndef ORION_SUBMERGED_MATERIAL_PHYSICS
+#define ORION_SUBMERGED_MATERIAL_PHYSICS 1
+#endif
+#ifndef ORION_MATERIAL_SHEEN
+#define ORION_MATERIAL_SHEEN 1
+#endif
+#ifndef ORION_THIN_FILM_IRIDESCENCE
+#define ORION_THIN_FILM_IRIDESCENCE 1
+#endif
+#ifndef ORION_MICROFACET_GLINTS
+#define ORION_MICROFACET_GLINTS 1
+#endif
+#ifndef ORION_ANISOTROPIC_GGX
+#define ORION_ANISOTROPIC_GGX 1
+#endif
+#ifndef ORION_BLACKBODY_EMISSION
+#define ORION_BLACKBODY_EMISSION 1
+#endif
+#ifndef ORION_DYNAMIC_SNOW_FROST
+#define ORION_DYNAMIC_SNOW_FROST 1
+#endif
+#ifndef ORION_LOCAL_POM_SELF_SHADOW
+#define ORION_LOCAL_POM_SELF_SHADOW 1
+#endif
+
+// ---- Item 12: Submerged Dielectric F0 & Internal Light Trapping ----
+// Water(1.333) -> Solid interface drops F0 dramatically (e.g. rock 0.04 -> 0.0035)
+// and increases saturation/darkening on porous/rough submerged stone & sand.
+vec3 computeSubmergedDielectricF0(vec3 airF0)
+{
+    const vec3 s = sqrt(clamp(airF0, vec3(1.0e-4), vec3(0.95)));
+    const vec3 n = (vec3(1.0) + s) / max(vec3(1.0) - s, vec3(0.05));
+    const vec3 num = n - vec3(1.333);
+    const vec3 den = n + vec3(1.333);
+    return clamp((num * num) / max(den * den, vec3(1.0e-5)), vec3(0.0005), airF0);
+}
+
+vec3 computeSubmergedAlbedo(vec3 albedo, float roughness)
+{
+    const float trapStrength = mix(0.08, 0.24, clamp(roughness, 0.0, 1.0));
+    return mix(albedo, pow(max(albedo, vec3(1.0e-4)), vec3(1.22)) * 0.88, trapStrength);
+}
+
+// ---- Item 9: Anisotropic GGX BRDF (Burley 2012 / Filament, 0 arrays) ----
+void buildAxisAlignedTangentFrame(vec3 N, out vec3 T, out vec3 B)
+{
+    // Align tangent to block world axes so brushed metal & wood grain stay coherent.
+    const vec3 refAxis = (abs(N.y) < 0.72) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    T = normalize(cross(refAxis, N));
+    B = cross(N, T);
+}
+
+float computeSurfaceAnisotropy(float metallic, float roughness, float f0Max, float porosity)
+{
+    // Brushed metals (iron, aluminum, chrome, copper, gold) in mid roughness [0.10..0.58]
+    const float metalMask = clamp(metallic, 0.0, 1.0) *
+        smoothstep(0.06, 0.16, roughness) *
+        (1.0 - smoothstep(0.48, 0.72, roughness));
+    // Subtle wood-grain / woven dielectric anisotropy for semi-rough non-mirror surfaces
+    const float woodMask = (1.0 - clamp(metallic, 0.0, 1.0)) *
+        smoothstep(0.22, 0.40, roughness) *
+        (1.0 - smoothstep(0.68, 0.88, roughness)) *
+        smoothstep(0.02, 0.06, f0Max) *
+        (1.0 - smoothstep(0.09, 0.14, f0Max)) *
+        clamp(porosity * 1.4, 0.0, 1.0);
+    return clamp(metalMask * 0.48 + woodMask * 0.24, 0.0, 0.65);
+}
+
+void computeAnisoRoughnessAlphas(float roughness, float anisotropy, out float ax, out float ay)
+{
+    const float a = max(roughness * roughness, 0.0025);
+    const float aspect = sqrt(max(1.0 - 0.9 * clamp(anisotropy, -0.95, 0.95), 0.05));
+    ax = clamp(a / aspect, 0.0025, 1.0);
+    ay = clamp(a * aspect, 0.0025, 1.0);
+}
+
+float distributionGGXAniso(vec3 N, vec3 T, vec3 B, vec3 H, float ax, float ay)
+{
+    const float NdotH = max(dot(N, H), 0.0);
+    const float TdotH = dot(T, H);
+    const float BdotH = dot(B, H);
+    const float a2 = ax * ay;
+    const vec3 v = vec3(ay * TdotH, ax * BdotH, a2 * NdotH);
+    const float v2 = dot(v, v);
+    const float w2 = a2 / max(v2, 1.0e-7);
+    return a2 * w2 * w2 * (1.0 / PI);
+}
+
+float visibilitySmithGGXCorrelatedAniso(
+    float NdotV, float NdotL,
+    float TdotV, float BdotV,
+    float TdotL, float BdotL,
+    float ax, float ay
+)
+{
+    const float lambdaV = NdotL * length(vec3(ax * TdotV, ay * BdotV, NdotV));
+    const float lambdaL = NdotV * length(vec3(ax * TdotL, ay * BdotL, NdotL));
+    return 0.5 / max(lambdaV + lambdaL, 1.0e-5);
+}
+
+// ---- Item 5: Charlie Sheen / Fabric & Moss Retro-Grazing Lobe ----
+float computeSheenWeight(
+    float roughness,
+    float metallic,
+    float f0Max,
+    float porosity,
+    bool isFoliage,
+    float wetness
+)
+{
+    if(metallic > 0.25)
+    {
+        return 0.0;
+    }
+    const float dryMask = 1.0 - clamp(wetness * 1.5, 0.0, 1.0);
+    const float roughMask = smoothstep(0.50, 0.78, roughness);
+    const float lowF0Mask = 1.0 - smoothstep(0.05, 0.09, f0Max);
+    const float fibrousMask = isFoliage
+        ? 0.72
+        : clamp(smoothstep(0.35, 0.85, porosity) * 0.85 + roughMask * lowF0Mask * 0.25, 0.0, 1.0);
+    return clamp(dryMask * roughMask * lowF0Mask * fibrousMask, 0.0, 0.85);
+}
+
+vec3 evalCharlieSheen(
+    vec3 N,
+    vec3 V,
+    vec3 L,
+    vec3 albedo,
+    float sheenWeight,
+    float sheenRoughness,
+    out float baseDiffuseScale
+)
+{
+    baseDiffuseScale = 1.0;
+    if(sheenWeight <= 0.01)
+    {
+        return vec3(0.0);
+    }
+    const float NdotL = max(dot(N, L), 0.0);
+    const float NdotV = max(dot(N, V), 1.0e-4);
+    if(NdotL <= 0.0)
+    {
+        return vec3(0.0);
+    }
+    const vec3 H = normalize(V + L);
+    const float NdotH = clamp(dot(N, H), 0.0, 1.0);
+    const float alpha = max(sheenRoughness * sheenRoughness, 0.12);
+    const float invR = 1.0 / alpha;
+    const float sin2h = max(1.0 - NdotH * NdotH, 0.0078125);
+    const float D = (2.0 + invR) * pow(sin2h, invR * 0.5) / (2.0 * PI);
+    const float Vterm = 1.0 / max(4.0 * (NdotL + NdotV - NdotL * NdotV), 0.08);
+    // Tint sheen toward a lifted, slightly desaturated version of albedo (wool/moss fibers).
+    const float luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+    const vec3 sheenColor = mix(vec3(max(luma, 0.18)), min(albedo * 1.35 + vec3(0.12), vec3(1.0)), 0.55);
+    // Conservative energy-preserving scaling of underlying diffuse
+    const float grazing = pow(1.0 - NdotV, 2.0);
+    baseDiffuseScale = 1.0 - clamp(sheenWeight * (0.12 + 0.16 * grazing), 0.0, 0.30);
+    return min(sheenColor * (D * Vterm * NdotL * sheenWeight * 0.45), vec3(0.65));
+}
+
+// ---- Item 6: Thin-Film Iridescence (Belcour & Barla 2017 Analytic Airy) ----
+// Modulates Fresnel reflectance with spectral interference for oxidized copper,
+// wet dark obsidian/oil films, and high-IOR crystal/gemstones (0 local arrays).
+vec3 evalAiryIridescenceTint(float cosThetaI, float filmThicknessNm, float filmIor)
+{
+    const float sinT2 = (1.0 - cosThetaI * cosThetaI) / max(filmIor * filmIor, 1.0);
+    const float cosT = sqrt(max(0.0, 1.0 - sinT2));
+    // Optical path difference in nanometers
+    const float opd = 2.0 * filmIor * filmThicknessNm * cosT;
+    // Constructive/destructive phase at RGB reference wavelengths (650, 510, 475 nm)
+    const vec3 phase = (6.2831853 * opd) / vec3(650.0, 510.0, 475.0);
+    // First-order coherence damping (high thicknesses wash out toward white)
+    const float damp = exp(-0.0000018 * opd * opd);
+    return clamp(vec3(0.5) + 0.5 * cos(phase) * damp, vec3(0.0), vec3(1.0));
+}
+
+void computeThinFilmParams(
+    vec3 worldPos,
+    vec3 albedo,
+    float roughness,
+    float metallic,
+    int f0MetalCode,
+    float wetness,
+    out float filmWeight,
+    out float filmThicknessNm,
+    out float filmIor
+)
+{
+    filmWeight = 0.0;
+    filmThicknessNm = 380.0;
+    filmIor = 1.38;
+
+    const float smoothEnough = 1.0 - smoothstep(0.18, 0.48, roughness);
+    if(smoothEnough <= 0.01)
+    {
+        return;
+    }
+
+    // Smooth low-frequency world-space film thickness variation (no sharp grid seams)
+    const float varWave =
+        0.5 + 0.5 * sin(worldPos.x * 1.37 + worldPos.z * 0.91 + sin(worldPos.y * 1.13 + worldPos.x * 0.43));
+
+    // 1) Oxidized copper (LabPBR 234) or wet metals -> subtle iridescent oxide/oil film
+    if(f0MetalCode == 234)
+    {
+        filmWeight = smoothEnough * (0.28 + 0.25 * clamp(wetness, 0.0, 1.0));
+        filmThicknessNm = mix(270.0, 490.0, varWave);
+        filmIor = 1.55;
+    }
+    else if(metallic > 0.5 && wetness > 0.15)
+    {
+        filmWeight = smoothEnough * clamp((wetness - 0.15) * 0.55, 0.0, 0.38);
+        filmThicknessNm = mix(300.0, 560.0, varWave);
+        filmIor = 1.38;
+    }
+    // 2) High-IOR gemstones / diamond / amethyst (LabPBR dielectric code 23..64, F0 0.09..0.25)
+    else if(metallic < 0.5 && f0MetalCode >= 23 && f0MetalCode <= 64)
+    {
+        filmWeight = smoothEnough * 0.36;
+        filmThicknessNm = mix(310.0, 540.0, varWave);
+        filmIor = 1.62;
+    }
+    // 3) Wet dark smooth stone / obsidian -> subtle oil-sheen iridescence
+    else if(metallic < 0.5 && wetness > 0.40)
+    {
+        const float luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+        const float darkMask = 1.0 - smoothstep(0.05, 0.16, luma);
+        filmWeight = smoothEnough * darkMask * clamp((wetness - 0.40) * 0.75, 0.0, 0.34);
+        filmThicknessNm = mix(280.0, 580.0, varWave);
+        filmIor = 1.42;
+    }
+}
+
+vec3 applyThinFilmFresnel(
+    vec3 baseF,
+    float cosTheta,
+    float filmWeight,
+    float filmThicknessNm,
+    float filmIor
+)
+{
+    if(filmWeight <= 0.01)
+    {
+        return baseF;
+    }
+    const vec3 irid = evalAiryIridescenceTint(clamp(cosTheta, 0.0, 1.0), filmThicknessNm, filmIor);
+    const vec3 filmMod = mix(vec3(0.45), vec3(1.45), irid);
+    return clamp(mix(baseF, baseF * filmMod + irid * (0.04 * (1.0 - baseF)), filmWeight), vec3(0.0), vec3(1.0));
+}
+
+// ---- Item 7: Procedural Microfacet Glints (Snow, Quartz Sand, Crystals) ----
+// Deterministic 3D micro-grain hash (0 arrays, distance-faded to stay DLSS-RR clean).
+vec3 glintHash33(uvec3 p)
+{
+    uvec3 h = p * uvec3(1597334677u, 3812015801u, 2798796415u);
+    h = (h ^ (h.yzx >> 16u)) * 0x7feb352du;
+    h = (h ^ (h.zxy >> 15u)) * 0x846ca68bu;
+    h ^= h >> 16u;
+    return vec3(h >> 8u) * (1.0 / 16777216.0);
+}
+
+float evalMicrofacetGlintLayer(vec3 worldPos, vec3 N, vec3 H, float density)
+{
+    const ivec3 cell = ivec3(floor(worldPos * density));
+    const vec3 rnd = glintHash33(uvec3(cell));
+    // Sparse micro-crystals (~18% of grains act as crisp mirror facets)
+    if(rnd.z > 0.22)
+    {
+        return 0.0;
+    }
+    vec3 T, B;
+    buildAxisAlignedTangentFrame(N, T, B);
+    const float phi = rnd.x * 6.2831853;
+    const float tilt = sqrt(rnd.y) * 0.42;
+    const vec3 microN = normalize(N + (T * cos(phi) + B * sin(phi)) * tilt);
+    const float align = max(dot(microN, H), 0.0);
+    // Tight facet sparkle lobe
+    const float p2 = align * align;
+    const float p4 = p2 * p2;
+    const float p16 = p4 * p4 * p4 * p4;
+    const float p64 = p16 * p16 * p16 * p16;
+    const float p256 = p64 * p64 * p64 * p64;
+    return p256 * p256;
+}
+
+vec3 evalMicrofacetGlints(
+    vec3 worldPos,
+    vec3 N,
+    vec3 V,
+    vec3 L,
+    vec3 albedo,
+    float roughness,
+    float metallic,
+    int f0MetalCode,
+    float camDist,
+    float snowCover
+)
+{
+    const float distFade = 1.0 - smoothstep(10.0, 28.0, camDist);
+    if(distFade <= 0.01)
+    {
+        return vec3(0.0);
+    }
+    const float NdotL = max(dot(N, L), 0.0);
+    if(NdotL <= 0.02)
+    {
+        return vec3(0.0);
+    }
+
+    const float cMax = max(albedo.r, max(albedo.g, albedo.b));
+    const float cMin = min(albedo.r, min(albedo.g, albedo.b));
+    const float sat = (cMax > 1.0e-4) ? ((cMax - cMin) / cMax) : 0.0;
+    const float luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+
+    // 1) Natural snow (bright, low saturation, rough, upward-ish) + dynamic snow cover
+    const float naturalSnow =
+        smoothstep(0.62, 0.80, luma) *
+        (1.0 - smoothstep(0.08, 0.22, sat)) *
+        smoothstep(0.45, 0.75, roughness) *
+        smoothstep(0.35, 0.75, N.y) *
+        (1.0 - metallic);
+    const float snowMask = max(naturalSnow, snowCover);
+
+    // 2) Quartz sand (warm beige/yellow, rough, upward-ish)
+    const float sandMask =
+        smoothstep(0.38, 0.58, luma) *
+        (1.0 - smoothstep(0.68, 0.82, luma)) *
+        smoothstep(0.14, 0.30, sat) *
+        (1.0 - smoothstep(0.45, 0.65, sat)) *
+        step(albedo.b, albedo.r * 0.82) *
+        smoothstep(0.55, 0.82, roughness) *
+        smoothstep(0.45, 0.80, N.y) *
+        (1.0 - metallic) * 0.55;
+
+    // 3) High-IOR crystals / ore facets
+    const float crystalMask =
+        (metallic < 0.5 && f0MetalCode >= 23 && f0MetalCode <= 64)
+            ? (1.0 - smoothstep(0.10, 0.45, roughness)) * 0.75
+            : 0.0;
+
+    const float mask = clamp(max(snowMask, max(sandMask, crystalMask)), 0.0, 1.0);
+    if(mask <= 0.02)
+    {
+        return vec3(0.0);
+    }
+
+    const vec3 H = normalize(V + L);
+    const float lodBlend = smoothstep(5.0, 16.0, camDist);
+    const float gNear = evalMicrofacetGlintLayer(worldPos, N, H, 22.0);
+    const float gMid  = evalMicrofacetGlintLayer(worldPos, N, H, 11.0);
+    const float glint = mix(gNear, gMid, lodBlend) * mask * distFade * NdotL;
+    if(glint <= 1.0e-4)
+    {
+        return vec3(0.0);
+    }
+    // Snow glints cool ice-blue/white; sand/crystal glints warm/tinted
+    const vec3 glintTint = mix(
+        mix(vec3(1.0, 0.96, 0.86), albedo * 0.5 + vec3(0.5), step(0.1, crystalMask)),
+        vec3(0.92, 0.97, 1.08),
+        snowMask
+    );
+    return min(glintTint * (glint * 1.45), vec3(1.6));
+}
+
+// ---- Item 14: Physical Blackbody Radiation Curve (Kelvin -> Linear RGB) ----
+vec3 evalBlackbodyLinearRGB(float kelvin)
+{
+    const float t = clamp(kelvin, 900.0, 6500.0) * 0.01;
+    float r = 1.0;
+    float g = 1.0;
+    float b = 1.0;
+    if(t <= 66.0)
+    {
+        r = 1.0;
+        g = clamp((99.4708025861 * log(max(t, 1.0)) - 161.1195681661) / 255.0, 0.0, 1.0);
+        if(t <= 19.0)
+        {
+            b = 0.0;
+        }
+        else
+        {
+            b = clamp((138.5177312231 * log(max(t - 10.0, 1.0)) - 305.0447927307) / 255.0, 0.0, 1.0);
+        }
+    }
+    // sRGB -> linear approximation (gamma 2.2)
+    return pow(vec3(r, g, b), vec3(2.2));
 }

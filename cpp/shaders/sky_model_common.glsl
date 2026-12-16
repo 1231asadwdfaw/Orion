@@ -413,32 +413,17 @@ vec3 skyModelSunColor(vec3 lightDirection, float goldenStrength)
 }
 
 // ---------------------------------------------------------------------------
-// 2026-10-21 雷暴频闪（整场脉冲）
-//
-// weatherParams.y（原版 thunder，[0,1]）门控：每个 ~0.6 s 间隔按哈希决定要不要
-// 打一次闪，主闪 ~0.08 s 指数衰减，0.14 s 后一次较弱的回声。返回 [0,1]，乘上
-// 各消费点自己的颜色/强度就是一次天光闪。
-//
-// 时钟用 cam.frameCount：没有新增 uniform，且同一帧里天空 LUT / 云 / 视线天空
-// 读的是同一个值 ⇒ 三处同步同一次闪。按 60 Hz 折算（帧率翻了闪频跟着翻，可接受）。
-// 非雷暴（thunder <= 0）逐位返回 0 ⇒ 晴天/普通雨天画面的每一步都不受影响。
-// ---------------------------------------------------------------------------
-float lightningFlashEnvelope()
+// Only the local cloud cores receive simulated lightning. Use elapsed seconds
+// so high refresh rates cannot accelerate the storm or move a lit core mid-pulse.
+float lightningFlashEnvelope(float seconds, out float cell)
 {
+    cell = floor(seconds / 18.0);
     float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
-    if(thunder <= 0.001)
-    {
-        return 0.0;
-    }
-    float t = float(cam.frameCount) * (1.0 / 60.0);
-    float scaled = t * 1.6;
-    float cell = floor(scaled);
-    float f = fract(scaled);
-    float h = fract(sin(cell * 12.9898 + 4.1414) * 43758.5453);
-    float gate = step(0.62, h);
-    float a = exp(-f * 42.0);
-    float b = 0.55 * exp(-max(f - 0.14, 0.0) * 55.0);
-    return gate * (a + b) * thunder;
+    if(thunder <= 0.001) return 0.0;
+    float jitter = fract(sin(cell * 12.9898 + 4.1414) * 43758.5453);
+    float age = seconds - cell * 18.0 - (4.0 + jitter * 9.0);
+    return 0.035 * thunder * smoothstep(0.0, 0.32, age) *
+        (1.0 - smoothstep(0.32, 1.45, age));
 }
 
 #endif

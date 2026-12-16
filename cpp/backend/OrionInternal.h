@@ -250,6 +250,9 @@ enum PerfL10GpuBoundary : uint32_t
     PERF_L10_GPU_B_RT,
     PERF_L10_GPU_B_SNEAR,
     PERF_L10_GPU_B_HEIGHT,
+    PERF_L10_GPU_B_CLOUD_MARCH,
+    PERF_L10_GPU_B_CLOUD_RESOLVE,
+    PERF_L10_GPU_B_CLOUD_COMPOSITE,
     PERF_L10_GPU_B_CLOUD,
     PERF_L10_GPU_B_DLSS,
     PERF_L10_GPU_B_SDR,
@@ -258,6 +261,7 @@ enum PerfL10GpuBoundary : uint32_t
     PERF_L10_GPU_B_TAIL,
     PERF_L10_GPU_BOUNDARY_COUNT
 };
+static_assert(PERF_L10_GPU_BOUNDARY_COUNT < 32u, "Widen the timestamp boundary mask and its shifts");
 inline constexpr uint32_t PERF_L10_GPU_SCOPE_COUNT =
     PERF_L10_GPU_BOUNDARY_COUNT - 1u;
 inline constexpr const char* PERF_L10_GPU_SCOPE_NAMES[PERF_L10_GPU_SCOPE_COUNT] =
@@ -282,7 +286,10 @@ inline constexpr const char* PERF_L10_GPU_SCOPE_NAMES[PERF_L10_GPU_SCOPE_COUNT] 
     "trace",
     "rt",    "snear",
     "height",
-    "cloud",
+    "cmarch",
+    "cresolve",
+    "ccomposite",
+    "foglight",
     "dlss",
     "sdr",
     "blit",
@@ -315,6 +322,8 @@ struct PerfL10GpuPassWindow
     float pomDepth = 0.0f;
     double sumScopeMs[PERF_L10_GPU_SCOPE_COUNT]{};
     double maxScopeMs[PERF_L10_GPU_SCOPE_COUNT]{};
+    double sumCloudMs = 0.0;
+    double maxCloudMs = 0.0;
     double sumFrameMs = 0.0;
     double maxFrameMs = 0.0;
 };
@@ -669,6 +678,15 @@ struct CameraUBO {
     float atmoParams0[4];
     float atmoParams1[4];
     float atmoParams2[4];
+
+    // ── 2026-12-10 每朵云密度随机（追加在末尾，与 camera_ubo.glsl 顺序一致）──
+    //   x = 开关（1 = 开）
+    //   y = 随机下限（滑条值，0.10..5.0）
+    //   z = 随机上限（固定 5.0；写进 UBO 便于以后开放上限）
+    //   w = 保留（写 0）
+    // 消费方：cloud_neural_core.glsl / cloud_uds_core.glsl（视图、云影、云反射、
+    // 云在线残差共用同一密度函数，自动一致）。
+    float cloudDensityRandParams[4];
 };
 static_assert(offsetof(CameraUBO, cloudParams) == 448,
     "cloudParams must stay at offset 448: shaders place it right after weatherParams");
@@ -881,14 +899,19 @@ static_assert(offsetof(CameraUBO, atmoParams1) == 3200,
     "atmoParams1 must start at 3200, immediately after atmoParams0");
 static_assert(offsetof(CameraUBO, atmoParams2) == 3216,
     "atmoParams2 must start at 3216, immediately after atmoParams1");
+static_assert(offsetof(CameraUBO, cloudDensityRandParams) == 3232,
+    "cloudDensityRandParams must start at 3232, immediately after atmoParams2: "
+    "2026-12-10 per-cloud density randomization (enable/min/max/reserved) is "
+    "appended at the tail and read by cloud_neural_core.glsl / cloud_uds_core.glsl");
 static_assert(offsetof(CameraUBO, moonParams) == 3104,
     "moonParams must start at 3104, immediately after perfBandParams: "
     "2026-11-16 the two moonlight knobs (lane x = new-moon light floor, "
     "lane y = daylight moon dim, lane z = validity flag) are appended at the "
     "tail; rt_test.rgen and rt_test.rmiss read them via camera_ubo.glsl");
-static_assert(sizeof(CameraUBO) == 3232,
+static_assert(sizeof(CameraUBO) == 3248,
     "CameraUBO size must match the std140 size of the shaders' CameraProperties "
-    "block (3184 -> 3232 when 2026-12-01 atmoParams0/1/2 were appended at the tail; "
+    "block (3232 -> 3248 when 2026-12-10 cloudDensityRandParams was appended at the tail; "
+    "3184 -> 3232 when 2026-12-01 atmoParams0/1/2 were appended at the tail; "
     "3152 -> 3168 when 2026-11-17 matReuseAb was appended at the tail; "
     "3136 -> 3152 when 2026-11-16 visQueryAb was appended at the tail; "
     "3120 -> 3136 when 2026-11-16 fogMoodParams was appended at the tail; "
@@ -963,8 +986,10 @@ inline constexpr uint32_t kCloudAtrousIterations = 4u;
 inline constexpr uint32_t VOL_RESTIR_DEPTH = 64u;
 inline constexpr uint32_t VOL_FROXEL_DOWNSCALE = 8u;
 inline constexpr uint32_t VOL_RESTIR_DOWNSCALE = 4u;
-// 2026-11-15：体积雾 froxel 重构（密度 3D + 屏幕合成）。
-inline constexpr uint32_t FOG_FROXEL_DEPTH = 48u;
+// 2026-11-15 + 2026-12-13 R11-1: 体积雾 froxel 深度层数由 48 收紧至 36（配合 XY /8，体素总量降 58%，
+// Pass 4 fog_screen_apply 保持全分辨率双边深度重建）。回退：置 kFogFroxelR11Opt = false。
+inline constexpr bool kFogFroxelR11Opt = true;
+inline constexpr uint32_t FOG_FROXEL_DEPTH = kFogFroxelR11Opt ? 36u : 48u;
 // 2026-11-15：4 → 2。4 时头顶的雾被切成 4px 的马赛克块（composite 逐格 imageLoad
 // 无插值）；加密一倍后块 2px，在雾的柔和底子上基本看不出来。单格射线数同时
 // 4 → 2（见 fog_froxel_light.comp），总射线量持平。
@@ -1336,8 +1361,36 @@ inline constexpr uint32_t SECTION_RETIREMENT_RING_SIZE = 2048u;
 
 inline constexpr bool kNrdLocalDiEnabled = false;
 
+// =====================================================
+// 2026-12-05 Q1-C：NRD 全屏降噪（设置项「降噪器」= NRD）专用常量。
+//   与 nrd_prepare.comp 的 push constant 同值。
+//   denoisingRange = 1024 格：天空 / 超远 DH LOD 由 NRD 原生跳过规则整像素旁路。
+// =====================================================
+inline constexpr float NRD_FULLSCREEN_DENOISING_RANGE = 1024.0f;
+inline constexpr float NRD_FULLSCREEN_MAX_INPUT_LUMA = 64.0f;
+inline constexpr float NRD_FULLSCREEN_NORM_DIFF_HIT_DIST = 1.0f;
+inline constexpr float NRD_FULLSCREEN_NORM_SPEC_HIT_DIST = 1.0f;
+
+// =====================================================
+// 2026-12-05 NRD 链审计结论（详见 Nrd.cpp 顶部「NRD 审计」注释块）：
+//   NRD 实例（REBLUR_DIFFUSE）仍在，但它的**全部输入在本管线里已经没有生产者**：
+//     · IN_VIEWZ               (RT 描述符集 binding 50)  —— 无任何 shader 写
+//     · IN_NORMAL_ROUGHNESS    (binding 51)              —— 无任何 shader 写
+//     · IN_DIFF_RADIANCE_HITDIST(binding 52)             —— 无任何 shader 写
+//     · IN_MV                  (binding 55)              —— 无任何 shader 写
+//     · composite 读的 ReSTIR DI 空间缓冲 (binding 41)    —— C++ 侧从未写入该描述符
+//   旧生产者 rt_restir_final.rgen / rt_restir_reconstruct.comp 已随本地光链重构删除。
+//   ⇒ 这个开关恒 false 不是"暂时没开"，而是**不能开**：开了会拿全零输入跑 NRD，
+//     并让 rt_nrd_composite.comp 去读一个未绑定的 SSBO（未定义行为）。
+//   想把 NRD 接到全屏降噪位（设置项「降噪器」= NRD）必须先补生产者，
+//   方案见仓库根 NRD降噪器接入顾问咨询_2026-12-05.md。
+// =====================================================
+inline constexpr bool kNrdInputsHaveProducers = false;
+
 #ifndef NRD_LOCAL_DI_VALIDATION
-#define NRD_LOCAL_DI_VALIDATION 1
+// 2026-12-05：默认关。原值 1 会为 NRD 的 OUT_VALIDATION 多建一张 RGBA8 图，
+// 而这条链当前根本跑不起来；需要 A/B 调试时用 -DNRD_LOCAL_DI_VALIDATION=1 打开。
+#define NRD_LOCAL_DI_VALIDATION 0
 #endif
 inline constexpr float AE_DEFAULT_KEY_EV = -2.4739f;
 inline constexpr uint32_t AE_HISTOGRAM_BIN_COUNT = 256u;
@@ -1788,9 +1841,31 @@ struct PostDisplayUbo
     float tintGreen;
     float reserved4;
     float reserved5;
+    // 6. 2026-12-06 原版视觉效果（Frame.cpp 在 snapshot 之后逐帧填写，见 g_viewFx*）
+    float viewFxProjInverse[16];    // 本帧投影逆矩阵（= CameraUBO.projInverse，列主序）
+    float viewFxFogMode;            // 0 无 / 1 岩浆 / 2 细雪 / 3 失明·黑暗
+    float viewFxFogStart;           // 格
+    float viewFxFogEnd;             // 格
+    float viewFxFogAlpha;
+    float viewFxFogR;               // 原版雾色（显示码值）
+    float viewFxFogG;
+    float viewFxFogB;
+    float waterExitRemaining;      // viewFxFogColor.w; seconds left on the lens
+    float viewFxDarkness;           // 原版 darknessEffectScale（光照图减项）
+    float viewFxBossDarkening;      // 原版 bossOverlayWorldDarkening
+    float viewFxJitterX;            // 本帧 DLSS 抖动（渲染像素），深度采样补偿
+    float viewFxJitterY;
+    // 7. 2026-12-06 镜头与后处理效果（rr_camera_fx.comp / 胶片颗粒）
+    float viewFxViewInverse[16];    // 本帧 viewInverse（相机 → 世界）
+    float viewFxPrevViewProj[16];   // 上一帧 P·V（相机运动模糊重投影）
+    float camFxDof[4];              // x 景深强度 0..1        y 运动模糊 0..1
+                                    // z 色差 0..1            w 热浪 0..1
+    float camFxLens[4];             // x 水/雨镜面 0..1       y 镜头光晕 0..1
+                                    // z 镜头污渍 0..1        w 胶片颗粒 0..1
+    float camFxAux[4];              // x 环境热浪因子(下界/近岩浆) y 帧序号 z 时间(s) w 自动对焦距离(m)
 };
-static_assert(sizeof(PostDisplayUbo) == 208u,
-    "PostDisplayUbo must match the GLSL PostDisplayBlock layout (13 x vec4)");
+static_assert(sizeof(PostDisplayUbo) == 496u,
+    "PostDisplayUbo must match the GLSL PostDisplayBlock layout (13+3 vec4 + 3 mat4 + 4 vec4)");
 
 // 每帧从 atomics 组装 PostDisplayUbo（PostFx.cpp）。返回 nullptr 表示 UBO 尚未创建。
 PostDisplayUbo* acquirePostDisplayUboForWrite();
@@ -2709,7 +2784,10 @@ struct SparseActiveMaskPush
     uint32_t pad1;
     uint32_t pad2;
 };
-inline constexpr uint32_t BLOOM_MIP_COUNT = 5u;
+// 2026-12-13 R11-2: Bloom 改为 1/4 分辨率起步 + 4 级 Mip（覆盖与半屏 5 级同等模糊半径，
+// 砍掉 75% 像素带宽 + 2 趟 Compute 与 2 道屏障，压降 sdr）。回退：置 kBloomQuarterResR11Opt = false。
+inline constexpr bool kBloomQuarterResR11Opt = true;
+inline constexpr uint32_t BLOOM_MIP_COUNT = kBloomQuarterResR11Opt ? 4u : 5u;
 struct BloomMip
 {
     VkImage image = VK_NULL_HANDLE;
@@ -2897,7 +2975,7 @@ static_assert(WATER_FFT_RESOLUTION == 512u, "shader WATER_FFT_N is 512");
 inline constexpr uint32_t WATER_FFT_LOG2 = 9u;
 inline constexpr uint32_t WATER_FFT_LOCAL_SIZE = 8u;
 inline constexpr uint32_t WATER_FFT_SLOPE_MIPS = WATER_FFT_LOG2 + 1u;
-inline constexpr uint32_t WATER_FFT_STATE_LAYERS = 3u;
+inline constexpr uint32_t WATER_FFT_STATE_LAYERS = 4u;
 inline constexpr float kWATER_FFT_DETAIL_TILE = 32.0f;
 inline constexpr float kWATER_FFT_DETAIL_MIN_WAVE_RADIUS = 32.0f;
 inline constexpr float kWATER_FFT_DETAIL_BOOST = 1.5f;
@@ -2926,8 +3004,10 @@ struct WaterFftPushConstants
     // 时回落出厂 (0.7071, 0.7071)（旧 DLL/旧 GLSL 混跑安全）。
     float windDirX;
     float windDirY;
+    int32_t waveShape;   // 0=Classic Original, 1=Calm Lake (UDS), 2=JONSWAP+TMA, 3=Silky Flow
+    int32_t reserved0;
 };
-static_assert(sizeof(WaterFftPushConstants) == 72u,
+static_assert(sizeof(WaterFftPushConstants) == 80u,
     "WaterFftPushConstants must match the std430 layout of the GLSL push block");
 inline constexpr bool kWATER_FFT_PASSES_ENABLED = true;
 
@@ -3282,6 +3362,7 @@ void populateCloudTemporalParams(float* params);
 void populateCloudAerialParams(float* params);
 void populateCloudSkyHueParams(float* params);
 void populateCloudPhysicsParams(float* params);
+void populateCloudDensityRandParams(float* params);
 void populateWaterParams(float* params);
 void populateRainWallParams(float* params);
 float waterWindStrength();
@@ -3463,7 +3544,29 @@ bool mat4Invert(const float in[16], float out[16]);
 // 显示后处理（2026-11-29 重写）：SDR / HDR10 共用一条 rr_display_post.comp 管线，
 // push.outputEncoding 选择末端编码；参数走 PostDisplayUbo（binding 5）。
 void createDisplayPostPipeline();
+void ensureLocalToneMapResources();
+VkImage recordLocalToneMap(VkCommandBuffer cmd, VkImageView srcView, bool bypassNeutral, bool deferPostBarrier = false);
+void destroyLocalToneMapResources();
 void updateDisplayPostDescriptor();
+// 2026-12-06 镜头与后处理效果（rr_camera_fx.comp，在 recordBloom 之后、display post 之
+// 前按输出分辨率跑一趟）。全部关闭时不建图、不 dispatch，display post 仍直接读
+// g_dlssOutputImage ⇒ 零成本。开关与强度来自设置页「镜头效果」组。
+float updateWaterExitFx(const CameraUBO &camera);
+bool cameraFxActive();
+void createCameraFxResources(uint32_t width, uint32_t height);
+bool ensureCameraFxResources(uint32_t width, uint32_t height);
+void destroyCameraFxResources();
+void destroyCameraFxPipeline();
+bool recordCameraFx(VkCommandBuffer cmd);  // 返回 false = 无效果或资源未就绪（不跑）
+extern VkImage g_cameraFxImage;
+extern VkDeviceMemory g_cameraFxMemory;
+extern VkImageView g_cameraFxView;
+// display post binding 0（输入场景）切到镜头效果输出图；传 nullptr 回 g_dlssOutputView。
+void bindDisplayPostSourceView(VkImageView view);
+// 2026-12-06 原版视觉效果：display post binding 7（场景深度）按句柄跟踪重写；
+// displayPostDepthBound() 为假时本帧不启用环境雾（Frame.cpp 写 viewFxFogMode = 0）。
+void refreshDisplayPostDepthBinding();
+bool displayPostDepthBound();
 void bakeAces2Lut3DIfNeeded(VkCommandBuffer cmd);
 void createAeStateBuffers();
 void createAutoExposurePipeline();
@@ -3875,6 +3978,14 @@ void destroyBloomResources();
 void createBloomMipImage(BloomMip& mip, uint32_t width, uint32_t height);
 void createBloomResources(uint32_t outputWidth, uint32_t outputHeight);
 void recordBloom(VkCommandBuffer cmd);
+float recordBloomPass(VkCommandBuffer cmd, bool fuseCompositeIntoDisplayPost, bool deferFusedFinalBarrier = false, VkImage *outDeferredBarrierImg = nullptr);
+bool cameraFxActive();
+VkDescriptorSet currentAeHistogramSet();
+uint32_t currentCloudResolvedSlot();
+VkImage currentCloudResolvedImage();
+VkImageView currentCloudResolvedView();
+VkImage currentCloudResolvedDepthImage();
+VkImageView currentCloudResolvedDepthView();
 void destroyRcasResources();
 bool ensureRcasOutputImage(uint32_t width, uint32_t height);
 void bindDisplayPostWriteTarget(VkImageView targetView);
@@ -4045,6 +4156,12 @@ bool createNRDDescriptorSet();
 void destroyNRDResources();
 bool createNRDResources(uint32_t width, uint32_t height);
 void ensureNRDResources(uint32_t width, uint32_t height);
+// 2026-12-05 Q1-C：全屏 NRD（REBLUR_DIFFUSE_SPECULAR）prepare / composite。
+bool ensureNRDFullscreenResources(uint32_t width, uint32_t height);
+void destroyNRDFullscreenResources();
+void recordNRDFullscreenPrepare(VkCommandBuffer cmd, uint32_t width, uint32_t height);
+void recordNRDFullscreenDenoiser(VkCommandBuffer cmd, uint32_t width, uint32_t height);
+void recordNRDFullscreenComposite(VkCommandBuffer cmd, uint32_t width, uint32_t height);
 void createNRDCompositePipeline();
 void destroyNRDCompositePipeline();
 void nrdFillColumnMajor(const sl::float4x4& m, float out[16]);
@@ -4089,7 +4206,11 @@ void createVPTLightGridResources();
 void destroyVPTLightGridResources();
 void updateVPTLightGridDescriptor();
 void recordVPTLightGridBuild(VkCommandBuffer cmd);
-void recordVPTRestirSpatialPass(VkCommandBuffer cmd, uint32_t width, uint32_t height);
+void recordVPTRestirSpatialPass(VkCommandBuffer cmd, uint32_t width, uint32_t height,
+                                bool skipLeadingBarrier = false,
+                                bool skipTrailingBarrier = false);
+void recordVPTRestirInactiveCarryPass(VkCommandBuffer cmd, uint32_t width, uint32_t height);
+void updateSceneVisibilityCullBeforeFrame();
 void updateRTOutputDescriptor();
 void updateWaterSimulationRayDescriptor();
 void updateWaterSimFftDescriptor();
@@ -4180,9 +4301,11 @@ uint64_t cloudSpvStampOf(const char* relative);
 uint64_t cloudSpvStampAll();
 void hotReloadVolumetricCloudPipelines();
 void maybeHotReloadVolumetricCloudShaders();
-void recordVolumetricClouds(VkCommandBuffer cmd);
+void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten);
 void recordCloudPrepassForRt(VkCommandBuffer cmd);
+bool getCloudReflDomeSamplerView(VkSampler &outSampler, VkImageView &outView);
 uint32_t volRestirEnabled();
+bool volRestirHasActiveLights();
 uint32_t volDiagMode();
 void createVolumeRestir3DImage(
     uint32_t width,
@@ -4206,7 +4329,7 @@ void createVolumeRestirOutputPipelines();
 void createVolumeRestirVisibilityPipeline();
 void recordVolumeRestirVisibility(VkCommandBuffer cmd);
 void recordVolumeRestirIntegrate(VkCommandBuffer cmd);
-void recordVolumeRestirScreenComposite(VkCommandBuffer cmd);
+bool recordVolumeRestirScreenComposite(VkCommandBuffer cmd);
 void recordVolumeRestir(VkCommandBuffer cmd, uint32_t renderWidth, uint32_t renderHeight);
 void logDeviceFaultDiagnostics(const char* where);
 
@@ -4292,6 +4415,10 @@ void destroyWaterFftResources();
 void updateWaterCausticMapRayDescriptor();
 void destroyWaterCausticMapResources();
 void createWaterCausticMapResources();
+void updateWaterVolumeLutRayDescriptor();
+void destroyWaterVolumeLutResources();
+void createWaterVolumeLutResources();
+void recordWaterVolumeLut(VkCommandBuffer cmd);
 float waterCausticMapHz();
 bool waterCausticMapSkipThisFrame();
 void recordWaterCausticMap(VkCommandBuffer cmd);
@@ -4703,6 +4830,7 @@ extern float g_waterNearbySurfaceY;
 // 2026-11-22 (Batch 2): Active SECTION_AS_CLASS_WATER instance count from TLAS assembly.
 extern std::atomic<uint32_t> g_tlasWaterSectionCount;
 extern std::atomic<bool> g_tlasWaterSectionCountValid;
+extern std::atomic<uint32_t> g_sharcUrgentResolveFrames;
 extern bool g_waterSimOriginValid;
 extern float g_waterSimOriginX;
 extern float g_waterSimOriginZ;
@@ -5103,6 +5231,7 @@ extern std::atomic_bool g_serEnabled;
 
 extern std::unordered_map<uint64_t, RTSectionAS>
     g_sectionBLAS;
+extern std::atomic<uint64_t> g_sectionBlasTopologyVersion;
 extern std::unordered_set<uint64_t> g_nonResidentSections;
 extern uint64_t g_vramEvictedSections;
 extern uint64_t g_vramRehydratedSections;
@@ -5240,6 +5369,39 @@ extern bool g_nrdSettingsLogged;
 extern bool g_nrdDisocclusionLogged;
 extern float g_nrdSmoothedFrameTimeMs;
 
+// 2026-12-05 Q1-C：NRD REBLUR_DIFFUSE_SPECULAR 专属资源（与旧本地光链隔离）。
+extern VkImage g_nrdInSpecRadianceHitDistImage;
+extern VkDeviceMemory g_nrdInSpecRadianceHitDistMemory;
+extern VkImageView g_nrdInSpecRadianceHitDistView;
+extern VkImageLayout g_nrdInSpecRadianceHitDistLayout;
+extern VkImage g_nrdOutSpecRadianceHitDistImage;
+extern VkDeviceMemory g_nrdOutSpecRadianceHitDistMemory;
+extern VkImageView g_nrdOutSpecRadianceHitDistView;
+extern VkImageLayout g_nrdOutSpecRadianceHitDistLayout;
+
+// K2 腿输出的已调制 diffuse / specular 分量（渲染分辨率 RGBA16F，binding 107/108）。
+extern VkImage g_nrdDiffuseColorImage;
+extern VkDeviceMemory g_nrdDiffuseColorMemory;
+extern VkImageView g_nrdDiffuseColorView;
+extern VkImageLayout g_nrdDiffuseColorLayout;
+extern VkImage g_nrdSpecularColorImage;
+extern VkDeviceMemory g_nrdSpecularColorMemory;
+extern VkImageView g_nrdSpecularColorView;
+extern VkImageLayout g_nrdSpecularColorLayout;
+
+// 全屏 NRD 的 prepare / composite pass 资源。
+extern VkDescriptorSetLayout g_nrdPrepareSetLayout;
+extern VkDescriptorPool g_nrdPreparePool;
+extern VkDescriptorSet g_nrdPrepareSet;
+extern VkPipelineLayout g_nrdPreparePipelineLayout;
+extern VkPipeline g_nrdPreparePipeline;
+extern VkDescriptorSetLayout g_nrdFullCompositeSetLayout;
+extern VkDescriptorPool g_nrdFullCompositePool;
+extern VkDescriptorSet g_nrdFullCompositeSet;
+extern VkPipelineLayout g_nrdFullCompositePipelineLayout;
+extern VkPipeline g_nrdFullCompositePipeline;
+extern bool g_nrdFullscreenReady;
+
 
 extern VkDescriptorPool
     g_displayPostDescriptorPool;
@@ -5295,6 +5457,8 @@ extern VkBuffer g_aeHistogramBuffer;
 extern VkDeviceMemory g_aeHistogramMemory;
 extern VkBuffer g_aeStateBuffer;
 extern VkDeviceMemory g_aeStateMemory;
+extern VkBuffer g_aeNeuralWeightsBuffer;
+extern VkDeviceMemory g_aeNeuralWeightsMemory;
 extern float* g_aeStateCpu;
 // 显示后处理 UBO（post set binding 5，208 B）：持久映射，逐帧覆写。
 extern VkBuffer g_postDisplayUboBuffer;
@@ -5647,6 +5811,23 @@ extern std::atomic<int> g_rrMode;
 extern std::atomic<int> g_upscalerMode;
 extern std::atomic<int> g_srMode;
 extern std::atomic<int> g_customUpscalePercent;
+
+// =====================================================
+// 【2026-12-05】降噪器选择（设置项「降噪器」）
+//   0 = DLSS 光线重构（RR，默认）—— 现状全链路：RT → RR guide → DLSS-RR → 显示后处理
+//   1 = NRD（实验）—— 目标是把 NRD 接到全屏降噪位；**当前不可用**，见
+//       docs/decisions/nrd-tuning.md 与 Nrd.cpp 顶部审计（NRD 的 IN_* 输入
+//       与 binding 41 的 ReSTIR DI 空间缓冲在本管线里已无生产者）。选中时按
+//       「未降噪」输出并在日志里说明，不会退回原版光栅化。
+//   2 = 关闭（未降噪）—— RT 照常渲染，把渲染分辨率的原始 1-spp 颜色
+//       直接 blit 到显示后处理入口，不经任何降噪/超分。
+// 关键语义：0/1/2 三档都**不会**让整帧退回原版光栅化（旧的「RR 不可用即
+// 整帧 return」行为已废），见 Frame.cpp 的 rawNoDenoise 分支。
+// =====================================================
+extern std::atomic<int> g_denoiserMode;
+constexpr int DENOISER_MODE_DLSS_RR = 0;
+constexpr int DENOISER_MODE_NRD = 1;
+constexpr int DENOISER_MODE_OFF = 2;
 extern std::atomic<float>
     g_noDirectLightAmbient;
 extern std::atomic<float>
@@ -5718,6 +5899,7 @@ extern std::atomic<float>
     g_localLightMaxDistance;
 extern std::atomic<float>
     g_localLightIntensity;
+extern std::atomic<bool> g_localLightShapeShadow;
 extern std::atomic<bool> g_cloudEnabled;
 extern std::atomic<float> g_cloudBottom;
 extern std::atomic<float> g_cloudThickness;
@@ -5762,6 +5944,10 @@ extern std::atomic<float> g_cloudDriftSpeedMul;
 extern std::atomic<float> g_cloudConvectionSpeed;
 extern std::atomic<float> g_cirrusMorphMix;
 extern std::atomic<int> g_cloudMorphMode;
+extern std::atomic<int> g_udsSkyCloudMode;
+extern std::atomic<int> g_udwWeatherPreset;
+extern std::atomic<float> g_udwTransitionSeconds;
+void invalidateSkyLuts();
 extern std::atomic<float> g_cloudAnvilStrength;
 extern std::atomic<float> g_cloudWaveDeckStrength;
 extern std::atomic<float> g_cloudSh1Strength;
@@ -5772,6 +5958,9 @@ extern std::atomic<float> g_cloudTurbulenceBoil;
 extern std::atomic<uint32_t> g_cloudTemporalMode;
 extern std::atomic<float> g_cloudFarStepDensity;
 extern std::atomic<bool> g_cloudFadeFollowsRrMode;
+// 2026-12-10 每朵云密度随机（CameraUBO.cloudDensityRandParams）
+extern std::atomic<bool> g_cloudDensityRandomEnabled;
+extern std::atomic<float> g_cloudDensityRandomMin;
 extern std::atomic<float> g_cloudTwoTierStep;
 extern std::atomic<float> g_cloudMeanDepthReproject;
 extern std::atomic<float> g_cloudTopStretch;
@@ -5868,6 +6057,12 @@ extern std::atomic<float> g_sunAngularDiameterDegrees;
 extern std::atomic<float> g_starIntensity;
 extern std::atomic<float> g_cloudPowderStrength;
 extern std::atomic<float> g_cloudClusterBreakup;
+extern std::atomic<float> g_cloudCurvature;
+extern std::atomic<float> g_cloudLayer2Coverage;
+extern std::atomic<float> g_cloudLayer2Density;
+extern std::atomic<float> g_cloudLayer2StartH;
+extern std::atomic<float> g_cloudLayer2Scale;
+extern std::atomic<float> g_cloudBacklitSilverLining;
 extern std::atomic<float> g_cloudOnlineResidual;
 
 // 2026-12-01 全物理 Hillaire 2020 大气运行期参数（CameraUBO.atmoParams0..2）
@@ -5889,6 +6084,34 @@ extern std::atomic<float> g_fogShapeStrength;
 extern std::atomic<float> g_auroraStrength;
 extern std::atomic<float> g_auroraBrightness;
 extern std::atomic<float> g_auroraFlowSpeed;
+extern std::atomic<float> g_biomeColdFactor;
+// 2026-12-06 原版视觉效果（Java 每帧照抄原版 FogRenderer / LightmapRenderState 的产物）。
+// RT 不走原版 lightmap 与 fog ⇒ 夜视 / 失明 / 黑暗 / 岩浆雾 / 细雪雾此前全部失效。
+//   雾：mode 0 无 / 1 岩浆 / 2 细雪 / 3 失明·黑暗；start/end = FogData.environmentalStart/End（格）；
+//       rgba = FogData.color（原版显示码值）。消费方 = rr_display_post（显示码值空间，与原版同域）。
+//   光：nightVision → 环境底光 cameraParams.w（Frame.cpp）；darkness / boss → rr_display_post。
+extern std::atomic<int> g_viewFxFogMode;
+extern std::atomic<float> g_viewFxFogStart;
+extern std::atomic<float> g_viewFxFogEnd;
+extern std::atomic<float> g_viewFxFogR;
+extern std::atomic<float> g_viewFxFogG;
+extern std::atomic<float> g_viewFxFogB;
+extern std::atomic<float> g_viewFxFogA;
+extern std::atomic<float> g_viewFxNightVision;
+extern std::atomic<float> g_viewFxDarkness;
+extern std::atomic<float> g_viewFxBossDarkening;
+// 2026-12-06 镜头与后处理效果（设置页「镜头效果」组；0 = 该效果关）
+extern std::atomic<float> g_camFxDofStrength;
+extern std::atomic<float> g_camFxMotionBlur;
+extern std::atomic<float> g_camFxAberration;
+extern std::atomic<float> g_camFxHeatHaze;
+extern std::atomic<float> g_camFxWetLens;
+extern std::atomic<float> g_camFxLensFlare;
+extern std::atomic<float> g_camFxLensDirt;
+extern std::atomic<float> g_camFxFilmGrain;
+extern std::atomic<float> g_camFxFocusDistance;  // 米；Java 自动对焦平滑后的结果
+extern std::atomic<float> g_camFxHeatFactor;     // 环境热浪因子（下界 / 近岩浆）
+extern std::atomic<float> g_camFxWetFactor;      // 雨镜湿度（雨强 / 出水残留）
 extern std::atomic<float> g_galaxyScale;
 extern std::atomic<float> g_galaxyTiltDegrees;
 extern std::atomic<float> g_galaxyAzimuthDegrees;
@@ -5934,6 +6157,7 @@ extern std::atomic<float> g_fogTintB;
 // 2026-11-11：雨波纹（godRayParams2.w 打包：size + strength*8）。
 extern std::atomic<float> g_rainRippleSize;
 extern std::atomic<float> g_rainRippleStrength;
+extern std::atomic<float> g_puddleRippleStrength;
 
 // 2026-11-11：云隙光三件套（cloudParams4.y/.z/.w）。
 extern std::atomic<bool> g_cloudGapEnabled;
@@ -5963,6 +6187,7 @@ extern std::atomic<float> g_waterWaveCalibration;
 extern std::atomic<float> g_waterWaveStrength;
 extern std::atomic<float> g_waterWaveBlend;
 extern std::atomic<float> g_waterReflectCausticStrength;
+extern std::atomic<float> g_materialReflectCausticStrength;
 extern std::atomic<float> g_waterSimSpongeWidth;
 extern std::atomic<float> g_waterSimGaussianSource;
 extern std::atomic<float> g_waterSimDampingScale;
@@ -6516,6 +6741,11 @@ constexpr VkDeviceSize VPT_LIGHT_GRID_BYTES =
     static_cast<VkDeviceSize>(VPT_LIGHT_GRID_CELLS) * 16u +
     static_cast<VkDeviceSize>(VPT_LIGHT_GRID_CELLS) * VPT_LIGHT_GRID_SLOTS * 4u +
     static_cast<VkDeviceSize>(VPT_LIGHT_GRID_CELLS) * VPT_LIGHT_GRID_SLOTS * 16u;
+constexpr uint32_t VPT_LIGHT_GRID_VIS_ENTRIES = 262144u;
+constexpr VkDeviceSize VPT_LIGHT_GRID_VIS_BYTES =
+    static_cast<VkDeviceSize>(VPT_LIGHT_GRID_VIS_ENTRIES) * 8u;
+constexpr VkDeviceSize VPT_LIGHT_GRID_FRONT_BYTES =
+    VPT_LIGHT_GRID_BYTES + VPT_LIGHT_GRID_VIS_BYTES;
 extern VkBuffer g_vptLightGridBuffer;
 extern VkDeviceMemory g_vptLightGridMemory;
 extern VkBuffer g_vptLightGridBackBuffer;
@@ -6524,7 +6754,12 @@ extern VkPipeline g_vptLightGridPipeline;
 extern VkPipelineLayout g_vptLightGridPipelineLayout;
 extern VkPipeline g_vptRestirSpatialPipeline;
 extern VkPipelineLayout g_vptRestirSpatialPipelineLayout;
+extern VkPipeline g_vptRestirInactiveCarryPipeline;
+extern VkPipelineLayout g_vptRestirInactiveCarryPipelineLayout;
 extern bool g_vptRestirSpatialActiveFrame;
+extern bool g_sceneSkipLodThisFrame;
+extern bool g_sceneSkipCloudScreenThisFrame;
+extern bool g_sceneSkipCloudPrepassThisFrame;
 extern std::mutex g_vliMutex;
 extern std::unordered_map<uint64_t, VLISectionCpuPage> g_vliSections;
 extern std::unordered_map<uint64_t, std::vector<uint64_t>> g_vliChunkSectionIndex;
@@ -6795,6 +7030,11 @@ extern bool g_k1K2PipelineFailed;
 extern uint32_t g_k1LandingWidth;
 extern uint32_t g_k1LandingHeight;
 extern uint32_t g_k1LandingSlots;
+extern VkBuffer g_glassHandoffBuffer;
+extern VkDeviceMemory g_glassHandoffMemory;
+extern uint32_t g_glassHandoffWidth;
+extern uint32_t g_glassHandoffHeight;
+extern uint32_t g_glassHandoffSlots;
 
 void ensureK1K2Pipelines();
 void destroyK1K2Pipeline();
@@ -6802,11 +7042,15 @@ void ensureK2iCompactResources(uint32_t width, uint32_t height);
 void destroyK2iCompactResources();
 void ensureK1LandingBuffer(uint32_t width, uint32_t height, uint32_t slots);
 void destroyK1LandingBuffer();
+void ensureGlassHandoffBuffer(uint32_t width, uint32_t height, uint32_t slots);
+void destroyGlassHandoffBuffer();
 // P2 跨腿材质复用中转 buffer 生命周期（仅复用开关打开时分配/绑定）。
 void ensureMatReuseBuffer(uint32_t width, uint32_t height, uint32_t slots);
 void destroyMatReuseBuffer();
 void createK2DirectImage(uint32_t width, uint32_t height);
 void destroyK2DirectImage();
+void destroyTranslucentCausticResources();
+bool recordTranslucentCausticPass(VkCommandBuffer cmd, uint32_t width, uint32_t height, bool overlapSharcResolve = false);
 // ③ K2-D/K2-I 再拆分（默认开，ORION_K2_SPLIT=0 回退）：K1→K2D(直射)→K2I(间接) 三发
 bool k2DirectIndirectSplitEnabled();
 // ④ K2-D 再拆分（默认开，ORION_K2_SPLIT2=0 回退 ③ 两腿）：K1→K2SUN→K2LOC→K2I 四发
@@ -6985,6 +7229,8 @@ extern std::atomic<float> g_waterFftSwellGain;
 // 2026-11-20：cascade 配平（GUI 滑条），落在 waterFftParams2 的两条空闲车道。
 extern std::atomic<float> g_waterFftSwellWeight;
 extern std::atomic<float> g_waterFftDetailWeight;
+extern std::atomic<int> g_waterFftWaveShape;
+extern std::atomic<bool> g_waterFftForceUpdate;
 extern std::atomic<float> g_waterWeatherRain;
 // 2026-11-21 统一风场（GUI 滑条），落在 CameraUBO.windParams + FFT push 风向。
 extern std::atomic<float> g_windAngle;
@@ -7016,6 +7262,18 @@ extern VkImageView g_waterCausticAccumView;
 extern VkSampler g_waterCausticAccumSampler;
 extern VkDescriptorSet g_waterCausticResolveDescriptorSet;
 extern VkPipeline g_waterCausticResolvePipeline;
+extern std::atomic<bool> g_waterVolumeLutAvailable;
+extern VkImage g_waterVolumeLutImage;
+extern VkDeviceMemory g_waterVolumeLutMemory;
+extern VkImageView g_waterVolumeLutView;
+extern VkSampler g_waterVolumeLutSampler;
+extern VkBuffer g_waterVolumeLutWeightsBuffer;
+extern VkDeviceMemory g_waterVolumeLutWeightsMemory;
+extern VkDescriptorSetLayout g_waterVolumeLutSetLayout;
+extern VkDescriptorPool g_waterVolumeLutDescriptorPool;
+extern VkDescriptorSet g_waterVolumeLutDescriptorSet;
+extern VkPipelineLayout g_waterVolumeLutPipelineLayout;
+extern VkPipeline g_waterVolumeLutPipeline;
 extern int64_t g_leakProbeInsideBytes;
 extern int64_t g_leakProbeOutsideBytes;
 extern uint64_t g_leakProbeEnterBytes;

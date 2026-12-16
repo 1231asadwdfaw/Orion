@@ -1,6 +1,7 @@
 package com.example.client.mixin;
 
 import com.example.client.EntityRtCapture;
+import com.example.client.ParticleRtCapture;
 import com.example.client.compat.FarFieldGate;
 import com.example.client.compat.dh.DhBridge;
 import com.example.client.lod.OrionLodManager;
@@ -34,6 +35,22 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(Minecraft.class)
 public class MinecraftLevelLifecycleMixin {
 
+    // doWorldLoad first disconnects the old world. Start only once that cleanup is done.
+    @Inject(method = "doWorldLoad", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/Minecraft;disconnectWithProgressScreen()V",
+            shift = At.Shift.AFTER))
+    private void rtx$predecodeWorldTextures(CallbackInfo ci) {
+        if (NativeVulkan.rtActive && NativeVulkan.isLoaded()) {
+            ParticleRtCapture.predecodeWorldTextures();
+        }
+    }
+
+    @Inject(method = {"disconnect(Lnet/minecraft/client/gui/screens/Screen;ZZ)V", "close"},
+            at = @At("HEAD"))
+    private void rtx$releasePendingTextures(CallbackInfo ci) {
+        ParticleRtCapture.releasePendingTextures();
+    }
+
     @Inject(
             method = "setLevel",
             at = @At("HEAD")
@@ -52,6 +69,10 @@ public class MinecraftLevelLifecycleMixin {
             return;
         }
 
+        // Also covers remote worlds, which do not run doWorldLoad.
+        if (newLevel != null && NativeVulkan.rtActive) {
+            ParticleRtCapture.predecodeWorldTextures();
+        }
         NativeVulkan.clearWorldGeometry();
         EntityRtCapture.invalidateTextureCache();
         // 原生侧的贴图绑定表是在之后的帧首异步清空的（Frame.cpp 的

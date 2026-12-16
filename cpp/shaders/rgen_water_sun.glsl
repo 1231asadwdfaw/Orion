@@ -145,8 +145,8 @@ vec3 traceSunTransmittanceThroughWaterEx(
 
     // Waterlight 风格青绿松石水色：红强吸收、蓝轻压、绿最透。
     const vec3 WATER_ABSORPTION =
-        waterAbsorptionColor();
-        const vec3 WATER_SCATTER_COLOR = waterScatterColor();
+        waterAbsorptionColorAt(startOrigin.xz);
+    const vec3 WATER_SCATTER_COLOR = waterScatterColorAt(startOrigin.xz);
 
 const float WATER_EXTINCTION_DISTANCE =
     16.0;
@@ -324,6 +324,15 @@ if(hitMaterialId >= 2.5)
             float waterDistance =
                 payload.hitDistance;
 
+#ifndef WATER_VOLUME_INSCATTER_V2
+#define WATER_VOLUME_INSCATTER_V2 1
+#endif
+#if WATER_VOLUME_INSCATTER_V2
+            const vec3 sunWaterExtinction =
+                WATER_ABSORPTION * 1.10 +
+                WATER_SCATTER_COLOR * waterScatteringAmount() * 0.20;
+            transmittance *= exp(-sunWaterExtinction * waterDistance);
+#else
             vec3 extinction =
                 exp(
                     -WATER_ABSORPTION *
@@ -344,6 +353,7 @@ if(hitMaterialId >= 2.5)
 
             transmittance +=
                 inScatter;
+#endif
         }
 
         vec3 hitPos =

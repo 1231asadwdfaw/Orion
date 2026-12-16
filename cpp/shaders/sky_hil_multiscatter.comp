@@ -18,6 +18,7 @@ layout(set = 0, binding = 2) uniform CameraProperties
 } cam;
 
 #include "sky_hillaire_lut.glsl"
+#include "sky_uds_atmo_common.glsl"
 
 const int MULTI_SCATTER_STEPS = 20;
 
@@ -35,6 +36,16 @@ void main()
 
     uint tid = gl_LocalInvocationIndex;
     SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+    if(cam.skyModelParams.x > 0.5)
+    {
+        float sunEl = udsSunElevationFromPhase(cam.historyParams.w);
+        float rainSkyScale = cam.skyModelParams.w > 0.0 ? cam.skyModelParams.w : 1.0;
+        float rain = clamp(cam.weatherParams.x * rainSkyScale, 0.0, 1.0);
+        float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
+        float cloudCover = (cam.cloudParams1.w >= 0.5) ? clamp(cam.cloudParams0.z, 0.0, 1.0) : 0.0;
+        float udwDust = clamp(cam.skyModelParams.y, 0.0, 1.0);
+        atmo = udsBuildSkyAtmoExact(atmo, sunEl, cloudCover, rain, thunder, udwDust);
+    }
 
     vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
     float muSun = uv.x * 2.0 - 1.0;

@@ -1,0 +1,179 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// ============================================================================
+// Orion Built-in Far-Field LOD - GPU Hi-Z Occlusion Culling (Indirect Commands)
+//
+// Projects each command's tight slice world AABB into previous frame's
+// Reverse-Z Hi-Z min-depth pyramid using cam.prevViewProj, and zeroes
+// instanceCount = 0u only when the inflated AABB is strictly behind all
+// occluders in the covered screen footprint. Zero local arrays.
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// 2026-12-13 R9-3b: 远景 LOD1+ (xzStep >= 2) 切片即便膨胀 AABB 后在屏幕投影仍 < 0.75x0.75 px，
+// 直接剔除以省去俯瞰主城远景微切片光栅化开销。回退：置 ORION_LOD_SUBPX_CULL_R9 0。
+#ifndef ORION_LOD_SUBPX_CULL_R9
+#define ORION_LOD_SUBPX_CULL_R9 1
+#endif
+// 2026-12-13 R10-5: 远景 LOD2+ (xzStep >= 4) 亚像素微切片剔除阈值由 0.75px 适度放宽至 1.25px，
+// 降低高空俯瞰城市微切片光栅化开销。回退：置 ORION_LOD_SUBPX_CULL_R10 0。
+#ifndef ORION_LOD_SUBPX_CULL_R10
+#define ORION_LOD_SUBPX_CULL_R10 1
+#endif
+
+layout(set = 0, binding = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+struct OrionLodSliceCullMeta
+{
+    vec4 minAndPad;   // xyz = world tight AABB min, w = xzStep
+    vec4 maxAndFlags; // xyz = world tight AABB max, w = canCull (> 0.5)
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer CullMetaBuf
+{
+    OrionLodSliceCullMeta bounds[];
+} metaBuf;
+
+struct DrawIndexedIndirectCmd
+{
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 2, std430) buffer CmdBuf
+{
+    DrawIndexedIndirectCmd cmds[];
+} cmdBuf;
+
+layout(set = 0, binding = 3) uniform sampler2D uHiZPyramid;
+
+layout(set = 0, binding = 4, std430) buffer StatsBuf
+{
+    uint culledCmds;
+    uint culledQuads;
+    uint testedCmds;
+    uint pad0;
+} statsBuf;
+
+layout(push_constant) uniform HiZCullPush
+{
+    uint commandCount;
+    uint depthW;
+    uint depthH;
+    uint mipCount;
+    float camMoveDist;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+void main()
+{
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.commandCount) {
+        return;
+    }
+    if (cmdBuf.cmds[idx].instanceCount == 0u) {
+        return;
+    }
+
+    uint sIdx = cmdBuf.cmds[idx].firstInstance;
+    OrionLodSliceCullMeta m = metaBuf.bounds[sIdx];
+    if (m.maxAndFlags.w < 0.5) {
+        return;
+    }
+
+    float pad = max(1.0, m.minAndPad.w * 0.35 + pc.camMoveDist * 1.2);
+    vec3 bMin = m.minAndPad.xyz - vec3(pad);
+    vec3 bMax = m.maxAndFlags.xyz + vec3(pad);
+
+    vec2 uvMin = vec2(1.0);
+    vec2 uvMax = vec2(0.0);
+    float maxZ = 0.0;
+
+    for (uint c = 0u; c < 8u; ++c) {
+        vec3 p = vec3(
+            ((c & 1u) != 0u) ? bMax.x : bMin.x,
+            ((c & 2u) != 0u) ? bMax.y : bMin.y,
+            ((c & 4u) != 0u) ? bMax.z : bMin.z
+        );
+        vec4 clip = cam.prevViewProj * vec4(p, 1.0);
+        if (clip.w <= 0.25) {
+            return;
+        }
+        float invW = 1.0 / clip.w;
+        vec2 uv = vec2(clip.x * invW * 0.5 + 0.5, -clip.y * invW * 0.5 + 0.5);
+        float z = clip.z * invW;
+        uvMin = min(uvMin, uv);
+        uvMax = max(uvMax, uv);
+        maxZ = max(maxZ, z);
+    }
+
+    if (uvMin.x < 0.015 || uvMax.x > 0.985 || uvMin.y < 0.015 || uvMax.y > 0.985) {
+        return;
+    }
+    if (maxZ <= 0.0 || maxZ >= 0.999) {
+        return;
+    }
+
+#if ORION_LOD_SUBPX_CULL_R9
+    if (m.minAndPad.w >= 2.0) {
+        vec2 projPx = (uvMax - uvMin) * vec2(float(pc.depthW), float(pc.depthH));
+#if ORION_LOD_SUBPX_CULL_R10
+        float subpxLimit = (m.minAndPad.w >= 4.0) ? 1.25 : 0.75;
+#else
+        float subpxLimit = 0.75;
+#endif
+        if (projPx.x < subpxLimit && projPx.y < subpxLimit) {
+            cmdBuf.cmds[idx].instanceCount = 0u;
+            atomicAdd(statsBuf.culledCmds, 1u);
+            atomicAdd(statsBuf.culledQuads, cmdBuf.cmds[idx].indexCount / 6u);
+            return;
+        }
+    }
+#endif
+
+    int guardPx = 1 + int(ceil(pc.camMoveDist * 8.0));
+    int pxMin = max(0, int(floor(uvMin.x * float(pc.depthW))) - guardPx);
+    int pyMin = max(0, int(floor(uvMin.y * float(pc.depthH))) - guardPx);
+    int pxMax = min(int(pc.depthW) - 1, int(ceil(uvMax.x * float(pc.depthW))) + guardPx);
+    int pyMax = min(int(pc.depthH) - 1, int(ceil(uvMax.y * float(pc.depthH))) + guardPx);
+
+    int mip = 0;
+    int maxMip = int(pc.mipCount) - 1;
+    while (mip < maxMip) {
+        int sx = (pxMax >> (mip + 1)) - (pxMin >> (mip + 1));
+        int sy = (pyMax >> (mip + 1)) - (pyMin >> (mip + 1));
+        if (sx <= 1 && sy <= 1) {
+            break;
+        }
+        ++mip;
+    }
+
+    ivec2 mipSize = textureSize(uHiZPyramid, mip);
+    int x0 = clamp(pxMin >> (mip + 1), 0, mipSize.x - 1);
+    int x1 = clamp(pxMax >> (mip + 1), 0, mipSize.x - 1);
+    int y0 = clamp(pyMin >> (mip + 1), 0, mipSize.y - 1);
+    int y1 = clamp(pyMax >> (mip + 1), 0, mipSize.y - 1);
+
+    float d00 = texelFetch(uHiZPyramid, ivec2(x0, y0), mip).r;
+    float d10 = texelFetch(uHiZPyramid, ivec2(x1, y0), mip).r;
+    float d01 = texelFetch(uHiZPyramid, ivec2(x0, y1), mip).r;
+    float d11 = texelFetch(uHiZPyramid, ivec2(x1, y1), mip).r;
+    float occluderMinZ = min(min(d00, d10), min(d01, d11));
+
+    float testZ = maxZ * 1.01 + 2.2e-5;
+    if (occluderMinZ > 2.2e-5 && testZ < occluderMinZ) {
+        cmdBuf.cmds[idx].instanceCount = 0u;
+        atomicAdd(statsBuf.culledCmds, 1u);
+        atomicAdd(statsBuf.culledQuads, cmdBuf.cmds[idx].indexCount / 6u);
+    }
+}

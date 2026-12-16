@@ -50,25 +50,24 @@ buffer AeState
     float cloudWhite;
 };
 
+// 2026-12-11 Perf Round 3 #3: 复用预留的 binding 2 在 display post 中融合 Bloom 合成，
+// 当 CameraFx 未激活时跳过独立全屏 bloom_composite.comp 的读写与屏障。
+layout(binding = 2, set = 0)
+uniform sampler2D fusedBloomImage;
+
 layout(binding = 3, set = 0)
 uniform sampler3D aces2Lut3D;
 
-layout(binding = 5, set = 0, std140) uniform PostDisplayBlock
-{
-    vec4 exposureParams;    // x manualEV        y gainR        z gainG        w gainB
-    vec4 wbColumn0;         // 白平衡 3×3 列主序（xyz），w 未用
-    vec4 wbColumn1;
-    vec4 wbColumn2;
-    vec4 tonemapParams;     // x contrast        y saturation   z displayGamma w contrastCurve (0 legacy, 1 bounded)
-    vec4 outputParams;      // x HDR 参考白 nit  y HDR 峰值 nit z 色域压缩    w 抖动倍率
-    vec4 gradeBlackWhite;   // x blackPoint      y whitePoint   z gradeContrast w gradePivot
-    vec4 gradeLift;         // x liftR           y liftG        z liftB        w todSunEl
-    vec4 gradeGamma;        // x gammaR          y gammaG       z gammaB       w todEveningW
-    vec4 gradeGain;         // x gainR           y gainG        z gainB        w todRain
-    vec4 gradeSplitTone;    // x shadowHue       y shadowStrength z highlightHue w highlightStrength
-    vec4 gradeAtmosA;       // x vibrance        y fade         z vignette     w vignetteRadius
-    vec4 gradeAtmosB;       // x hueRotate       y tintGreen    z todActive    w 未用
-} post;
+// 参数 UBO 的唯一定义见 post_display_ubo.glsl（rr_camera_fx.comp 共用同一份）。
+#include "post_display_ubo.glsl"
+
+// 2026-12-06 原版视觉效果：渲染分辨率场景深度（reversed-Z，g_dlssDepthView）。
+layout(binding = 7, set = 0)
+uniform sampler2D postSceneDepth;
+
+// 2026-12-09 低分辨率神经局部色调映射（32x18 双边网格：localEv, shadowLift, hlCompress, localLogMean）
+layout(binding = 8, set = 0)
+uniform sampler2D localToneMapTex;
 
 const float POST_HDR_KNEE = 1.0;        // 高光延伸起点（曝光后线性单位，1 = SDR 白点）
 const float POST_PQ_PEAK_NITS = 10000.0;
@@ -554,6 +553,245 @@ vec3 postTriangularDither(uvec2 pixel)
 //   HDR：分级空间值逆回显示线性 → 亮度标量高光延伸 → 709→2020 → PQ。
 // exposed 回传曝光后线性，供 RCAS 关闭时的快速路径与调试使用。
 // 调用方负责 imageLoad / imageStore。
+// ---------------------------------------------------------------------------
+// 2026-12-06 原版视觉效果
+//
+// RT 不走原版 lightmap 与 fog ⇒ 失明 / 黑暗 / 岩浆 / 细雪的环境雾，以及光照图里的
+// 黑暗脉动与 Boss 压暗此前全部失效。原版这些量都作用在显示码值上（LDR，无曝光），
+// 所以放在分级之后、HDR 延伸之前做，并且晚于自动曝光测光 ⇒ AE 不会把压暗"补"回来。
+// 夜视不在这里：它走 RT 的环境底光（Frame.cpp，cameraParams.w）。
+// ---------------------------------------------------------------------------
+#ifndef POST_VANILLA_VIEW_FOG
+#define POST_VANILLA_VIEW_FOG 1
+#endif
+#ifndef POST_VANILLA_LIGHT_FX
+#define POST_VANILLA_LIGHT_FX 1
+#endif
+// 黑暗脉动：原版是光照图减项 light' = light − d（暗处先归零）。显示端没有 light，
+// 用显示亮度 / 该值 近似（满光照的中灰石头约 0.45 ⇒ light ≈ 0.9）。
+#ifndef POST_DARKNESS_WHITE_PROXY
+#define POST_DARKNESS_WHITE_PROXY 0.5
+#endif
+
+float postViewFxDistance(vec2 ndc, float depthValue)
+{
+    if(depthValue <= 1.0e-5)
+    {
+        return 1.0e30;
+    }
+    const vec4 q = post.viewFxProjInverse * vec4(ndc, depthValue, 1.0);
+    if(abs(q.w) <= 1.0e-6)
+    {
+        return 1.0e30;
+    }
+    return length(q.xyz / q.w);
+}
+
+// 原版 fog.glsl::linear_fog_value（环境项，球面距离）。
+float postViewFxLinearFog(float d)
+{
+    const float start = post.viewFxFog.y;
+    const float end = post.viewFxFog.z;
+    if(d <= start)
+    {
+        return 0.0;
+    }
+    if(d >= end || end <= start)
+    {
+        return 1.0;
+    }
+    return (d - start) / (end - start);
+}
+
+// 与 volumetric_cloud_composite::farBandVisibility 同一套：先把 2×2 个渲染像素各自
+// 换成距离、求雾值，再按抖动补偿后的位置双线性插值（不插深度 ⇒ 前景剪影不出光环）。
+float postViewFxFogValue(ivec2 p, ivec2 size)
+{
+    const ivec2 depthSize = textureSize(postSceneDepth, 0);
+    if(depthSize.x <= 0 || depthSize.y <= 0)
+    {
+        return 0.0;
+    }
+
+    const vec2 uv = (vec2(p) + 0.5) / vec2(size);
+    vec2 ndc = uv * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+
+    const vec2 basePos = uv * vec2(depthSize) - post.viewFxLight.zw - 0.5;
+    const ivec2 maxTexel = depthSize - ivec2(1);
+    const ivec2 p00 = clamp(ivec2(floor(basePos)), ivec2(0), maxTexel);
+    const ivec2 p10 = clamp(p00 + ivec2(1, 0), ivec2(0), maxTexel);
+    const ivec2 p01 = clamp(p00 + ivec2(0, 1), ivec2(0), maxTexel);
+    const ivec2 p11 = clamp(p00 + ivec2(1, 1), ivec2(0), maxTexel);
+    const vec2 f = clamp(basePos - floor(basePos), 0.0, 1.0);
+
+    const float f00 = postViewFxLinearFog(postViewFxDistance(ndc, texelFetch(postSceneDepth, p00, 0).r));
+    const float f10 = postViewFxLinearFog(postViewFxDistance(ndc, texelFetch(postSceneDepth, p10, 0).r));
+    const float f01 = postViewFxLinearFog(postViewFxDistance(ndc, texelFetch(postSceneDepth, p01, 0).r));
+    const float f11 = postViewFxLinearFog(postViewFxDistance(ndc, texelFetch(postSceneDepth, p11, 0).r));
+    return mix(mix(f00, f10, f.x), mix(f01, f11, f.x), f.y);
+}
+
+// 输入/输出：分级空间值（≈ 显示码值）。hdrKeep = 亮度保留比例，HDR 高光延伸按它缩放。
+vec3 postApplyVanillaViewEffects(vec3 graded, ivec2 p, ivec2 size, out float hdrKeep)
+{
+    hdrKeep = 1.0;
+
+#if POST_VANILLA_LIGHT_FX
+    // 原版 lightmap.fsh：color = mix(color, color * (0.7, 0.6, 0.6), boss)
+    const float boss = clamp(post.viewFxLight.y, 0.0, 1.0);
+    if(boss > 0.0)
+    {
+        const vec3 k = mix(vec3(1.0), vec3(0.7, 0.6, 0.6), boss);
+        graded *= k;
+        hdrKeep *= dot(k, GRADE_LUMA);
+    }
+
+    // 原版 lightmap.fsh：color = color − darknessScale
+    const float darkness = clamp(post.viewFxLight.x, 0.0, 1.0);
+    if(darkness > 0.0)
+    {
+        const float lightProxy = clamp(
+            dot(graded, GRADE_LUMA) / POST_DARKNESS_WHITE_PROXY, 0.0, 1.0);
+        const float k = clamp(
+            (lightProxy - darkness) / max(lightProxy, 1.0e-4), 0.0, 1.0);
+        graded *= k;
+        hdrKeep *= k;
+    }
+#endif
+
+#if POST_VANILLA_VIEW_FOG
+    // 原版 fog.glsl::apply_fog：mix(color, fogColor.rgb, fogValue * fogColor.a)
+    if(post.viewFxFog.x >= 0.5)
+    {
+        const float fogAmount =
+            postViewFxFogValue(p, size) * clamp(post.viewFxFog.w, 0.0, 1.0);
+        graded = mix(graded, clamp(post.viewFxFogColor.rgb, vec3(0.0), vec3(1.0)), fogAmount);
+        hdrKeep *= 1.0 - fogAmount;
+    }
+#endif
+
+    return graded;
+}
+
+vec3 postAddFusedBloom(vec3 sceneRgb, ivec2 p, ivec2 size)
+{
+    const float fusedBloomScale = post.gradeAtmosB.w;
+    if(fusedBloomScale > 1.0e-5)
+    {
+        const vec2 uv = (vec2(p) + vec2(0.5)) / vec2(max(size, ivec2(1)));
+        vec3 bloom = textureLod(fusedBloomImage, uv, 0.0).rgb;
+        bloom = mix(bloom, vec3(0.0), isnan(bloom));
+        bloom = mix(bloom, vec3(0.0), isinf(bloom));
+        sceneRgb += max(bloom, vec3(0.0)) * fusedBloomScale;
+    }
+    return sceneRgb;
+}
+
+#ifndef POST_FUSED_LENS_FLARE
+#define POST_FUSED_LENS_FLARE 1
+#endif
+// 2026-12-13 R10-4: 将融合太阳光晕的帧常量 5-tap 深度+亮度探针提升到工作组 shared（每 256 线程仅执行 1 次），
+// 消除 2122x1129 全屏高达 1500 万次冗余纹理/图像读与逆投影计算，结果逐位等价。回退：置 0。
+#ifndef POST_FUSED_LENS_FLARE_SHARED_R10
+#define POST_FUSED_LENS_FLARE_SHARED_R10 1
+#endif
+
+vec4 postEvalFusedLensFlareSun(ivec2 size)
+{
+#if POST_FUSED_LENS_FLARE
+    const float baseFade = post.wbColumn2.w;
+    if(baseFade <= 1.0e-4)
+    {
+        return vec4(0.0);
+    }
+    const vec2 sunUv = vec2(post.wbColumn0.w, post.wbColumn1.w);
+    const vec2 fSize = vec2(max(size, ivec2(1)));
+    const vec2 cSunUv = clamp(sunUv, vec2(0.002), vec2(0.998));
+    const vec2 tapOff = vec2(0.007 * (fSize.y / max(fSize.x, 1.0)), 0.007);
+    float visCount = 0.0;
+    vec3 sunRadSum = vec3(0.0);
+
+    for(int s = 0; s < 5; ++s)
+    {
+        vec2 off = vec2(0.0);
+        if(s == 1) off = vec2(-tapOff.x, -tapOff.y);
+        else if(s == 2) off = vec2(tapOff.x, -tapOff.y);
+        else if(s == 3) off = vec2(-tapOff.x, tapOff.y);
+        else if(s == 4) off = vec2(tapOff.x, tapOff.y);
+
+        const vec2 tuv = clamp(cSunUv + off, vec2(0.001), vec2(0.999));
+        const float sd = textureLod(postSceneDepth, tuv, 0.0).r;
+        vec2 tNdc = tuv * 2.0 - 1.0;
+        tNdc.y = -tNdc.y;
+        if(sd <= 1.0e-5 || postViewFxDistance(tNdc, sd) > 350.0)
+        {
+            visCount += 1.0;
+            const ivec2 sp = clamp(ivec2(tuv * fSize), ivec2(0), size - ivec2(1));
+            sunRadSum += imageLoad(rrSceneImage, sp).rgb;
+        }
+    }
+
+    if(visCount > 0.5)
+    {
+        const vec3 sunRadAvg = sunRadSum / visCount;
+        const float sunLuma = dot(sunRadAvg, GRADE_LUMA);
+        if(sunLuma > 0.02)
+        {
+            const float flareEnergy = (sunLuma / (sunLuma + 2.5)) * 1.25 *
+                                      (visCount * 0.2) * baseFade;
+            const vec3 sunTint = normalize(max(sunRadAvg, vec3(1.0e-3)));
+            return vec4(sunTint, flareEnergy);
+        }
+    }
+#endif
+    return vec4(0.0);
+}
+
+vec3 postAddFusedLensFlareCached(vec3 sceneRgb, ivec2 p, ivec2 size, vec4 sunTintEnergy)
+{
+#if POST_FUSED_LENS_FLARE
+    const float flareEnergy = sunTintEnergy.a;
+    if(flareEnergy <= 1.0e-5)
+    {
+        return sceneRgb;
+    }
+    const vec3 sunTint = sunTintEnergy.rgb;
+    const vec2 sunUv = vec2(post.wbColumn0.w, post.wbColumn1.w);
+    const vec2 fSize = vec2(max(size, ivec2(1)));
+    const vec2 uv = (vec2(p) + vec2(0.5)) / fSize;
+    const vec2 aspectScale = vec2(fSize.x / max(fSize.y, 1.0), 1.0);
+    const vec2 dSun = (uv - sunUv) * aspectScale;
+    const float sunDist = length(dSun);
+    const float halo = exp(-sunDist * 3.8) * 0.28;
+    const float streak = exp(-abs(dSun.y) * 42.0) * exp(-abs(dSun.x) * 3.2) * 0.14;
+    vec3 ghosts = vec3(0.0);
+    for(int k = 0; k < 5; ++k)
+    {
+        float tk = 0.65;
+        vec3 gTint = vec3(1.0, 0.90, 0.75);
+        if(k == 1)      { tk = 1.25; gTint = vec3(0.85, 0.96, 1.05); }
+        else if(k == 2) { tk = 1.85; gTint = vec3(1.05, 0.88, 0.95); }
+        else if(k == 3) { tk = 2.50; gTint = vec3(0.82, 1.02, 0.92); }
+        else if(k == 4) { tk = 3.20; gTint = vec3(1.08, 0.92, 0.78); }
+
+        const vec2 gPos = sunUv + (vec2(0.5) - sunUv) * tk;
+        const vec2 gd = (uv - gPos) * aspectScale;
+        const float radius = 0.018 + float(k) * 0.012;
+        const float ring = exp(-length(gd) / radius) * (0.11 - float(k) * 0.015);
+        ghosts += gTint * ring;
+    }
+    sceneRgb += sunTint * (flareEnergy * (halo + streak)) +
+                sunTint * ghosts * flareEnergy;
+#endif
+    return sceneRgb;
+}
+
+vec3 postAddFusedLensFlare(vec3 sceneRgb, ivec2 p, ivec2 size)
+{
+    return postAddFusedLensFlareCached(sceneRgb, p, size, postEvalFusedLensFlareSun(size));
+}
+
 vec3 postDisplayTransform(vec3 sceneRgb, ivec2 p, ivec2 size)
 {
     // 1. 净化
@@ -571,6 +809,27 @@ vec3 postDisplayTransform(vec3 sceneRgb, ivec2 p, ivec2 size)
     // 4. 通道增益
     exposed *= post.exposureParams.yzw;
 
+    // 4b. 低分辨率神经局部色调映射（32x18 双边网格，纯亮度标量缩放保持色相/饱和度）
+    {
+        const vec2 ltmUv = (vec2(p) + vec2(0.5)) / vec2(max(size, ivec2(1)));
+        const vec4 ltm = textureLod(localToneMapTex, ltmUv, 0.0);
+        if(all(equal(ltm, ltm)) && (abs(ltm.r) + abs(ltm.g) + abs(ltm.b)) > 1.0e-5)
+        {
+            const float yEx = dot(exposed, GRADE_LUMA);
+            const float logY = log2(max(yEx, 1.0e-4));
+            const float bilatW = exp(-pow(logY - ltm.a, 2.0) * 0.18);
+            const float localEv = clamp(ltm.r, -0.45, 0.55) * bilatW;
+            const float shadowGain = 1.0 + clamp(ltm.g, 0.0, 0.35)
+                * (1.0 - smoothstep(0.01, 0.22, yEx)) * bilatW;
+            const float hlGain = mix(
+                1.0,
+                1.0 / (1.0 + clamp(ltm.b, 0.0, 0.45) * log2(1.0 + max(yEx - 1.0, 0.0))),
+                smoothstep(0.85, 2.5, yEx) * bilatW);
+            const float totalGain = clamp(exp2(localEv) * shadowGain * hlGain, 0.55, 1.85);
+            exposed *= totalGain;
+        }
+    }
+
     // 5. 色调映射
     vec3 displayLinear = max(postTonemap(exposed), vec3(0.0));
 
@@ -581,6 +840,10 @@ vec3 postDisplayTransform(vec3 sceneRgb, ivec2 p, ivec2 size)
     // 7-8. 分级 + 色域压缩
     graded = max(postGrade(graded, p, size), vec3(0.0));
 
+    // 8b. 原版视觉效果（环境雾 / 黑暗 / Boss 压暗），显示码值空间
+    float viewFxKeep = 1.0;
+    graded = postApplyVanillaViewEffects(graded, p, size, viewFxKeep);
+
     if(!postIsHdr())
     {
         return graded;
@@ -588,16 +851,40 @@ vec3 postDisplayTransform(vec3 sceneRgb, ivec2 p, ivec2 size)
 
     // 9. HDR：逆回显示线性（分级只作用于 SDR 参考域 [0,1]）→ 延伸 → 编码
     vec3 hdrLinear = pow(clamp(graded, vec3(0.0), vec3(1.0)), vec3(gamma));
-    hdrLinear = postHdrExtend(hdrLinear, exposed);
+    hdrLinear = postHdrExtend(hdrLinear, exposed * viewFxKeep);
     return postHdrEncode(hdrLinear);
 }
 
 // 三角分布抖动：SDR 按 8-bit 输出（±0.5/255），HDR 按 10-bit PQ 码值（±0.5/1023）。
 // postTriangularDither 返回 [-1,1]，乘 0.5/步长后正好落在 ±0.5 LSB。
-vec3 postOutputDither(uvec2 pixel)
+// 2026-12-09 胶片颗粒（开关制：post.camFxLens.w > 0.5）：双样本近似高斯颗粒 + 亮度加权。
+float postFilmGrainNoise(uvec2 pixel, uint seedSalt)
+{
+    uint h = (pixel.x * 1973u) ^ (pixel.y * 9277u) ^
+             (uint(post.camFxAux.y) * 26699u) ^ seedSalt;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return float(h & 0xFFFFFFu) / float(0xFFFFFF) * 2.0 - 1.0;
+}
+
+vec3 postOutputDither(uvec2 pixel, vec3 outRgb)
 {
     const float halfLsb = postIsHdr() ? (0.5 / 1023.0) : (0.5 / 255.0);
-    return postTriangularDither(pixel) * (halfLsb * post.outputParams.w);
+    vec3 d = postTriangularDither(pixel) * (halfLsb * post.outputParams.w);
+    if(post.camFxLens.w > 0.5)
+    {
+        const float grainSample =
+            0.5 * (postFilmGrainNoise(pixel, 1u) + postFilmGrainNoise(pixel, 7919u));
+        const float luma = dot(max(outRgb, vec3(0.0)), GRADE_LUMA);
+        const float lumaW =
+            smoothstep(0.0, 0.06, luma) * (1.0 - 0.60 * smoothstep(0.55, 1.0, luma));
+        const float amp = postIsHdr() ? 0.022 : 0.034;
+        d += vec3(grainSample * lumaW * amp);
+    }
+    return d;
 }
 
 // HDR 高光延伸：输入 = 分级空间值（已逆回显示线性）与曝光后线性；输出显示线性，范围 [0, peakRel]。

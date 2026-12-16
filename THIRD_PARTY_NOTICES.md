@@ -1,5 +1,16 @@
 # Third-Party Notices
 
+## Optional cloud data and lens water
+
+The UDS texture packs and cloud_weather_nubis_512.rgba8 are excluded from
+source control and release archives pending redistribution clearance.
+Do not redistribute local copies without appropriate permission.
+The renderer falls back to Orion clouds when the UDS volumes are absent.
+
+The packed lens_water.rgba8 uses four CC0 displacement maps from ambientCG
+by Lennart Demes. See src/main/resources/LENS_WATER_CREDITS.txt for sources
+and processing details.
+
 `LICENSE` (MIT) covers **Orion's own source code and assets only**. The third-party
 components redistributed alongside it (NVIDIA RTX SDKs binaries, Distant Horizons,
 Dear ImGui, third-party textures, ...) remain under their own terms — see the

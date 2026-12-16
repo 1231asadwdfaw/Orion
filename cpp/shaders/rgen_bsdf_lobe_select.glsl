@@ -4,6 +4,18 @@
 #ifndef ORION_STOCHASTIC_BSDF_LOBE_SPLIT
 #define ORION_STOCHASTIC_BSDF_LOBE_SPLIT 1
 #endif
+// 2026-12-13 R10-7: 干燥非金属粗糙墙面（石/砖/混凝土）光泽反射跳过门限收紧，
+// 减少 k2loc_glossy 派发像素（金属、潮湿、光滑表面 <0.42 完全不受影响）。回退：置 0。
+#ifndef ORION_GLOSSY_LOD_R10
+#define ORION_GLOSSY_LOD_R10 1
+#endif
+
+// Metals have almost no diffuse lobe. Keep the existing quarter-rate
+// reflection for them beyond the ordinary ten-chunk glossy cutoff.
+bool orionGlossyInRange(float distanceToHit, float tierScale, int metalCode)
+{
+    return distanceToHit < 160.0 * tierScale || metalCode >= 230;
+}
 
 int orionComputeGlossySampleLevel(
     float primaryHitDistance,
@@ -23,7 +35,7 @@ int orionComputeGlossySampleLevel(
         glossySampleLevel = 1;
     }
     else if(primaryHitDistance >= 128.0 * tierScale &&
-            primaryHitDistance < 160.0 * tierScale)
+            orionGlossyInRange(primaryHitDistance, tierScale, f0MetalCode))
     {
         glossySampleLevel = 2;
     }
@@ -40,10 +52,17 @@ int orionComputeGlossySampleLevel(
         }
         else if(glossyRoughLodEnabled)
         {
+#if ORION_GLOSSY_LOD_R10
+            if(f0MetalCode <= 15 &&
+               (roughness >= 0.72 ||
+                (primaryHitDistance >= 32.0 * tierScale && roughness >= 0.55) ||
+                (primaryHitDistance >= 56.0 * tierScale && roughness >= 0.42)))
+#else
             if(f0MetalCode <= 15 &&
                (roughness >= 0.80 ||
                 (primaryHitDistance >= 40.0 * tierScale && roughness >= 0.65) ||
                 (primaryHitDistance >= 72.0 * tierScale && roughness >= 0.50)))
+#endif
             {
                 glossySampleLevel = 3;
             }

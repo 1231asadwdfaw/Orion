@@ -642,6 +642,24 @@ JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getLocalLightInten
 }
 
 extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setLocalLightShapeShadow(
+    JNIEnv*,
+    jclass,
+    jboolean enabled)
+{
+    g_localLightShapeShadow.store(enabled == JNI_TRUE, std::memory_order_relaxed);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_getLocalLightShapeShadow(
+    JNIEnv*,
+    jclass)
+{
+    return g_localLightShapeShadow.load(std::memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
 extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setSunVisualSettings(
     JNIEnv*,
@@ -847,6 +865,154 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setAuroraFlowSpe
     }
     g_auroraFlowSpeed.store(requested);
     return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setBiomeColdFactor(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested))
+    {
+        return JNI_FALSE;
+    }
+    g_biomeColdFactor.store(std::clamp(requested, 0.0f, 1.0f));
+    return JNI_TRUE;
+}
+
+// 2026-12-06 原版视觉效果：环境雾（FogRenderer.setupFog 的产物，见 OrionInternal.h）。
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setVanillaViewFog(
+    JNIEnv*,
+    jclass,
+    jint mode,
+    jfloat start,
+    jfloat end,
+    jfloat r,
+    jfloat g,
+    jfloat b,
+    jfloat a)
+{
+    const float values[6] = {
+        static_cast<float>(start), static_cast<float>(end),
+        static_cast<float>(r), static_cast<float>(g),
+        static_cast<float>(b), static_cast<float>(a)
+    };
+    for(const float v : values)
+    {
+        if(!std::isfinite(v))
+        {
+            g_viewFxFogMode.store(0);
+            return JNI_FALSE;
+        }
+    }
+    g_viewFxFogStart.store(values[0]);
+    g_viewFxFogEnd.store(values[1]);
+    g_viewFxFogR.store(std::clamp(values[2], 0.0f, 1.0f));
+    g_viewFxFogG.store(std::clamp(values[3], 0.0f, 1.0f));
+    g_viewFxFogB.store(std::clamp(values[4], 0.0f, 1.0f));
+    g_viewFxFogA.store(std::clamp(values[5], 0.0f, 1.0f));
+    g_viewFxFogMode.store(std::clamp(static_cast<int>(mode), 0, 3));
+    return JNI_TRUE;
+}
+
+// 2026-12-06 原版视觉效果：光照图项（LightmapRenderState 的夜视 / 黑暗脉动 / Boss 压暗）。
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setVanillaLightEffects(
+    JNIEnv*,
+    jclass,
+    jfloat nightVision,
+    jfloat darkness,
+    jfloat bossDarkening)
+{
+    const float nv = static_cast<float>(nightVision);
+    const float dk = static_cast<float>(darkness);
+    const float boss = static_cast<float>(bossDarkening);
+    g_viewFxNightVision.store(std::isfinite(nv) ? std::clamp(nv, 0.0f, 1.0f) : 0.0f);
+    g_viewFxDarkness.store(std::isfinite(dk) ? std::clamp(dk, 0.0f, 1.0f) : 0.0f);
+    g_viewFxBossDarkening.store(std::isfinite(boss) ? std::clamp(boss, 0.0f, 1.0f) : 0.0f);
+    return JNI_TRUE;
+}
+
+// 2026-12-06 镜头与后处理效果（设置页「镜头效果」组）。全部 0..1；对焦距离米。
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCameraFxParams(
+    JNIEnv*,
+    jclass,
+    jfloat dof,
+    jfloat motionBlur,
+    jfloat aberration,
+    jfloat heatHaze,
+    jfloat wetLens,
+    jfloat lensFlare,
+    jfloat lensDirt,
+    jfloat filmGrain)
+{
+    const float v[8] = {
+        static_cast<float>(dof), static_cast<float>(motionBlur),
+        static_cast<float>(aberration), static_cast<float>(heatHaze),
+        static_cast<float>(wetLens), static_cast<float>(lensFlare),
+        static_cast<float>(lensDirt), static_cast<float>(filmGrain)
+    };
+    for(const float x : v)
+    {
+        if(!std::isfinite(x))
+        {
+            return JNI_FALSE;
+        }
+    }
+    g_camFxDofStrength.store((v[0] > 1.0e-3f) ? 1.0f : 0.0f);
+    g_camFxMotionBlur.store((v[1] > 1.0e-3f) ? 1.0f : 0.0f);
+    g_camFxAberration.store((v[2] > 1.0e-3f) ? 1.0f : 0.0f);
+    g_camFxHeatHaze.store((v[3] > 1.0e-3f) ? 1.0f : 0.0f);
+    g_camFxWetLens.store((v[4] > 1.0e-3f) ? 1.0f : 0.0f);
+    g_camFxLensFlare.store((v[5] > 1.0e-3f) ? 1.0f : 0.0f);
+    g_camFxLensDirt.store((v[6] > 1.0e-3f) ? 1.0f : 0.0f);
+    g_camFxFilmGrain.store((v[7] > 1.0e-3f) ? 1.0f : 0.0f);
+    return JNI_TRUE;
+}
+
+// 2026-12-06 镜头效果：Java 算好的自动对焦距离（米，0 = 无目标）与环境热浪因子。
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCameraFxState(
+    JNIEnv*,
+    jclass,
+    jfloat focusDistance,
+    jfloat heatFactor,
+    jfloat wetFactor)
+{
+    const float f = static_cast<float>(focusDistance);
+    const float h = static_cast<float>(heatFactor);
+    const float w = static_cast<float>(wetFactor);
+    g_camFxFocusDistance.store(std::isfinite(f) ? std::clamp(f, 0.0f, 512.0f) : 0.0f);
+    g_camFxHeatFactor.store(std::isfinite(h) ? std::clamp(h, 0.0f, 1.0f) : 0.0f);
+    g_camFxWetFactor.store(std::isfinite(w) ? std::clamp(w, 0.0f, 1.0f) : 0.0f);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setMaterialReflectCausticStrength(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float requested = static_cast<float>(value);
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 2.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_materialReflectCausticStrength.store(requested);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getMaterialReflectCausticStrength(
+    JNIEnv*,
+    jclass)
+{
+    return g_materialReflectCausticStrength.load();
 }
 
 // ============================================================================
@@ -1239,6 +1405,48 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getCloudMorphMode(
 }
 
 extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setUdwWeatherParams(
+    JNIEnv*,
+    jclass,
+    jint preset,
+    jfloat transitionSeconds)
+{
+    const int p = std::clamp(static_cast<int>(preset), 0, 13);
+    const float t = std::clamp(static_cast<float>(transitionSeconds), 0.5f, 120.0f);
+    g_udwWeatherPreset.store(p);
+    g_udwTransitionSeconds.store(t);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setUdsSkyCloudMode(
+    JNIEnv*,
+    jclass,
+    jint value)
+{
+    const int requested = static_cast<int>(value);
+    if(requested < 0 || requested > 1)
+    {
+        return JNI_FALSE;
+    }
+    const int prev = g_udsSkyCloudMode.exchange(requested);
+    if(prev != requested)
+    {
+        invalidateSkyLuts();
+        g_cloudMsCacheNeedsFullRebuild.store(true, std::memory_order_relaxed);
+    }
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getUdsSkyCloudMode(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jint>(g_udsSkyCloudMode.load());
+}
+
+extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudAnvilStrength(
     JNIEnv*,
     jclass,
@@ -1482,6 +1690,66 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudClusterB
 }
 
 extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudCurvature(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    const float clamped = std::isfinite(value)
+        ? std::clamp(static_cast<float>(value), 1.0f, 12.0f)
+        : 4.5f;
+    g_cloudCurvature.store(clamped);
+    g_volumetricCloudHistoryNeedsClear.store(true);
+    g_cloudMsCacheNeedsFullRebuild.store(true);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudCurvature(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudCurvature.load());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudLayer2Params(
+    JNIEnv*,
+    jclass,
+    jfloat coverage,
+    jfloat density,
+    jfloat startH,
+    jfloat scale)
+{
+    g_cloudLayer2Coverage.store(std::isfinite(coverage) ? std::clamp(static_cast<float>(coverage), 0.0f, 1.5f) : 0.65f);
+    g_cloudLayer2Density.store(std::isfinite(density) ? std::clamp(static_cast<float>(density), 0.10f, 2.0f) : 0.85f);
+    g_cloudLayer2StartH.store(std::isfinite(startH) ? std::clamp(static_cast<float>(startH), 0.55f, 0.85f) : 0.72f);
+    g_cloudLayer2Scale.store(std::isfinite(scale) ? std::clamp(static_cast<float>(scale), 0.40f, 2.50f) : 1.00f);
+    g_volumetricCloudHistoryNeedsClear.store(true);
+    g_cloudMsCacheNeedsFullRebuild.store(true);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudBacklitSilverLining(
+    JNIEnv*,
+    jclass,
+    jfloat value)
+{
+    g_cloudBacklitSilverLining.store(
+        std::isfinite(value) ? std::clamp(static_cast<float>(value), 0.0f, 2.0f) : 0.75f);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudBacklitSilverLining(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudBacklitSilverLining.load());
+}
+
+extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudOnlineResidual(
     JNIEnv*,
     jclass,
@@ -1583,7 +1851,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudFarStepD
     jfloat value)
 {
     const float requested = static_cast<float>(value);
-    if(!std::isfinite(requested) || requested < 0.0f || requested > 1.0f)
+    if(!std::isfinite(requested) || requested < 0.0f || requested > 1.5f)
     {
         return JNI_FALSE;
     }
@@ -1611,7 +1879,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudType(
     {
         return JNI_FALSE;
     }
-    g_cloudType.store(std::abs(requested - 0.35f) < 0.005f ? 0.8f : requested);
+    g_cloudType.store(requested);
     g_cloudMsCacheNeedsFullRebuild.store(true);
     g_volumetricCloudHistoryNeedsClear.store(true);
     return JNI_TRUE;
@@ -1773,6 +2041,41 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_getCloudFadeFoll
     jclass)
 {
     return g_cloudFadeFollowsRrMode.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudDensityRandom(
+    JNIEnv*,
+    jclass,
+    jboolean enabled,
+    jfloat minDensity)
+{
+    const float requestedMin = static_cast<float>(minDensity);
+    if(!std::isfinite(requestedMin) || requestedMin < 0.10f || requestedMin > 5.0f)
+    {
+        return JNI_FALSE;
+    }
+    g_cloudDensityRandomEnabled.store(enabled == JNI_TRUE);
+    g_cloudDensityRandomMin.store(requestedMin);
+    // 开关/下限突变会改变整片天空的密度场，清一次云历史避免时域拖影。
+    g_volumetricCloudHistoryNeedsClear.store(true);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_getCloudDensityRandomEnabled(
+    JNIEnv*,
+    jclass)
+{
+    return g_cloudDensityRandomEnabled.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudDensityRandomMin(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jfloat>(g_cloudDensityRandomMin.load());
 }
 
 extern "C"
@@ -2267,17 +2570,14 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setRainRipplePar
     JNIEnv* env, jclass, jfloatArray params)
 {
     if(params == nullptr || env->GetArrayLength(params) < 2) return JNI_FALSE;
-    jfloat values[2];
-    env->GetFloatArrayRegion(params, 0, 2, values);
-    for(int i = 0; i < 2; ++i)
-    {
-        if(!std::isfinite(static_cast<float>(values[i]))) return JNI_FALSE;
-    }
-    // 2026-11-11：雨波纹 [大小, 明显度] → godRayParams2.w 打包
-    g_rainRippleSize.store(
-        std::min(std::max(static_cast<float>(values[0]), 0.25f), 4.0f));
-    g_rainRippleStrength.store(
-        std::min(std::max(static_cast<float>(values[1]), 0.0f), 3.0f));
+    const int count = env->GetArrayLength(params) >= 3 ? 3 : 2;
+    jfloat values[3] = {};
+    env->GetFloatArrayRegion(params, 0, count, values);
+    for(int i = 0; i < count; ++i)
+        if(!std::isfinite(values[i])) return JNI_FALSE;
+    g_rainRippleSize.store(std::clamp(values[0],0.25f,4.0f));
+    g_rainRippleStrength.store(std::clamp(values[1],0.0f,3.0f));
+    g_puddleRippleStrength.store(std::clamp(values[count-1],0.0f,6.0f));
 
     return JNI_TRUE;
 }
@@ -2355,8 +2655,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudSettings
     jfloat coverage,
     jfloat density,
     jfloat detailStrength,
-    jfloat windSpeed,
-    jfloat evolution,
+
     jint quality,
     jfloat size,
     jfloat distribution,
@@ -2368,8 +2667,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudSettings
     const float requestedCoverage = static_cast<float>(coverage);
     const float requestedDensity = static_cast<float>(density);
     const float requestedDetailStrength = static_cast<float>(detailStrength);
-    const float requestedWindSpeed = static_cast<float>(windSpeed);
-    const float requestedEvolution = static_cast<float>(evolution);
+
     const int requestedQuality = static_cast<int>(quality);
     const float requestedSize = static_cast<float>(size);
     const float requestedDistribution = static_cast<float>(distribution);
@@ -2377,19 +2675,17 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudSettings
     const float requestedSunlightStrength = static_cast<float>(sunlightStrength);
     if(!std::isfinite(requestedBottom) || !std::isfinite(requestedThickness) ||
        !std::isfinite(requestedCoverage) || !std::isfinite(requestedDensity) ||
-       !std::isfinite(requestedDetailStrength) || !std::isfinite(requestedWindSpeed) ||
-       !std::isfinite(requestedEvolution) || !std::isfinite(requestedSize) ||
+       !std::isfinite(requestedDetailStrength) || !std::isfinite(requestedSize) ||
        !std::isfinite(requestedDistribution) || !std::isfinite(requestedBaseFeather) ||
        !std::isfinite(requestedSunlightStrength) ||
-       requestedBottom < 96.0f || requestedBottom > 8000.0f ||
-       requestedThickness < 256.0f || requestedThickness > 16384.0f ||
-       requestedCoverage < 0.10f || requestedCoverage > 0.90f ||
-       requestedDensity < 0.25f || requestedDensity > 5.0f ||
+       requestedBottom < 96.0f || requestedBottom > 12000.0f ||
+       requestedThickness < 256.0f || requestedThickness > 20000.0f ||
+       requestedCoverage < 0.05f || requestedCoverage > 0.90f ||
+       requestedDensity < 0.10f || requestedDensity > 15.0f ||
        requestedDetailStrength < 0.0f || requestedDetailStrength > 0.50f ||
-       requestedWindSpeed < 0.0f || requestedWindSpeed > 32.0f ||
-       requestedEvolution < 0.0f || requestedEvolution > 2.0f ||
+
        requestedQuality < 0 || requestedQuality > 2 ||
-       requestedSize < 0.50f || requestedSize > 3.0f ||
+       requestedSize < 0.12f || requestedSize > 3.0f ||
        requestedDistribution < 0.0f || requestedDistribution > 1.0f ||
        // 2026-11-07 修复：出厂默认 baseFeather = 0.33（RTXSettingsConfig
        // DEFAULT_CLOUD_SETTINGS），record 与界面滑条都允许 0..0.33，只有这里是
@@ -2406,8 +2702,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudSettings
     g_cloudCoverage.store(requestedCoverage);
     g_cloudDensity.store(requestedDensity);
     g_cloudDetailStrength.store(requestedDetailStrength);
-    // 2026-11-07 死设置清理：云风速 / 云演化全仓零消费者（连 UBO lane 都没有），
-    // 两个 atomic 已删；requestedWindSpeed / requestedEvolution 只参与上面的范围校验。
+
     g_cloudQuality.store(static_cast<uint32_t>(requestedQuality));
     g_cloudSize.store(requestedSize);
     g_cloudDistribution.store(requestedDistribution);
@@ -2506,7 +2801,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setRainWallSetti
        requestedDripDensity < 0.0f || requestedDripDensity > 1.0f ||
        requestedDripSpeed < 0.1f || requestedDripSpeed > 4.0f ||
        requestedDripSize < 0.25f || requestedDripSize > 4.0f ||
-       requestedDripBump < 0.0f || requestedDripBump > 2.0f ||
+       requestedDripBump < 0.0f || requestedDripBump > 6.0f ||
        requestedDistance < 16.0f || requestedDistance > 160.0f)
     {
         return JNI_FALSE;
@@ -2859,6 +3154,39 @@ extern "C" JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getCustom
     JNIEnv*, jclass)
 {
     return static_cast<jint>(g_customUpscalePercent.load());
+}
+
+// =====================================================
+// 2026-12-05：降噪器选择。0 = DLSS RR（默认）/ 1 = NRD（实验）/ 2 = 关闭（未降噪）。
+// 三档都不会让整帧退回原版光栅化：见 Frame.cpp 的 rawNoDenoise 分支。
+// =====================================================
+extern "C" JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setDenoiserMode(
+    JNIEnv*, jclass, jint mode)
+{
+    const int requested = static_cast<int>(mode);
+    if(requested < DENOISER_MODE_DLSS_RR || requested > DENOISER_MODE_OFF)
+    {
+        return JNI_FALSE;
+    }
+
+    const int oldVal = g_denoiserMode.exchange(requested);
+    if(oldVal != requested)
+    {
+        RTLog(
+            "[DENOISER] mode " +
+            std::to_string(oldVal) +
+            " -> " +
+            std::to_string(requested) +
+            " (0=DLSS-RR 1=NRD 2=OFF/未降噪)"
+        );
+    }
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getDenoiserMode(
+    JNIEnv*, jclass)
+{
+    return static_cast<jint>(g_denoiserMode.load());
 }
 
 

@@ -30,8 +30,8 @@ public class SpriteContentsMixin implements SpriteContentsExtension {
     @Override
     public void fabric_setSpecularImage(NativeImage image) { this.specularImage = image; }
 
-    @Inject(method = "close", at = @At("HEAD"))
-    private void onClose(CallbackInfo ci) {
+    @Override
+    public void fabric_releasePbrImages() {
         if (this.normalImage != null) {
             this.normalImage.close();
             this.normalImage = null;
@@ -40,5 +40,10 @@ public class SpriteContentsMixin implements SpriteContentsExtension {
             this.specularImage.close();
             this.specularImage = null;
         }
+    }
+
+    @Inject(method = "close", at = @At("HEAD"))
+    private void onClose(CallbackInfo ci) {
+        fabric_releasePbrImages();
     }
 }

@@ -185,7 +185,7 @@ void traceDiffuseSer(vec3 origin, vec3 direction, uint bouncePhase)
         origin,
         0.001,
         direction,
-        perfGiTraceMaxDistance(10000.0),
+        perfGiTraceMaxDistance(),
         secondaryTraverseFlags(),
         g_secondaryCullMask,
         bouncePhase
@@ -208,6 +208,8 @@ const uint RT_STATE_PROFILE_SHIFT      = 9u;
 // rt_test.rchit 兜底），判据 = glassVertexFactorIsFaceShade(顶点色) ⇒ 没注入染料。
 // 消费者：isClearGlassHit() 与 tracePrimaryGenericTransparentRadiance()。
 const uint RT_STATE_CLEAR_GLASS_BIT    = 1u << 12u;
+// 2026-12-09 Caustica Build->Fill: K1-Glass -> K2 behind-glass endpoint handoff marker (bit 13).
+const uint RT_STATE_GLASS_HANDOFF_BIT  = 1u << 13u;
 
 // =====================================================
 // 2026-10-22 MIS-A：GI 射线"不回传太阳日盘"标记（bit 14）

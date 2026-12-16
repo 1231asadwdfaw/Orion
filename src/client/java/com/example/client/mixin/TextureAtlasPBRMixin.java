@@ -65,6 +65,12 @@ public class TextureAtlasPBRMixin {
 
     private static final int PBR_ATLAS_DOWNSCALE = 1;
 
+    // 2026-12-16: Automatic 8K PBR atlas ceiling (0 = disabled) & compact VPT albedo atlas cap (0 = full size).
+    // Prevents 16384x16384 packs from exploding PBR BC7 to 683 MB VRAM / 5.4s encode stall
+    // and eliminates the permanent 1 GB off-heap globalVptAlbedoAtlas (capped at <= 2048 -> <= 16 MB).
+    private static final int PBR_ATLAS_MAX_EDGE = 8192;
+    private static final int VPT_ALBEDO_ATLAS_MAX_EDGE = 2048;
+
 
 
     private static int percentileFromHistogram(
@@ -286,7 +292,7 @@ public class TextureAtlasPBRMixin {
                         (int) ((sumA + count / 2L) / count);
 
                 float normalizedDepth =
-                        (alphaP99 - averageAlpha) / (float) robustSpan;
+                        (alphaP99 - (averageAlpha == 0 ? 255 : averageAlpha)) / (float) robustSpan;
 
                 normalizedDepth = clamp01(normalizedDepth);
 
@@ -576,7 +582,8 @@ public class TextureAtlasPBRMixin {
                         ) &
                                 0xFF;
 
-                ++alphaHistogram[alpha];
+                // LabPBR zero is a flat/no-height sentinel, as in pomHeightAlpha().
+                ++alphaHistogram[alpha == 0 ? 255 : alpha];
             }
         }
 
@@ -631,6 +638,14 @@ public class TextureAtlasPBRMixin {
                 );
 
 
+        // Boost mid-range relief on pixel art only. Preserve weak noise and
+        // keep four alpha codes above the zero sentinel before BC7 encoding.
+        if (source.getWidth() <= 32 && sampledSourceHeight <= 32) {
+            float ramp = clamp01((robustSpan - 12.0f) / 12.0f);
+            reliefStrength += 0.65f * ramp * reliefStrength * (1.0f - reliefStrength);
+        }
+        reliefStrength = Math.min(251.0f / 255.0f, reliefStrength);
+
         if (PBR_ATLAS_DOWNSCALE > 1) {
             copyBoxFilteredNormalWithHeight(
                     source,
@@ -680,7 +695,7 @@ public class TextureAtlasPBRMixin {
                 float normalizedDepth =
                         (
                                 alphaP99 -
-                                        alpha
+                                        (alpha == 0 ? 255 : alpha)
                         ) /
                                 (float) robustSpan;
 
@@ -754,6 +769,11 @@ public class TextureAtlasPBRMixin {
     }
 
 
+    @Inject(method = "cycleAnimationFrames", at = @At("TAIL"))
+    private void orion$tickPbr(CallbackInfo ci) {
+        com.example.client.AtlasPbrAnimation.tick(((TextureAtlas)(Object)this).location());
+    }
+
     @Inject(method = "upload", at = @At("HEAD"))
     private void onUploadPBR(
             SpriteLoader.Preparations preparations,
@@ -763,13 +783,18 @@ public class TextureAtlasPBRMixin {
                 (TextureAtlas) (Object) this;
 
 
+        if (com.example.client.ItemEquipmentPbr.supports(self.location())) {
+            com.example.client.ItemEquipmentPbr.upload(self.location(), preparations);
+            return;
+        }
         if (!TextureAtlas.LOCATION_BLOCKS.equals(self.location())) {
             return;
         }
 
-        EntityRtCapture.invalidateTextureCache();
+        EntityRtCapture.invalidateAtlasTextures();
         ParticleRtCapture.invalidateTextureCache();
 
+        com.example.client.ctm.ConnectedTextures.bind(preparations);
         PBRAtlasStorage.bumpAtlasEpoch();
 
 
@@ -788,13 +813,30 @@ public class TextureAtlasPBRMixin {
         final int sourceAtlasWidth = preparations.width();
         final int sourceAtlasHeight = preparations.height();
 
-        int atlasWidth = Math.max(1, sourceAtlasWidth / PBR_ATLAS_DOWNSCALE);
-        int atlasHeight = Math.max(1, sourceAtlasHeight / PBR_ATLAS_DOWNSCALE);
+        int effectiveDownscale = Math.max(1, PBR_ATLAS_DOWNSCALE);
+        if (PBR_ATLAS_MAX_EDGE > 0) {
+            while (Math.max(sourceAtlasWidth / effectiveDownscale, sourceAtlasHeight / effectiveDownscale) > PBR_ATLAS_MAX_EDGE) {
+                effectiveDownscale <<= 1;
+            }
+        }
 
-        if (PBR_ATLAS_DOWNSCALE > 1) {
+        int atlasWidth = Math.max(1, sourceAtlasWidth / effectiveDownscale);
+        int atlasHeight = Math.max(1, sourceAtlasHeight / effectiveDownscale);
+
+        int vptScale = effectiveDownscale;
+        if (VPT_ALBEDO_ATLAS_MAX_EDGE > 0) {
+            while (Math.max(sourceAtlasWidth / vptScale, sourceAtlasHeight / vptScale) > VPT_ALBEDO_ATLAS_MAX_EDGE) {
+                vptScale <<= 1;
+            }
+        }
+        int vptWidth = Math.max(1, sourceAtlasWidth / vptScale);
+        int vptHeight = Math.max(1, sourceAtlasHeight / vptScale);
+
+        if (effectiveDownscale > 1 || vptScale > effectiveDownscale) {
             System.out.println(
-                    "[PBR ATLAS] downscale=" + PBR_ATLAS_DOWNSCALE +
-                            " size=" + atlasWidth + "x" + atlasHeight +
+                    "[PBR ATLAS] downscale=" + effectiveDownscale +
+                            " pbrSize=" + atlasWidth + "x" + atlasHeight +
+                            " vptSize=" + vptWidth + "x" + vptHeight +
                             " (source " + sourceAtlasWidth + "x" + sourceAtlasHeight + ")"
             );
         }
@@ -818,8 +860,8 @@ public class TextureAtlasPBRMixin {
         PBRAtlasStorage.globalVptAlbedoAtlas =
                 new NativeImage(
                         NativeImage.Format.RGBA,
-                        atlasWidth,
-                        atlasHeight,
+                        vptWidth,
+                        vptHeight,
                         true
                 );
 
@@ -939,13 +981,18 @@ public class TextureAtlasPBRMixin {
                 );
             }
 
+            int vptSpriteX0 = Math.max(0, Math.min(vptWidth - 1, (int) Math.floor(sprite.getU0() * vptWidth)));
+            int vptSpriteY0 = Math.max(0, Math.min(vptHeight - 1, (int) Math.floor(sprite.getV0() * vptHeight)));
+            int vptSpriteX1 = Math.max(vptSpriteX0 + 1, Math.min(vptWidth, (int) Math.ceil(sprite.getU1() * vptWidth)));
+            int vptSpriteY1 = Math.max(vptSpriteY0 + 1, Math.min(vptHeight, (int) Math.ceil(sprite.getV1() * vptHeight)));
+
             fillSpriteAverageAlbedo(
                     diffuseImg,
                     PBRAtlasStorage.globalVptAlbedoAtlas,
-                    atlasSpriteX,
-                    atlasSpriteY,
-                    atlasSpriteWidth,
-                    atlasSpriteHeight
+                    vptSpriteX0,
+                    vptSpriteY0,
+                    vptSpriteX1 - vptSpriteX0,
+                    vptSpriteY1 - vptSpriteY0
             );
 
 
@@ -974,7 +1021,24 @@ public class TextureAtlasPBRMixin {
                         atlasSpriteHeight,
                         spriteName
                 );
+                // Keep glow lichen faint even where a resource pack paints bright specks.
+                // Alpha 255 means no emission in LabPBR. Leave RGB and cutouts intact.
+                if ("minecraft:block/glow_lichen".equals(spriteName)) {
+                    for (int y = 0; y < atlasSpriteHeight; ++y) {
+                        for (int x = 0; x < atlasSpriteWidth; ++x) {
+                            long alpha = pixelAddress(PBRAtlasStorage.globalSpecularAtlas,
+                                    atlasSpriteX + x, atlasSpriteY + y) + 3L;
+                            int emission = MemoryUtil.memGetByte(alpha) & 0xFF;
+                            if (emission > 2 && emission < 255) {
+                                MemoryUtil.memPutByte(alpha, (byte) 2);
+                            }
+                        }
+                    }
+                }
             }
+
+            // Release per-sprite _n/_s NativeImages immediately after copying into the stitched PBR atlases.
+            ext.fabric_releasePbrImages();
         }
 
         PBRAtlasStorage.setOmmSpriteRegions(ommSpriteRegions);

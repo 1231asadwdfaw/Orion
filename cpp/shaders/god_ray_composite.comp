@@ -86,6 +86,10 @@ void main()
         ndcForUv(uv), texelFetch(sceneDepth, pixel, 0).r);
 
     vec4 godRay = bilateralGodRay(uv, centerDistance);
+    // Underwater shafts and local lights are additive. Extinction is
+    // already applied by the ray shader; never attenuate the scene twice.
+    if(any(isnan(godRay)) || any(isinf(godRay))) godRay = vec4(0.0, 0.0, 0.0, 1.0);
+    if(cam.waterSimState.w != 0u) godRay.a = 1.0;
     godRay.rgb = max(godRay.rgb, vec3(0.0));
     godRay.a = clamp(godRay.a, 0.0, 1.0);
 

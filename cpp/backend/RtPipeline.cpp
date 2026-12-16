@@ -202,7 +202,7 @@ PERF_L10_TIME_STALL("tlasQueueIdle", check(
 << "[RT INIT] TLAS BUILD COMPLETE\n";
 }
 VkDescriptorSetLayout createRTDescriptorSetLayout(){
-    VkDescriptorSetLayoutBinding b[107]{};
+    VkDescriptorSetLayoutBinding b[111]{};
 
     b[0].binding=0; b[0].descriptorType=VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR; b[0].descriptorCount=1; b[0].stageFlags=VK_SHADER_STAGE_RAYGEN_BIT_KHR|VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
     b[1].binding=1; b[1].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; b[1].descriptorCount=1; b[1].stageFlags=VK_SHADER_STAGE_RAYGEN_BIT_KHR|VK_SHADER_STAGE_COMPUTE_BIT;
@@ -882,6 +882,29 @@ VkDescriptorSetLayout createRTDescriptorSetLayout(){
     b[106].descriptorCount = 1;
     b[106].stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR;
 
+    // 2026-12-05 Q1-C：NRD 全屏降噪的 diffuse / specular 分量图（K2 腿写）。
+    b[107].binding = 107;
+    b[107].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    b[107].descriptorCount = 1;
+    b[107].stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+
+    b[108].binding = 108;
+    b[108].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    b[108].descriptorCount = 1;
+    b[108].stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+
+    // 2026-12-06 Neural Water Volume Multi-Scattering 3D LUT (32x32x16 RGBA16F).
+    b[109].binding = 109;
+    b[109].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    b[109].descriptorCount = 1;
+    b[109].stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR;
+
+    // 2026-12-09 Caustica Build->Fill: K1-Glass -> K2 refracted endpoint handoff SSBO.
+    b[110].binding = 110;
+    b[110].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    b[110].descriptorCount = 1;
+    b[110].stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_COMPUTE_BIT;
+
     // D1：材质 callable 也读这套描述符（landing 槽位回传）。stageFlags 不参与
     // 管线布局兼容性判定，全量放行不影响既有管线（spv 无 callable 阶段照常工作）。
     for(auto& entry : b)
@@ -891,7 +914,7 @@ VkDescriptorSetLayout createRTDescriptorSetLayout(){
 
     VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     static_assert(
-        sizeof(b) / sizeof(b[0]) == 107u,
+        sizeof(b) / sizeof(b[0]) == 111u,
         "RT descriptor set layout: update this assert together with b[]"
     );
     ci.bindingCount = static_cast<uint32_t>(sizeof(b) / sizeof(b[0]));

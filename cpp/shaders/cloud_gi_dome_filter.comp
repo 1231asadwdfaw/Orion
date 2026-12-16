@@ -1,0 +1,97 @@
+#version 460
+
+// 360-degree Octahedral Cloud Sky-Dome Spherical Low-Pass Prefilter (384x384 mip0 -> 48x48 mip3).
+// Produces a low-variance irradiance-smoothed dome for diffuse GI (rt_test_nocloud.rmiss / SHaRC),
+// while specular water/glass reflections continue reading sharp mip0.
+// ZERO local arrays (funcArr=0).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D cloudReflDomeMip0;
+layout(rgba16f, set = 0, binding = 1) uniform writeonly image2D cloudGiDomeMip3Out;
+
+const float PI = 3.14159265359;
+const float TWO_PI = 6.28318530718;
+
+vec3 octUvToDir(vec2 uv)
+{
+    vec2 f = uv * 2.0 - 1.0;
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = max(-n.z, 0.0);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    float lenSq = dot(n, n);
+    return (lenSq > 1.0e-8) ? (n * inversesqrt(lenSq)) : vec3(0.0, 1.0, 0.0);
+}
+
+vec2 dirToOctUv(vec3 n)
+{
+    vec3 d = n / max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-6);
+    vec2 p = d.xy;
+    if(d.z < 0.0)
+    {
+        vec2 sgn = vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+        p = (1.0 - abs(p.yx)) * sgn;
+    }
+    return clamp(p * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+}
+
+vec4 sampleDomeSafe(vec3 sDir)
+{
+    vec4 s = textureLod(cloudReflDomeMip0, dirToOctUv(sDir), 0.0);
+    s.rgb = mix(s.rgb, vec3(0.0), bvec3(isnan(s.rgb.x), isnan(s.rgb.y), isnan(s.rgb.z)));
+    s.rgb = clamp(s.rgb, vec3(0.0), vec3(64.0));
+    s.a = isnan(s.a) ? 1.0 : clamp(s.a, 0.0, 1.0);
+    return s;
+}
+
+void main()
+{
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = imageSize(cloudGiDomeMip3Out);
+    if(gid.x >= outSize.x || gid.y >= outSize.y)
+    {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(outSize);
+    vec3 dir = octUvToDir(uv);
+
+    vec3 upRef = (abs(dir.y) < 0.9) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(upRef, dir));
+    vec3 B = cross(dir, T);
+
+    vec4 sumVal = sampleDomeSafe(dir);
+    float sumW = 1.0;
+
+    // Inner ring: theta = 0.22 rad (~12.6 deg), 8 samples
+    const float cosIn = 0.975897449;
+    const float sinIn = 0.218229623;
+    const float wInBase = 0.8207;
+    for(int i = 0; i < 8; ++i)
+    {
+        float phi = float(i) * (TWO_PI / 8.0);
+        vec3 sDir = normalize(dir * cosIn + (T * cos(phi) + B * sin(phi)) * sinIn);
+        float w = wInBase * ((sDir.y < -0.05) ? 0.15 : 1.0);
+        sumVal += sampleDomeSafe(sDir) * w;
+        sumW += w;
+    }
+
+    // Outer ring: theta = 0.45 rad (~25.8 deg), 16 samples
+    const float cosOut = 0.900447102;
+    const float sinOut = 0.434965534;
+    const float wOutBase = 0.4375;
+    for(int i = 0; i < 16; ++i)
+    {
+        float phi = (float(i) + 0.5) * (TWO_PI / 16.0);
+        vec3 sDir = normalize(dir * cosOut + (T * cos(phi) + B * sin(phi)) * sinOut);
+        float w = wOutBase * ((sDir.y < -0.05) ? 0.15 : 1.0);
+        sumVal += sampleDomeSafe(sDir) * w;
+        sumW += w;
+    }
+
+    vec4 outVal = (sumW > 1.0e-5) ? (sumVal / sumW) : vec4(0.0, 0.0, 0.0, 1.0);
+    outVal.rgb = clamp(outVal.rgb, vec3(0.0), vec3(64.0));
+    outVal.a = clamp(outVal.a, 0.0, 1.0);
+    imageStore(cloudGiDomeMip3Out, gid, outVal);
+}

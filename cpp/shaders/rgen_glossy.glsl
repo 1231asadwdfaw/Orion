@@ -605,9 +605,10 @@ if(hitMaterialId <= 0.5)
             );
 
         throughput *=
-            fresnelSchlick(
+            fresnelConductorOrSchlick(
                 mirrorNdotV,
-                mirrorF0
+                mirrorF0,
+                mirrorF0Code
             );
 
         currentOrigin =
@@ -736,9 +737,10 @@ if(hitMaterialId <= 0.5)
     // =================================================
 
     vec3 bounceFForChoice =
-        fresnelSchlick(
+        fresnelConductorOrSchlick(
             bounceNdotV,
-            bounceF0
+            bounceF0,
+            hitF0MetalCode
         );
 
 
@@ -841,10 +843,38 @@ if(hitMaterialId <= 0.5)
 
 
         vec3 bounceF =
-            fresnelSchlick(
+            fresnelConductorOrSchlick(
                 bounceVdotH,
-                bounceF0
+                bounceF0,
+                hitF0MetalCode
             );
+
+#if ORION_THIN_FILM_IRIDESCENCE
+        {
+            float bFilmW, bFilmD, bFilmIor;
+            computeThinFilmParams(
+                hitPos, hitAlbedo, bounceRoughness, hitMetallic,
+                hitF0MetalCode, 0.0, bFilmW, bFilmD, bFilmIor);
+            bounceF = applyThinFilmFresnel(bounceF, bounceVdotH, bFilmW, bFilmD, bFilmIor);
+        }
+#endif
+
+        // 2026-12-05 半成品补完：间接反射也吃静态清漆。
+        // 光滑底材的 VNDF 弹射方向已接近镜面，这里只把 Fresnel 抬向清漆
+        // 的 0.04（IOR 1.5），不新增射线。
+        // A/B：-DORION_GLOSSY_CLEARCOAT=0 逐位回退。
+#ifndef ORION_GLOSSY_CLEARCOAT
+#define ORION_GLOSSY_CLEARCOAT 1
+#endif
+#if ORION_GLOSSY_CLEARCOAT
+        {
+            const float glossyStaticCoat = clamp(
+                (1.0 - sqrt(clamp(bounceRoughness, 0.0, 1.0))) * 1.2 - 0.5,
+                0.0,
+                1.0) * (1.0 - clamp(hitMetallic, 0.0, 1.0));
+            bounceF = mix(bounceF, vec3(0.04), glossyStaticCoat * 0.65);
+        }
+#endif
 
 
         float bounceG =
@@ -1369,36 +1399,26 @@ float traceWaterReflectedSun(
 #ifndef WATER_REFLECT_CAUSTIC_ENABLED
 #define WATER_REFLECT_CAUSTIC_ENABLED 0
 #endif
+#ifndef WATER_REFLECT_CAUSTIC_WAVE_MOD
+#define WATER_REFLECT_CAUSTIC_WAVE_MOD 1
+#endif
     float reflectedCausticGain = 1.0;
-#if WATER_REFLECT_CAUSTIC_ENABLED
+#if WATER_REFLECT_CAUSTIC_WAVE_MOD && !defined(ORION_K2I_COMPOSE_COMPUTE)
     if(cam.waterFftParams.y > 0.0 && cam.waterFftParams2.w > 0.5)
     {
-        float projScale = float(rtLaunchSize().y) /
-            (2.0 * max(tan(cam.cameraParams.z * 0.5), 0.05));
-        float causticLod = waterCausticMapLodFromProj(
-            receiverPos,
-            length(receiverPos - cam.viewInverse[3].xyz),
-            projScale);
-        const float reflectHeight = max(
-            waterHitPos.y - cam.waterSimSurfaceAndOrigin.x, 0.0);
-        const float mapReflectHeight = 16.0;
-        const vec2 flatReflectOffset = vec2(-sunDirection.x, -sunDirection.z) *
-            ((mapReflectHeight - reflectHeight) /
-                max(abs(sunDirection.y), 0.02));
-        float causticDensity = textureLod(
-            waterReflectCausticMap,
-            (waterHitPos.xz + flatReflectOffset) /
-                max(cam.waterFftParams.x, 1.0e-3),
-            causticLod).r;
-        if(causticDensity > 1.0e-4)
-        {
-            float causticStrength =
-                clamp(cam.waterWaveParams.w, 0.0, 8.0);
-            reflectedCausticGain = clamp(
-                1.0 + (causticDensity - 1.0) * causticStrength,
-                0.0,
-                6.0);
-        }
+        const float tileP = max(cam.waterFftParams.x, 1.0e-3);
+        const float waveT = uintBitsToFloat(cam.padding) * clamp(cam.waterFftParams.w, 0.0, 4.0);
+        const vec2 drift = -windDirXZ() * 0.0629 * waveT;
+        const vec2 cUv = waterHitPos.xz / tileP + drift;
+        const vec2 cUv2 = vec2(
+            cUv.x * 0.8910 - cUv.y * 0.4540,
+            cUv.x * 0.4540 + cUv.y * 0.8910
+        ) * 2.35 - drift * 1.3;
+        const float cLod = clamp(log2(max(length(receiverPos - waterHitPos) * 0.35, 1.0)), 0.0, 2.5);
+        const float c1 = textureLod(waterCausticMap, cUv, cLod).r;
+        const float c2 = textureLod(waterCausticMap, cUv2, cLod).r;
+        const float waveNet = pow(max(c1 * 0.65 + c2 * 0.55, 0.0), 1.30);
+        reflectedCausticGain = clamp(0.45 + waveNet * 1.15, 0.35, 3.0);
     }
 #endif
 

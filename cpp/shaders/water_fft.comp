@@ -3,7 +3,7 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0, rg32f) uniform image2DArray waterFftState;
-layout(set = 0, binding = 1, rgba16f) uniform image2D waterFftSlope;
+layout(set = 0, binding = 1, rgba16f) uniform image2DArray waterFftSlope;
 
 #include "water_fft_common.glsl"
 
@@ -119,6 +119,14 @@ vec2 waterFftSlopeFromField(uvec2 index, int layer, float texelWorldSize, float 
     return slope;
 }
 
+// Mip averages give E[|s|^2] and E[s] from one filtered sample.
+void storeWaveMoments(uvec2 index, float height, vec2 slope)
+{
+    vec2 bounded = clamp(slope, vec2(-5.0), vec2(5.0));
+    imageStore(waterFftSlope, ivec3(ivec2(index), 1),
+        vec4(height, dot(bounded, bounded), bounded));
+}
+
 void waterFftFinalizePass(uvec2 index)
 {
     vec2 slope = waterFftSlopeFromField(
@@ -137,9 +145,137 @@ void waterFftFinalizePass(uvec2 index)
 
     imageStore(
         waterFftSlope,
-        ivec2(int(index.x), int(index.y)),
+        ivec3(ivec2(index), 0),
         vec4(slope, detailSlope)
     );
+    storeWaveMoments(index, fftPush.waveShape == 1 ? 0.0 :
+        waterFftLoadState(index, fftPush.sourceLayer).x * fftPush.visualScale, slope);
+}
+
+void waterFftClassicEnhancedFinalizePass(uvec2 index)
+{
+    const float amp = fftPush.visualScale;
+    const float chop = clamp(fftPush.choppiness, 0.0, 3.0);
+    const vec2 baseSlope = waterFftLoadState(index, fftPush.sourceLayer) * amp;
+    const vec2 jac = waterFftLoadState(index, fftPush.stageLength) * amp;
+
+    // Mode 1 (HPWater Liquid-Glass): smooth rounded crests with gentle liquid curvature;
+    // Mode 2 (JONSWAP + TMA): physical Jacobian steepening with ocean wave crests.
+    const bool isHpLiquid = (fftPush.waveShape == 1);
+    const float lambda = chop * (isHpLiquid ? 0.32 : 0.72);
+    const vec2 denom = clamp(vec2(1.0) + lambda * jac, vec2(0.45), vec2(1.85));
+    vec2 slope = baseSlope / denom;
+    slope *= 1.0 + (isHpLiquid ? 0.12 : 0.14) * chop * length(slope);
+    slope = clamp(slope, vec2(-5.0), vec2(5.0));
+
+    vec2 detailSlope = vec2(0.0);
+    if(fftPush.detailVisualScale > 0.0)
+    {
+        // 新波面短波层无磨砂碎噪，采用柔和映射避免旧存档低 detail 滑条(如 0.2)将水纹压平
+        const float dRatio = clamp(fftPush.detailVisualScale / max(amp * 1.5, 1.0e-4), 0.0, 2.0);
+        const float effDetAmp = amp * mix(0.55, 1.15, dRatio * 0.5);
+        detailSlope = waterFftLoadState(index, fftPush.detailSourceLayer) * effDetAmp;
+        detailSlope *= 1.0 + (isHpLiquid ? 0.12 : 0.16) * chop * length(detailSlope);
+        detailSlope = clamp(detailSlope, vec2(-4.0), vec2(4.0));
+    }
+
+    imageStore(
+        waterFftSlope,
+        ivec3(ivec2(index), 0),
+        vec4(slope, detailSlope)
+    );
+    storeWaveMoments(index, 0.0, slope);
+}
+
+// ===========================================================================
+// WaveShape 3: Silky Flowing Multi-Directional Waves (32m base / 16m detail)
+// 100% seamless periodic integer-lattice wave bank + periodic domain warp +
+// analytic SEUS exp(0.85*(sin-1)) shaping. Zero local arrays, 1 GPU dispatch!
+// ===========================================================================
+void waterSilkyAccum(
+    vec2 uvW, float tile, float t, float windSign,
+    float nx, float nz, float amp, float spd, float ph0,
+    inout float hSum, inout vec2 sSum)
+{
+    const float PI2 = 2.0 * WATER_FFT_PI;
+    const float ph = PI2 * (nx * uvW.x + nz * uvW.y) - t * spd * windSign + ph0;
+    const float s = sin(ph);
+    const float c = cos(ph);
+    const float e = exp(0.85 * (s - 1.0));
+    hSum += amp * (e - 0.55);
+    const float d = amp * 0.85 * c * e * (PI2 / tile);
+    sSum += vec2(nx, nz) * d;
+}
+
+void waterFftSilkyFlowFinalizePass(uvec2 index)
+{
+    const float PI2 = 2.0 * WATER_FFT_PI;
+    const vec2 uv = (vec2(index) + 0.5) / float(WATER_FFT_N);
+    const float t = fftPush.timeSeconds;
+    const float rainBoost = 1.0 + 0.50 * clamp(fftPush.rainStrength, 0.0, 1.0);
+    const float chop = clamp(fftPush.choppiness, 0.0, 3.0);
+    const vec2 wind = waterFftWindDir();
+    const float windSignX = (wind.x + wind.y >= 0.0) ? 1.0 : -1.0;
+
+    // Gentle periodic silk-ribbon domain warp (exact integer frequencies -> seamless)
+    const vec2 warp = vec2(
+        0.014 * sin(PI2 * (uv.x * 3.0 - uv.y * 2.0) + t * 0.55) +
+        0.010 * cos(PI2 * (uv.x * 2.0 + uv.y * 4.0) - t * 0.48),
+        0.014 * cos(PI2 * (uv.x * 2.0 + uv.y * 3.0) + t * 0.52) -
+        0.010 * sin(PI2 * (-uv.x * 3.0 + uv.y * 3.0) + t * 0.60)
+    );
+    const vec2 uvW = uv + warp;
+
+    // Base silky swells (tile = 32m, wavelengths 3.5..9.0m -> zero 10m tiling!)
+    const float baseTile = max(fftPush.texelWorldSize * float(WATER_FFT_N), 1.0);
+    float baseH = 0.0;
+    vec2 baseSlope = vec2(0.0);
+    waterSilkyAccum(uvW, baseTile, t, windSignX,  4.0,  2.0, 0.125, 1.05, 0.0, baseH, baseSlope);
+    waterSilkyAccum(uvW, baseTile, t, windSignX,  2.0,  5.0, 0.098, 1.24, 1.1, baseH, baseSlope);
+    waterSilkyAccum(uvW, baseTile, t, windSignX, -4.0,  4.0, 0.084, 1.20, 2.4, baseH, baseSlope);
+    waterSilkyAccum(uvW, baseTile, t, windSignX,  6.0, -2.0, 0.072, 1.35, 3.7, baseH, baseSlope);
+    waterSilkyAccum(uvW, baseTile, t, windSignX,  5.0,  5.0, 0.056, 1.52, 0.6, baseH, baseSlope);
+    waterSilkyAccum(uvW, baseTile, t, windSignX, -2.0,  7.0, 0.050, 1.58, 4.8, baseH, baseSlope);
+    waterSilkyAccum(uvW, baseTile, t, windSignX,  7.0,  3.0, 0.044, 1.70, 2.1, baseH, baseSlope);
+
+    const float baseScale = fftPush.visualScale * 5.8 * rainBoost;
+    baseSlope *= baseScale;
+    baseSlope *= 1.0 + 0.10 * chop * length(baseSlope);
+    baseSlope = clamp(baseSlope, vec2(-4.0), vec2(4.0));
+    baseH *= fftPush.visualScale * rainBoost;
+
+    // Detail silky liquid ripples (tile = 16m, wavelengths 1.1..3.0m, zero grit)
+    vec2 detailSlope = vec2(0.0);
+    if(fftPush.detailVisualScale > 0.0)
+    {
+        const float detTile = max(fftPush.detailTexelWorldSize * float(WATER_FFT_N), 1.0);
+        const vec2 dWarp = vec2(
+            0.010 * sin(PI2 * (uv.x * 3.0 - uv.y * 2.0) + t * 0.72),
+            0.010 * cos(PI2 * (uv.x * 2.0 + uv.y * 3.0) - t * 0.68)
+        );
+        const vec2 uvD = uv + dWarp;
+        float detH = 0.0;
+        waterSilkyAccum(uvD, detTile, t, windSignX,  5.0,  3.0, 0.078, 1.55, 0.4, detH, detailSlope);
+        waterSilkyAccum(uvD, detTile, t, windSignX,  3.0,  7.0, 0.068, 1.72, 1.9, detH, detailSlope);
+        waterSilkyAccum(uvD, detTile, t, windSignX, -5.0,  6.0, 0.060, 1.78, 3.1, detH, detailSlope);
+        waterSilkyAccum(uvD, detTile, t, windSignX,  8.0, -3.0, 0.050, 1.95, 4.5, detH, detailSlope);
+        waterSilkyAccum(uvD, detTile, t, windSignX,  7.0,  7.0, 0.042, 2.12, 0.9, detH, detailSlope);
+        waterSilkyAccum(uvD, detTile, t, windSignX, -4.0, 10.0, 0.036, 2.25, 2.7, detH, detailSlope);
+        waterSilkyAccum(uvD, detTile, t, windSignX, 11.0,  5.0, 0.030, 2.38, 5.2, detH, detailSlope);
+        const float amp = max(fftPush.visualScale, 1.0e-4);
+        const float dRatio = clamp(fftPush.detailVisualScale / max(amp * 1.5, 1.0e-4), 0.0, 2.0);
+        const float effDetAmp = fftPush.visualScale * mix(0.55, 1.15, dRatio * 0.5);
+        detailSlope *= effDetAmp * 4.5 * rainBoost;
+        detailSlope *= 1.0 + 0.08 * chop * length(detailSlope);
+        detailSlope = clamp(detailSlope, vec2(-3.5), vec2(3.5));
+    }
+
+    imageStore(
+        waterFftSlope,
+        ivec3(ivec2(index), 0),
+        vec4(baseSlope, detailSlope)
+    );
+    storeWaveMoments(index, baseH, baseSlope);
 }
 
 void main()
@@ -164,6 +300,17 @@ void main()
     }
     else
     {
-        waterFftFinalizePass(index);
+        if(fftPush.waveShape == 3)
+        {
+            waterFftSilkyFlowFinalizePass(index);
+        }
+        else if(fftPush.waveShape == 1 || fftPush.waveShape == 2)
+        {
+            waterFftClassicEnhancedFinalizePass(index);
+        }
+        else
+        {
+            waterFftFinalizePass(index);
+        }
     }
 }

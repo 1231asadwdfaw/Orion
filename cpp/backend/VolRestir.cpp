@@ -38,6 +38,23 @@ uint32_t volRestirEnabled()
     return cached;
 }
 
+// 2026-12-14 Perf Opt: VolReSTIR + god_ray_composite only evaluate g_localLightGpuBuffer
+// (fogLightBuffer). When g_localLightGpuCount == 0 and diag mode is off, skip all 7 compute
+// passes + 10+ barriers instead of writing neutral (0,0,0,1). Rollback: set kVOL_RESTIR_ZERO_LIGHT_SKIP = false.
+bool volRestirHasActiveLights()
+{
+    static constexpr bool kVOL_RESTIR_ZERO_LIGHT_SKIP = true;
+    if(volRestirEnabled() == 0u)
+    {
+        return false;
+    }
+    if(!kVOL_RESTIR_ZERO_LIGHT_SKIP)
+    {
+        return true;
+    }
+    return (g_localLightGpuCount > 0u) || (volDiagMode() != 0u);
+}
+
 // 2026-10-27：体积 ReSTIR / SH 缓存的诊断视图开关。
 //   0 = 关；1..4 = 显示 SH 辐照度 / 体积 radiance / age / reservoir 有效性
 uint32_t volDiagMode()
@@ -1997,16 +2014,16 @@ static void refreshVolRestirCompositeViews()
     g_volCompBoundOutputView = g_godRayTargetView;
 }
 
-void recordVolumeRestirScreenComposite(VkCommandBuffer cmd)
+bool recordVolumeRestirScreenComposite(VkCommandBuffer cmd)
 {
-    if(cmd == VK_NULL_HANDLE || volRestirEnabled() == 0u)
+    if(cmd == VK_NULL_HANDLE || !volRestirHasActiveLights())
     {
-        return;
+        return false;
     }
     if(g_volRestirCompositePipeline == VK_NULL_HANDLE || g_volRestirCompositeSet == VK_NULL_HANDLE ||
        g_godRayWidth == 0u || g_godRayHeight == 0u || g_godRayTargetImage == VK_NULL_HANDLE)
     {
-        return;
+        return false;
     }
 
     // 首帧（或刚重建图像时）layout 还是 UNDEFINED：这种 oldLayout 下
@@ -2018,7 +2035,8 @@ void recordVolumeRestirScreenComposite(VkCommandBuffer cmd)
     VkImageMemoryBarrier targetBarrier{};
     targetBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     targetBarrier.srcAccessMask =
-        targetHadLayout ? VK_ACCESS_SHADER_WRITE_BIT : 0u;
+        targetHadLayout ? (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                           VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT) : 0u;
     targetBarrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     targetBarrier.oldLayout = g_godRayTargetLayout;
     targetBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -2030,7 +2048,7 @@ void recordVolumeRestirScreenComposite(VkCommandBuffer cmd)
     targetBarrier.subresourceRange.layerCount = 1u;
 
     vkCmdPipelineBarrier(cmd,
-        targetHadLayout ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+        targetHadLayout ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
                         : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u,
         0u, nullptr, 0u, nullptr, 1u, &targetBarrier);
@@ -2042,7 +2060,7 @@ void recordVolumeRestirScreenComposite(VkCommandBuffer cmd)
         // 保证 textureLod(sceneDepth) 的读后写顺序。
         VkImageMemoryBarrier depthBarrier{};
         depthBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        depthBarrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        depthBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         depthBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         depthBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         depthBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -2054,7 +2072,8 @@ void recordVolumeRestirScreenComposite(VkCommandBuffer cmd)
         depthBarrier.subresourceRange.layerCount = 1u;
 
         vkCmdPipelineBarrier(cmd,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u,
             0u, nullptr, 0u, nullptr, 1u, &depthBarrier);
     }
@@ -2089,12 +2108,13 @@ void recordVolumeRestirScreenComposite(VkCommandBuffer cmd)
         1u);
 
     g_godRayTargetLayout = VK_IMAGE_LAYOUT_GENERAL;
+    return true;
 }
 
 // S2：INITIAL 阶段 dispatch。S3 起在其后接 temporal / spatial。
 void recordVolumeRestir(VkCommandBuffer cmd, uint32_t renderWidth, uint32_t renderHeight)
 {
-    if(cmd == VK_NULL_HANDLE || volRestirEnabled() == 0u)
+    if(cmd == VK_NULL_HANDLE || !volRestirHasActiveLights())
     {
         return;
     }

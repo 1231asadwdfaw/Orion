@@ -237,13 +237,15 @@ void nrdTransitionImagesToGeneral()
 {
     std::vector<VkImage> images;
 
-    const VkImage appImages[7] =
+    const VkImage appImages[9] =
     {
         g_nrdViewZImage,
         g_nrdNormalRoughnessImage,
         g_nrdMotionImage,
         g_nrdDiffRadianceHitDistImage,
         g_nrdOutDiffRadianceHitDistImage,
+        g_nrdInSpecRadianceHitDistImage,
+        g_nrdOutSpecRadianceHitDistImage,
         g_nrdValidationImage,
         g_nrdMvProbeImage
     };
@@ -801,6 +803,33 @@ bool createNRDAppTextures()
         return false;
     }
 
+    // 2026-12-05 Q1-C：REBLUR_DIFFUSE_SPECULAR 的镜面通道。
+    if(!nrdCreateImage2D(
+           g_nrdWidth,
+           g_nrdHeight,
+           VK_FORMAT_R16G16B16A16_SFLOAT,
+           g_nrdInSpecRadianceHitDistImage,
+           g_nrdInSpecRadianceHitDistMemory,
+           g_nrdInSpecRadianceHitDistView,
+           g_nrdInSpecRadianceHitDistLayout,
+           "IN_SPEC_RADIANCE_HITDIST"))
+    {
+        return false;
+    }
+
+    if(!nrdCreateImage2D(
+           g_nrdWidth,
+           g_nrdHeight,
+           VK_FORMAT_R16G16B16A16_SFLOAT,
+           g_nrdOutSpecRadianceHitDistImage,
+           g_nrdOutSpecRadianceHitDistMemory,
+           g_nrdOutSpecRadianceHitDistView,
+           g_nrdOutSpecRadianceHitDistLayout,
+           "OUT_SPEC_RADIANCE_HITDIST"))
+    {
+        return false;
+    }
+
     if(!nrdCreateImage2D(
            g_nrdWidth,
            g_nrdHeight,
@@ -1253,9 +1282,57 @@ void destroyNRDResources()
 // Full (re)creation.  NRD has no resize support at all (NRD README, "API"), so
 // a render-resolution change - which this backend really does have, because the
 // RR preset changes the render size - must destroy and rebuild the instance.
+//
+// =====================================================
+// 2026-12-05 NRD 审计（用户要求「检查目前 NRD 的问题并修复」）
+// -----------------------------------------------------
+// 结论一句话：**这条 NRD 链已经没有任何输入生产者，属于不可运行状态**，
+// 而它现在的"关着"是靠两个互相矛盾的编译期常量维持的，其中一个还写错了。
+//
+// ① 输入侧全空（最致命）
+//   RT 描述符集里 binding 50/51/52/55 仍然声明为 STORAGE_IMAGE，
+//   updateNRDDescriptors() 也仍然会把 NRD 的四张 IN_* 图发布上去，
+//   但**全仓没有任何 shader 写它们**：写 NRD 输入的旧生产者
+//   rt_restir_final.rgen / rt_restir_reconstruct.comp 已随本地光链重构
+//   （SHaRC + Light Grid + K2 拆分）删除。唯一提到 g_nrdMotionImage 的地方是
+//   rgen_main_body.glsl:233 的一句注释「目前无生产者（NRD local DI 链关停）」。
+//   ⇒ 即使把 kNrdLocalDiEnabled 翻成 true，NRD 拿到的也是全零输入，
+//     输出恒 0；2026-09-26 那次「本地光整片熄灭」就是这个坑的近亲。
+//
+// ② composite 依赖的 SSBO 从未绑定
+//   rt_nrd_composite.comp 读 binding 41 的 ReSTIRDISpatialBuffer
+//   （取 rawLocalDI 兜底 + 接收面 albedo），而 C++ 侧**没有任何地方写过
+//   binding 41 的描述符**（RtPipeline.cpp:526 只声明了布局）。
+//   ⇒ 一旦 dispatch，就是读未绑定的 storage buffer = 未定义行为。
+//
+// ③ 两个开关互相矛盾（本次已修）
+//   createNRDResources() 用 OrionInternal.h 的 kNrdLocalDiEnabled（= false，
+//   直接 return true），而 ensureNRDResources() 用的是**函数内局部常量**
+//   NRD_LOCAL_DI_ENABLED = true ⇒ 每帧都进 ensure → 调 create → 立刻 return，
+//   g_nrdReady 永远 false。本次把 ensure 改成读同一个 kNrdLocalDiEnabled。
+//
+// ④ 另一条"本地光 DI 去噪"链同样悬空
+//   g_directAtrousEnabled 在 State.cpp 里初始化为 false 且全仓无赋值点，
+//   recordDirectAtrous() 因此恒早退；它的 rt_di_prepare / rt_di_moments /
+//   rt_di_reproject / rt_di_confidence 四个 compute 仍在构建目标里，
+//   但没有任何消费者。
+//
+// ⑤ 资源/性能细节
+//   · NRD_LOCAL_DI_VALIDATION 原默认 1，会多建一张 RGBA8 OUT_VALIDATION；
+//     链跑不起来时纯属浪费，已改默认 0（-DNRD_LOCAL_DI_VALIDATION=1 可开）。
+//   · recordNRDLocalDenoiser() 每次 dispatch 都对每个 descriptor set 调
+//     vkUpdateDescriptorSets（宿主侧开销，且与 command buffer 录制并行），
+//     真要重接时应改成"资源重建时写一次"。
+//
+// 本轮修复范围：③⑤ 的开关/默认值 + 加硬守卫 kNrdInputsHaveProducers
+// （①② 不修好就绝不允许 dispatch NRD / composite，避免 UB 与"本地光被清零"）。
+// 把 NRD 接到**全屏降噪位**（设置项「降噪器」= NRD）需要先补生产者，
+// 方案与待决问题见仓库根 NRD降噪器接入顾问咨询_2026-12-05.md。
+// =====================================================
 bool createNRDResources(uint32_t width, uint32_t height)
 {
-    if(!kNrdLocalDiEnabled)
+    // 2026-12-05 Q1-C：NRD 全屏档（设置项「降噪器」= NRD）同样需要实例。
+    if(!kNrdLocalDiEnabled && g_denoiserMode.load() != DENOISER_MODE_NRD)
     {
         return true;
     }
@@ -1287,8 +1364,8 @@ bool createNRDResources(uint32_t width, uint32_t height)
     constexpr nrd::Denoiser NRD_LOCAL_DI_DENOISER = nrd::Denoiser::RELAX_DIFFUSE;
     constexpr const char* NRD_LOCAL_DI_DENOISER_NAME = "RELAX_DIFFUSE";
 #else
-    constexpr nrd::Denoiser NRD_LOCAL_DI_DENOISER = nrd::Denoiser::REBLUR_DIFFUSE;
-    constexpr const char* NRD_LOCAL_DI_DENOISER_NAME = "REBLUR_DIFFUSE";
+    constexpr nrd::Denoiser NRD_LOCAL_DI_DENOISER = nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR;
+    constexpr const char* NRD_LOCAL_DI_DENOISER_NAME = "REBLUR_DIFFUSE_SPECULAR";
 #endif
 
     bool supportsDiffuse = false;
@@ -1423,8 +1500,11 @@ bool createNRDResources(uint32_t width, uint32_t height)
 // picked up in the same place the DLSS/RR guide images are resized.
 void ensureNRDResources(uint32_t width, uint32_t height)
 {
-    constexpr bool NRD_LOCAL_DI_ENABLED = true;
-    if(!NRD_LOCAL_DI_ENABLED)
+    // 2026-12-05 修：原来这里是函数内局部常量 NRD_LOCAL_DI_ENABLED = true，
+    // 与 createNRDResources() 读的 kNrdLocalDiEnabled（= false）矛盾 ⇒ 每帧
+    // 白跑一趟 ensure→create→立刻 return。统一读同一个常量。
+    // 2026-12-05 Q1-C：NRD 全屏档同样走实例创建/重建。
+    if(!kNrdLocalDiEnabled && g_denoiserMode.load() != DENOISER_MODE_NRD)
     {
         return;
     }
@@ -1627,10 +1707,14 @@ void nrdBuildCommonSettings(
 
         previousJitterX = cameraUbo->historyPrevJitterX;
         previousJitterY = cameraUbo->historyPrevJitterY;
+        currentJitterX = cameraUbo->cloudLightParams[0];
+        currentJitterY = cameraUbo->cloudLightParams[1];
         jitterFrame = cameraUbo->frameCount;
     }
-
-    GetDLSSFrameJitter(jitterFrame, currentJitterX, currentJitterY);
+    else
+    {
+        GetDLSSFrameJitter(jitterFrame, currentJitterX, currentJitterY);
+    }
 
     settings.cameraJitter[0] = currentJitterX;
     settings.cameraJitter[1] = currentJitterY;
@@ -1730,7 +1814,7 @@ void nrdBuildCommonSettings(
         ? nrd::AccumulationMode::CLEAR_AND_RESTART
         : nrd::AccumulationMode::CONTINUE;
 
-    settings.denoisingRange = 60000.0f;
+    settings.denoisingRange = NRD_FULLSCREEN_DENOISING_RANGE;
 
     float disocclusionThresholdValue = 0.01f;
 
@@ -1779,40 +1863,43 @@ void nrdBuildReblurSettings(nrd::ReblurSettings& settings)
 
     const float smoothedFps = 1000.0f / std::max(1.0f, g_nrdSmoothedFrameTimeMs);
 
+    // 2026-12-05 Q8（顾问 Gemini 4 Neon）：全屏 1-spp + 含自发光/水/云 标定。
+    // 累积窗口从 1.0s 缩短到 0.5s（60fps ≈ 30 帧，夹在 16..32）。
     settings.maxAccumulatedFrameNum = std::min<uint32_t>(
-        nrd::REBLUR_MAX_HISTORY_FRAME_NUM,
-        nrd::GetMaxAccumulatedFrameNum(NRD_LOCAL_DI_ACCUMULATION_SECONDS, smoothedFps)
+        32u,
+        std::max<uint32_t>(
+            16u,
+            nrd::GetMaxAccumulatedFrameNum(0.5f, smoothedFps)
+        )
     );
 
-    settings.maxFastAccumulatedFrameNum = std::min<uint32_t>(
-        settings.maxFastAccumulatedFrameNum,
-        settings.maxAccumulatedFrameNum
-    );
+    settings.maxFastAccumulatedFrameNum = 6u;
+    settings.historyFixFrameNum = 3u;
+    settings.historyFixBasePixelStride = 14u;
 
-    settings.historyFixFrameNum = std::min<uint32_t>(
-        settings.historyFixFrameNum,
-        settings.maxFastAccumulatedFrameNum
-    );
+    // 过渡期：没有真实漫反射命中距离，按常量 normDiffHitDist=1.0 走，不做重建。
+    settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::OFF;
 
-
-    settings.hitDistanceReconstructionMode = NRD_LOCAL_DI_HIT_DIST_RECONSTRUCTION_5X5
-        ? nrd::HitDistanceReconstructionMode::AREA_5X5
-        : nrd::HitDistanceReconstructionMode::OFF;
-
-    settings.antilagSettings.luminanceSigmaScale = 4.0f;
+    settings.antilagSettings.luminanceSigmaScale = 3.5f;
     settings.antilagSettings.luminanceSensitivity = 3.0f;
 
-#ifndef NRD_LOCAL_DI_RETURN_HISTORY_LENGTH
-#define NRD_LOCAL_DI_RETURN_HISTORY_LENGTH 1
-#endif
-#if NRD_LOCAL_DI_RETURN_HISTORY_LENGTH
-    settings.returnHistoryLengthInsteadOfOcclusion = true;
-#endif
+    // 正式运行必须关：history length 只用于调试。
+    settings.returnHistoryLengthInsteadOfOcclusion = false;
 
-    settings.diffusePrepassBlurRadius = 0.0f;
-    settings.specularPrepassBlurRadius = 0.0f;
+    // 1-spp 全屏必开 prepass（0 = 跳过整条空间预滤波，噪点压不住）。
+    settings.diffusePrepassBlurRadius = 30.0f;
+    settings.specularPrepassBlurRadius = 45.0f;
 
+    settings.maxBlurRadius = 30.0f;
+    settings.lobeAngleFraction = 0.15f;
+    settings.roughnessFraction = 0.15f;
+    settings.enableAntiFirefly = true;
+
+    // NRD 米制默认，Minecraft 1 方块 = 1 米（本地 NRD 4.18 是 3 字段版本）。
     settings.hitDistanceParameters = nrd::ReblurHitDistanceParameters{};
+    settings.hitDistanceParameters.A = 3.0f;
+    settings.hitDistanceParameters.B = 0.1f;
+    settings.hitDistanceParameters.C = 20.0f;
 
     if(!g_nrdSettingsLogged)
     {
@@ -2373,12 +2460,17 @@ VkImageView nrdResolveResourceView(const nrd::ResourceDesc& resource)
     {
         case nrd::ResourceType::IN_VIEWZ:                    return g_nrdViewZView;
         case nrd::ResourceType::IN_NORMAL_ROUGHNESS:         return g_nrdNormalRoughnessView;
-        case nrd::ResourceType::IN_MV:                       return g_nrdMotionView;
+        case nrd::ResourceType::IN_MV:                       return
+            (g_denoiserMode.load() == DENOISER_MODE_NRD)
+                ? g_motionView
+                : g_nrdMotionView;
         case nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST:    return g_nrdDiffRadianceHitDistView;
+        case nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST:    return g_nrdInSpecRadianceHitDistView;
 #if NRD_LOCAL_DI_CONFIDENCE
         case nrd::ResourceType::IN_DIFF_CONFIDENCE:          return g_nrdConfidenceViewThisFrame;
 #endif
         case nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST:   return g_nrdOutDiffRadianceHitDistView;
+        case nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST:   return g_nrdOutSpecRadianceHitDistView;
         case nrd::ResourceType::OUT_VALIDATION:              return g_nrdValidationView;
         default:                                             break;
     }
@@ -3259,6 +3351,14 @@ void recordDirectAtrous(
     uint32_t width,
     uint32_t height)
 {
+    // 2026-12-05 硬守卫：这条 à-trous 链吃的就是 NRD 的那几张 IN_* 图
+    // （g_nrdDiffRadianceHitDistImage / g_nrdMotionImage / g_nrdViewZImage），
+    // 同样没有生产者，见 createNRDResources() 上方的「NRD 审计」注释块。
+    if(!kNrdInputsHaveProducers)
+    {
+        return;
+    }
+
     if(cmd == VK_NULL_HANDLE || !g_directAtrousEnabled)
     {
         return;
@@ -3785,6 +3885,25 @@ void recordDirectAtrous(
 // composite pass that reads OUT_DIFF_RADIANCE_HITDIST.
 void recordNRDLocalDenoiser(VkCommandBuffer cmd, uint32_t width, uint32_t height)
 {
+    // 2026-12-05 硬守卫：NRD 的 IN_* 输入（binding 50/51/52/55）与 composite
+    // 依赖的 binding 41 SSBO 在本管线里都没有生产者，见本文件 createNRDResources()
+    // 上方的「NRD 审计」注释块。缺生产者时**绝不** dispatch —— 拿全零输入去噪
+    // 只会输出 0（表现为本地光整片熄灭），composite 还会读未绑定 SSBO。
+    if(!kNrdInputsHaveProducers && g_denoiserMode.load() != DENOISER_MODE_NRD)
+    {
+        static bool s_loggedMissingProducers = false;
+        if(!s_loggedMissingProducers)
+        {
+            s_loggedMissingProducers = true;
+            RTLog(
+                "[NRD-1] refuse to dispatch: NRD inputs have no producers in this "
+                "pipeline (IN_VIEWZ/IN_NORMAL_ROUGHNESS/IN_DIFF_RADIANCE_HITDIST/"
+                "IN_MV + binding 41 SSBO). See Nrd.cpp audit notes."
+            );
+        }
+        return;
+    }
+
     if(!g_nrdReady || g_nrdInstance == nullptr || cmd == VK_NULL_HANDLE)
     {
         return;
@@ -3910,12 +4029,32 @@ void recordNRDLocalDenoiser(VkCommandBuffer cmd, uint32_t width, uint32_t height
         VK_ACCESS_SHADER_WRITE_BIT,
         VK_ACCESS_SHADER_READ_BIT
     );
+    // 2026-12-05 Q1-C：REBLUR_DIFFUSE_SPECULAR 的镜面输入（prepare 写）。
     nrdImageBarrier(
         cmd,
-        g_nrdMotionImage,
+        g_nrdInSpecRadianceHitDistImage,
         VK_ACCESS_SHADER_WRITE_BIT,
         VK_ACCESS_SHADER_READ_BIT
     );
+    // NRD 全屏档的 MV 来自 rgen 的 g_motionImage；旧本地光链用 g_nrdMotionImage。
+    if(g_denoiserMode.load() == DENOISER_MODE_NRD)
+    {
+        nrdImageBarrier(
+            cmd,
+            g_motionImage,
+            VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT
+        );
+    }
+    else
+    {
+        nrdImageBarrier(
+            cmd,
+            g_nrdMotionImage,
+            VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT
+        );
+    }
 
     for(size_t i = 0u; i < g_nrdPermanentImages.size(); ++i)
     {
@@ -4238,14 +4377,14 @@ void createRRGuideRelaxResources()
         &g_rrGuideRelaxSetLayout), "rr guide relax set layout failed");
 
     VkDescriptorPoolSize poolSizes[3] = {
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8u },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3u },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u }
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16u },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6u },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u }
     };
     VkDescriptorPoolCreateInfo poolInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
     };
-    poolInfo.maxSets = 1u;
+    poolInfo.maxSets = 2u;
     poolInfo.poolSizeCount = 3u;
     poolInfo.pPoolSizes = poolSizes;
     check(vkCreateDescriptorPool(g_device, &poolInfo, nullptr,
@@ -4326,8 +4465,48 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
         g_fogFroxelWidth > 0u &&
         g_fogFroxelHeight > 0u;
 
-    if(cmd == VK_NULL_HANDLE ||
-       (!relaxEnabled && !farCloudEnabled && !specMotionEnabled && !fogGuideActive) ||
+    auto emitRRFallbackBarriers = [&]() {
+        VkImageMemoryBarrier fb[9]{};
+        uint32_t fbCount = 0u;
+        auto pushFb = [&](VkImage img) {
+            if(img == VK_NULL_HANDLE) return;
+            VkImageMemoryBarrier& b = fb[fbCount++];
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+            b.image = img;
+            b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
+        };
+        pushFb(g_rtOutputImage);
+        pushFb(g_dlssDepthImage);
+        pushFb(g_rrDiffuseAlbedoImage);
+        pushFb(g_rrSpecularAlbedoImage);
+        pushFb(g_rrNormalRoughnessImage);
+        pushFb(g_rrSpecularHitDistanceImage);
+        pushFb(g_motionImage);
+        pushFb(g_rrSpecularMotionImage);
+        pushFb(g_rrTransparencyHintImage);
+        if(fbCount > 0u)
+        {
+            vkCmdPipelineBarrier(cmd,
+                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0u, 0u, nullptr, 0u, nullptr, fbCount, fb);
+        }
+    };
+
+    if(cmd == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    if((!relaxEnabled && !farCloudEnabled && !specMotionEnabled && !fogGuideActive) ||
        g_rrGuideRelaxPipeline == VK_NULL_HANDLE ||
        g_rrGuideRelaxPipelineLayout == VK_NULL_HANDLE ||
        g_rrGuideRelaxDescriptorPool == VK_NULL_HANDLE ||
@@ -4345,23 +4524,34 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
        (farCloudEnabled &&
         g_rrSpecularAlbedoView == VK_NULL_HANDLE))
     {
+        emitRRFallbackBarriers();
         return;
     }
 
+    static VkDescriptorSet s_rrGuideRelaxSetAlt = VK_NULL_HANDLE;
     if(g_rrGuideRelaxSet == VK_NULL_HANDLE)
     {
+        s_rrGuideRelaxSetAlt = VK_NULL_HANDLE;
+        VkDescriptorSetLayout setLayouts[2] = {
+            g_rrGuideRelaxSetLayout, g_rrGuideRelaxSetLayout
+        };
+        VkDescriptorSet allocatedSets[2]{};
         VkDescriptorSetAllocateInfo setAllocation{
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
         };
         setAllocation.descriptorPool = g_rrGuideRelaxDescriptorPool;
-        setAllocation.descriptorSetCount = 1u;
-        setAllocation.pSetLayouts = &g_rrGuideRelaxSetLayout;
+        setAllocation.descriptorSetCount = 2u;
+        setAllocation.pSetLayouts = setLayouts;
         if(vkAllocateDescriptorSets(g_device, &setAllocation,
-            &g_rrGuideRelaxSet) != VK_SUCCESS)
+            allocatedSets) != VK_SUCCESS)
         {
             g_rrGuideRelaxSet = VK_NULL_HANDLE;
+            s_rrGuideRelaxSetAlt = VK_NULL_HANDLE;
+            emitRRFallbackBarriers();
             return;
         }
+        g_rrGuideRelaxSet = allocatedSets[0];
+        s_rrGuideRelaxSetAlt = allocatedSets[1];
         g_rrGuideRelaxCachedNormal = VK_NULL_HANDLE;
         g_rrGuideRelaxCachedDepth = VK_NULL_HANDLE;
         g_rrGuideRelaxCachedDiffuse = VK_NULL_HANDLE;
@@ -4406,10 +4596,17 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
             g_volumetricCloudResolvedView != VK_NULL_HANDLE &&
             g_volumetricCloudDepthView != VK_NULL_HANDLE &&
             g_volumetricCloudSampler != VK_NULL_HANDLE;
-        VkDescriptorImageInfo cloudResolvedInfo{};
-        cloudResolvedInfo.sampler = g_volumetricCloudSampler;
-        cloudResolvedInfo.imageView = g_volumetricCloudResolvedView;
-        cloudResolvedInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkDescriptorImageInfo cloudResolvedInfo0{};
+        cloudResolvedInfo0.sampler = g_volumetricCloudSampler;
+        cloudResolvedInfo0.imageView = g_volumetricCloudResolvedView;
+        cloudResolvedInfo0.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkDescriptorImageInfo cloudResolvedInfo1{};
+        cloudResolvedInfo1.sampler = g_volumetricCloudSampler;
+        cloudResolvedInfo1.imageView =
+            (g_volumetricCloudHistoryView != VK_NULL_HANDLE)
+                ? g_volumetricCloudHistoryView
+                : g_volumetricCloudResolvedView;
+        cloudResolvedInfo1.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         VkDescriptorImageInfo cloudDepthInfo{};
         cloudDepthInfo.sampler = g_volumetricCloudSampler;
         cloudDepthInfo.imageView = g_volumetricCloudDepthView;
@@ -4439,45 +4636,50 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
         specularMotionInfo.imageView = g_rrSpecularMotionView;
         specularMotionInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-        VkWriteDescriptorSet writes[12]{};
-        for(uint32_t i = 0u; i < 5u; ++i)
-        {
-            writes[i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
-                g_rrGuideRelaxSet, i, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                &guideInfos[i], nullptr, nullptr };
-        }
-        uint32_t writeCount = 5u;
-        if(cloudSamplersWritable)
-        {
-            writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                nullptr, g_rrGuideRelaxSet, 5u, 0u, 1u,
-                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cloudResolvedInfo,
-                nullptr, nullptr };
-            writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                nullptr, g_rrGuideRelaxSet, 6u, 0u, 1u,
-                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cloudDepthInfo,
-                nullptr, nullptr };
-        }
-        writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
-            g_rrGuideRelaxSet, 7u, 0u, 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            nullptr, &cameraInfo, nullptr };
-        writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
-            g_rrGuideRelaxSet, 8u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-            &primaryMotionInfo, nullptr, nullptr };
-        writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
-            g_rrGuideRelaxSet, 9u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-            &specularMotionInfo, nullptr, nullptr };
-        if(fogSamplersWritable)
-        {
-            writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                nullptr, g_rrGuideRelaxSet, 10u, 0u, 1u,
-                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &fogIntegratedInfo,
-                nullptr, nullptr };
-            writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                nullptr, g_rrGuideRelaxSet, 11u, 0u, 1u,
-                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &fogDensityInfo,
-                nullptr, nullptr };
-        }
+        VkWriteDescriptorSet writes[24]{};
+        uint32_t writeCount = 0u;
+        auto fillSet = [&](VkDescriptorSet dst, const VkDescriptorImageInfo* cloudInfo) {
+            if(dst == VK_NULL_HANDLE) return;
+            for(uint32_t i = 0u; i < 5u; ++i)
+            {
+                writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                    dst, i, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    &guideInfos[i], nullptr, nullptr };
+            }
+            if(cloudSamplersWritable)
+            {
+                writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    nullptr, dst, 5u, 0u, 1u,
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, cloudInfo,
+                    nullptr, nullptr };
+                writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    nullptr, dst, 6u, 0u, 1u,
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cloudDepthInfo,
+                    nullptr, nullptr };
+            }
+            writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                dst, 7u, 0u, 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                nullptr, &cameraInfo, nullptr };
+            writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                dst, 8u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                &primaryMotionInfo, nullptr, nullptr };
+            writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                dst, 9u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                &specularMotionInfo, nullptr, nullptr };
+            if(fogSamplersWritable)
+            {
+                writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    nullptr, dst, 10u, 0u, 1u,
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &fogIntegratedInfo,
+                    nullptr, nullptr };
+                writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    nullptr, dst, 11u, 0u, 1u,
+                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &fogDensityInfo,
+                    nullptr, nullptr };
+            }
+        };
+        fillSet(g_rrGuideRelaxSet, &cloudResolvedInfo0);
+        fillSet(s_rrGuideRelaxSetAlt, &cloudResolvedInfo1);
         vkUpdateDescriptorSets(g_device, writeCount, writes, 0u, nullptr);
 
         g_rrGuideRelaxCachedNormal = g_rrNormalRoughnessView;
@@ -4495,89 +4697,55 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
         g_rrGuideRelaxCachedGeneration = g_rrGuideViewGeneration;
     }
 
-    VkImageMemoryBarrier barriers[7]{};
-    for(uint32_t i = 0u; i < 7u; ++i)
+    // 2026-12-10 RR 优化包: 将原先分散的 4 道屏障（Frame slInputBarriers +
+    // guide barriers + cloudBarriers + fogBarriers）合并为单次进入屏障与单次出图屏障，
+    // 并同步涵盖 g_rtOutputImage / g_rrSpecularMotionImage / g_rrTransparencyHintImage。
+    VkImageMemoryBarrier inBarriers[11]{};
+    uint32_t inCount = 0u;
+    auto pushInBar = [&](VkImage img, VkAccessFlags srcAccess, VkAccessFlags dstAccess) {
+        if(img == VK_NULL_HANDLE) return;
+        VkImageMemoryBarrier& b = inBarriers[inCount++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.srcAccessMask = srcAccess;
+        b.dstAccessMask = dstAccess;
+        b.image = img;
+        b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
+    };
+    const VkAccessFlags rwAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    pushInBar(g_rrNormalRoughnessImage, VK_ACCESS_SHADER_WRITE_BIT, rwAccess);
+    pushInBar(g_dlssDepthImage, VK_ACCESS_SHADER_WRITE_BIT, rwAccess);
+    pushInBar(g_rrDiffuseAlbedoImage, VK_ACCESS_SHADER_WRITE_BIT, rwAccess);
+    pushInBar(g_rrSpecularHitDistanceImage, VK_ACCESS_SHADER_WRITE_BIT, rwAccess);
+    pushInBar(g_rrSpecularAlbedoImage, VK_ACCESS_SHADER_WRITE_BIT, rwAccess);
+    pushInBar(g_motionImage, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    pushInBar(g_rrSpecularMotionImage, VK_ACCESS_SHADER_WRITE_BIT, rwAccess);
+    if(farCloudEnabled)
     {
-        barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        barriers[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        barriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barriers[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        barriers[i].dstAccessMask =
-            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        barriers[i].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        barriers[i].subresourceRange.levelCount = 1u;
-        barriers[i].subresourceRange.layerCount = 1u;
+        pushInBar(currentCloudResolvedImage(), rwAccess, VK_ACCESS_SHADER_READ_BIT);
+        pushInBar(g_volumetricCloudDepthImage, rwAccess, VK_ACCESS_SHADER_READ_BIT);
     }
-    barriers[0].image = g_rrNormalRoughnessImage;
-    barriers[1].image = g_dlssDepthImage;
-    barriers[2].image = g_rrDiffuseAlbedoImage;
-    barriers[3].image = g_rrSpecularHitDistanceImage;
-    barriers[4].image = g_rrSpecularAlbedoImage;
-    barriers[5].image = g_motionImage;
-    barriers[6].image = g_rrSpecularMotionImage;
+    if(fogGuideActive)
+    {
+        pushInBar(g_fogFroxelIntegratedImage, rwAccess, VK_ACCESS_SHADER_READ_BIT);
+        pushInBar(g_fogFroxelDensityImage, rwAccess, VK_ACCESS_SHADER_READ_BIT);
+    }
     vkCmdPipelineBarrier(cmd,
         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr,
-        7u, barriers);
+        inCount, inBarriers);
 
-    if(farCloudEnabled)
-    {
-        VkImageMemoryBarrier cloudBarriers[2]{};
-        for(uint32_t i = 0u; i < 2u; ++i)
-        {
-            cloudBarriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            cloudBarriers[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-            cloudBarriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            cloudBarriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            cloudBarriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            cloudBarriers[i].srcAccessMask =
-                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-            cloudBarriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            cloudBarriers[i].subresourceRange.aspectMask =
-                VK_IMAGE_ASPECT_COLOR_BIT;
-            cloudBarriers[i].subresourceRange.levelCount = 1u;
-            cloudBarriers[i].subresourceRange.layerCount = 1u;
-        }
-        cloudBarriers[0].image = g_volumetricCloudResolvedImage;
-        cloudBarriers[1].image = g_volumetricCloudDepthImage;
-        vkCmdPipelineBarrier(cmd,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr,
-            2u, cloudBarriers);
-    }
-
-    if(fogGuideActive)
-    {
-        VkImageMemoryBarrier fogBarriers[2]{};
-        for(uint32_t i = 0u; i < 2u; ++i)
-        {
-            fogBarriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            fogBarriers[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-            fogBarriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            fogBarriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            fogBarriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            fogBarriers[i].srcAccessMask =
-                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-            fogBarriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            fogBarriers[i].subresourceRange.aspectMask =
-                VK_IMAGE_ASPECT_COLOR_BIT;
-            fogBarriers[i].subresourceRange.levelCount = 1u;
-            fogBarriers[i].subresourceRange.layerCount = 1u;
-        }
-        fogBarriers[0].image = g_fogFroxelIntegratedImage;
-        fogBarriers[1].image = g_fogFroxelDensityImage;
-        vkCmdPipelineBarrier(cmd,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr,
-            2u, fogBarriers);
-    }
-
+    VkDescriptorSet activeRelaxSet =
+        (currentCloudResolvedSlot() != 0u && s_rrGuideRelaxSetAlt != VK_NULL_HANDLE)
+            ? s_rrGuideRelaxSetAlt
+            : g_rrGuideRelaxSet;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_rrGuideRelaxPipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-        g_rrGuideRelaxPipelineLayout, 0u, 1u, &g_rrGuideRelaxSet, 0u, nullptr);
+        g_rrGuideRelaxPipelineLayout, 0u, 1u, &activeRelaxSet, 0u, nullptr);
 
     RRGuideRelaxPush push{};
     push.extentX = g_rrGBufferWidth;
@@ -4598,18 +4766,37 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
         (g_rrGBufferHeight + 15u) / 16u,
         1u);
 
-    for(uint32_t i = 0u; i < 7u; ++i)
-    {
-        barriers[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    }
+    VkImageMemoryBarrier outBarriers[9]{};
+    uint32_t outCount = 0u;
+    auto pushOutBar = [&](VkImage img) {
+        if(img == VK_NULL_HANDLE) return;
+        VkImageMemoryBarrier& b = outBarriers[outCount++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        b.image = img;
+        b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
+    };
+    pushOutBar(g_rtOutputImage);
+    pushOutBar(g_dlssDepthImage);
+    pushOutBar(g_rrDiffuseAlbedoImage);
+    pushOutBar(g_rrSpecularAlbedoImage);
+    pushOutBar(g_rrNormalRoughnessImage);
+    pushOutBar(g_rrSpecularHitDistanceImage);
+    pushOutBar(g_motionImage);
+    pushOutBar(g_rrSpecularMotionImage);
+    pushOutBar(g_rrTransparencyHintImage);
     vkCmdPipelineBarrier(cmd,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
             VK_PIPELINE_STAGE_TRANSFER_BIT,
         0u, 0u, nullptr, 0u, nullptr,
-        7u, barriers);
+        outCount, outBarriers);
 }
 void destroyRRGuideRelaxResources()
 {
@@ -4647,4 +4834,630 @@ void destroyRRGuideRelaxResources()
     g_rrGuideRelaxCachedSpecularMotion = VK_NULL_HANDLE;
     g_rrGuideRelaxCachedCamera = VK_NULL_HANDLE;
     g_rrGuideRelaxCachedGeneration = UINT32_MAX;
+}
+// ============================================================================
+// 2026-12-05 Q1-C：NRD REBLUR_DIFFUSE_SPECULAR 全屏降噪
+//
+// 与旧的「本地光 DI」NRD 链（kNrdLocalDiEnabled）完全隔离：
+//   · 实例仍由 createNRDResources 创建，但去噪器已升级为 DIFFUSE_SPECULAR；
+//   · 本段只负责 nrd_prepare.comp / nrd_composite.comp 两个自有 pass 的管线、
+//     描述符与录制；NRD 内部 dispatch 复用 recordNRDLocalDenoiser 的循环；
+//   · 输入图由 prepare 写、输出图由 NRD 写、composite 重调回 g_rtOutputImage。
+// ============================================================================
+namespace
+{
+struct NrdFullscreenPreparePush
+{
+    float denoisingRange;
+    float normDiffHitDist;
+    float maxInputLuma;
+    float normSpecHitDist;
+};
+
+struct NrdFullscreenCompositePush
+{
+    float denoisingRange;
+    float denoiseValid;
+    float reserved0;
+    float reserved1;
+};
+}
+
+static bool nrdCreateFullscreenSetLayout(
+    VkDescriptorSetLayout& outLayout,
+    uint32_t bindingCount,
+    bool cameraUboAtBinding5)
+{
+    outLayout = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayoutBinding bindings[16]{};
+    if(bindingCount > 16u)
+    {
+        return false;
+    }
+
+    for(uint32_t i = 0u; i < bindingCount; ++i)
+    {
+        bindings[i].binding = i;
+        bindings[i].descriptorCount = 1u;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        bindings[i].descriptorType =
+            (cameraUboAtBinding5 && i == 5u)
+                ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    }
+
+    VkDescriptorSetLayoutCreateInfo ci{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+    };
+    ci.bindingCount = bindingCount;
+    ci.pBindings = bindings;
+
+    return vkCreateDescriptorSetLayout(
+        g_device, &ci, nullptr, &outLayout) == VK_SUCCESS;
+}
+
+static bool nrdCreateFullscreenDescriptor(
+    VkDescriptorSetLayout& outLayout,
+    VkDescriptorPool& outPool,
+    VkDescriptorSet& outSet,
+    uint32_t bindingCount,
+    bool cameraUboAtBinding5)
+{
+    outLayout = VK_NULL_HANDLE;
+    outPool = VK_NULL_HANDLE;
+    outSet = VK_NULL_HANDLE;
+
+    if(!nrdCreateFullscreenSetLayout(
+           outLayout, bindingCount, cameraUboAtBinding5))
+    {
+        return false;
+    }
+
+    VkDescriptorPoolSize poolSizes[2]{};
+    uint32_t poolSizeCount = 0u;
+
+    poolSizes[poolSizeCount].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    poolSizes[poolSizeCount].descriptorCount =
+        cameraUboAtBinding5 ? bindingCount - 1u : bindingCount;
+    ++poolSizeCount;
+
+    if(cameraUboAtBinding5)
+    {
+        poolSizes[poolSizeCount].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        poolSizes[poolSizeCount].descriptorCount = 1u;
+        ++poolSizeCount;
+    }
+
+    VkDescriptorPoolCreateInfo poolInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
+    };
+    poolInfo.maxSets = 1u;
+    poolInfo.poolSizeCount = poolSizeCount;
+    poolInfo.pPoolSizes = poolSizes;
+
+    if(vkCreateDescriptorPool(
+           g_device, &poolInfo, nullptr, &outPool) != VK_SUCCESS)
+    {
+        outPool = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkDescriptorSetAllocateInfo allocInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+    };
+    allocInfo.descriptorPool = outPool;
+    allocInfo.descriptorSetCount = 1u;
+    allocInfo.pSetLayouts = &outLayout;
+
+    if(vkAllocateDescriptorSets(
+           g_device, &allocInfo, &outSet) != VK_SUCCESS)
+    {
+        outSet = VK_NULL_HANDLE;
+        return false;
+    }
+
+    return true;
+}
+
+static bool nrdCreateFullscreenPipeline(
+    const char* spvPath,
+    VkDescriptorSetLayout setLayout,
+    VkPipelineLayout& outLayout,
+    VkPipeline& outPipeline,
+    uint32_t pushConstantSize)
+{
+    outLayout = VK_NULL_HANDLE;
+    outPipeline = VK_NULL_HANDLE;
+
+    const std::vector<uint8_t> code = loadSpv(spvPath);
+    if(code.empty())
+    {
+        RTLog(std::string("[NRD-FS] missing SPV: ") + spvPath);
+        return false;
+    }
+
+    VkShaderModule module = createShaderModule(g_device, code);
+    if(module == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+
+    VkPushConstantRange pushRange{};
+    pushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pushRange.offset = 0u;
+    pushRange.size = pushConstantSize;
+
+    VkPipelineLayoutCreateInfo layoutInfo{
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+    };
+    layoutInfo.setLayoutCount = 1u;
+    layoutInfo.pSetLayouts = &setLayout;
+    layoutInfo.pushConstantRangeCount = 1u;
+    layoutInfo.pPushConstantRanges = &pushRange;
+
+    VkResult layoutResult = vkCreatePipelineLayout(
+        g_device, &layoutInfo, nullptr, &outLayout);
+
+    if(layoutResult != VK_SUCCESS)
+    {
+        vkDestroyShaderModule(g_device, module, nullptr);
+        outLayout = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stage{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+    };
+    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    stage.module = module;
+    stage.pName = "main";
+
+    VkComputePipelineCreateInfo pipelineInfo{
+        VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
+    };
+    pipelineInfo.stage = stage;
+    pipelineInfo.layout = outLayout;
+
+    VkResult pipelineResult = vkCreateComputePipelines(
+        g_device,
+        getSharedPipelineCache(),
+        1u,
+        &pipelineInfo,
+        nullptr,
+        &outPipeline);
+
+    vkDestroyShaderModule(g_device, module, nullptr);
+
+    if(pipelineResult != VK_SUCCESS)
+    {
+        vkDestroyPipelineLayout(g_device, outLayout, nullptr);
+        outLayout = VK_NULL_HANDLE;
+        outPipeline = VK_NULL_HANDLE;
+        return false;
+    }
+
+    return true;
+}
+
+static bool nrdUpdateFullscreenDescriptors()
+{
+    if(g_nrdPrepareSet == VK_NULL_HANDLE ||
+       g_nrdFullCompositeSet == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+
+    if(g_rtOutputView == VK_NULL_HANDLE ||
+       g_dlssDepthView == VK_NULL_HANDLE ||
+       g_rrDiffuseAlbedoView == VK_NULL_HANDLE ||
+       g_rrSpecularAlbedoView == VK_NULL_HANDLE ||
+       g_rrNormalRoughnessView == VK_NULL_HANDLE ||
+       g_nrdViewZView == VK_NULL_HANDLE ||
+       g_nrdNormalRoughnessView == VK_NULL_HANDLE ||
+       g_nrdDiffRadianceHitDistView == VK_NULL_HANDLE ||
+       g_nrdInSpecRadianceHitDistView == VK_NULL_HANDLE ||
+       g_nrdDiffuseColorView == VK_NULL_HANDLE ||
+       g_nrdSpecularColorView == VK_NULL_HANDLE ||
+       g_nrdOutDiffRadianceHitDistView == VK_NULL_HANDLE ||
+       g_nrdOutSpecRadianceHitDistView == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+
+    VkDescriptorImageInfo prepInfos[12]{};
+    prepInfos[0].imageView = g_rtOutputView;
+    prepInfos[1].imageView = g_dlssDepthView;
+    prepInfos[2].imageView = g_rrNormalRoughnessView;
+    prepInfos[3].imageView = g_rrDiffuseAlbedoView;
+    prepInfos[4].imageView = g_rrSpecularAlbedoView;
+    prepInfos[6].imageView = g_nrdViewZView;
+    prepInfos[7].imageView = g_nrdNormalRoughnessView;
+    prepInfos[8].imageView = g_nrdDiffRadianceHitDistView;
+    prepInfos[9].imageView = g_nrdInSpecRadianceHitDistView;
+    prepInfos[10].imageView = g_nrdDiffuseColorView;
+    prepInfos[11].imageView = g_nrdSpecularColorView;
+
+    for(uint32_t i = 0u; i < 12u; ++i)
+    {
+        prepInfos[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    }
+
+    VkDescriptorBufferInfo cameraInfo{};
+    cameraInfo.buffer = g_cameraUboBuffer;
+    cameraInfo.offset = 0u;
+    cameraInfo.range = sizeof(CameraUBO);
+
+    VkWriteDescriptorSet prepWrites[12]{};
+    uint32_t prepWriteCount = 0u;
+
+    for(uint32_t i = 0u; i < 12u; ++i)
+    {
+        VkWriteDescriptorSet& write = prepWrites[prepWriteCount++];
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = g_nrdPrepareSet;
+        write.dstBinding = i;
+        write.dstArrayElement = 0u;
+        write.descriptorCount = 1u;
+
+        if(i == 5u)
+        {
+            write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            write.pBufferInfo = &cameraInfo;
+        }
+        else
+        {
+            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            write.pImageInfo = &prepInfos[i];
+        }
+    }
+
+    VkDescriptorImageInfo compositeInfos[8]{};
+    compositeInfos[0].imageView = g_rtOutputView;
+    compositeInfos[1].imageView = g_nrdViewZView;
+    compositeInfos[2].imageView = g_nrdDiffRadianceHitDistView;
+    compositeInfos[3].imageView = g_nrdOutDiffRadianceHitDistView;
+    compositeInfos[4].imageView = g_nrdInSpecRadianceHitDistView;
+    compositeInfos[5].imageView = g_nrdOutSpecRadianceHitDistView;
+    compositeInfos[6].imageView = g_rrDiffuseAlbedoView;
+    compositeInfos[7].imageView = g_rrSpecularAlbedoView;
+
+    for(uint32_t i = 0u; i < 8u; ++i)
+    {
+        compositeInfos[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    }
+
+    VkWriteDescriptorSet compositeWrites[8]{};
+
+    for(uint32_t i = 0u; i < 8u; ++i)
+    {
+        VkWriteDescriptorSet& write = compositeWrites[i];
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = g_nrdFullCompositeSet;
+        write.dstBinding = i;
+        write.dstArrayElement = 0u;
+        write.descriptorCount = 1u;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        write.pImageInfo = &compositeInfos[i];
+    }
+
+    vkUpdateDescriptorSets(
+        g_device, prepWriteCount, prepWrites, 0u, nullptr);
+    vkUpdateDescriptorSets(
+        g_device, 8u, compositeWrites, 0u, nullptr);
+
+    return true;
+}
+
+void destroyNRDFullscreenResources()
+{
+    g_nrdFullscreenReady = false;
+
+    if(g_nrdPreparePipeline)
+    {
+        vkDestroyPipeline(g_device, g_nrdPreparePipeline, nullptr);
+        g_nrdPreparePipeline = VK_NULL_HANDLE;
+    }
+    if(g_nrdPreparePipelineLayout)
+    {
+        vkDestroyPipelineLayout(g_device, g_nrdPreparePipelineLayout, nullptr);
+        g_nrdPreparePipelineLayout = VK_NULL_HANDLE;
+    }
+    if(g_nrdPreparePool)
+    {
+        vkDestroyDescriptorPool(g_device, g_nrdPreparePool, nullptr);
+        g_nrdPreparePool = VK_NULL_HANDLE;
+    }
+    if(g_nrdPrepareSetLayout)
+    {
+        vkDestroyDescriptorSetLayout(g_device, g_nrdPrepareSetLayout, nullptr);
+        g_nrdPrepareSetLayout = VK_NULL_HANDLE;
+    }
+    g_nrdPrepareSet = VK_NULL_HANDLE;
+
+    if(g_nrdFullCompositePipeline)
+    {
+        vkDestroyPipeline(g_device, g_nrdFullCompositePipeline, nullptr);
+        g_nrdFullCompositePipeline = VK_NULL_HANDLE;
+    }
+    if(g_nrdFullCompositePipelineLayout)
+    {
+        vkDestroyPipelineLayout(g_device, g_nrdFullCompositePipelineLayout, nullptr);
+        g_nrdFullCompositePipelineLayout = VK_NULL_HANDLE;
+    }
+    if(g_nrdFullCompositePool)
+    {
+        vkDestroyDescriptorPool(g_device, g_nrdFullCompositePool, nullptr);
+        g_nrdFullCompositePool = VK_NULL_HANDLE;
+    }
+    if(g_nrdFullCompositeSetLayout)
+    {
+        vkDestroyDescriptorSetLayout(g_device, g_nrdFullCompositeSetLayout, nullptr);
+        g_nrdFullCompositeSetLayout = VK_NULL_HANDLE;
+    }
+    g_nrdFullCompositeSet = VK_NULL_HANDLE;
+}
+
+bool ensureNRDFullscreenResources(uint32_t width, uint32_t height)
+{
+    if(g_denoiserMode.load() != DENOISER_MODE_NRD)
+    {
+        return true;
+    }
+
+    if(width == 0u || height == 0u)
+    {
+        return false;
+    }
+
+    if(g_nrdFullscreenReady &&
+       g_nrdPrepareSet != VK_NULL_HANDLE &&
+       g_nrdFullCompositeSet != VK_NULL_HANDLE)
+    {
+        return true;
+    }
+
+    destroyNRDFullscreenResources();
+
+    if(!nrdCreateFullscreenDescriptor(
+           g_nrdPrepareSetLayout,
+           g_nrdPreparePool,
+           g_nrdPrepareSet,
+           12u,
+           true))
+    {
+        RTLog("[NRD-FS] prepare descriptor creation failed");
+        return false;
+    }
+
+    if(!nrdCreateFullscreenDescriptor(
+           g_nrdFullCompositeSetLayout,
+           g_nrdFullCompositePool,
+           g_nrdFullCompositeSet,
+           8u,
+           false))
+    {
+        RTLog("[NRD-FS] composite descriptor creation failed");
+        return false;
+    }
+
+    if(!nrdCreateFullscreenPipeline(
+           "shaders/nrd_prepare.comp.spv",
+           g_nrdPrepareSetLayout,
+           g_nrdPreparePipelineLayout,
+           g_nrdPreparePipeline,
+           sizeof(NrdFullscreenPreparePush)))
+    {
+        RTLog("[NRD-FS] prepare pipeline creation failed");
+        destroyNRDFullscreenResources();
+        return false;
+    }
+
+    if(!nrdCreateFullscreenPipeline(
+           "shaders/nrd_composite.comp.spv",
+           g_nrdFullCompositeSetLayout,
+           g_nrdFullCompositePipelineLayout,
+           g_nrdFullCompositePipeline,
+           sizeof(NrdFullscreenCompositePush)))
+    {
+        RTLog("[NRD-FS] composite pipeline creation failed");
+        destroyNRDFullscreenResources();
+        return false;
+    }
+
+    if(!nrdUpdateFullscreenDescriptors())
+    {
+        RTLog("[NRD-FS] descriptor publish failed");
+        destroyNRDFullscreenResources();
+        return false;
+    }
+
+    g_nrdFullscreenReady = true;
+    RTLog(
+        std::string("[NRD-FS] ready ") +
+        std::to_string(width) + "x" + std::to_string(height) +
+        " denoiser=REBLUR_DIFFUSE_SPECULAR range=" +
+        std::to_string(NRD_FULLSCREEN_DENOISING_RANGE)
+    );
+
+    return true;
+}
+
+static void nrdTransitionFullscreenColorToGeneral(
+    VkCommandBuffer cmd,
+    VkImage image,
+    VkImageLayout& layout)
+{
+    if(image == VK_NULL_HANDLE || layout == VK_IMAGE_LAYOUT_GENERAL)
+    {
+        return;
+    }
+
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcAccessMask = 0u;
+    barrier.dstAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.oldLayout = layout;
+    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.baseMipLevel = 0u;
+    barrier.subresourceRange.levelCount = 1u;
+    barrier.subresourceRange.baseArrayLayer = 0u;
+    barrier.subresourceRange.layerCount = 1u;
+
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0u, 0u, nullptr, 0u, nullptr, 1u, &barrier);
+
+    layout = VK_IMAGE_LAYOUT_GENERAL;
+}
+
+void recordNRDFullscreenPrepare(VkCommandBuffer cmd, uint32_t width, uint32_t height)
+{
+    if(!g_nrdFullscreenReady ||
+       g_nrdPreparePipeline == VK_NULL_HANDLE ||
+       cmd == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    // 新建/重建的两张分量图首次使用前转 GENERAL（Resize 时 PostFx 会置
+    // layout=UNDEFINED，所以这里自然只发生一次）。
+    nrdTransitionFullscreenColorToGeneral(
+        cmd, g_nrdDiffuseColorImage, g_nrdDiffuseColorLayout);
+    nrdTransitionFullscreenColorToGeneral(
+        cmd, g_nrdSpecularColorImage, g_nrdSpecularColorLayout);
+
+    // RT 腿写 → prepare 读（同一批图像在 GENERAL）。
+    nrdImageBarrier(
+        cmd, g_rtOutputImage,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    nrdImageBarrier(
+        cmd, g_dlssDepthImage,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT);
+    nrdImageBarrier(
+        cmd, g_rrNormalRoughnessImage,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT);
+    nrdImageBarrier(
+        cmd, g_rrDiffuseAlbedoImage,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT);
+    nrdImageBarrier(
+        cmd, g_rrSpecularAlbedoImage,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT);
+    nrdImageBarrier(
+        cmd, g_nrdDiffuseColorImage,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT);
+    nrdImageBarrier(
+        cmd, g_nrdSpecularColorImage,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT);
+
+    vkCmdBindPipeline(
+        cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_nrdPreparePipeline);
+
+    const VkDescriptorSet sets[1] = { g_nrdPrepareSet };
+    vkCmdBindDescriptorSets(
+        cmd,
+        VK_PIPELINE_BIND_POINT_COMPUTE,
+        g_nrdPreparePipelineLayout,
+        0u,
+        1u,
+        sets,
+        0u,
+        nullptr);
+
+    NrdFullscreenPreparePush push{};
+    push.denoisingRange = NRD_FULLSCREEN_DENOISING_RANGE;
+    push.normDiffHitDist = NRD_FULLSCREEN_NORM_DIFF_HIT_DIST;
+    push.maxInputLuma = NRD_FULLSCREEN_MAX_INPUT_LUMA;
+    push.normSpecHitDist = NRD_FULLSCREEN_NORM_SPEC_HIT_DIST;
+
+    vkCmdPushConstants(
+        cmd,
+        g_nrdPreparePipelineLayout,
+        VK_SHADER_STAGE_COMPUTE_BIT,
+        0u,
+        sizeof(push),
+        &push);
+
+    vkCmdDispatch(
+        cmd,
+        (width + 15u) / 16u,
+        (height + 15u) / 16u,
+        1u);
+}
+
+void recordNRDFullscreenDenoiser(VkCommandBuffer cmd, uint32_t width, uint32_t height)
+{
+    // 复用旧本地光 NRD 的 dispatch 循环（实例已是 REBLUR_DIFFUSE_SPECULAR）。
+    recordNRDLocalDenoiser(cmd, width, height);
+}
+
+void recordNRDFullscreenComposite(VkCommandBuffer cmd, uint32_t width, uint32_t height)
+{
+    if(!g_nrdFullscreenReady ||
+       g_nrdFullCompositePipeline == VK_NULL_HANDLE ||
+       cmd == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    nrdImageBarrier(
+        cmd, g_nrdOutDiffRadianceHitDistImage,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT);
+    nrdImageBarrier(
+        cmd, g_nrdOutSpecRadianceHitDistImage,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT);
+    nrdImageBarrier(
+        cmd, g_rtOutputImage,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+    vkCmdBindPipeline(
+        cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_nrdFullCompositePipeline);
+
+    const VkDescriptorSet sets[1] = { g_nrdFullCompositeSet };
+    vkCmdBindDescriptorSets(
+        cmd,
+        VK_PIPELINE_BIND_POINT_COMPUTE,
+        g_nrdFullCompositePipelineLayout,
+        0u,
+        1u,
+        sets,
+        0u,
+        nullptr);
+
+    NrdFullscreenCompositePush push{};
+    push.denoisingRange = NRD_FULLSCREEN_DENOISING_RANGE;
+    push.denoiseValid = 1.0f;
+    push.reserved0 = 0.0f;
+    push.reserved1 = 0.0f;
+
+    vkCmdPushConstants(
+        cmd,
+        g_nrdFullCompositePipelineLayout,
+        VK_SHADER_STAGE_COMPUTE_BIT,
+        0u,
+        sizeof(push),
+        &push);
+
+    vkCmdDispatch(
+        cmd,
+        (width + 15u) / 16u,
+        (height + 15u) / 16u,
+        1u);
 }

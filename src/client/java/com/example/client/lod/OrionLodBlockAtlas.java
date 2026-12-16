@@ -575,15 +575,18 @@ public final class OrionLodBlockAtlas {
                     final int ox = Math.min(ovW - 1, px * ovW / TILE_PIXELS);
                     final long op = ovPtr + ((long) oy * ovW + ox) * 4L;
                     final int ovA = MemoryUtil.memGetByte(op + 3L) & 0xFF;
+                    final int idx = (py * TILE_PIXELS + px) * 4;
                     if (ovA >= 16) {
-                        final int ovR = ((MemoryUtil.memGetByte(op) & 0xFF) * 0x79) / 255;
-                        final int ovG = ((MemoryUtil.memGetByte(op + 1L) & 0xFF) * 0xC0) / 255;
-                        final int ovB = ((MemoryUtil.memGetByte(op + 2L) & 0xFF) * 0x5A) / 255;
-                        final int idx = (py * TILE_PIXELS + px) * 4;
+                        final int ovR = MemoryUtil.memGetByte(op) & 0xFF;
+                        final int ovG = MemoryUtil.memGetByte(op + 1L) & 0xFF;
+                        final int ovB = MemoryUtil.memGetByte(op + 2L) & 0xFF;
                         final float alpha = ovA * (1.0f / 255.0f);
                         tileRgba[idx]     = Math.round(tileRgba[idx]     * (1.0f - alpha) + ovR * alpha);
                         tileRgba[idx + 1] = Math.round(tileRgba[idx + 1] * (1.0f - alpha) + ovG * alpha);
                         tileRgba[idx + 2] = Math.round(tileRgba[idx + 2] * (1.0f - alpha) + ovB * alpha);
+                        tileRgba[idx + 3] = 255 - ovA;
+                    } else {
+                        tileRgba[idx + 3] = 255;
                     }
                 }
             }
@@ -595,10 +598,17 @@ public final class OrionLodBlockAtlas {
                 final int idx = (py * TILE_PIXELS + px) * 4;
                 final int a = tileRgba[idx + 3];
                 final int outOff = dstRow + px * 4;
-                dst[outOff] = (byte) (a < 16 ? meanR : tileRgba[idx]);
-                dst[outOff + 1] = (byte) (a < 16 ? meanG : tileRgba[idx + 1]);
-                dst[outOff + 2] = (byte) (a < 16 ? meanB : tileRgba[idx + 2]);
-                dst[outOff + 3] = (byte) (a < 16 ? 255 : a);
+                if (overlay != null) {
+                    dst[outOff] = (byte) tileRgba[idx];
+                    dst[outOff + 1] = (byte) tileRgba[idx + 1];
+                    dst[outOff + 2] = (byte) tileRgba[idx + 2];
+                    dst[outOff + 3] = (byte) a;
+                } else {
+                    dst[outOff] = (byte) (a < 16 ? meanR : tileRgba[idx]);
+                    dst[outOff + 1] = (byte) (a < 16 ? meanG : tileRgba[idx + 1]);
+                    dst[outOff + 2] = (byte) (a < 16 ? meanB : tileRgba[idx + 2]);
+                    dst[outOff + 3] = (byte) (a < 16 ? 255 : a);
+                }
             }
         }
     }

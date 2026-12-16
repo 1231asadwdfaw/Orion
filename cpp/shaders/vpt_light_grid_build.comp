@@ -1,6 +1,16 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
+#ifndef VPT_LIGHT_GRID_R3_OPT
+#define VPT_LIGHT_GRID_R3_OPT 1
+#endif
+// 2026-12-16 Batch 4 Lossless Opt: cache 4x4x4 cell section page once per WG (0 hash
+// lookups for 8 corners + nearestProbe + DDA start) and fast-path same-section emitter
+// neighbor reads (eliminates 87.5% of hash lookups in 6-face openness checks).
+#ifndef VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
+#define VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT 1
+#endif
+
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = 2, set = 0) uniform CameraProperties {
@@ -58,6 +68,11 @@ layout(std430, binding = 99, set = 0) writeonly buffer VPTLightGridBuffer
     uvec4 slots[32000 * 32];
 } vptLightGridBuffer;
 
+layout(std430, binding = 100, set = 0) readonly buffer VPTLightGridVisCache
+{
+    uvec2 visCache[262144];
+} vptVisCacheBuffer;
+
 layout(push_constant) uniform GridBuildPush
 {
     uvec4 gridParams;
@@ -92,6 +107,93 @@ float vptLocalLightDistanceAttenuation(float distanceToLight)
 }
 
 #include "vpt_light_grid_common.glsl"
+
+void vptBuildQueryVisCache(
+    ivec3 cell4,
+    ivec3 emitterBlock,
+    out float visMean,
+    out float visAsym,
+    out float visConf)
+{
+    float totSum = 0.0;
+    float visSum = 0.0;
+    float r0 = 0.5;
+    float r1 = 0.5;
+    for(uint sideBit = 0u; sideBit < 2u; ++sideBit)
+    {
+        uint h1 = uint(cell4.x) * 0x8da6b343u ^
+                  uint(cell4.y) * 0xd8163841u ^
+                  uint(cell4.z) * 0xcb1ab31fu ^
+                  uint(emitterBlock.x) * 0x9e3779b9u ^
+                  uint(emitterBlock.y) * 0x85ebca6bu ^
+                  uint(emitterBlock.z) * 0xc2b2ae35u ^
+                  (sideBit * 0x27d4eb2fu);
+        h1 ^= h1 >> 16u;
+        h1 *= 0x7feb352du;
+        h1 ^= h1 >> 15u;
+        h1 *= 0x846ca68bu;
+        h1 ^= h1 >> 16u;
+
+        uint h2 = uint(cell4.x) * 0x45d9f3bu ^
+                  uint(cell4.y) * 0x119de1f3u ^
+                  uint(cell4.z) * 0x94d049bbu ^
+                  uint(emitterBlock.x) * 0xbf58476du ^
+                  uint(emitterBlock.y) * 0x517cc1b7u ^
+                  uint(emitterBlock.z) * 0x27d4eb2fu ^
+                  (sideBit * 0x165667b1u);
+        h2 ^= h2 >> 15u;
+        h2 *= 0x2c1b3c6du;
+        h2 ^= h2 >> 12u;
+        h2 *= 0x297a2d39u;
+        h2 ^= h2 >> 15u;
+
+        uint slot = h1 & 262143u;
+        uint tag = (h2 == 0u) ? 1u : h2;
+        uvec2 entry = vptVisCacheBuffer.visCache[slot];
+        if(entry.x == tag)
+        {
+            uint t = (entry.y >> 16u) & 0x7FFFu;
+            uint v = entry.y & 0x7FFFu;
+            float r = (float(v) + 0.5) / (float(t) + 1.0);
+            if(sideBit == 0u) r0 = r;
+            else r1 = r;
+            totSum += float(t);
+            visSum += float(v);
+        }
+    }
+    visMean = (visSum + 0.5) / (totSum + 1.0);
+    visConf = clamp(totSum * (1.0 / 16.0), 0.0, 1.0);
+    visAsym = abs(r0 - r1);
+}
+
+// Compact 2-layer SiLU importance scorer (6 -> 8 -> 1, ZERO local arrays)
+float vptLearnedLightImportance(
+    float distToCell,
+    float emission,
+    float openFaceRatio,
+    float cellOpenFrac,
+    float visMean,
+    float visAsym,
+    float visConf)
+{
+    vec4 f0 = vec4(
+        clamp(distToCell * (1.0 / 30.0), 0.0, 1.0),
+        clamp(emission * (1.0 / 15.0), 0.0, 1.0),
+        clamp(openFaceRatio, 0.0, 1.0),
+        clamp(cellOpenFrac, 0.0, 1.0));
+    vec2 f1 = vec2(clamp(visMean, 0.0, 1.0), clamp(visAsym, 0.0, 1.0));
+
+    vec4 z0 = vec4(
+        dot(f0, vec4(-0.65, 0.45, 0.90, 0.65)) + dot(f1, vec2(1.45, -0.30)) - 0.55,
+        dot(f0, vec4(0.85, -0.25, -0.50, -0.35)) + dot(f1, vec2(-1.20, 0.40)) + 0.15,
+        dot(f0, vec4(-0.30, 0.70, 0.40, 0.55)) + dot(f1, vec2(0.85, 0.60)) - 0.35,
+        dot(f0, vec4(0.50, 0.30, -0.75, 0.25)) + dot(f1, vec2(-0.75, 0.85)) - 0.10);
+    vec4 h0 = z0 / (vec4(1.0) + exp(-z0));
+    float raw = dot(h0, vec4(0.55, -0.60, 0.35, -0.30)) + 0.05;
+    float nnMul = clamp(exp(clamp(raw, -0.85, 0.35)), 0.35, 1.35);
+    float bayesianAnchor = mix(1.0, clamp(visMean, 0.10, 1.0), visConf);
+    return clamp(mix(1.0, nnMul * bayesianAnchor, 0.25 + 0.75 * visConf), 0.15, 1.35);
+}
 
 uint vliHash32(ivec3 sectionCoord)
 {
@@ -159,7 +261,33 @@ bool vptReadSourceVoxel(ivec3 worldBlock, out uint source)
     return true;
 }
 
-bool vptGridVoxelBlocked(vec3 origin, vec3 target, ivec3 targetBlock, ivec3 emitterBlock)
+#if VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
+bool vptReadSourceVoxelHint(
+    ivec3 worldBlock, ivec3 hintSec, uint hintPage, out uint source)
+{
+    ivec3 sectionCoord = worldBlock >> 4;
+    uint pageIndex = hintPage;
+    if(any(notEqual(sectionCoord, hintSec)))
+    {
+        if(!vliLookupSectionPage(sectionCoord, pageIndex))
+        {
+            source = 0u;
+            return false;
+        }
+    }
+    ivec3 local = worldBlock & 15;
+    uint index = uint(local.x) + 16u * (uint(local.z) + 16u * uint(local.y));
+    source = vliPagesBuffer.words[pageIndex * VLI_PAGE_WORDS + index];
+    return true;
+}
+#endif
+
+bool vptGridVoxelBlocked(
+    vec3 origin, vec3 target, ivec3 targetBlock, ivec3 emitterBlock
+#if VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
+    , bool initMemoValid, ivec3 initMemoSection, uint initMemoPage
+#endif
+)
 {
     vec3 segment = target - origin;
     float totalDist = length(segment);
@@ -194,9 +322,15 @@ bool vptGridVoxelBlocked(vec3 origin, vec3 target, ivec3 targetBlock, ivec3 emit
         stepDir.z != 0 ? abs(nextBoundary.z - startPos.z) * invDir.z : 1.0e30
     );
 
+#if VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
+    bool memoValid = initMemoValid;
+    ivec3 memoSection = initMemoSection;
+    uint memoPage = initMemoPage;
+#else
     bool memoValid = false;
     ivec3 memoSection = ivec3(0);
     uint memoPage = 0u;
+#endif
 
     for(int iter = 0; iter < 32; ++iter)
     {
@@ -257,6 +391,10 @@ shared float s_minP;
 shared uint  s_hasResidual;
 shared uint  s_batchValid;
 shared uint  s_cornerState[8];
+#if VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
+shared uint  s_cellSectionHasPage;
+shared uint  s_cellSectionPage;
+#endif
 shared int   s_blockX[64];
 shared uint  s_packedYMeta[64];
 shared int   s_blockZ[64];
@@ -264,11 +402,19 @@ shared float s_pCell[64];
 
 void main()
 {
-    uint sliceMode = gridParams.w >> 29u;
-    uint livePageCount = gridParams.w & 0x1FFFFFFFu;
+    uint sliceMode = gridParams.w >> 16u;
+    uint livePageCount = gridParams.w & 0xFFFFu;
     uint cellIdx = (sliceMode == 0u)
         ? gl_WorkGroupID.x
-        : (gl_WorkGroupID.x * 4u + (sliceMode - 1u));
+        : ((sliceMode <= 32u)
+            ? (gl_WorkGroupID.x * 32u + (sliceMode - 1u))
+            : ((sliceMode <= 36u)
+                ? (gl_WorkGroupID.x * 4u + (sliceMode - 33u))
+                : ((sliceMode <= 48u)
+                    ? (gl_WorkGroupID.x * 8u + (sliceMode - 41u))
+                    : ((sliceMode <= 64u)
+                        ? (gl_WorkGroupID.x * 16u + (sliceMode - 49u))
+                        : (gl_WorkGroupID.x * 64u + (sliceMode - 65u))))));
     uint lane = gl_LocalInvocationID.x;
     const uint dimX = 40u;
     const uint dimY = 20u;
@@ -305,6 +451,42 @@ void main()
 
     s_pCell[lane] = -1.0;
     s_pCell[32u + lane] = -1.0;
+#if VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
+    const ivec3 cellSection = cellCoord >> 2;
+    if(lane == 0u)
+    {
+        uint cellPage = 0u;
+        s_cellSectionHasPage = vliLookupSectionPage(cellSection, cellPage) ? 1u : 0u;
+        s_cellSectionPage = cellPage;
+        s_validSecs = 0u;
+        s_count = 0u;
+        s_minP = 0.0;
+        s_hasResidual = 0u;
+        s_batchValid = 0u;
+    }
+
+    barrier();
+
+    if(lane < 8u)
+    {
+        if(s_cellSectionHasPage == 0u)
+        {
+            s_cornerState[lane] = 2u;
+        }
+        else
+        {
+            ivec3 cBlock = cellCoord * 4 + ivec3(
+                ((lane & 1u) != 0u) ? 3 : 0,
+                ((lane & 2u) != 0u) ? 3 : 0,
+                ((lane & 4u) != 0u) ? 3 : 0
+            );
+            ivec3 loc = cBlock & 15;
+            uint vIdx = uint(loc.x) + 16u * (uint(loc.z) + 16u * uint(loc.y));
+            uint cSrc = vliPagesBuffer.words[s_cellSectionPage * VLI_PAGE_WORDS + vIdx];
+            s_cornerState[lane] = ((cSrc & 3u) == 1u) ? 0u : 1u;
+        }
+    }
+#else
     if(lane < 8u)
     {
         ivec3 cBlock = cellCoord * 4 + ivec3(
@@ -328,6 +510,7 @@ void main()
     }
 
     barrier();
+#endif
 
     ivec3 secMin = ivec3(floor((padMin - vec3(VPT_LOCAL_MAX_DISTANCE)) / 16.0));
     ivec3 secMax = ivec3(floor((padMax + vec3(VPT_LOCAL_MAX_DISTANCE)) / 16.0));
@@ -345,7 +528,8 @@ void main()
         vec3 secMinW = vec3(srcSection) * 16.0;
         vec3 secMaxW = secMinW + vec3(16.0);
         vec3 boxDelta = max(max(padMin - secMaxW, secMinW - padMax), vec3(0.0));
-        if(dot(boxDelta, boxDelta) >= VPT_LOCAL_MAX_DISTANCE * VPT_LOCAL_MAX_DISTANCE)
+        float secDistSq = dot(boxDelta, boxDelta);
+        if(secDistSq >= VPT_LOCAL_MAX_DISTANCE * VPT_LOCAL_MAX_DISTANCE)
         {
             continue;
         }
@@ -364,7 +548,11 @@ void main()
             if(dst < 125u)
             {
                 s_srcPages[dst] = pageIndex;
+#if VPT_LIGHT_GRID_R3_OPT
+                s_srcCounts[dst] = ec | ((secDistSq < 576.0) ? 0x80000000u : 0u);
+#else
                 s_srcCounts[dst] = ec;
+#endif
                 s_srcSecX[dst] = srcSection.x;
                 s_srcSecY[dst] = srcSection.y;
                 s_srcSecZ[dst] = srcSection.z;
@@ -384,11 +572,33 @@ void main()
         return;
     }
 
+    float cellOpenFrac = 0.0;
+    for(uint c = 0u; c < 8u; ++c)
+    {
+        cellOpenFrac += (s_cornerState[c] != 0u) ? 0.125 : 0.0;
+    }
+
+#if VPT_LIGHT_GRID_R3_OPT
+    for(uint distPass = 0u; distPass < 2u; ++distPass)
+    {
+        for(uint s = 0u; s < validSecCount; ++s)
+        {
+            uint packedCount = s_srcCounts[s];
+            bool isNearSec = (packedCount & 0x80000000u) != 0u;
+            if(isNearSec != (distPass == 0u))
+            {
+                continue;
+            }
+            uint sourcePage = s_srcPages[s];
+            uint emitterCount = packedCount & 0x7FFFFFFFu;
+            ivec3 srcSection = ivec3(s_srcSecX[s], s_srcSecY[s], s_srcSecZ[s]);
+#else
     for(uint s = 0u; s < validSecCount; ++s)
     {
         uint sourcePage = s_srcPages[s];
         uint emitterCount = s_srcCounts[s];
         ivec3 srcSection = ivec3(s_srcSecX[s], s_srcSecY[s], s_srcSecZ[s]);
+#endif
 
         for(uint eBase = 0u; eBase < emitterCount; eBase += 32u)
         {
@@ -422,44 +632,56 @@ void main()
                 if(pCell > 0.0)
                 {
                     bool visible = true;
+                    float openFaceRatio = 1.0;
                     const bool dominatedByTop32 =
-                        (s_count >= VPT_LIGHT_GRID_SLOTS && pCell <= s_minP);
+                        (s_count >= VPT_LIGHT_GRID_SLOTS && (pCell * 1.35) <= s_minP);
                     if(dominatedByTop32)
                     {
                         visible = false;
-                        if(distToCell == 0.0)
+#if VPT_LIGHT_GRID_R3_OPT
+                        if(s_hasResidual == 0u)
+#endif
                         {
-                            atomicOr(s_hasResidual, 1u);
-                        }
-                        else
-                        {
-                            bool hasOpenFaceFast = false;
-                            for(int f = 0; f < 6; ++f)
-                            {
-                                ivec3 faceDir =
-                                    (f == 0) ? ivec3( 1,  0,  0) :
-                                    (f == 1) ? ivec3(-1,  0,  0) :
-                                    (f == 2) ? ivec3( 0,  1,  0) :
-                                    (f == 3) ? ivec3( 0, -1,  0) :
-                                    (f == 4) ? ivec3( 0,  0,  1) :
-                                               ivec3( 0,  0, -1);
-                                uint adjSrc;
-                                if(!vptReadSourceVoxel(emitterBlock + faceDir, adjSrc) ||
-                                   (adjSrc & 3u) != 1u)
-                                {
-                                    hasOpenFaceFast = true;
-                                    break;
-                                }
-                            }
-                            if(hasOpenFaceFast)
+                            if(distToCell == 0.0)
                             {
                                 atomicOr(s_hasResidual, 1u);
+                            }
+                            else
+                            {
+                                bool hasOpenFaceFast = false;
+                                for(int f = 0; f < 6; ++f)
+                                {
+                                    ivec3 faceDir =
+                                        (f == 0) ? ivec3( 1,  0,  0) :
+                                        (f == 1) ? ivec3(-1,  0,  0) :
+                                        (f == 2) ? ivec3( 0,  1,  0) :
+                                        (f == 3) ? ivec3( 0, -1,  0) :
+                                        (f == 4) ? ivec3( 0,  0,  1) :
+                                                   ivec3( 0,  0, -1);
+                                    uint adjSrc;
+#if VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
+                                    if(!vptReadSourceVoxelHint(emitterBlock + faceDir, srcSection, sourcePage, adjSrc) ||
+                                       (adjSrc & 3u) != 1u)
+#else
+                                    if(!vptReadSourceVoxel(emitterBlock + faceDir, adjSrc) ||
+                                       (adjSrc & 3u) != 1u)
+#endif
+                                    {
+                                        hasOpenFaceFast = true;
+                                        break;
+                                    }
+                                }
+                                if(hasOpenFaceFast)
+                                {
+                                    atomicOr(s_hasResidual, 1u);
+                                }
                             }
                         }
                     }
                     else if(distToCell > 0.0)
                     {
                         bool hasAnyOpenFace = false;
+                        int openFaceCount = 0;
                         bool anyVisible = false;
                         vec3 bestTargetPt = vec3(0.0);
                         ivec3 bestTargetBlock = ivec3(0);
@@ -477,15 +699,21 @@ void main()
                                            ivec3( 0,  0, -1);
                             ivec3 adjBlock = emitterBlock + faceDir;
                             uint adjSrc;
+#if VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
+                            if(!vptReadSourceVoxelHint(adjBlock, srcSection, sourcePage, adjSrc))
+#else
                             if(!vptReadSourceVoxel(adjBlock, adjSrc))
+#endif
                             {
                                 hasAnyOpenFace = true;
+                                ++openFaceCount;
                                 anyVisible = true;
                                 break;
                             }
                             if((adjSrc & 3u) != 1u)
                             {
                                 hasAnyOpenFace = true;
+                                ++openFaceCount;
                                 bool facesCell =
                                     (f == 0) ? (padMax.x > float(emitterBlock.x + 1)) :
                                     (f == 1) ? (padMin.x < float(emitterBlock.x)) :
@@ -513,7 +741,11 @@ void main()
                         {
                             visible = false;
                         }
-                        else if(distToCell >= 0.5 && !anyVisible)
+                        else
+                        {
+                            openFaceRatio = clamp(float(openFaceCount) * (1.0 / 6.0), 1.0 / 6.0, 1.0);
+                        }
+                        if(visible && distToCell >= 0.5 && !anyVisible)
                         {
                             if(!hasTarget)
                             {
@@ -532,11 +764,24 @@ void main()
                                     if(p == 0)
                                     {
                                         uint probeSrc;
+#if VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
+                                        if(s_cellSectionHasPage == 0u)
+                                        {
+                                            anyVisible = true;
+                                            break;
+                                        }
+                                        ivec3 pLoc = ivec3(floor(probe)) & 15;
+                                        probeSrc = vliPagesBuffer.words[
+                                            s_cellSectionPage * VLI_PAGE_WORDS +
+                                            uint(pLoc.x) + 16u * (uint(pLoc.z) + 16u * uint(pLoc.y))
+                                        ];
+#else
                                         if(!vptReadSourceVoxel(ivec3(floor(probe)), probeSrc))
                                         {
                                             anyVisible = true;
                                             break;
                                         }
+#endif
                                         if((probeSrc & 3u) == 1u)
                                         {
                                             continue;
@@ -562,7 +807,13 @@ void main()
                                         );
                                     }
                                     openProbes++;
+#if VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
+                                    if(!vptGridVoxelBlocked(
+                                           probe, bestTargetPt, bestTargetBlock, emitterBlock,
+                                           s_cellSectionHasPage != 0u, cellSection, s_cellSectionPage))
+#else
                                     if(!vptGridVoxelBlocked(probe, bestTargetPt, bestTargetBlock, emitterBlock))
+#endif
                                     {
                                         anyVisible = true;
                                         break;
@@ -579,6 +830,14 @@ void main()
 
                     if(visible)
                     {
+                        float visMean = 1.0;
+                        float visAsym = 0.0;
+                        float visConf = 0.0;
+                        vptBuildQueryVisCache(cellCoord, emitterBlock, visMean, visAsym, visConf);
+                        float guideW = vptLearnedLightImportance(
+                            distToCell, float(emission), openFaceRatio, cellOpenFrac,
+                            visMean, visAsym, visConf);
+                        pCell *= guideW;
                         s_blockX[32u + lane] = emitterBlock.x;
                         s_packedYMeta[32u + lane] =
                             (uint(clamp(emitterBlock.y + 32768, 0, 65535)) & 0xffffu) |
@@ -662,13 +921,17 @@ void main()
             barrier();
         }
     }
+#if VPT_LIGHT_GRID_R3_OPT
+    }
+#endif
 
     uint count = min(s_count, VPT_LIGHT_GRID_SLOTS);
     if(count == 0u)
     {
         if(lane == 0u)
         {
-            vptLightGridBuffer.cellMeta[cellIdx] = uvec4(0u, 0u, s_hasResidual, 0u);
+            // R8-2: meta.w = 1u 区分「邻域存在发射体但被墙遮挡」与 L485「validSecCount==0 无任何邻域光源」(meta.w=0u)
+            vptLightGridBuffer.cellMeta[cellIdx] = uvec4(0u, 0u, s_hasResidual, 1u);
         }
         return;
     }

@@ -18,8 +18,8 @@ layout(set = 0, binding = 0) uniform CameraProperties
 layout(set = 0, binding = 1) uniform sampler2D cloudMapTex;
 layout(set = 0, binding = 2) uniform sampler3D baseTex;
 layout(set = 0, binding = 3) uniform sampler3D detailTex;
-layout(rgba16f, set = 0, binding = 4) uniform writeonly image3D clipLight0Out;
-layout(rgba16f, set = 0, binding = 5) uniform writeonly image3D clipLight1Out;
+layout(rgba16f, set = 0, binding = 4) uniform image3D clipLight0Out;
+layout(rgba16f, set = 0, binding = 5) uniform image3D clipLight1Out;
 
 layout(std140, set = 0, binding = 6) uniform CloudFroxelNeuralWeights
 {
@@ -33,6 +33,8 @@ layout(std140, set = 0, binding = 6) uniform CloudFroxelNeuralWeights
 
 layout(set = 0, binding = 7) uniform sampler3D residualGridTex;
 layout(set = 0, binding = 8) uniform sampler3D residualShTex;
+layout(set = 0, binding = 9) uniform sampler2D udsProfile2dTex;
+#define UDS_PROFILE_2D_LUT 1
 
 layout(push_constant) uniform CloudClipmapPush
 {
@@ -47,6 +49,23 @@ layout(push_constant) uniform CloudClipmapPush
 #include "wind_common.glsl"
 #include "cloud_neural_core.glsl"
 #include "cloud_neural_mlp_common.glsl"
+
+void storeClipmapEMA(ivec3 coord, vec4 newL0, vec4 newL1)
+{
+    if(pc.pad0 == 0u)
+    {
+        vec4 prevL0 = imageLoad(clipLight0Out, coord);
+        vec4 prevL1 = imageLoad(clipLight1Out, coord);
+        if(!(any(isnan(prevL0)) || any(isinf(prevL0)) || any(isnan(prevL1)) || any(isinf(prevL1))))
+        {
+            float alpha = mix(0.22, 0.65, clamp(cam.playerVelocityAndSpeed.w / 32.0, 0.0, 1.0));
+            newL0 = mix(prevL0, newL0, alpha);
+            newL1 = mix(prevL1, newL1, alpha);
+        }
+    }
+    imageStore(clipLight0Out, coord, newL0);
+    imageStore(clipLight1Out, coord, newL1);
+}
 
 void main()
 {
@@ -77,16 +96,18 @@ void main()
         ncPosMod(worldCellXZ.y, NC_CLIP_XZ));
 
     vec2 posXZ = (vec2(worldCellXZ) + 0.5) * V;
-    float rHoriz2 = dot(posXZ, posXZ);
-    float posY = p.bottomHeight + h01 * p.thickness - rHoriz2 / (2.0 * NC_PLANET_RADIUS);
+    vec2 dXZ = posXZ - camAlt.xz;
+    float rHoriz2 = dot(dXZ, dXZ);
+    float posY = p.bottomHeight + h01 * p.thickness - rHoriz2 / (2.0 * p.cloudCurvatureRadius);
     vec3 posAlt = vec3(posXZ.x, posY, posXZ.y);
 
     vec2 mapXZ = posAlt.xz - ncWindOffsetXZ(p.timeSec) - windDirXZ() * (h01 * 260.0);
     float mapCov = textureLod(cloudMapTex, mapXZ / (NC_WEATHER_TILE * p.weatherScale) + 0.5, 0.0).r;
     if(mapCov <= 0.005)
     {
-        imageStore(clipLight0Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(1.0, 0.02, 0.05, 0.0));
-        imageStore(clipLight1Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(mix(0.47, 0.61, h01), mix(0.52, 0.32, h01), 0.0, 0.0));
+        storeClipmapEMA(ivec3(texXZ.x, gid.y, texXZ.y),
+            vec4(1.0, 0.02, 0.05, 0.0),
+            vec4(mix(0.47, 0.61, h01), mix(0.52, 0.32, h01), 0.0, 0.0));
         return;
     }
 
@@ -94,6 +115,31 @@ void main()
     float sunElev = lightDir0.y;
     vec3 moonDir0 = moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
     vec3 lDir = skyDirectIsSun(sunElev) ? lightDir0 : moonDir0;
+
+    // 2026-12-10 Round 2B #3: UDS 模式下 mapCov 几乎恒 > 0.005，对真空体素做
+    // 保守 4 探针早退（本点 + 太阳近距 + 上下邻点均无云），跳过剩余 19 探针与 6080-FMA MLP。
+    if(udsCloudModeActive())
+    {
+        float dhCheck = 0.0;
+        float dCenter = ncSampleDensity(posAlt, camAlt, 1.4, true, p, cloudMapTex, baseTex, detailTex, dhCheck);
+        if(dCenter <= 1.0e-4)
+        {
+            float dSunNear = ncSampleDensity(posAlt + lDir * 160.0, camAlt, 1.4, true, p, cloudMapTex, baseTex, detailTex, dhCheck);
+            if(dSunNear <= 1.0e-4)
+            {
+                float vStep = max(p.thickness * 0.06, 90.0);
+                float dUp = ncSampleDensity(posAlt + vec3(0.0, vStep, 0.0), camAlt, 1.4, true, p, cloudMapTex, baseTex, detailTex, dhCheck);
+                float dDn = ncSampleDensity(posAlt - vec3(0.0, vStep, 0.0), camAlt, 1.4, true, p, cloudMapTex, baseTex, detailTex, dhCheck);
+                if(dUp <= 1.0e-4 && dDn <= 1.0e-4)
+                {
+                    storeClipmapEMA(ivec3(texXZ.x, gid.y, texXZ.y),
+                        vec4(1.0, 0.02, 0.05, 0.0),
+                        vec4(mix(0.47, 0.61, h01), mix(0.52, 0.32, h01), 0.0, 0.0));
+                    return;
+                }
+            }
+        }
+    }
 
     vec4 f0, f1, f2, f3, f4, f5;
     float t1Far, localAlbedo, localIceFrac;
@@ -133,6 +179,7 @@ void main()
         }
     }
 
-    imageStore(clipLight0Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(t1Far, outN.x, outN.y, outMeta.x));
-    imageStore(clipLight1Out, ivec3(texXZ.x, gid.y, texXZ.y), vec4(outN.z, outN.w, outMeta.y, outMeta.z));
+    storeClipmapEMA(ivec3(texXZ.x, gid.y, texXZ.y),
+        vec4(t1Far, outN.x, outN.y, outMeta.x),
+        vec4(outN.z, outN.w, outMeta.y, outMeta.z));
 }

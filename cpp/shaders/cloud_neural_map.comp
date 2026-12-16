@@ -23,6 +23,8 @@ layout(std140, set = 0, binding = 2) uniform CloudWeatherNeuralWeights
     uvec4 b2;
 } wNn;
 
+layout(set = 0, binding = 3) uniform sampler2D uds2dPackTex;
+
 #include "wind_common.glsl"
 #include "cloud_neural_core.glsl"
 #include "cloud_weather_mlp_common.glsl"
@@ -136,7 +138,13 @@ float evalCloudCovAt(vec2 uv, NcCloudParams p, bool applyNeural, out float outCe
             outNeuralRes = vec3(0.0);
         }
         float clearGate = smoothstep(0.06, 0.22, baseCov);
-        return clamp(baseCov + outNeuralRes.x * 0.22 * clearGate, 0.0, 0.94);
+        float covOut = clamp(baseCov + outNeuralRes.x * 0.22 * clearGate, 0.0, 0.94);
+        if(udsCloudModeActive())
+        {
+            float macroSine = sin(wuv.x * TWO_PI) * sin(wuv.y * TWO_PI) * 0.22;
+            covOut = clamp(covOut + macroSine * smoothstep(0.10, 0.45, baseCov) * 0.40, 0.0, 0.94);
+        }
+        return covOut;
     }
     return baseCov;
 }
@@ -236,5 +244,57 @@ void main()
     }
     ctype = clamp(ctype + neuralRes.y * 0.25, 0.0, 1.0);
     topMod = clamp(topMod + neuralRes.z * 0.25, 0.35, 1.30);
+    if(udsCloudModeActive())
+    {
+        // Blend UE5 Weather_Large_Variation (mirrored UV for zero seam) with UDS neural weather field,
+        // pack CloudsTurbulence (.b), and compute conservative 2D clear-sky safe-skip radius (.a).
+        vec2 mUv = abs(fract(uv * 0.5) * 2.0 - 1.0);
+        vec2 mUv2 = abs(fract((uv * 2.0 + vec2(0.37, 0.61)) * 0.5) * 2.0 - 1.0);
+        vec4 uds2d = textureLod(uds2dPackTex, mUv, 0.0);
+        vec4 uds2dFine = textureLod(uds2dPackTex, uv * 2.5, 0.0);
+        float wLarge = mix(uds2d.r, textureLod(uds2dPackTex, mUv2, 0.0).r, 0.35);
+        cov = clamp(mix(cov, wLarge, 0.52), 0.02, 0.96);
+        ctype = uds2d.g;
+        topMod = uds2dFine.a;
+
+        float udsBase = mix(0.22, 2.85, clamp(p.coverage, 0.05, 0.96));
+        float udsMacroGain = 1.25 * (0.18 + 0.82 * p.clusterBreakup);
+        float localMacro = udsBase + (cov - 0.5) * udsMacroGain;
+        float udsSkip = 0.0;
+        if(localMacro < 0.62)
+        {
+            bool clearInner = true;
+            const float rIn = 0.012;
+            for(int k = 0; k < 8; ++k)
+            {
+                float ang = float(k) * 0.78539816;
+                vec2 nUv = abs(fract((uv + vec2(cos(ang), sin(ang)) * rIn) * 0.5) * 2.0 - 1.0);
+                float nCov = textureLod(uds2dPackTex, nUv, 0.0).r;
+                if(udsBase + (nCov - 0.5) * udsMacroGain >= 0.62)
+                {
+                    clearInner = false;
+                    break;
+                }
+            }
+            if(clearInner)
+            {
+                bool clearOuter = true;
+                const float rOut = 0.026;
+                for(int k = 0; k < 8; ++k)
+                {
+                    float ang = float(k) * 0.78539816;
+                    vec2 nUv = abs(fract((uv + vec2(cos(ang), sin(ang)) * rOut) * 0.5) * 2.0 - 1.0);
+                    float nCov = textureLod(uds2dPackTex, nUv, 0.0).r;
+                    if(udsBase + (nCov - 0.5) * udsMacroGain >= 0.62)
+                    {
+                        clearOuter = false;
+                        break;
+                    }
+                }
+                udsSkip = clearOuter ? 0.024 : 0.010;
+            }
+        }
+        skipFrac = udsSkip;
+    }
     imageStore(cloudMapOut, pixel, vec4(cov, ctype, topMod, skipFrac));
 }

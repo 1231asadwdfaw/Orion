@@ -98,7 +98,7 @@ public final class OrionLodColorPalette {
                 || state.is(Blocks.TALL_GRASS) || state.is(Blocks.FERN)) {
             outMatId[0] = state.is(Blocks.GRASS_BLOCK) ? MAT_OPAQUE : MAT_FOLIAGE;
             int gc = biome != null ? biome.getGrassColor(wx, wz) : 0x79C05A;
-            return scaleRgb(gc, 0.82f);
+            return gc;
         }
 
         if (state.is(BlockTags.LEAVES) || state.is(Blocks.VINE)) {
@@ -116,7 +116,7 @@ public final class OrionLodColorPalette {
                 return 0x5E883E;
             }
             int fc = biome != null ? biome.getFoliageColor() : 0x59AE30;
-            return scaleRgb(fc, 0.88f);
+            return fc;
         }
 
         if (state.is(BlockTags.SNOW) || state.is(BlockTags.ICE) || state.is(Blocks.PACKED_ICE) || state.is(Blocks.BLUE_ICE)) {

@@ -195,77 +195,15 @@ struct WaterWaveSurface {
 // One short-lived impact per deterministic world-space cell.  This is the
 // same analytic field as the opaque/water closest-hit path: it adds no
 // particle instances, textures, compute dispatches, or hardware rays.
-float rainRippleHash(vec2 p)
-{
-    p = fract(p * vec2(0.1031, 0.11369));
-    p += dot(p, p.yx + 19.19);
-    return fract((p.x + p.y) * p.x);
-}
-
+#include "rain_impacts.glsl"
 vec2 rainImpactRippleGradient(vec2 worldXZ, float cameraDistance)
 {
-    float rain = abs(cam.weatherParams.z - 1.0) < 0.25
-        ? clamp(cam.weatherParams.x, 0.0, 1.0)
-        : 0.0;
-    if(rain <= 0.01 || getRayPurpose(payload.state) != RT_PURPOSE_PRIMARY_SKY)
-    {
-        return vec2(0.0);
-    }
-
-    float nearFade = 1.0 - smoothstep(28.0, 72.0, cameraDistance);
-    if(nearFade <= 0.0)
-    {
-        return vec2(0.0);
-    }
-
-    // Keep the opaque and translucent water paths bit-for-bit aligned:
-    // every rain-impact dimension is 40% smaller than the dense field.
-    // 2026-11-11：UI 旋钮（与水面同口径）。godRayParams2.w = size + strength*8。
-    const float packedRipple = cam.godRayParams2.w;
-    float rippleSize = 1.0;
-    float rippleStrength = 1.0;
-    if(packedRipple > 0.0)
-    {
-        rippleStrength = clamp(floor(packedRipple / 8.0 + 1.0e-4), 0.0, 3.0);
-        const float rawSize = packedRipple - rippleStrength * 8.0;
-        rippleSize = clamp(rawSize <= 0.0 ? 1.0 : rawSize, 0.25, 4.0);
-    }
-    const float CELL_SIZE = 0.432 * rippleSize;
-    const float RING_SPEED = 0.336;
-    const float RING_FREQUENCY = 66.66667;
-    // Match the opaque/water path: native steady-clock time, not frame rate.
-    float time = uintBitsToFloat(cam.padding);
-    vec2 baseCell = floor(worldXZ / CELL_SIZE);
-    vec2 gradient = vec2(0.0);
-
-    for(int y = -1; y <= 1; ++y)
-    {
-        for(int x = -1; x <= 1; ++x)
-        {
-            vec2 cell = baseCell + vec2(float(x), float(y));
-            float seedX = rainRippleHash(cell + vec2(17.0, 43.0));
-            float seedZ = rainRippleHash(cell + vec2(71.0, 29.0));
-            float age = fract(time * mix(0.42, 1.08, rain) +
-                rainRippleHash(cell + vec2(113.0, 7.0)));
-            vec2 impact = (cell + vec2(seedX, seedZ)) * CELL_SIZE;
-            vec2 delta = worldXZ - impact;
-            float distanceToImpact = length(delta);
-            float radius = age * RING_SPEED;
-            float envelope = (1.0 - smoothstep(0.52, 1.0, age)) *
-                (1.0 - smoothstep(0.16, 0.30, distanceToImpact));
-            if(envelope <= 0.0 || distanceToImpact <= 1.0e-4)
-            {
-                continue;
-            }
-
-            float slope = cos((distanceToImpact - radius) * RING_FREQUENCY);
-            gradient += normalize(delta) * slope * envelope;
-        }
-    }
-
-    // 2026-11-21 顾问轮1：与 rchit_helpers_water.glsl 同口径同步——0.060 → 0.170
-    //（地面水洼口径在水面上弱 5~10 倍）+ 环包络 0.204 → 0.30。
-    return gradient * (0.170 * rain * nearFade * rippleStrength);
+    if(getRayPurpose(payload.state) != RT_PURPOSE_PRIMARY_SKY ||
+       abs(cam.weatherParams.z-1.0) >= 0.25 || cam.weatherParams.x <= 0.01 ||
+       cameraDistance >= 52.0) return vec2(0.0);
+    return rainWavePacket(worldXZ,clamp(cam.weatherParams.x,0.0,1.0),
+        cam.godRayParams2.w,uintBitsToFloat(cam.padding))
+        * (0.21 * (1.0-smoothstep(15.0,52.0,cameraDistance)));
 }
 
 WaterWaveSurface evaluateWaterWaveSurface(vec2 worldXZ, float waterY)
@@ -392,6 +330,27 @@ WaterWaveSurface evaluateWaterWaveSurface(vec2 worldXZ, float waterY)
 
     result.normal = normalize(vec3(-gradient.x, 1.0, -gradient.y));
     return result;
+}
+
+#ifndef WATER_NORMAL_GRAZING_CLAMP
+#define WATER_NORMAL_GRAZING_CLAMP 1
+#endif
+
+vec3 clampWaterWaveNormalForRay(vec3 waveNormal, vec3 geoNormal, vec3 rayDir)
+{
+    const vec3 geoFaceN = (dot(geoNormal, rayDir) > 0.0) ? -geoNormal : geoNormal;
+    vec3 n = (dot(waveNormal, geoFaceN) < 0.0) ? -waveNormal : waveNormal;
+#if WATER_NORMAL_GRAZING_CLAMP
+    const float ndotv = dot(n, -rayDir);
+    const float kMinNoV = 0.025;
+    if(ndotv < kMinNoV)
+    {
+        const float gdotv = max(dot(geoFaceN, -rayDir), kMinNoV);
+        const float tBend = clamp((kMinNoV - ndotv) / max(gdotv - ndotv, 1.0e-4), 0.0, 1.0);
+        n = normalize(mix(n, geoFaceN, tBend));
+    }
+#endif
+    return n;
 }
 
 // Must remain bit-for-bit equivalent to rgen's continuous celestial-light

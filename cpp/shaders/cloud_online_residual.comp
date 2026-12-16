@@ -31,6 +31,8 @@ layout(std140, set = 0, binding = 5) uniform CloudFroxelNeuralWeights
 layout(set = 0, binding = 6) uniform sampler3D clipLight0Tex;
 layout(set = 0, binding = 7) uniform sampler3D clipLight1Tex;
 layout(rgba16f, set = 0, binding = 8) uniform image3D residualShImg;
+layout(set = 0, binding = 9) uniform sampler2D udsProfile2dTex;
+#define UDS_PROFILE_2D_LUT 1
 
 layout(push_constant) uniform CloudResidualPush
 {
@@ -60,17 +62,22 @@ float rng01(inout uint state)
 
 float sampleHG(float g, float u)
 {
+    if(abs(g) < 1.0e-3) return 1.0 - 2.0 * u;
     float sq = (1.0 - g * g) / max(1.0 - g + 2.0 * g * u, 1.0e-4);
     return clamp((1.0 + g * g - sq * sq) / (2.0 * g), -1.0, 1.0);
 }
 
-vec3 samplePhaseDir(vec3 inDir, float iceFrac, inout uint rng)
+vec3 samplePhaseDir(vec3 inDir, float iceFrac, bool isUds, float udsG1, float udsG2, float udsBlend, inout uint rng)
 {
     float g;
     if(rng01(rng) < iceFrac)
     {
         float u = rng01(rng);
         g = (u < 0.55) ? 0.84 : ((u < 0.80) ? 0.32 : -0.22);
+    }
+    else if(isUds)
+    {
+        g = (rng01(rng) < udsBlend) ? udsG1 : udsG2;
     }
     else
     {
@@ -93,22 +100,25 @@ vec3 sampleSphere(inout uint rng)
     return vec3(r * cos(phi), z, r * sin(phi));
 }
 
-float evalP1(float mu, float iceFrac)
+float evalP1(float mu, float iceFrac, bool isUds, float udsG1, float udsG2, float udsBlend)
 {
-    float wPhase = 0.62 * ncHG(mu, 0.72) + 0.38 * ncHG(mu, -0.42);
+    float wPhase = isUds
+        ? (udsBlend * ncHG(mu, udsG1) + (1.0 - udsBlend) * ncHG(mu, udsG2))
+        : (0.62 * ncHG(mu, 0.72) + 0.38 * ncHG(mu, -0.42));
     float iPhase = 0.55 * ncHG(mu, 0.84) + 0.25 * ncHG(mu, 0.32) + 0.20 * ncHG(mu, -0.22);
     return mix(wPhase, iPhase, iceFrac);
 }
 
 float traceOnlineSunT(vec3 posAlt, vec3 camAlt, vec3 lDir, NcCloudParams p, inout uint rng)
 {
-    float j = rng01(rng);
+    float j = rng01(rng) * 0.25;
     float dh = 0.0;
+    float dFar = ncSampleDensity(posAlt + lDir * (2200.0 + 900.0 * j), camAlt, 2.2, true, p, cloudMapTex, baseTex, detailTex, dh);
     float od =
-        ncSampleDensity(posAlt + lDir * (  60.0 +  80.0 * j), camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) *  160.0 +
-        ncSampleDensity(posAlt + lDir * ( 260.0 + 200.0 * j), camAlt, 1.2, true, p, cloudMapTex, baseTex, detailTex, dh) *  420.0 +
-        ncSampleDensity(posAlt + lDir * ( 820.0 + 440.0 * j), camAlt, 1.5, true, p, cloudMapTex, baseTex, detailTex, dh) * 1000.0 +
-        ncSampleDensity(posAlt + lDir * (2200.0 + 900.0 * j), camAlt, 1.8, true, p, cloudMapTex, baseTex, detailTex, dh) * 2600.0;
+        ncSampleDensity(posAlt + lDir * (  60.0 +  80.0 * j), camAlt, 1.4, true, p, cloudMapTex, baseTex, detailTex, dh) *  160.0 +
+        ncSampleDensity(posAlt + lDir * ( 260.0 + 200.0 * j), camAlt, 1.6, true, p, cloudMapTex, baseTex, detailTex, dh) *  420.0 +
+        ncSampleDensity(posAlt + lDir * ( 820.0 + 440.0 * j), camAlt, 1.9, true, p, cloudMapTex, baseTex, detailTex, dh) * 1000.0 +
+        (dFar / (1.0 + dFar * 180.0)) * 2200.0;
     return exp(-od);
 }
 
@@ -144,8 +154,9 @@ void main()
     if(any(isnan(prevResSh)) || any(isinf(prevResSh))) prevResSh = vec4(0.0);
 
     vec2 posXZ = (vec2(worldCellXZ) + 0.5) * V;
-    float rHoriz2 = dot(posXZ, posXZ);
-    float posY = p.bottomHeight + h01 * p.thickness - rHoriz2 / (2.0 * NC_PLANET_RADIUS);
+    vec2 dXZ = posXZ - camAlt.xz;
+    float rHoriz2 = dot(dXZ, dXZ);
+    float posY = p.bottomHeight + h01 * p.thickness - rHoriz2 / (2.0 * p.cloudCurvatureRadius);
     vec3 posAlt = vec3(posXZ.x, posY, posXZ.y);
 
     vec2 mapXZ = posAlt.xz - ncWindOffsetXZ(p.timeSec) - windDirXZ() * (h01 * 260.0);
@@ -172,6 +183,18 @@ void main()
     vec3 lDir = skyDirectIsSun(sunElev) ? lightDir0 : moonDir0;
     vec3 eL, eU, eS;
     ncSunBasis(lDir, eL, eU, eS);
+
+    bool isUds = udsCloudModeActive();
+    float udsG1 = 0.75;
+    float udsG2 = 0.10;
+    float udsBlend = 0.60;
+    if(isUds)
+    {
+        UdsTodLighting udsTod = udsEvalTodLighting(sunElev, 0.5, p.rain, p.coverage, p.sunsetWarmth, p.stormBuild);
+        udsG1 = clamp(cam.cloudParams5.x + udsTod.phaseGOffset, 0.08, 0.90);
+        udsG2 = clamp(p.powderEffect - 1.0, -0.80, 0.80);
+        udsBlend = mix(clamp(p.silverStrength, 0.0, 1.0), udsTod.phaseBlend, 0.45);
+    }
 
     vec4 f0, f1, f2, f3, f4, f5;
     float t1Far, localAlbedo, localIceFrac;
@@ -211,9 +234,10 @@ void main()
         {
             float t = 0.0;
             bool hit = false;
-            float rNow = length(pos + vec3(0.0, NC_PLANET_RADIUS, 0.0));
-            float tBot = ncIntersectShell(rNow, dir.y, NC_PLANET_RADIUS + p.bottomHeight);
-            float tTop = ncIntersectShell(rNow, dir.y, NC_PLANET_RADIUS + p.topHeight);
+            vec3 relPos = vec3(pos.x - camAlt.x, pos.y + p.cloudCurvatureRadius, pos.z - camAlt.z);
+            float rNow = length(relPos);
+            float tBot = ncIntersectShell(rNow, dir.y, p.cloudCurvatureRadius + p.bottomHeight);
+            float tTop = ncIntersectShell(rNow, dir.y, p.cloudCurvatureRadius + p.topHeight);
             float tExit = 22000.0;
             if(dir.y >= 0.0 && tTop > 0.0) tExit = min(tExit, tTop);
             else if(dir.y < 0.0 && tBot > 0.0) tExit = min(tExit, tBot);
@@ -251,7 +275,7 @@ void main()
             if(lDir.y > -0.04)
             {
                 float tSun = traceOnlineSunT(pos, camAlt, lDir, p, rng);
-                float c = tp * tSun * evalP1(dot(lDir, dir), localIceFrac);
+                float c = tp * tSun * evalP1(dot(lDir, dir), localIceFrac, isUds, udsG1, udsG2, udsBlend);
                 if(bounce == 0) s2 += c;
                 else s3p += c;
                 float cw = 4.0 * NC_PI * c;
@@ -263,7 +287,7 @@ void main()
             // Bellman Bootstrapping at terminal bounce (bounce == 1)
             if(bounce == 1 && clipmapValid)
             {
-                float hHit = clamp(ncHeight01(pos, p), 0.0, 1.0);
+                float hHit = clamp(ncHeight01(pos, camAlt, p), 0.0, 1.0);
                 vec4 b0 = vec4(0.0);
                 vec4 b1 = vec4(0.0);
                 ncSampleWorldClipmap(pos, hHit, camAlt, clipLight0Tex, clipLight1Tex, b0, b1);
@@ -279,7 +303,7 @@ void main()
                 orderNum += tailOrder * tailW;
                 orderDen += tailW;
             }
-            dir = samplePhaseDir(dir, localIceFrac, rng);
+            dir = samplePhaseDir(dir, localIceFrac, isUds, udsG1, udsG2, udsBlend, rng);
         }
         if(!rayTruncated)
         {
@@ -309,11 +333,11 @@ void main()
     float orderMc = clamp(1.0 - exp(-meanB / 8.0), 0.0, 1.0);
     vec3 yShMc = vec3(shLMc, shUMc, orderMc);
 
-    vec4 delta = clamp(yMc - yPred, vec4(-0.40), vec4(0.40));
-    vec3 deltaSh = clamp(yShMc - yShPred, vec3(-0.25), vec3(0.25));
+    vec4 delta = clamp(yMc - yPred, vec4(-0.22), vec4(0.22));
+    vec3 deltaSh = clamp(yShMc - yShPred, vec3(-0.15), vec3(0.15));
     if(any(isnan(delta)) || any(isinf(delta))) delta = vec4(0.0);
     if(any(isnan(deltaSh)) || any(isinf(deltaSh))) deltaSh = vec3(0.0);
 
-    imageStore(residualGridImg, texCoord, mix(prevRes, delta, 0.05));
-    imageStore(residualShImg, texCoord, mix(prevResSh, vec4(deltaSh, 0.0), 0.05));
+    imageStore(residualGridImg, texCoord, mix(prevRes, delta, 0.025));
+    imageStore(residualShImg, texCoord, mix(prevResSh, vec4(deltaSh, 0.0), 0.025));
 }

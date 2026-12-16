@@ -935,7 +935,8 @@ float giRayMaxDistanceConfigured()
 
         if(raw == nullptr || raw[0] == '\0')
         {
-            return 96.0f;
+            // Zero leaves GI unrestricted unless an explicit profiling cap is set.
+            return 0.0f;
         }
 
         const float parsed = static_cast<float>(std::atof(raw));
@@ -1027,6 +1028,12 @@ void logPerfL10GpuPassWindow(
 
     for(uint32_t scope = 0u; scope < PERF_L10_GPU_SCOPE_COUNT; ++scope)
     {
+        // Preserve the previous aggregate for perf_step0 and historical logs.
+        if(scope == PERF_L10_GPU_B_HEIGHT)
+        {
+            averages << " cloud=" << (g_perfL10GpuPassWindow.sumCloudMs / sampleCount);
+            maxima << " cloud=" << g_perfL10GpuPassWindow.maxCloudMs;
+        }
         averages
             << " " << PERF_L10_GPU_SCOPE_NAMES[scope] << "="
             << std::setprecision(2)
@@ -1151,6 +1158,7 @@ void pollPerfL10GpuTimestampSlot(
     }
 
     double frameMs = 0.0;
+    double cloudMs = 0.0;
 
     for(uint32_t scope = 0u; scope < PERF_L10_GPU_SCOPE_COUNT; ++scope)
     {
@@ -1171,9 +1179,19 @@ void pollPerfL10GpuTimestampSlot(
             g_perfL10GpuPassWindow.maxScopeMs[scope] = scopeMs;
         }
 
+        if(scope >= PERF_L10_GPU_B_HEIGHT && scope < PERF_L10_GPU_B_CLOUD)
+        {
+            cloudMs += scopeMs;
+        }
         frameMs += scopeMs;
     }
 
+    // A window's peak is the largest per-frame sum, not the sum of four peaks.
+    g_perfL10GpuPassWindow.sumCloudMs += cloudMs;
+    if(cloudMs > g_perfL10GpuPassWindow.maxCloudMs)
+    {
+        g_perfL10GpuPassWindow.maxCloudMs = cloudMs;
+    }
     g_perfL10GpuPassWindow.samples += 1u;
     g_perfL10GpuPassWindow.sumFrameMs += frameMs;
 

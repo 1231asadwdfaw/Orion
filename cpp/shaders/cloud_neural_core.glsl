@@ -14,11 +14,11 @@ const float NC_BASE_TILE = 7200.0;
 const float NC_DETAIL_TILE = 1350.0;
 const int NC_CLIP_XZ = 96;
 const int NC_CLIP_Y  = 24;
-const float NC_CLIP_V0 = 120.0; // Cascade 0: 96*120 = 11520 m (+/- 5.76 km)
+const float NC_CLIP_V0 = 180.0; // Cascade 0: 96*180 = 17280 m (+/- 8.64 km)
 const float NC_CLIP_V1 = 640.0; // Cascade 1: 96*640 = 61440 m (+/- 30.72 km)
 const int NC_RES_XZ = 48;
 const int NC_RES_Y  = 12;
-const float NC_RES_V0 = 240.0;  // 48*240 = 11520 m
+const float NC_RES_V0 = 360.0;  // 48*360 = 17280 m
 const float NC_RES_V1 = 1280.0; // 48*1280 = 61440 m
 const float NC_WIND_BASE_SPEED = 12.0;
 
@@ -39,6 +39,11 @@ struct NcCloudParams
     float stormBuild;
     float coverage;
     float sigmaT;
+    // 2026-12-10 每朵云密度随机：sigmaUnit = 每单位云密度的 sigmaT
+    //（= sigmaT / 全局密度），随机开关打开时用它把滑条值换算成 sigmaT。
+    float sigmaUnit;
+    float densityRand;
+    float densityRandMin;
     float noiseScale;
     float cloudType;
     float erosionStrength;
@@ -46,6 +51,7 @@ struct NcCloudParams
     float msStrength;
     float silverSpread;
     float silverStrength;
+    float backlitSilverLining;
     float stormDarkness;
     float lightningStrength;
     float sunsetWarmth;
@@ -73,10 +79,56 @@ struct NcCloudParams
     float sharpness;
     float bottomSmoothHeight;
     float windShearMul;
+    float cloudCurvatureRadius;
+    float l2Coverage;
+    float l2Density;
+    float l2StartH;
+    float l2Scale;
     vec2 anchorXZ;
     float timeSec;
     int viewSteps;
+#ifdef NC_MARCH_DENSITY_PRECOMPUTE
+    // Local to the view shader. Populated after the empty-ray exit.
+    vec2 densityWindDir;
+    vec2 densityWindOffset;
+    float densityViewDistance;
+#endif
 };
+
+// 2026-12-10 每朵云密度随机：约 4.2 km 云团尺度的平滑双线性哈希。
+// 只依赖世界 XZ（已含风偏移），云团移动时浓淡一起移动，不会逐帧闪。
+float ncCloudDensityHash(vec2 p)
+{
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float ncCloudDensityRand01(vec2 pXZ)
+{
+    const float cell = 4200.0;
+    vec2 g = pXZ / cell;
+    vec2 i = floor(g);
+    vec2 f = fract(g);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = ncCloudDensityHash(i);
+    float b = ncCloudDensityHash(i + vec2(1.0, 0.0));
+    float c = ncCloudDensityHash(i + vec2(0.0, 1.0));
+    float d = ncCloudDensityHash(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// 解析当前采样点的 sigmaT：开关关 = 原 p.sigmaT（逐位旧路径）；
+// 开关开 = 云团随机密度（滑条值）→ sigmaT，范围 [densityRandMin, 5.0]。
+float ncResolveSigmaT(NcCloudParams p, vec2 pXZ)
+{
+    if(p.densityRand < 0.5)
+    {
+        return p.sigmaT;
+    }
+    float densityValue = mix(p.densityRandMin, 5.0, ncCloudDensityRand01(pXZ));
+    return p.sigmaUnit * densityValue;
+}
 
 NcCloudParams ncLoadCloudParams()
 {
@@ -89,14 +141,18 @@ NcCloudParams ncLoadCloudParams()
     p.weatherCoupling = clamp(cam.cloudSkyHueParams.w, 0.0, 2.0);
     p.stormBuild = clamp((p.rain * 0.85 + p.thunder * 0.70) * p.weatherCoupling, 0.0, 1.35);
     p.coverage = clamp(mix(cam.cloudParams0.z, 0.94, clamp(p.stormBuild * 0.85, 0.0, 1.0)), 0.05, 0.96);
-    p.sigmaT = 0.026 * (clamp(cam.cloudParams0.w, 0.25, 5.0) / 1.80) * (1.0 + p.stormBuild * 0.35);
-    p.noiseScale = clamp(cam.cloudParams3.z / 0.55, 0.45, 2.5);
+    p.sigmaT = 0.026 * (clamp(cam.cloudParams0.w, 0.10, 15.0) / 1.80) * (1.0 + p.stormBuild * 0.35);
+    p.sigmaUnit = p.sigmaT / max(clamp(cam.cloudParams0.w, 0.10, 15.0), 0.10);
+    p.densityRand = cam.cloudDensityRandParams.x > 0.5 ? 1.0 : 0.0;
+    p.densityRandMin = clamp(cam.cloudDensityRandParams.y, 0.10, 5.0);
+    p.noiseScale = clamp(cam.cloudParams3.z / 0.55, 0.22, 2.5);
     p.cloudType = clamp(cam.cloudParams5.x + p.stormBuild * 0.30, 0.0, 1.0);
     p.erosionStrength = clamp(cam.cloudParams5.y, 0.0, 2.0);
     p.baseErosion = clamp(cam.cloudLightParams2.w, 0.0, 1.5);
     p.msStrength = clamp(cam.cloudParams6.x > 0.001 ? cam.cloudParams6.x : 0.85, 0.0, 1.5);
     p.silverSpread = clamp(cam.cloudLightParams2.y, 0.0, 2.0);
     p.silverStrength = clamp(cam.cloudParams2.z, 0.0, 1.0);
+    p.backlitSilverLining = clamp(cam.cloudParams9.w, 0.0, 2.0);
     p.stormDarkness = clamp(cam.cloudSkyHueParams.x, 0.0, 2.0);
     p.lightningStrength = clamp(cam.cloudSkyHueParams.y, 0.0, 3.0);
     p.sunsetWarmth = clamp(cam.cloudSkyHueParams.z, 0.0, 2.0);
@@ -124,6 +180,12 @@ NcCloudParams ncLoadCloudParams()
     p.sharpness = clamp(cam.cloudLightParams2.z > 0.01 ? cam.cloudLightParams2.z : 0.75, 0.10, 2.00);
     p.bottomSmoothHeight = clamp(cam.cloudShapeParams.x >= 0.0 ? cam.cloudShapeParams.x : 0.22, 0.02, 0.45);
     p.windShearMul = clamp(cam.cloudShapeParams.y >= 0.0 ? cam.cloudShapeParams.y : 1.0, 0.0, 3.0);
+    float curvMul = clamp(cam.cloudShapeParams.w >= 0.5 ? cam.cloudShapeParams.w : 4.5, 1.0, 12.0);
+    p.cloudCurvatureRadius = NC_PLANET_RADIUS / curvMul;
+    p.l2Coverage = clamp(cam.cloudPhiParams.x, 0.0, 1.5);
+    p.l2Density = clamp(cam.cloudPhiParams.y > 0.01 ? cam.cloudPhiParams.y : 0.85, 0.10, 2.0);
+    p.l2StartH = clamp(cam.cloudPhiParams.z >= 0.45 ? cam.cloudPhiParams.z : 0.72, 0.55, 0.85);
+    p.l2Scale = clamp(cam.cloudPhiParams.w > 0.05 ? cam.cloudPhiParams.w : 1.0, 0.40, 2.50);
     p.anchorXZ = cam.cloudParams3.xy;
     p.timeSec = max(uintBitsToFloat(cam.padding), 0.0);
     p.viewSteps = int(clamp(cam.cloudParams2.x, 32.0, 96.0));
@@ -142,11 +204,11 @@ int ncPosMod(int a, int m)
     return int(u % uint(m));
 }
 
-// Numerically stable spherical shell intersection.
+// Numerically stable cancellation-free spherical shell intersection.
 float ncIntersectShell(float originR, float rayDirY, float sphereR)
 {
     float b = originR * rayDirY;
-    float c0 = originR * originR - sphereR * sphereR;
+    float c0 = (originR - sphereR) * (originR + sphereR);
     float d = b * b - c0;
     if(d < 0.0)
     {
@@ -161,11 +223,90 @@ float ncIntersectShell(float originR, float rayDirY, float sphereR)
     return c0 / q;
 }
 
-float ncHeight01(vec3 posAlt, NcCloudParams p)
+// Exact two-root cancellation-free ray-sphere intersection: returns (tNear, tFar) with tNear <= tFar.
+vec2 ncIntersectSphere2(vec3 rayOriginPlanet, vec3 rayDir, float sphereR)
 {
-    float r = length(posAlt + vec3(0.0, NC_PLANET_RADIUS, 0.0));
-    return (r - (NC_PLANET_RADIUS + p.bottomHeight)) / max(p.thickness, 1.0);
+    float originR = length(rayOriginPlanet);
+    float b = dot(rayOriginPlanet, rayDir);
+    float c0 = (originR - sphereR) * (originR + sphereR);
+    float d = b * b - c0;
+    if(d < 0.0)
+    {
+        return vec2(-1.0, -1.0);
+    }
+    float s = sqrt(d);
+    if(b >= 0.0)
+    {
+        float q = -b - s;
+        float tFar = (abs(q) > 1.0e-9) ? (c0 / q) : 0.0;
+        return vec2(q, tFar);
+    }
+    else
+    {
+        float q = -b + s;
+        float tNear = (abs(q) > 1.0e-9) ? (c0 / q) : 0.0;
+        return vec2(tNear, q);
+    }
 }
+
+bool ncComputeCloudShellRange(
+    vec3 rayOriginPlanet,
+    vec3 rayDir,
+    float bottomR,
+    float topR,
+    out float marchStart,
+    out float marchEnd,
+    out bool insideShell)
+{
+    marchStart = 0.0;
+    marchEnd = 0.0;
+    insideShell = false;
+    float originR = length(rayOriginPlanet);
+    vec2 botHit = ncIntersectSphere2(rayOriginPlanet, rayDir, bottomR);
+    vec2 topHit = ncIntersectSphere2(rayOriginPlanet, rayDir, topR);
+    if(originR < bottomR)
+    {
+        if(botHit.y <= 0.0 || topHit.y <= 0.0)
+        {
+            return false;
+        }
+        marchStart = max(botHit.y, 0.0);
+        marchEnd = topHit.y;
+        return marchEnd > marchStart;
+    }
+    else if(originR <= topR)
+    {
+        insideShell = true;
+        marchStart = 0.0;
+        marchEnd = (botHit.x > 0.0) ? min(botHit.x, topHit.y) : topHit.y;
+        return marchEnd > 0.0;
+    }
+    else
+    {
+        if(topHit.y <= 0.0)
+        {
+            return false;
+        }
+        marchStart = max(topHit.x, 0.0);
+        marchEnd = (botHit.x > 0.0) ? min(botHit.x, topHit.y) : topHit.y;
+        return marchEnd > marchStart;
+    }
+}
+
+float ncEffectiveViewDistance(NcCloudParams p)
+{
+    return clamp(max(p.viewDistance, max(p.bottomHeight, 1000.0) * 28.0), 8000.0, 120000.0);
+}
+
+// Cancellation-free camera-centered spherical altitude (eliminates float32 R_planet^2 precision jitter at far range)
+float ncHeight01(vec3 posAlt, vec3 camAlt, NcCloudParams p)
+{
+    vec2 dXZ = posAlt.xz - camAlt.xz;
+    float alt = posAlt.y + dot(dXZ, dXZ) / (2.0 * p.cloudCurvatureRadius + max(posAlt.y, -1000.0));
+    return (alt - p.bottomHeight) / max(p.thickness, 1.0);
+}
+
+#include "cloud_uds_core.glsl"
 
 float ncHeightProfile(float h, float ct, float profileCurve, float bottomSmoothHeight)
 {
@@ -191,7 +332,7 @@ void ncSunBasis(vec3 lDir, out vec3 eL, out vec3 eU, out vec3 eS)
 
 // Seamless mesoscale sky partitioning across [0,1)^2 periodic weather tile:
 // returns normalized regime weights (wCum, wCbAnvil, wStratWave, wAltoLenticular).
-// Mode 0 = clean natural cumulus; Mode 5 = sunset 2-layer framed cumulus.
+// Mode 0 = clean natural cumulus; Mode 5 = sunset framed cumulus + upper alto.
 vec4 ncEvalSkyRegimeWeights(vec2 mapUv, int morphMode)
 {
     if(morphMode == 0) return vec4(1.0, 0.0, 0.0, 0.0);
@@ -224,20 +365,43 @@ float ncSampleDensity(
     sampler2D cloudMapTex,
     sampler3D baseTex,
     sampler3D detailTex,
-    out float outH01)
+    out float outH01
+#ifdef NC_MARCH_WEATHER_REUSE
+    , out float weatherSkip
+#endif
+    )
 {
-    outH01 = ncHeight01(posAlt, p);
+    if(udsCloudModeActive())
+    {
+#ifdef NC_MARCH_WEATHER_REUSE
+        return udsSampleDensity(posAlt, camAlt, detailMip, simpleMode, p, cloudMapTex, baseTex, detailTex, outH01, weatherSkip);
+#else
+        return udsSampleDensity(posAlt, camAlt, detailMip, simpleMode, p, cloudMapTex, baseTex, detailTex, outH01);
+#endif
+    }
+#ifdef NC_MARCH_WEATHER_REUSE
+    weatherSkip = 0.0;
+#endif
+    outH01 = ncHeight01(posAlt, camAlt, p);
     if(outH01 <= 0.0 || outH01 >= 1.0)
     {
         return 0.0;
     }
 
+#ifdef NC_MARCH_DENSITY_PRECOMPUTE
+    vec2 windDir = p.densityWindDir;
+    vec2 windUV = p.densityWindOffset;
+#else
     vec2 windDir = windDirXZ();
     vec2 windUV = ncWindOffsetXZ(p.timeSec);
+#endif
     vec2 pXZ = posAlt.xz - windUV - windDir * (outH01 * (260.0 * p.windShearMul));
 
     vec2 mapUv = pXZ / (NC_WEATHER_TILE * p.weatherScale) + 0.5;
     vec4 cmap = textureLod(cloudMapTex, mapUv, 0.0);
+#ifdef NC_MARCH_WEATHER_REUSE
+    weatherSkip = cmap.a;
+#endif
     float cov = clamp(cmap.r, 0.0, 1.0);
     if(cov <= 0.05)
     {
@@ -418,65 +582,27 @@ float ncSampleDensity(
     float ramp = mix(0.85, 1.45, smoothstep(0.0, 0.28, outH01));
     float df = 1.0 - smoothstep(0.52, 0.98, distFrac);
     float distFade = df * mix(0.60, 1.0, df);
-    float finalDensity = density * ramp * distFade * p.sigmaT;
+    float sigmaT = ncResolveSigmaT(p, pXZ);
+    float finalDensity = density * ramp * distFade * sigmaT;
     if(p.virgaStrength > 0.01 && (p.rain > 0.15 || p.thunder > 0.15) && outH01 < 0.24 && cov > 0.42)
     {
         float virgaMask = smoothstep(0.24, 0.02, outH01) * smoothstep(0.42, 0.78, cov) * clamp(max(p.rain, p.thunder), 0.0, 1.0);
-        finalDensity += virgaMask * p.virgaStrength * 0.22 * smoothstep(0.30, 0.80, b.a) * distFade * p.sigmaT;
+        finalDensity += virgaMask * p.virgaStrength * 0.22 * smoothstep(0.30, 0.80, b.a) * distFade * sigmaT;
     }
     return finalDensity;
 }
 
-float ncLayer2Strength(NcCloudParams p)
+#ifdef NC_MARCH_WEATHER_REUSE
+// Shadow probes need only density. Keep their call sites and outputs unchanged.
+float ncSampleDensity(vec3 posAlt, vec3 camAlt, float detailMip, bool simpleMode,
+    NcCloudParams p, sampler2D cloudMapTex, sampler3D baseTex, sampler3D detailTex,
+    out float outH01)
 {
-    if(p.morphMode == 5) return clamp(max(p.waveDeckStrength, 1.15), 0.5, 2.0);
-    if(p.morphMode == 3 || p.morphMode == 4) return clamp(p.waveDeckStrength, 0.0, 2.0);
-    return clamp(p.waveDeckStrength * 0.85, 0.0, 1.8);
+    float unusedSkip;
+    return ncSampleDensity(posAlt, camAlt, detailMip, simpleMode, p,
+        cloudMapTex, baseTex, detailTex, outH01, unusedSkip);
 }
-
-// Ultra-fast thin upper Layer 2 (broken altocumulus / fiery sunset mackerel deck).
-// Uses only 1 cloudMapTex tap + 1 baseTex tap (no detailTex) for <0.15 ms cost.
-float ncSampleLayer2Density(
-    vec3 posAlt,
-    vec3 camAlt,
-    NcCloudParams p,
-    sampler2D cloudMapTex,
-    sampler3D baseTex,
-    float l2Bot,
-    float l2Thick,
-    out float outH2)
-{
-    outH2 = (length(posAlt + vec3(0.0, NC_PLANET_RADIUS, 0.0)) - (NC_PLANET_RADIUS + l2Bot)) / max(l2Thick, 1.0);
-    if(outH2 <= 0.0 || outH2 >= 1.0)
-    {
-        return 0.0;
-    }
-    float l2Str = ncLayer2Strength(p);
-    if(l2Str <= 0.01)
-    {
-        return 0.0;
-    }
-
-    vec2 windDir = windDirXZ();
-    vec2 windUV = ncWindOffsetXZ(p.timeSec);
-    vec2 pXZ = posAlt.xz - windUV * 1.15 - windDir * (outH2 * 320.0 * p.windShearMul);
-    vec2 mapUv = pXZ / (NC_WEATHER_TILE * p.weatherScale) + 0.5;
-    float cov = clamp(textureLod(cloudMapTex, mapUv, 0.0).r, 0.0, 1.0);
-
-    float env = pow(max(sin(clamp(outH2, 0.0, 1.0) * NC_PI), 0.0), 1.25);
-    vec3 bUvw = vec3(pXZ.x / (NC_BASE_TILE * 0.78), (outH2 * l2Thick) / (NC_BASE_TILE * 0.45), pXZ.y / (NC_BASE_TILE * 0.78));
-    vec4 b = textureLod(baseTex, bUvw, 0.6);
-
-    float crossCoord = dot(pXZ, vec2(-windDir.y, windDir.x));
-    float wave = 0.5 + 0.5 * sin(crossCoord * (6.2831853 / (1150.0 * p.weatherScale)) + (b.r - 0.5) * 2.1);
-    float patchMask = smoothstep(0.24, 0.72, mix(b.r, cov, 0.35));
-    float ridge = ncRemap01(mix(b.g, b.a, 0.45) * mix(0.55, 1.18, wave), 0.38, 0.86);
-
-    float distToCam = length(posAlt - camAlt);
-    float distFrac = clamp(distToCam / max(p.viewDistance, 4000.0), 0.0, 1.0);
-    float df = 1.0 - smoothstep(0.55, 0.98, distFrac);
-    return clamp(ridge * patchMask * env * df * l2Str * (p.sigmaT * 0.52), 0.0, p.sigmaT * 0.85);
-}
+#endif
 
 // ---- World-Space 2-Cascade Toroidal Clipmap (96 x 48 x 96: Cascade 0 [0..23] @ 160m, Cascade 1 [24..47] @ 640m) ----
 void ncSampleWorldClipmap(
@@ -493,25 +619,29 @@ void ncSampleWorldClipmap(
     float halfSpan0 = float(NC_CLIP_XZ) * 0.5 * NC_CLIP_V0;
     float halfSpan1 = float(NC_CLIP_XZ) * 0.5 * NC_CLIP_V1;
     float edge0 = max(abs(posAlt.x - snap0.x), abs(posAlt.z - snap0.y)) / halfSpan0;
-    float edge1 = max(abs(posAlt.x - snap1.x), abs(posAlt.z - snap1.y)) / halfSpan1;
+
+    vec2 rel1 = posAlt.xz - snap1;
+    float r1 = length(rel1);
+    float maxR1 = halfSpan1 * 0.90;
+    vec2 clampedXZ1 = (r1 > maxR1) ? (snap1 + rel1 * (maxR1 / max(r1, 1.0))) : posAlt.xz;
 
     float hClamped = clamp(h01, 0.0, 1.0);
     vec2 uw0 = fract(posAlt.xz / (float(NC_CLIP_XZ) * NC_CLIP_V0));
-    vec2 uw1 = fract(posAlt.xz / (float(NC_CLIP_XZ) * NC_CLIP_V1));
+    vec2 uw1 = fract(clampedXZ1 / (float(NC_CLIP_XZ) * NC_CLIP_V1));
     float v0 = (0.5 + hClamped * float(NC_CLIP_Y - 1)) / float(NC_CLIP_Y * 2);
     float v1 = (float(NC_CLIP_Y) + 0.5 + hClamped * float(NC_CLIP_Y - 1)) / float(NC_CLIP_Y * 2);
 
     vec3 uvw0 = vec3(uw0.x, v0, uw0.y);
     vec3 uvw1 = vec3(uw1.x, v1, uw1.y);
 
-    if(edge0 < 0.86)
+    if(edge0 < 0.80)
     {
         outL0 = textureLod(clip0Tex, uvw0, 0.0);
         outL1 = textureLod(clip1Tex, uvw0, 0.0);
     }
     else if(edge0 < 0.96)
     {
-        float blend = smoothstep(0.86, 0.96, edge0);
+        float blend = smoothstep(0.80, 0.96, edge0);
         vec4 c0L0 = textureLod(clip0Tex, uvw0, 0.0);
         vec4 c0L1 = textureLod(clip1Tex, uvw0, 0.0);
         vec4 c1L0 = textureLod(clip0Tex, uvw1, 0.0);
@@ -523,13 +653,6 @@ void ncSampleWorldClipmap(
     {
         outL0 = textureLod(clip0Tex, uvw1, 0.0);
         outL1 = textureLod(clip1Tex, uvw1, 0.0);
-    }
-
-    if(edge1 > 0.92)
-    {
-        float farFade = smoothstep(0.92, 1.0, edge1);
-        outL0 = mix(outL0, vec4(1.0, 0.04, 0.14, 0.0), farFade);
-        outL1 = mix(outL1, vec4(mix(0.35, 0.70, hClamped), 0.35, 0.0, 0.0), farFade);
     }
 }
 
@@ -550,6 +673,14 @@ float ncEvalDualHG(float mu, float gf, float gb, float wf)
 // plus omega=0.999 energy-restored high-order diffuse reflection on sunlit anti-solar faces.
 vec4 ncComputeV5Phases(float cosTheta, float silverSpread, float phaseFloor)
 {
+    if(udsCloudModeActive())
+    {
+        float u1 = ncEvalDualHG(cosTheta, 0.75, 0.10, 0.60);
+        float u2 = ncEvalDualHG(cosTheta, 0.45, -0.15, 0.55);
+        float u3p = NC_INV_4PI * 1.25;
+        float uSilver = ncHG(cosTheta, 0.85);
+        return vec4(max(u1, phaseFloor), max(u2, phaseFloor), max(u3p, phaseFloor), uSilver);
+    }
     float p1 = ncEvalDualHG(cosTheta, 0.72, -0.42, 0.62);
     float p2 = ncEvalDualHG(cosTheta, 0.48, -0.28, 0.50);
     float backBias = 1.0 + 0.30 * smoothstep(0.15, -0.85, cosTheta);
@@ -602,11 +733,13 @@ void ncComputeV11MiePhases(
 // v15 Physical conditioning (matches train_v15.cpp 1:1, includes altitude ice-glaciation)
 void ncComputePhysicalConditioning(float h01, NcCloudParams p, vec4 reg, out float outAlbedo, out float outIceFrac)
 {
-    float stormFactor = clamp(p.stormDarkness * 0.55 + p.stormBuild * 0.45, 0.0, 1.35);
-    outAlbedo = clamp(mix(0.9985, 0.84, clamp((1.0 - smoothstep(0.05, 0.78, h01)) * stormFactor * 0.72, 0.0, 1.0)), 0.82, 0.9985);
+    float clearStormAtten = clamp(p.stormDarkness, 0.0, 2.0) * 0.14;
+    float weatherStormAtten = clamp(p.stormBuild * (0.55 + 0.35 * p.stormDarkness), 0.0, 1.0) * 0.72;
+    float stormAmt = clamp(clearStormAtten + weatherStormAtten, 0.0, 1.0);
+    outAlbedo = clamp(mix(0.9985, 0.85, (1.0 - smoothstep(0.06, 0.76, h01)) * stormAmt), 0.84, 0.9985);
     float baseIce = smoothstep(0.54, 0.92, h01) * (0.30 + 0.65 * clamp(p.anvilStrength * 0.5 + reg.y * 0.6, 0.0, 1.0)) + reg.w * 0.45;
     float altKm = (p.bottomHeight + h01 * p.thickness) * 0.001;
-    float altIce = smoothstep(5.0, 7.8, altKm) * 0.85;
+    float altIce = smoothstep(5.8, 8.5, altKm) * 0.85;
     outIceFrac = clamp(max(baseIce, altIce), 0.0, 1.0);
 }
 

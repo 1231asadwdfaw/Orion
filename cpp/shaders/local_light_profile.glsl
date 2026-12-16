@@ -48,6 +48,22 @@ const uint LOCAL_LIGHT_PROFILE_MASK = 31u;
 // rt_vpt_irradiance.comp 7/11、vol_restir*.comp 9..10 / 12..13）。
 // =============================================================================
 
+// Only modulate evaluated radiance. Proposal weights and cached visibility stay stable.
+// The same world cell drives the visible emitter, surface and fog lighting.
+float flameIntensity(uint kind, ivec3 cell)
+{
+    if (kind != 1u && kind != 5u && kind != 23u &&
+        kind != 3u && kind != 4u && kind != 7u && kind != 8u) return 1.0;
+    uint h = uint(cell.x)*0x8da6b343u ^ uint(cell.y)*0xd8163841u ^ uint(cell.z)*0xcb1ab31fu;
+    h ^= h >> 16u;
+    float phase = float(h & 65535u) * (1.0 / 65536.0);
+    float t = uintBitsToFloat(cam.padding) * (0.88 + 0.24 * float((h >> 16u) & 255u) / 255.0);
+    vec2 wave = abs(fract(t * vec2(1.63, 4.17) + vec2(phase,phase*7.31)) * 2.0 - 1.0);
+    wave = wave * wave * (3.0 - 2.0*wave);
+    float strength = kind == 23u ? 0.095 : (kind == 1u || kind == 5u ? 0.068 : 0.082);
+    return 1.0 + strength * dot(wave - 0.5, vec2(1.38,0.62));
+}
+
 uint localLightProfileIndex(uint typeCode)
 {
     return typeCode & LOCAL_LIGHT_PROFILE_MASK;
@@ -92,6 +108,22 @@ float localLightProfileBrightness(uint typeCode, float emissionLevel)
 bool localLightProfilePointLike(uint typeCode)
 {
     return cam.localLightProfileB[localLightProfileIndex(typeCode)].y > 0.5;
+}
+
+bool vptLocalEmitterShapeShadowEnabled()
+{
+    return cam.localLightProfileB[0].z > 0.5;
+}
+
+bool vptEmitterUsesShapeShadow(uint typeCode)
+{
+    const uint mask =
+        (1u << 0u)  | (1u << 1u)  | (1u << 2u)  | (1u << 3u)  |
+        (1u << 5u)  | (1u << 6u)  | (1u << 7u)  | (1u << 9u)  |
+        (1u << 10u) | (1u << 14u) | (1u << 16u) | (1u << 17u) |
+        (1u << 23u) | (1u << 24u) | (1u << 25u) | (1u << 26u) |
+        (1u << 28u);
+    return (mask & (1u << (typeCode & 31u))) != 0u;
 }
 
 #endif

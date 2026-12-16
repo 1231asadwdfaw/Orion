@@ -47,16 +47,14 @@ layout(location = 6) flat out uint vAtlasTileId;
 layout(location = 7) flat out uint vMatId;
 layout(location = 8) flat out float vAux;
 
-const uint kCornerMap[6] = uint[6](0u, 1u, 2u, 0u, 2u, 3u);
-
 void main()
 {
     OrionLodSliceMeta sm = sliceTable.slices[uint(gl_InstanceIndex)];
     uint firstQuad = floatBitsToUint(sm.yStepLodFirstQuad.z);
 
     uint vIdx = uint(gl_VertexIndex);
-    uint quadIdx = firstQuad + (vIdx / 6u);
-    uint corner = kCornerMap[vIdx % 6u];
+    uint quadIdx = firstQuad + (vIdx >> 2u);
+    uint corner = vIdx & 3u;
 
     uvec2 q = quadPool.quads[quadIdx];
     uint w0 = q.x;

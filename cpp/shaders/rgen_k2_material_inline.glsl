@@ -10,7 +10,10 @@
 // (binding 17)/glass_tint/water_wave_field rgen 侧已有，不重复。
 
 // ---- 图集布局（rt_test.rchit 452-472 原样）----
+#ifndef ORION_BLOCK_ATLAS_DEFINED
+#define ORION_BLOCK_ATLAS_DEFINED
 layout(binding = 3, set = 0) uniform sampler2D blockAtlas;
+#endif
 // 2026-10-06：实体纹理槽 16 → 32。容量 16 时槽表常年满载，一帧内新出现的纹理
 // **必然**拿不到槽而被丢弃（第一人称手、末地传送门就是这么消失的）。最后一项
 // 留给本地玩家身体代理，普通实体纹理用 1..(N-1)。
@@ -34,7 +37,10 @@ layout(binding = 49, set = 0) uniform sampler2D dhBlockRatioAtlas;
 
 // rchit 1039-1040 原样：pom/atlas helper 段要用的法线/高光图集。
 layout(binding = 4, set = 0) uniform sampler2D normalAtlas;
+#ifndef ORION_SPECULAR_ATLAS_DEFINED
+#define ORION_SPECULAR_ATLAS_DEFINED
 layout(binding = 5, set = 0) uniform sampler2D specularAtlas;
+#endif
 
 // ---- 顶点家族（rt_test.rchit 87-201 原样，去掉 CameraProperties）----
 struct Vertex {

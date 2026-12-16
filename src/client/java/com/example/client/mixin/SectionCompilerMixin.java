@@ -10,6 +10,7 @@ import com.example.client.compat.FarFieldGate;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.SectionCompiler;
 import net.minecraft.client.renderer.chunk.SectionCopy;
+import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -17,6 +18,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.StainedGlassBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.util.BitStorage;
 import org.lwjgl.system.MemoryUtil;
@@ -1345,10 +1347,14 @@ public class SectionCompilerMixin {
                     translucentMarker >= 2
             ) {
 
-                final boolean glassConnect =
-                        glassConnectCandidate &&
-                                isGlassFamilyMarker(translucentMarker);
-
+                // CTM already selected the complete tile for stained/tinted/other blocks.
+                // However, clear glass (Blocks.GLASS / GLASS_PANE) CTM tiles (e.g. SPBR-21
+                // 20_glass/0..46.png) still carry alpha==0 cutout interiors and alpha==255
+                // streaks; bypassing flatGlassWindow / remapClearGlassCleanUv re-introduces
+                // the §41.1 alpha-0 clear-glass noise and clears GLASS_FLAT_CUBE_BIT.
+                // Always keep flatGlassWindow + clean UV remap + glassConnect for clear glass.
+                final boolean ctm = com.example.client.ctm.ConnectedTextures.isConnectedUv(
+                        (u[0]+u[1]+u[2]+u[3])*0.25f, (v[0]+v[1]+v[2]+v[3])*0.25f);
                 final boolean flatGlassWindow =
                         translucentMarker == RT_MARKER_GENERIC_TRANSLUCENT &&
                                 isFlatGlassOwner(
@@ -1356,6 +1362,16 @@ public class SectionCompilerMixin {
                                         ownerCandidateA,
                                         ownerCandidateB
                                 );
+
+                // Remap clear glass (Blocks.GLASS / GLASS_PANE) UVs to the non-cutout white_stained_glass
+                // atlas rect to eliminate alpha-0 noise while preserving marker=2 (vec3(1.0) colorless
+                // transmission) and GLASS_FLAT_CUBE_BIT.
+                final boolean remapClearGlassCleanUv =
+                        flatGlassWindow && PBRAtlasStorage.clearGlassCleanUvValid;
+
+                final boolean glassConnect = (!ctm || remapClearGlassCleanUv) &&
+                        glassConnectCandidate &&
+                                isGlassFamilyMarker(translucentMarker);
 
                 final int connectMask = glassConnect
                         ? computeGlassConnectMask(
@@ -1375,11 +1391,6 @@ public class SectionCompilerMixin {
                         )
                         : 0;
 
-                // Remap clear glass (Blocks.GLASS / GLASS_PANE) UVs to the non-cutout white_stained_glass
-                // atlas rect to eliminate alpha-0 noise while preserving marker=2 (vec3(1.0) colorless
-                // transmission) and GLASS_FLAT_CUBE_BIT.
-                final boolean remapClearGlassCleanUv =
-                        flatGlassWindow && PBRAtlasStorage.clearGlassCleanUvValid;
                 final int glassPadValue =
                         connectMask |
                                 (flatGlassWindow ? GLASS_FLAT_CUBE_BIT : 0);
@@ -1809,7 +1820,67 @@ public class SectionCompilerMixin {
             return 22;
         }
 
+        // copper_lantern / waxed_*_copper_lantern (sea_lantern & jack_o_lantern already matched in switch)
+        if (path.endsWith("_lantern")) {
+            return 2;
+        }
+
         return 0;
+    }
+
+    private static int encodeEmitterHorizontalFacingPose(Direction dir) {
+        return switch (dir) {
+            case NORTH -> 2;
+            case SOUTH -> 3;
+            case WEST -> 4;
+            case EAST -> 5;
+            default -> 0;
+        };
+    }
+
+    private static int encodeEmitterShapePose(BlockState state, int typeCode) {
+        switch (typeCode) {
+            case 2:
+            case 6:
+                if (state.hasProperty(BlockStateProperties.HANGING)) {
+                    return state.getValue(BlockStateProperties.HANGING) ? 2 : 1;
+                }
+                return 0;
+            case 1:
+            case 5:
+            case 9:
+                if (state.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
+                    return encodeEmitterHorizontalFacingPose(
+                            state.getValue(BlockStateProperties.HORIZONTAL_FACING));
+                }
+                return 1;
+            case 16:
+            case 26:
+                if (state.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
+                    return encodeEmitterHorizontalFacingPose(
+                            state.getValue(BlockStateProperties.HORIZONTAL_FACING));
+                }
+                return 0;
+            case 17:
+                if (state.hasProperty(BlockStateProperties.FACING)) {
+                    return switch (state.getValue(BlockStateProperties.FACING)) {
+                        case UP -> 1;
+                        case DOWN -> 2;
+                        case NORTH -> 3;
+                        case SOUTH -> 4;
+                        case WEST -> 5;
+                        case EAST -> 6;
+                    };
+                }
+                return 0;
+            case 23:
+                if (state.hasProperty(BlockStateProperties.CANDLES)) {
+                    return Math.max(1, Math.min(4, state.getValue(BlockStateProperties.CANDLES)));
+                }
+                return 1;
+            default:
+                return 0;
+        }
     }
 
     /**
@@ -1988,7 +2059,7 @@ public class SectionCompilerMixin {
                     state.is(net.minecraft.tags.BlockTags.CROPS)) {
                 return true;
             }
-            return block instanceof net.minecraft.world.level.block.BushBlock
+            return block instanceof net.minecraft.world.level.block.VegetationBlock
                     || block instanceof net.minecraft.world.level.block.CropBlock
                     || block instanceof net.minecraft.world.level.block.SaplingBlock
                     || block instanceof net.minecraft.world.level.block.VineBlock
@@ -2287,7 +2358,9 @@ public class SectionCompilerMixin {
             final int glassMarker = getTrackedGlassMarker(state);
 
             // 复用 #2 的单值布局函数：它给出的就是"无 VPT 颜色贡献"时的完整字。
-            wordById[id] = rtx$singleStateVoxelWord(state, emission, glassMarker);
+            // Match the scalar path: guide exits must distinguish air from panes.
+            wordById[id] = state.isAir() ? VLI_VOXEL_EMPTY
+                    : rtx$singleStateVoxelWord(state, emission, glassMarker);
             emissionById[id] = emission;
             glassById[id] = glassMarker;
             stainedById[id] = glassMarker >= 3 && glassMarker <= 18;
@@ -2302,7 +2375,7 @@ public class SectionCompilerMixin {
             int word = wordById[id];
 
             // 染色玻璃固定用染料色（与循环体一致）；其余才叠加 VPT 颜色。
-            if (!stainedById[id]) {
+            if (word != VLI_VOXEL_EMPTY && !stainedById[id]) {
                 final int contribution = vptCount[voxel];
                 if (contribution != 0) {
                     final int denominator = contribution * 255;
@@ -2333,6 +2406,53 @@ public class SectionCompilerMixin {
         }
 
         return true;
+    }
+
+    // Non-emitting class 2 only. Bits 27..31 otherwise belong to emitter
+    // pose or partial coverage. A pane is not a full contacting volume.
+    // Must match glassContactProfile() in rgen_glass_primary.glsl.
+    // Bits 6..10 are a light type only if emission != 0. No change to
+    // partial coverage, glass contact, emitter pose, or baked RGB fields.
+    private static final java.util.concurrent.ConcurrentHashMap<Block,Integer> SSS_PROFILES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static int rtx$scatterType(BlockState state) {
+        if (state.isAir()) return 0;
+        return SSS_PROFILES.computeIfAbsent(state.getBlock(), block -> {
+            String id = BuiltInRegistries.BLOCK.getKey(block).getPath();
+            return switch (id) {
+                case "snow", "snow_block", "powder_snow" -> 1;
+                case "honeycomb_block", "candle", "candle_cake" -> 2;
+                case "red_mushroom", "brown_mushroom", "red_mushroom_block",
+                     "brown_mushroom_block", "mushroom_stem", "shroomlight",
+                     "warped_fungus", "crimson_fungus" -> 3;
+                case "amethyst_block", "budding_amethyst", "amethyst_cluster" -> 4;
+                case "packed_ice", "blue_ice", "ice", "frosted_ice" -> 5;
+                case "slime_block" -> 6;
+                case "honey_block" -> 7;
+                case "vine", "short_grass", "tall_grass", "fern", "large_fern",
+                     "weeping_vines", "twisting_vines", "cave_vines", "cave_vines_plant",
+                     "bamboo", "sugar_cane", "cactus", "lily_pad", "big_dripleaf",
+                     "small_dripleaf", "pink_petals", "moss_block", "moss_carpet",
+                     "azalea", "flowering_azalea" -> 8;
+                default -> (id.endsWith("_candle") || id.endsWith("_candle_cake")) ? 2
+                        : id.endsWith("_amethyst_bud") ? 4
+                        : id.endsWith("_leaves") ? 8 : 0;
+            };
+        });
+    }
+
+    private static int rtx$contactMedium(BlockState state, int voxelClass) {
+        if (voxelClass != VLI_VOXEL_TRANSLUCENT) return 0;
+        final Block block = state.getBlock();
+        if (block == Blocks.GLASS || block instanceof StainedGlassBlock) return 1;
+        int marker = getTranslucentMarker(state);
+        if (marker >= RT_MARKER_TINTED_GLASS && marker <= RT_MARKER_HONEY) {
+            return marker - RT_MARKER_TINTED_GLASS + 2;
+        }
+        // Tag 6 = clear glass pane (unused by GlassLightGuide [1] and glassContactProfile [1..5]);
+        // lets Vli.cpp pack exact per-section optical-lens AABBs for lossless caustic culling.
+        return block == Blocks.GLASS_PANE ? 6 : 0;
     }
 
     // 2026-11-04（#2）：整段同值时的体素字。
@@ -2389,7 +2509,10 @@ public class SectionCompilerMixin {
 
         final int typeCode = emissionClamped > 0
                 ? classifyLocalLightType(state)
-                : 0;
+                : rtx$scatterType(state);
+        final int upperBits5 = (voxelClass == VLI_VOXEL_PARTIAL)
+                ? partialTransmission
+                : (emissionClamped > 0 ? encodeEmitterShapePose(state, typeCode) : rtx$contactMedium(state, voxelClass));
 
         return voxelClass
                 | (emissionClamped << 2)
@@ -2398,7 +2521,7 @@ public class SectionCompilerMixin {
                 | (g5 << 16)
                 | (b5 << 21)
                 | (stainedGlass ? VLI_STAINED_GLASS_BIT : 0)
-                | (partialTransmission << VLI_PARTIAL_SHIFT);
+                | (upperBits5 << VLI_PARTIAL_SHIFT);
     }
 
     private static int uploadSectionVoxelLight(
@@ -2650,7 +2773,7 @@ public class SectionCompilerMixin {
                         final int typeCode =
                                 emissionClamped > 0
                                         ? classifyLocalLightType(blockState)
-                                        : 0;
+                                        : rtx$scatterType(blockState);
 
                         final int voxelIndex =
                                 localX + SECTION_EDGE * (
@@ -2684,6 +2807,10 @@ public class SectionCompilerMixin {
                             b5 = ((rgb & 0xFF) * 31 + 127) / 255;
                         }
 
+                        final int upperBits5 = (voxelClass == VLI_VOXEL_PARTIAL)
+                                ? partialTransmission
+                                : (emissionClamped > 0 ? encodeEmitterShapePose(blockState, typeCode) : rtx$contactMedium(blockState, voxelClass));
+
                         final int voxelWord =
                                 voxelClass |
                                         (emissionClamped << 2) |
@@ -2692,7 +2819,7 @@ public class SectionCompilerMixin {
                                         (g5 << 16) |
                                         (b5 << 21) |
                                         (stainedGlass ? VLI_STAINED_GLASS_BIT : 0) |
-                                        (partialTransmission << VLI_PARTIAL_SHIFT);
+                                        (upperBits5 << VLI_PARTIAL_SHIFT);
 
                         voxelBuffer.putInt(voxelWord);
 
@@ -2700,6 +2827,9 @@ public class SectionCompilerMixin {
                 }
             }
 
+            if (trackedGlassBlocks >= 3 && emissiveVoxelCount > 0) {
+                com.example.client.access.GlassLightGuide.bake(voxelBuffer);
+            }
             SC_VOXEL_LOOP_NANOS.addAndGet(System.nanoTime() - scTLoop);
 
             final long scTVoxelJni = System.nanoTime();

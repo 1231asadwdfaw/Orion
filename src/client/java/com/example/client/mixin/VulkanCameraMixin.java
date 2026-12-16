@@ -2,6 +2,7 @@ package com.example.client.mixin;
 
 import com.example.vulkan.NativeVulkan;
 import com.example.client.RRFovState;
+import com.example.client.config.RTXSettingsConfig;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
@@ -51,6 +52,20 @@ public class VulkanCameraMixin {
     private final com.mojang.blaze3d.vertex.PoseStack bobPoseStack = new com.mojang.blaze3d.vertex.PoseStack();
     private final Matrix4f bobMatrix = new Matrix4f();
     private final Matrix4f bobInv = new Matrix4f();
+    // 2026-12-06 原版反胃 / 下界传送门的画面扭曲（见 onRenderLevel 里 nauseaWarpInv 的注释）。
+    // 回退：改 false ⇒ viewInverse 与改动前逐位一致。
+    private static final boolean NAUSEA_WARP_ENABLED = true;
+    private static final org.joml.Vector3fc NAUSEA_WARP_AXIS = new org.joml.Vector3f(
+            0.0f, net.minecraft.util.Mth.SQRT_OF_TWO / 2.0f, net.minecraft.util.Mth.SQRT_OF_TWO / 2.0f);
+    private final Matrix4f nauseaWarpInv = new Matrix4f();
+    // 2026-12-06 镜头效果状态（自动对焦 / 热浪 / 雨镜），逐帧平滑
+    private float camFxFocusSmooth = 24.0f;
+    private float camFxHeatSmooth = 0.0f;
+    private float camFxWetSmooth = 0.0f;
+    private float camFxLavaProbe = 0.0f;
+    private long camFxLavaProbeAt = 0L;
+    private long camFxLastUpdateNanos = 0L;
+    private boolean camFxStateZeroed = false;
     private final float[] handRotationArray = new float[16];
 
     private int frameCount = 0;
@@ -633,6 +648,36 @@ public class VulkanCameraMixin {
             bobInv.identity();
         }
 
+        // 2026-12-06 原版反胃 / 下界传送门扭曲：原版 GameRenderer.renderLevel 在投影副本上
+        // 做 P·Bob·W，W = R(θ)·S(1/h, 1, 1)·R(−θ)（轴 (0, √2/2, √2/2)，θ = spinningEffectAngle）。
+        // RT 拿的是 cameraState.projectionMatrix 原件（没有 W）⇒ 扭曲此前整段丢失。
+        // 原版 clip = P·Bob·W·V·x ⇒ x = V⁻¹·W⁻¹·Bob⁻¹·P⁻¹·clip，所以 W⁻¹ 插在 rotInv 与 bobInv 之间；
+        // W 不含平移 ⇒ viewInverse[3]（相机位置）不变。手部按同一个 viewInverse 落位，
+        // 射线也用它 ⇒ 两者抵消，手不被扭曲（与原版一致：renderItemInHand 不吃 W）。
+        nauseaWarpInv.identity();
+        if (NAUSEA_WARP_ENABLED &&
+                replayPose == null &&
+                this.gameRenderState.optionsRenderState != null &&
+                this.gameRenderState.levelRenderState.playerRenderState != null) {
+            final net.minecraft.client.renderer.state.level.PlayerRenderState playerState =
+                    this.gameRenderState.levelRenderState.playerRenderState;
+            final float screenEffectScale =
+                    this.gameRenderState.optionsRenderState.screenEffectScale;
+            final float warp = Math.max(
+                    playerState.portalEffectIntensity,
+                    playerState.nauseaEffectIntensity) * screenEffectScale * screenEffectScale;
+            if (warp > 0.0f) {
+                float h = 5.0f / (warp * warp + 5.0f) - warp * 0.04f;
+                h *= h;
+                final float angle = playerState.spinningEffectAngle * 0.017453292f;
+                // W⁻¹ = R(θ)·S(h, 1, 1)·R(−θ)
+                nauseaWarpInv
+                        .rotation(angle, NAUSEA_WARP_AXIS)
+                        .scale(h, 1.0f, 1.0f)
+                        .rotate(-angle, NAUSEA_WARP_AXIS);
+            }
+        }
+
         tempViewInv
                 .translation(
                         (float) pos.x,
@@ -640,6 +685,7 @@ public class VulkanCameraMixin {
                         (float) pos.z
                 )
                 .mul(rotInv)
+                .mul(nauseaWarpInv)
                 .mul(bobInv);
 
         tempViewInv.get(viewInvArray);
@@ -651,6 +697,7 @@ public class VulkanCameraMixin {
         EntityRtCapture.setHandCameraState(
                 viewRotArray,
                 viewInvArray,
+                cameraState.pos,
                 effectiveFovDegrees,
                 cameraState.hudFov
         );
@@ -720,13 +767,12 @@ public class VulkanCameraMixin {
             );
         }
 
-        float overworldTimePhase =
-                this.minecraft.level == null
-                        ? 0.0f
-                        : (float) Math.floorMod(
-                        this.minecraft.level.getOverworldClockTime(),
-                        24000L
-                ) / 24000.0f;
+        long worldTicks = this.minecraft.level == null ? 0L : this.minecraft.level.getOverworldClockTime();
+        float overworldTimePhase = Math.floorMod(worldTicks, 24000L) / 24000.0f;
+        // Full at midnight on day zero. The shader adds this offset to the
+        // solar angle, so a waning moon must lag (rise later each night).
+        float lunarOrbitPhase = Math.floorMod(18000L - Math.floorMod(worldTicks, 192000L), 192000L)
+                / 192000.0f;
 
         if (RTX_DEBUG && (frameCount % 64) == 0) {
             System.err.println(
@@ -798,6 +844,9 @@ public class VulkanCameraMixin {
         }
         float cameraInWater = camInWaterBool ? (1.0f + underwaterSkyFactor) : 0.0f;
 
+        // 2026-12-09 镜头效果状态：自动对焦距离（使用 rotInv 相机→世界矩阵）+ 环境热浪因子 + 雨镜湿度。
+        updateCameraFxState(pos, this.rotInv, cameraInWater != 0.0f, overworldTimePhase);
+
         // 2026-11-24: update mask before updateCamera so CameraUBO receives matching origin same frame.
         updateWaterSimMask(waterSurfaceY);
 
@@ -809,6 +858,7 @@ public class VulkanCameraMixin {
                 cameraFar,
                 cameraFov,
                 overworldTimePhase,
+                lunarOrbitPhase,
                 rainLevel,
                 thunderLevel,
                 dimensionCode,
@@ -830,16 +880,24 @@ public class VulkanCameraMixin {
                 && this.minecraft.player != null) {
             // 本 mappings（26.x）里 BiomeColors 在 client.renderer 包，
             // getAverageWaterColor(BlockAndTintGetter, BlockPos)。
+            final BlockPos playerBlockPos = BlockPos.containing(playerPosition);
             final int tintRgb = net.minecraft.client.renderer.BiomeColors.getAverageWaterColor(
                     tintLevel,
-                    BlockPos.containing(playerPosition));
+                    playerBlockPos);
             NativeVulkan.updateWaterBiomeTint(
                     ((tintRgb >> 16) & 0xFF) / 255.0f,
                     ((tintRgb >> 8) & 0xFF) / 255.0f,
                     (tintRgb & 0xFF) / 255.0f,
                     true);
+            // 2026-12-06 Item 13: 群系低温/积雪系数 [0,1]（含海拔降温，平滑滤波防边界跳变）
+            final float baseTemp = tintLevel.getBiome(playerBlockPos).value().getBaseTemperature();
+            final float altitudeDrop = Math.max(0.0f, ((float) playerPosition.y - 80.0f) * 0.00125f);
+            final float effTemp = baseTemp - altitudeDrop;
+            final float targetCold = net.minecraft.util.Mth.clamp((0.30f - effTemp) / 0.20f, 0.0f, 1.0f);
+            NativeVulkan.setBiomeColdFactor(targetCold);
         } else {
             NativeVulkan.updateWaterBiomeTint(0.0f, 0.0f, 0.0f, false);
+            NativeVulkan.setBiomeColdFactor(0.0f);
         }
 
         // 2026-11-19 rasterLod：把本引擎相机矩阵交给 EntityRtCapture（mode=14
@@ -870,6 +928,147 @@ public class VulkanCameraMixin {
      * </ul>
      * 24 格 = 水模拟盒（48×48，玩家居中）的半宽——盒外的源本来就落不进波场。
      */
+    /**
+     * 2026-12-06 镜头效果状态（rr_camera_fx.comp 的对焦 / 热浪 / 雨镜输入）。
+     *
+     * <p>自动对焦 = 准星射线命中距离的指数平滑（没命中 ⇒ 200 格，看天时背景全虚）。
+     * 热浪因子：下界恒 1；主世界按 2 Hz 的 27 点岩浆邻域扫描（±4 格）渐入渐出。
+     * 雨镜湿度跟随室外降雨。出水水膜由渲染端按相机穿越水面的时间独立控制。
+     */
+    private void updateCameraFxState(
+            Vec3 pos,
+            Matrix4fc camToWorldRot,
+            boolean camInWater,
+            float overworldTimePhase) {
+        if (!NativeVulkan.isLoaded() || this.minecraft.level == null) {
+            return;
+        }
+
+        final boolean dofOn = RTXSettingsConfig.getCamFxDof() > 0.5f;
+        final boolean heatOn = RTXSettingsConfig.getCamFxHeatHaze() > 0.5f;
+        final boolean wetOn = RTXSettingsConfig.getCamFxWetLens() > 0.5f;
+        if (!dofOn && !heatOn && !wetOn) {
+            if (!this.camFxStateZeroed) {
+                this.camFxFocusSmooth = 24.0f;
+                this.camFxHeatSmooth = 0.0f;
+                this.camFxWetSmooth = 0.0f;
+                this.camFxLavaProbe = 0.0f;
+                this.camFxLastUpdateNanos = 0L;
+                NativeVulkan.setCameraFxState(24.0f, 0.0f, 0.0f);
+                this.camFxStateZeroed = true;
+            }
+            return;
+        }
+        this.camFxStateZeroed = false;
+
+        final long now = System.nanoTime();
+        final float dt = (this.camFxLastUpdateNanos == 0L)
+                ? (1.0f / 60.0f)
+                : Math.clamp((now - this.camFxLastUpdateNanos) * 1.0e-9f, 0.001f, 0.1f);
+        this.camFxLastUpdateNanos = now;
+
+        if (dofOn) {
+            // 准星方向（相机空间 −Z 经 camToWorldRot 变换到世界空间）。
+            final org.joml.Vector3f forward = camToWorldRot.transformDirection(
+                    new org.joml.Vector3f(0.0f, 0.0f, -1.0f), new org.joml.Vector3f());
+
+            float focusTarget = 200.0f;
+            if (this.minecraft.player != null && forward.lengthSquared() > 1.0e-6f) {
+                final Vec3 to = pos.add(
+                        forward.x * 200.0,
+                        forward.y * 200.0,
+                        forward.z * 200.0);
+                final net.minecraft.world.phys.BlockHitResult hit =
+                        this.minecraft.level.clip(new net.minecraft.world.level.ClipContext(
+                                pos,
+                                to,
+                                net.minecraft.world.level.ClipContext.Block.COLLIDER,
+                                net.minecraft.world.level.ClipContext.Fluid.NONE,
+                                this.minecraft.player));
+                if (hit.getType() != net.minecraft.world.phys.HitResult.Type.MISS) {
+                    focusTarget = (float) Math.max(0.6, hit.getLocation().distanceTo(pos));
+                }
+            }
+            final float focusAlpha = 1.0f - (float) Math.exp(-dt * 6.0f);
+            this.camFxFocusSmooth += (focusTarget - this.camFxFocusSmooth) * focusAlpha;
+        } else {
+            this.camFxFocusSmooth = 24.0f;
+        }
+
+        final Level level = this.minecraft.level;
+        final BlockPos center = (heatOn || wetOn) ? BlockPos.containing(pos) : null;
+
+        if (heatOn) {
+            // 热浪：下界 / 岩浆·火焰·岩浆块邻域（4 Hz 节流）/ 酷热干旱群系正午。
+            float heatTarget = 0.0f;
+            if (level.dimension().equals(Level.NETHER)) {
+                heatTarget = 1.0f;
+            } else {
+                if (now - this.camFxLavaProbeAt > 250_000_000L) {
+                    this.camFxLavaProbeAt = now;
+                    final BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
+                    float bestStrength = 0.0f;
+                    for (int dy = -3; dy <= 3; ++dy) {
+                        for (int dz = -6; dz <= 6; dz += 2) {
+                            for (int dx = -6; dx <= 6; dx += 2) {
+                                probe.set(center.getX() + dx, center.getY() + dy, center.getZ() + dz);
+                                final var state = level.getBlockState(probe);
+                                final boolean isHeatSource =
+                                        state.getFluidState().is(FluidTags.LAVA) ||
+                                        state.is(net.minecraft.world.level.block.Blocks.FIRE) ||
+                                        state.is(net.minecraft.world.level.block.Blocks.SOUL_FIRE) ||
+                                        state.is(net.minecraft.world.level.block.Blocks.MAGMA_BLOCK) ||
+                                        state.is(net.minecraft.world.level.block.Blocks.CAMPFIRE) ||
+                                        state.is(net.minecraft.world.level.block.Blocks.SOUL_CAMPFIRE);
+                                if (isHeatSource) {
+                                    final float dist = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+                                    final float strength = Math.clamp(1.0f - (dist - 1.5f) / 7.5f, 0.0f, 1.0f);
+                                    if (strength > bestStrength) {
+                                        bestStrength = strength;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    this.camFxLavaProbe = bestStrength;
+                }
+                heatTarget = this.camFxLavaProbe;
+                if (level.dimension().equals(Level.OVERWORLD)
+                        && level.getRainLevel(1.0f) < 0.2f
+                        && level.canSeeSky(center)) {
+                    final float sunY = 0.819152f * (float) Math.sin(overworldTimePhase * (Math.PI * 2.0));
+                    if (sunY > 0.25f) {
+                        final float temp = level.getBiome(center).value().getBaseTemperature();
+                        if (temp >= 1.8f) {
+                            heatTarget = Math.max(heatTarget, 0.45f);
+                        }
+                    }
+                }
+            }
+            final float heatAlpha = 1.0f - (float) Math.exp(-dt * 4.0f);
+            this.camFxHeatSmooth += (heatTarget - this.camFxHeatSmooth) * heatAlpha;
+        } else {
+            this.camFxHeatSmooth = 0.0f;
+            this.camFxLavaProbe = 0.0f;
+        }
+
+        if (wetOn && !camInWater) {
+            float rainLevel = level.getRainLevel(1.0f);
+            float wetTarget = rainLevel > 0.01f && level.canSeeSky(center)
+                    && this.minecraft.level.getPrecipitationAt(center) == net.minecraft.world.level.biome.Biome.Precipitation.RAIN
+                    ? rainLevel : 0.0f;
+            final float wetAlpha = 1.0f - (float) Math.exp(-dt * 5.0f);
+            this.camFxWetSmooth += (wetTarget - this.camFxWetSmooth) * wetAlpha;
+        } else {
+            this.camFxWetSmooth = 0.0f;
+        }
+
+        NativeVulkan.setCameraFxState(
+                this.camFxFocusSmooth,
+                this.camFxHeatSmooth,
+                this.camFxWetSmooth);
+    }
+
     private void tickWaterInteractionEntities(float waterSurfaceY, boolean playerTouchesSurface) {
         final Level level = this.minecraft == null ? null : this.minecraft.level;
         if (level == null) {
@@ -1046,7 +1245,23 @@ public class VulkanCameraMixin {
                 final boolean isWater =
                         clientLevel.getFluidState(waterSimMaskCursor).is(FluidTags.WATER);
                 final int offset = (rowBase + dx) * 4;
-                waterSimMaskData[offset + 3] = isWater ? (byte) 0xFF : (byte) 0x00;
+                // Preserve the existing dry/wet threshold. The top three
+                // alpha codes carry a local depth class for the wave solver.
+                int wetCode = isWater ? 255 : 0;
+                int localX = dx - WATER_SIM_MASK_EXTENT / 2;
+                int localZ = dz - WATER_SIM_MASK_EXTENT / 2;
+                if (isWater && localX * localX + localZ * localZ <= 144) {
+                    waterSimMaskCursor.set(originX + dx, probeY - 1, originZ + dz);
+                    if (!clientLevel.getFluidState(waterSimMaskCursor).is(FluidTags.WATER)) {
+                        wetCode = 253;
+                    } else {
+                        waterSimMaskCursor.set(originX + dx, probeY - 2, originZ + dz);
+                        if (!clientLevel.getFluidState(waterSimMaskCursor).is(FluidTags.WATER)) {
+                            wetCode = 254;
+                        }
+                    }
+                }
+                waterSimMaskData[offset + 3] = (byte) wetCode;
                 if (isWater) {
                     waterSimTileHasWater[tzBase + (dx >> 2)] = true;
                     anyWater = true;
@@ -1191,6 +1406,18 @@ public class VulkanCameraMixin {
                 waterSimMaskData[offset] = (byte) ((waterSimSmoothR[i00] * w00 + waterSimSmoothR[i10] * w10 + waterSimSmoothR[i01] * w01 + waterSimSmoothR[i11] * w11 + 8) >> 4);
                 waterSimMaskData[offset + 1] = (byte) ((waterSimSmoothG[i00] * w00 + waterSimSmoothG[i10] * w10 + waterSimSmoothG[i01] * w01 + waterSimSmoothG[i11] * w11 + 8) >> 4);
                 waterSimMaskData[offset + 2] = (byte) ((waterSimSmoothB[i00] * w00 + waterSimSmoothB[i10] * w10 + waterSimSmoothB[i01] * w01 + waterSimSmoothB[i11] * w11 + 8) >> 4);
+                // waterShoreSky decodes these three low bits before filtering.
+                // Leave alpha untouched for the shallow-water solver.
+                int localX = dx - WATER_SIM_MASK_EXTENT / 2;
+                int localZ = dz - WATER_SIM_MASK_EXTENT / 2;
+                if (waterSimMaskData[offset + 3] != 0 && localX * localX + localZ * localZ <= 144) {
+                    waterSimMaskCursor.set(originX + dx, probeY + 1, originZ + dz);
+                    int sky = clientLevel.getBrightness(net.minecraft.world.level.LightLayer.SKY, waterSimMaskCursor);
+                    int code = (sky * 7 + 7) / 15;
+                    waterSimMaskData[offset] = (byte) ((waterSimMaskData[offset] & 254) | (code >> 2));
+                    waterSimMaskData[offset + 1] = (byte) ((waterSimMaskData[offset + 1] & 254) | ((code >> 1) & 1));
+                    waterSimMaskData[offset + 2] = (byte) ((waterSimMaskData[offset + 2] & 254) | (code & 1));
+                }
             }
         }
         NativeVulkan.updateWaterSimMask(

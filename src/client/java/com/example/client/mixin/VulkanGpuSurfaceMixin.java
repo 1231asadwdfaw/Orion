@@ -307,8 +307,16 @@ public abstract class VulkanGpuSurfaceMixin {
                 return;
             }
 
-            int swapchainWidth = swapchainWidthField.getInt(surface);
-            int swapchainHeight = swapchainHeightField.getInt(surface);
+            // 2026-12-07 F1（隐藏 HUD）闪退根因：
+            // F1 后 renderItemInHand 与 GuiRenderer.executeDrawRange 都不执行，RT 的
+            // 两个 main-target 上膛点全部失效，只剩本方法用 swapchain 尺寸走直出。
+            // swapchain 常比 main target 多 1px（例如 2123x1200 vs 2122x1200），
+            // 这 1px 抖动会让 g_rtOutputWidth / g_dlssOutputWidth 变化，触发 DLSS RR
+            // 资源重建 + 体积云资源全量重建，并在 frame:cloud-farband 处 GPU HANG。
+            // textureView 就是 main target 的源纹理，直出也统一取它的尺寸，
+            // 保持主目标路径和交换链直出路径的 RT 分辨率完全一致。
+            int swapchainWidth = textureView.getWidth(0);
+            int swapchainHeight = textureView.getHeight(0);
 
             long swapchainImage = images.getLong(index);
 

@@ -142,15 +142,20 @@ void destroyEntityPbrFallbackResources()
 }
 
 static bool g_thirdPersonPlayerSeenThisFrame = false;
+static std::array<float, 3> g_entityCaptureOrigin{};
 
 extern "C"
-JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_beginEntityFrame(
+JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_beginEntityFrameAt(
     JNIEnv*,
-    jclass
+    jclass,
+    jfloat captureX,
+    jfloat captureY,
+    jfloat captureZ
 )
 {
     std::lock_guard<std::timed_mutex> lock(g_chunkMutex);
     g_thirdPersonPlayerSeenThisFrame = false;
+    g_entityCaptureOrigin = {captureX, captureY, captureZ};
     if(g_cameraUboMapped)
     {
         const CameraUBO* camera =
@@ -237,12 +242,17 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_uploadEntityBatch(
         0.0f
     );
 
+    // Hand vertices are relative to the RT camera. World entities are relative to
+    // Minecraft's capture origin and must stay anchored when the RT camera bobs.
+    const float originX = handBatch ? g_dynamicCaptureCameraX : g_entityCaptureOrigin[0];
+    const float originY = handBatch ? g_dynamicCaptureCameraY : g_entityCaptureOrigin[1];
+    const float originZ = handBatch ? g_dynamicCaptureCameraZ : g_entityCaptureOrigin[2];
     for(int index = 0; index < vertexCount; ++index)
     {
         Vertex vertex = source[index];
-        vertex.x += g_dynamicCaptureCameraX;
-        vertex.y += g_dynamicCaptureCameraY;
-        vertex.z += g_dynamicCaptureCameraZ;
+        vertex.x += originX;
+        vertex.y += originY;
+        vertex.z += originZ;
         vertex.materialId = 0.0f;
         if(handBatch)
         {
@@ -287,12 +297,19 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_uploadEntityBatch(
 // 这样"转动的那一件物品"只会脏自己那一桶。
 namespace
 {
+// 2026-12-16 Single-Digit FPS Fix: Default 16 buckets + 16m spatial chunk-cell bucketing
+// prevents all block-atlas entities (slot==0) from piling into a single 32K-tri world-spanning
+// BLAS (false = rollback to legacy textureSlot % 8).
+static constexpr bool kENTITY_SPATIAL_BUCKET_OPT = true;
+
 uint32_t entityLayerBuckets()
 {
     static const uint32_t value = []()
     {
         const char* raw = std::getenv("ORION_ENTITY_LAYER_BUCKETS");
-        long parsed = raw ? std::strtol(raw, nullptr, 10) : 8L;
+        long parsed = raw
+            ? std::strtol(raw, nullptr, 10)
+            : (kENTITY_SPATIAL_BUCKET_OPT ? 16L : 8L);
 
         if(parsed < 1L)
         {
@@ -330,12 +347,63 @@ bool updateEntityLayerBucketed()
     const size_t motionCount = g_entityFrameMotion.size();
     const size_t triVertCount = (count / 3u) * 3u;
 
+    // 2026-12-16 4-Pack Opt #3: Split 16 entity buckets into
+    //   [0..7]: near entities (<= 36m from camera, 16m spatial cells, full 1:1 framerate)
+    //   [8..15]: far entities (> 36m from camera, 32m spatial cells, staggered 1 bucket/frame
+    //            across an 8-frame cycle -> 8x less far entity staging MB, CPU lock & GPU BLAS).
+    static constexpr bool kENTITY_STAGGER_DISTANT_OPT = true;
+    static constexpr bool kENTITY_FAR_8FRAME_STAGGER = true;
+    static uint32_t sFarEntityStaggerTick = 0u;
+    const uint32_t staggerMask = kENTITY_FAR_8FRAME_STAGGER ? 7u : 3u;
+    const uint32_t staggerSlot = (sFarEntityStaggerTick++) & staggerMask;
+    const bool useNearFarSplit =
+        kENTITY_SPATIAL_BUCKET_OPT && kENTITY_STAGGER_DISTANT_OPT && (buckets >= 16u);
+    const uint32_t nearBuckets = useNearFarSplit ? (buckets / 2u) : buckets;
+    const uint32_t farBuckets = useNearFarSplit ? (buckets - nearBuckets) : 0u;
+    const float camX = g_dynamicCaptureCameraX;
+    const float camY = g_dynamicCaptureCameraY;
+    const float camZ = g_dynamicCaptureCameraZ;
+    constexpr float kNearEntityDistSq = kENTITY_FAR_8FRAME_STAGGER ? (36.0f * 36.0f) : (40.0f * 40.0f);
+
     for(size_t i = 0u; i < triVertCount; i += 3u)
     {
-        const int slot = static_cast<int>(g_entityFrameVertices[i].pad2);
-        const uint32_t bucket = slot > 0
-            ? (static_cast<uint32_t>(slot) % buckets)
-            : 0u;
+        uint32_t bucket = 0u;
+        bool isFarBucket = false;
+        if(kENTITY_SPATIAL_BUCKET_OPT && buckets > 1u)
+        {
+            const Vertex& v0 = g_entityFrameVertices[i];
+            const Vertex& v1 = g_entityFrameVertices[i + 1u];
+            const Vertex& v2 = g_entityFrameVertices[i + 2u];
+            const float cx = (v0.x + v1.x + v2.x) * (1.0f / 3.0f);
+            const float cy = (v0.y + v1.y + v2.y) * (1.0f / 3.0f);
+            const float cz = (v0.z + v1.z + v2.z) * (1.0f / 3.0f);
+            if(useNearFarSplit)
+            {
+                const float dx = cx - camX;
+                const float dy = cy - camY;
+                const float dz = cz - camZ;
+                isFarBucket = (dx * dx + dy * dy + dz * dz) > kNearEntityDistSq;
+            }
+            const float invCell = isFarBucket ? (1.0f / 32.0f) : (1.0f / 16.0f);
+            const int gx = static_cast<int>(std::floor(cx * invCell));
+            const int gy = static_cast<int>(std::floor(cy * invCell));
+            const int gz = static_cast<int>(std::floor(cz * invCell));
+            uint32_t h =
+                (static_cast<uint32_t>(gx) * 73856093u) ^
+                (static_cast<uint32_t>(gy) * 19349663u) ^
+                (static_cast<uint32_t>(gz) * 83492791u);
+            h ^= (h >> 16u);
+            bucket = isFarBucket
+                ? (nearBuckets + (h % farBuckets))
+                : (h % nearBuckets);
+        }
+        else
+        {
+            const int slot = static_cast<int>(g_entityFrameVertices[i].pad2);
+            bucket = slot > 0
+                ? (static_cast<uint32_t>(slot) % buckets)
+                : 0u;
+        }
 
         auto& dstVerts = sVerts[bucket];
         auto& dstMotion = sMotion[bucket];
@@ -345,7 +413,7 @@ bool updateEntityLayerBucketed()
             dstVerts.push_back(g_entityFrameVertices[idx]);
 
             const size_t base = idx * 3u;
-            if(base + 2u < motionCount)
+            if(!isFarBucket && base + 2u < motionCount)
             {
                 dstMotion.push_back(g_entityFrameMotion[base + 0u]);
                 dstMotion.push_back(g_entityFrameMotion[base + 1u]);
@@ -365,10 +433,19 @@ bool updateEntityLayerBucketed()
     for(uint32_t b = 0u; b < buckets; ++b)
     {
         const uint64_t key = entityRtBucketKey(b);
-        const uint64_t hash = hashVertexPayload(sVerts[b]);
         const size_t size = sVerts[b].size();
-
         const auto it = g_chunkMeshes.find(key);
+
+        // Stagger far buckets (>36m) to 1 per frame (8-frame cycle) when both old & new are non-empty;
+        // empty <-> non-empty transitions always apply immediately (zero pop-in).
+        if(useNearFarSplit && b >= nearBuckets &&
+           size != 0u && it != g_chunkMeshes.end() &&
+           (((b - nearBuckets) & staggerMask) != staggerSlot))
+        {
+            continue;
+        }
+
+        const uint64_t hash = hashVertexPayload(sVerts[b]);
         const bool changed =
             it == g_chunkMeshes.end()
                 ? size != 0u

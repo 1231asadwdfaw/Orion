@@ -35,7 +35,7 @@ public abstract class VideoSettingsScreenMixin
 
     @Inject(
             method = "addOptions",
-            at = @At("TAIL")
+            at = @At("HEAD")
     )
     private void rtx$addSettingsButton(
             CallbackInfo ci

@@ -50,6 +50,9 @@ float g_hitVertexMaterialId = 0.0;
 
 void resolveHitMaterial(vec3 rayOrigin, vec3 rayDirection)
 {
+#ifdef ORION_POM_HORIZONS
+    pomWalls = vec4(0.0);
+#endif
     // 未命中：rt_test.rmiss 已经把 hitDistance 置 -1 并把天空辐亮度写进 albedo，
     // 这里必须原样放行，绝不能拿上一次命中的身份去解材质。
     if(payload.hitDistance < 0.0)
@@ -349,8 +352,12 @@ bool isParticleMaterial = particleTextureSlot != 0u;
 // path has always used, so mob skins, particles and weather are unaffected.
 float entityMaterialClass =
     isEntityMaterial
-        ? floor(fract(encodedTextureSlot) * 32.0 + 0.5)
+        // Subtract the rounded slot: fract(N - epsilon) would falsely set glint.
+        ? floor((encodedTextureSlot - float(entityTextureSlot)) * 32.0 + 0.5)
         : 0.0;
+// Bit 3 of the per-draw class marks a combined vanilla glint pass.
+bool enchantedFilm = entityMaterialClass >= 8.0;
+if(enchantedFilm) entityMaterialClass -= 8.0;
 float particleEmissionMarker =
     v0.pad1 * barycentrics.x +
     v1.pad1 * barycentrics.y +
@@ -587,13 +594,11 @@ bool isRtWeatherRain =
                     voxyHitPosition.xz,
                     voxyHitPosition.y
                 );
-            fixedNormal = dot(voxyWave.normal, geoNormal) < 0.0
-                ? -voxyWave.normal
-                : voxyWave.normal;
-            if(dot(fixedNormal, rayDirection) > 0.0)
-            {
-                fixedNormal = -fixedNormal;
-            }
+            fixedNormal = clampWaterWaveNormalForRay(
+                voxyWave.normal,
+                geoNormal,
+                rayDirection
+            );
         }
         vec3 voxyAlbedo = voxyLodAlbedoTiled(
             voxyMipShade,
@@ -702,15 +707,11 @@ bool isRtWeatherRain =
                     dhHitPosition.y
                 );
 
-            dhNormal =
-                dot(dhWave.normal, geoNormal) < 0.0
-                    ? -dhWave.normal
-                    : dhWave.normal;
-
-            if(dot(dhNormal, rayDirection) > 0.0)
-            {
-                dhNormal = -dhNormal;
-            }
+            dhNormal = clampWaterWaveNormalForRay(
+                dhWave.normal,
+                geoNormal,
+                rayDirection
+            );
         }
 
         payload.hitDistance = hitT;
@@ -844,15 +845,28 @@ bool isRtWeatherRain =
                 clamp(entityNormalTexel.b, 0.0, 1.0);
         }
 
-        // 实体没有切线属性：切线基由几何法线 + 世界 up 构造（最省且稳定）。
-        // 2026-10-09：从"仅装备类"分支里**提出到外面** —— 真 `_n` 对怪物皮肤
-        // （class 0）同样有效，不该再被类别门槛挡住。
+        // Stable fallback for zero-area UVs on extruded item edges.
         vec3 entityNormal = normalize(fixedEntityNormal);
         vec3 referenceUp = abs(entityNormal.y) < 0.9
             ? vec3(0.0, 1.0, 0.0)
             : vec3(1.0, 0.0, 0.0);
         vec3 entityTangent = normalize(cross(referenceUp, entityNormal));
         vec3 entityBitangent = cross(entityNormal, entityTangent);
+        // Keep normal-map highlights attached to swinging items and mirrored armor.
+        // Use the UV derivatives of the animated triangle, including its handedness.
+        if(hasEntityNormalMap || (entityMaterialClass > 0.5 && entityMaterialClass < 6.5))
+        {
+            vec2 d1 = vec2(v1.u - v0.u, v1.v - v0.v);
+            vec2 d2 = vec2(v2.u - v0.u, v2.v - v0.v);
+            float det = d1.x * d2.y - d1.y * d2.x;
+            vec3 t = (pos1 - pos0) * d2.y - (pos2 - pos0) * d1.y;
+            t -= entityNormal * dot(t, entityNormal);
+            if(abs(det) > 1e-12 && dot(t, t) > 1e-20)
+            {
+                entityTangent = normalize(t) * sign(det);
+                entityBitangent = cross(geoNormal, entityTangent) * sign(det);
+            }
+        }
 
         if(hasEntityNormalMap)
         {
@@ -894,6 +908,18 @@ bool isRtWeatherRain =
                 entityNormal - (entityTangent * gradient.x +
                     entityBitangent * gradient.y));
         }
+        // Reserved opaque, non-POM alpha byte. Only known skin textures
+        // tagged by EntityRtCapture, never armour, glint or eyes.
+        if(isEntityMaterial && entityMaterialClass < -0.5 && entityEmissionMarker>=0.0)
+        {
+            vec3 skinRgb = entityAlbedo.rgb;
+            float skinLuma = smoothstep(0.03, 0.09, skinRgb.r);
+            float skinRG = smoothstep(1.02, 1.18, skinRgb.r / max(skinRgb.g, 1.0e-4));
+            float skinRB = smoothstep(1.04, 1.24, skinRgb.r / max(skinRgb.b, 1.0e-4));
+            float skinW = skinLuma * skinRG * skinRB;
+            if(skinW > 0.01)
+                payload.glassAlpha = mix(160.0 / 255.0, 224.0 / 255.0, skinW);
+        }
         payload.normal = entityNormal;
         payload.albedoPacked = packAlbedoUnorm(entityAlbedo.rgb);
         payload.state = makeHitState(
@@ -913,6 +939,16 @@ bool isRtWeatherRain =
         // colour tints the reflection (grey iron, yellow gold, orange copper).
         // Class 0 keeps the flat roughness 0.72 / F0 0 response that mob skins,
         // particles and weather have always had.
+        // 2026-12-05 半成品补完：entityF0 按 LabPBR 真实金属码解码，不再五类全写 230。
+        //   iron/chainmail -> 230（Iron 的真实 n/k 表）
+        //   gold           -> 231（Gold）
+        //   diamond        -> 44/255（n=2.417 => F0=0.172，高折射率电介质；非金属）
+        //   netherite      -> 255（generic metal，LabPBR 无该材质码，F0 = albedo）
+        //   copper         -> 234（Copper）
+        // A/B：-DORION_ENTITY_F0_DIAMOND_AS_METAL=1 回退钻石到 230（旧"金属盔甲"观感）。
+#ifndef ORION_ENTITY_F0_DIAMOND_AS_METAL
+#define ORION_ENTITY_F0_DIAMOND_AS_METAL 0
+#endif
         float entityRoughness = 0.72;
         float entityF0 = 0.0;
         if(entityMaterialClass > 0.5)
@@ -927,25 +963,33 @@ bool isRtWeatherRain =
             {
                 // gold
                 entityRoughness = 0.25;
-                entityF0 = 230.0 / 255.0;
+                entityF0 = 231.0 / 255.0;
             }
             else if(entityMaterialClass < 3.5)
             {
                 // diamond
-                entityRoughness = 0.22;
+                // 2026-12-05 顾问裁决：保持 44/255（高折射率电介质），
+                // 粗糙度 0.22 -> 0.10，让高光尖锐出宝石火彩，避免塑料感。
+                entityRoughness = 0.10;
+#if ORION_ENTITY_F0_DIAMOND_AS_METAL
                 entityF0 = 230.0 / 255.0;
+#else
+                entityF0 = 44.0 / 255.0;
+#endif
             }
             else if(entityMaterialClass < 4.5)
             {
                 // netherite
-                entityRoughness = 0.42;
+                // 2026-12-05 顾问裁决：255（albedo F0）对深灰下界合金反射过暗，
+                // 改 230（铁）配 0.38 暗色哑光锻造金属质感。
+                entityRoughness = 0.38;
                 entityF0 = 230.0 / 255.0;
             }
             else if(entityMaterialClass < 5.5)
             {
                 // copper
                 entityRoughness = 0.30;
-                entityF0 = 230.0 / 255.0;
+                entityF0 = 234.0 / 255.0;
             }
             else
             {
@@ -959,17 +1003,17 @@ bool isRtWeatherRain =
         // roughness = pow(1-r, 2)；G = LabPBR F0/金属码（原样交给 rgen 解码，
         // 与方块路径一致）；A = 自发光，**255 = 不发光**。
         // 有 `_s` 的槽直接覆盖上面的类别表值；没贴图的槽走中性兜底 ⇒ 保持类别值。
-        float entityLabPbrEmissive = 0.0;
+        // Alpha is independent of RGB. The missing-map sentinel has A=255.
+        uint entityEmissionCode = uint(round(clamp(entitySpecularTexel.a, 0.0, 1.0) * 255.0));
+        float entityLabPbrEmissive = entityEmissionCode < 255u ? float(entityEmissionCode) / 254.0 : 0.0;
         if(hasEntitySpecularMap)
         {
             entityRoughness = pow(
                 1.0 - clamp(entitySpecularTexel.r, 0.0, 1.0), 2.0);
             entityF0 = clamp(entitySpecularTexel.g, 0.0, 1.0);
-            int entityEmissiveCode =
-                int(round(clamp(entitySpecularTexel.a, 0.0, 1.0) * 255.0));
-            entityLabPbrEmissive = entityEmissiveCode >= 255
-                ? 0.0
-                : clamp(float(entityEmissiveCode) / 254.0, 0.0, 1.0);
+            // Same hit-state layout as terrain. makeHitState already cleared the input cone bits.
+            uint entityMaterialCode = uint(round(clamp(entitySpecularTexel.b, 0.0, 1.0) * 255.0));
+            payload.state |= (1u << 23u) | (entityMaterialCode << 24u);
         }
         payload.roughness = entityRoughness;
         payload.f0Metal = entityF0;
@@ -983,6 +1027,42 @@ bool isRtWeatherRain =
         // LabPBR 自发光与上面标记式自发光**相加**（灼热的眼睛/魔法纹样画在贴图里，
         // 与 Java 整块标记的发光粒子互不冲突）。
         payload.emission += entityAlbedo.rgb * (entityLabPbrEmissive * 10.0);
+
+        if(enchantedFilm)
+        {
+            // Smooth, material-anchored thickness variation. Do not wrap at
+            // individual pixels or the film will break up into a glitter grid.
+            vec2 filmScale = vec2(3.0, 1.5);
+            if(entityMaterialClass < 0.5)
+            {
+#if ORION_ATLAS_DYNAMIC_INDEX
+                vec2 sheet = vec2(textureSize(entityAtlases[nonuniformEXT(entityTextureSlot - 1u)], 0));
+                filmScale = sheet * (128.0 / max(128.0, max(sheet.x, sheet.y)));
+#else
+                filmScale = vec2(128.0, 64.0);
+#endif
+            }
+            vec2 uvFilm = texCoord * filmScale;
+            float sec = uintBitsToFloat(cam.padding);
+            float curl = sin(dot(uvFilm, vec2(3.1, 2.6)) - 0.72 * sec);
+            float flow = dot(uvFilm, vec2(4.4, -3.3)) + 1.05 * sec + 0.95 * curl;
+            float thicknessNm = 425.0 + 132.0 * sin(flow) + 43.0 * curl;
+
+            // Air / soap film approximation at three representative wavelengths.
+            // Use mostly geometric incidence so pixel-art normals don't alias the fringes.
+            float nv = clamp(dot(-rayDirection, mix(fixedEntityNormal, entityNormal, 0.24)), 0.0, 1.0);
+            float pathNm = 2.0 * thicknessNm * sqrt(1.33 * 1.33 - 1.0 + nv * nv);
+            vec3 film = 0.5 - 0.5 * cos(pathNm * (6.2831853 / vec3(635.0, 535.0, 455.0)));
+            vec3 hue = film * film;
+            float rim = 1.0 - nv;
+            float sheen = 0.36 + 0.32 * rim * rim + 0.14 * curl;
+            // Retain the base LabPBR metal code. A small additive component
+            // keeps the enchantment legible on dark metal away from the sun.
+            vec3 coated = entityAlbedo.rgb * mix(vec3(1.0), 0.55 + 0.80 * film, sheen);
+            payload.albedoPacked = packAlbedoUnorm(clamp(coated, 0.0, 1.0));
+            payload.roughness = mix(entityRoughness, min(entityRoughness, 0.22), sheen);
+            payload.emission += (0.035 + 0.48 * sheen) * hue;
+        }
         #ifdef RT_DEBUG_ALBEDO
         if(getRayPurpose(payload.state) == RT_PURPOSE_PRIMARY_SKY)
         {
@@ -1564,6 +1644,7 @@ bool isPOMEligibleMaterial =
 // 2026-10-21：**POM 在次级命中不可砍**（用户决定）。原来的
 // `-DPOM_DEFERRED_ONLY` 宏与"档 15 = 间接/反射命中免 POM"的诊断档已一并删除：
 // 它等价于"按射线用途关掉视差质感"，与"同一份材质在所有命中上一致"冲突。
+float pomCavityAO = 1.0;
 bool isPOMSurface =
     isPOMEligibleMaterial &&
     hasPBRNormalData;
@@ -1824,11 +1905,47 @@ if (hasNormalData)
         );
 
 
-    worldNormal =
-        normalize(
-            tbn *
-            tangentNormal
-        );
+    // Near-field relief. Sample at texel centres even in smooth mode to
+    // bound cost to four fetches. Never sample outside the current sprite.
+    const float reliefFade = 1.0 - smoothstep(7.0, 14.0, hitT);
+    if(isPOMSurface && parallaxHit.valid && reliefFade > 0.0 && materialId < 0.2)
+    {
+        vec2 atlas = labPBRAtlasSizeF();
+        ivec2 lo, hi;
+        labPBRDepthSpriteBounds(safeMin,safeMax,atlas,lo,hi);
+        ivec2 p = clamp(ivec2(floor(texCoord * atlas)), lo, hi);
+        ivec2 px = ivec2(p.x == hi.x ? lo.x : p.x + 1, p.y);
+        ivec2 mx = ivec2(p.x == lo.x ? hi.x : p.x - 1, p.y);
+        ivec2 py = ivec2(p.x, p.y == hi.y ? lo.y : p.y + 1);
+        ivec2 my = ivec2(p.x, p.y == lo.y ? hi.y : p.y - 1);
+        vec4 depths = 1.0 - vec4(pomHeightAlpha(px,lo,hi), pomHeightAlpha(mx,lo,hi),
+                                   pomHeightAlpha(py,lo,hi), pomHeightAlpha(my,lo,hi));
+        vec4 slopes = clamp((parallaxHit.depth01 - depths) * getPOMDepthScale()
+                          * (atlas * spriteSpan).xxyy, -1.0, 1.0);
+        vec4 walls = max(slopes, 0.0);
+        // Cavity AO responds to surrounding ridges, not absolute elevation.
+        pomCavityAO = 1.0 - min(0.46, dot(walls / (walls + 0.32),vec4(0.19)));
+#ifdef ORION_POM_HORIZONS
+        vec3 face = abs(geoNormal);
+        vec3 u = face.x > 0.5 ? vec3(0,0,1) : vec3(1,0,0);
+        vec3 v = face.y > 0.5 ? vec3(0,0,1) : vec3(0,1,0);
+        vec4 du = vec4(dot(u,tangent),-dot(u,tangent),dot(u,bitangent),-dot(u,bitangent));
+        vec4 dv = vec4(dot(v,tangent),-dot(v,tangent),dot(v,bitangent),-dot(v,bitangent));
+        pomWalls = vec4(dot(max(du,0.0),walls),dot(max(-du,0.0),walls),
+                        dot(max(dv,0.0),walls),dot(max(-dv,0.0),walls));
+#endif
+        // Bevel only the narrow strip touching a step. Keep authored
+        // normals in the interior and attenuate the roll at grazing angles.
+        vec2 q = fract(texCoord * atlas);
+        vec4 edge = 1.0 - smoothstep(vec4(0.0),vec4(0.24),vec4(1.0-q.x,q.x,1.0-q.y,q.y));
+        vec4 e = edge * slopes;
+        vec2 tilt = vec2(e.y-e.x,e.w-e.z);
+        float weight = reliefFade * smoothstep(0.06,0.32,abs(dot(geoNormal,rayDirection)));
+        vec3 bevel = normalize(vec3(tilt * 3.0, 1.0));
+        vec3 rolled = normalize(mix(tangentNormal,bevel,weight * min(0.85,length(tilt)*3.5)));
+        if(dot(tbn * rolled,rayDirection) < -0.02) tangentNormal = rolled;
+    }
+    worldNormal = normalize(tbn * tangentNormal);
 }
 
 
@@ -1980,12 +2097,16 @@ float roughness =
 #define ORION_SPECULAR_AA 1
 #endif
 #if ORION_SPECULAR_AA
+// 2026-12-06 Item 10: Mip levels >= 1 now carry C++ Toksvig normal-variance baking
+// directly inside specularAtlas.r; keep a gentle sub-mip (0.25..1.25) residual guard
+// here so mip 0->1 transitions stay flicker-free without double-roughening far mips.
 if(cam.perfAblationStage.x != 24u &&
    hasNormalData &&
    !isWaterMaterial &&
    pbrLod > 0.25)
 {
-    float aaVar = min(0.18, matNormalTiltSq * clamp((pbrLod - 0.25) * 0.14, 0.0, 0.36));
+    const float subMipFade = 1.0 - smoothstep(1.0, 2.5, pbrLod);
+    float aaVar = min(0.10, matNormalTiltSq * clamp((pbrLod - 0.25) * 0.11, 0.0, 0.22)) * subMipFade;
     roughness = sqrt(clamp(roughness * roughness + aaVar, 0.0, 1.0));
 }
 #endif
@@ -2076,8 +2197,11 @@ if(isWaterMaterial && abs(geoNormal.y) > 0.5)
         );
     float waveWeight = smoothstep(0.55, 0.88, abs(geoNormal.y));
     vec3 blendedWaveNormal = normalize(mix(geoNormal, waterWave.normal, waveWeight));
-    fixedNormal = dot(blendedWaveNormal, geoNormal) < 0.0
-        ? -blendedWaveNormal : blendedWaveNormal;
+    fixedNormal = clampWaterWaveNormalForRay(
+        blendedWaveNormal,
+        geoNormal,
+        rayDirection
+    );
 }
 
 if(
@@ -2173,7 +2297,7 @@ payload.pomSelfShadow =
 // 乘性叠加不构成双重计账。无 `_n` 数据 / 水（默认采样 .b=1.0）时逐位旧档。
 payload.pomMicroOcclusion =
     clamp(
-        1.0 - parallaxHit.depth01 * 0.5,
+        mix(pomCavityAO, 1.0 - parallaxHit.depth01 * 0.5, smoothstep(7.0,14.0,hitT)),
         0.5,
         1.0
     ) *
@@ -2393,6 +2517,51 @@ if(!t12IsWater && !t12IsGlass && !isEntityMaterial && !isParticleMaterial && has
     payload.state |= (1u << 23u) | ((uint(clamp(materialCode, 0, 255)) & 0xFFu) << 24u);
 }
 
+// 2026-12-06 Item 14: Physical Blackbody Radiation for warm thermal emitters
+// (lava, magma, fire, furnace). Cold/magical emitters (sea lantern, soul fire,
+// amethyst, glow lichen, portal) keep their original chromatic albedo untouched.
+#ifndef ORION_BLACKBODY_EMISSION
+#define ORION_BLACKBODY_EMISSION 1
+#endif
+vec3 resolvedEmission =
+    t12IsPortal
+        ? albedoColor.rgb * 4.0
+        : (t12IsGlass
+            ? vec3(0.0)
+            : albedoColor.rgb * emission * 10.0);
+#if ORION_BLACKBODY_EMISSION
+if(!t12IsPortal && !t12IsGlass && emission > 0.05)
+{
+    const float warmHue =
+        smoothstep(0.08, 0.28, albedoColor.r - albedoColor.b) *
+        step(albedoColor.g * 0.85, albedoColor.r);
+    if(warmHue > 0.05)
+    {
+        const float heat = clamp(
+            emission * (0.45 + 0.55 * dot(albedoColor.rgb, vec3(0.45, 0.45, 0.10))),
+            0.0,
+            1.0
+        );
+        // 1150 K dark red cooling crust -> 2400 K bright orange lava -> 4200 K incandescent core
+        const float kelvin = mix(1150.0, 4200.0, heat * heat);
+        const float t100 = kelvin * 0.01;
+        const vec3 bbSrgb = vec3(
+            1.0,
+            clamp((99.4708025861 * log(max(t100, 1.0)) - 161.1195681661) / 255.0, 0.0, 1.0),
+            t100 <= 19.0
+                ? 0.0
+                : clamp((138.5177312231 * log(max(t100 - 10.0, 1.0)) - 305.0447927307) / 255.0, 0.0, 1.0)
+        );
+        const vec3 bbLin = pow(bbSrgb, vec3(2.2));
+        const float bbScale = mix(0.65, 1.45, heat);
+        const vec3 bbEmission = mix(albedoColor.rgb, bbLin, 0.62 * warmHue) * (emission * 10.0 * bbScale);
+        resolvedEmission = mix(resolvedEmission, bbEmission, warmHue);
+        // Magma crust contrast: dimmer cooling crust stays rougher, hot molten seams stay glossier.
+        roughness = clamp(mix(max(roughness, 0.72), min(roughness, 0.26), heat), 0.08, 1.0);
+    }
+}
+#endif
+
 payload.roughness =
     roughness;
 
@@ -2400,12 +2569,7 @@ payload.f0Metal =
     f0Metal;
 // 地狱传送门的自发光。注意 t12IsGlass 现在**包含**传送门（它要玻璃族的锐利面），
 // 所以这里必须先判 t12IsPortal，否则会走进"玻璃清零"那一支 ⇒ 门不发光。
-payload.emission =
-    t12IsPortal
-        ? albedoColor.rgb * 4.0
-        : (t12IsGlass
-            ? vec3(0.0)
-            : albedoColor.rgb * emission * 10.0);
+payload.emission = resolvedEmission;
 }
 
 

@@ -386,6 +386,7 @@ void main()
 
                         // 2026-10-31：亮度按光源档案（×15 保持旧的 0..15 量级）。
                         radiance = decodeLocalLightColor(light.meta.x) *
+                            flameIntensity(light.meta.x, ivec3(floor(light.worldPosEmission.xyz))) *
                             localLightProfileBrightness(light.meta.x, emissionLevel) * 15.0 *
                             attenuation * rangeFade * energyScale * phase;
 

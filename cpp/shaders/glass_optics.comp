@@ -1,0 +1,188 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Camera-only finite footprint approximations. No neighbour reads of the
+// writable scene image: compose has published a separate immutable layer.
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=1,rgba16f) uniform image2D scene;
+layout(binding=2) uniform CameraProperties {
+#include "camera_ubo.glsl"
+} cam;
+struct Record { vec4 a; uvec4 b; uvec4 c; vec4 d; };
+struct Glass { vec4 a; vec4 b; vec4 c; vec4 d; };
+layout(std430,binding=88) readonly buffer Landing { Record rec[]; };
+layout(std430,binding=110) readonly buffer Handoff { Glass gh[]; };
+
+#ifndef GLASS_FROST_FILTER
+#define GLASS_FROST_FILTER 1
+#endif
+#ifndef GLASS_SPECTRAL_SHIFT
+#define GLASS_SPECTRAL_SHIFT 1
+#endif
+#ifndef GLASS_INTERNAL_GHOST
+#define GLASS_INTERNAL_GHOST 1
+#endif
+// 2026-12-16: Prevent pre-DLSS-RR sparse noise (e.g. 30% sparse -> 3.33x fireflies vs 0x dark
+// neighbors) from being split into vivid R/B chromatic speckles or blotches in glass_optics.
+#ifndef GLASS_OPTICS_SPARSE_CLAMP_OPT
+#define GLASS_OPTICS_SPARSE_CLAMP_OPT 1
+#endif
+
+bool sampled(ivec2 p)
+{
+    return cam.rtSampleParams.x>=1.0 || ((uint(p.x+p.y)&1u)==(cam.frameCount&1u));
+}
+uint indexOf(ivec2 p,ivec2 size)
+{
+    uint slots=uint(max(1,int(clamp(cam.rtSampleParams.x,0.5,4.0)+0.5)));
+    return uint(p.y*size.x+p.x)*slots;
+}
+
+void main()
+{
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy), size=imageSize(scene);
+    if(any(greaterThanEqual(p,size)) || !sampled(p)) return;
+    uint idx=indexOf(p,size);
+    if(rec[idx].a.x<1.5) return;
+    vec4 centre=rec[idx].d;
+    if(!(centre.w<=-1.0 && centre.w> -2.0)) return;
+    uint f=floatBitsToUint(-centre.w);
+    uint profile=(f>>1u)&7u;
+    float rough=float((f>>4u)&31u)/31.0;
+    float angle=float((f>>9u)&63u)*(6.2831853/64.0)-3.14159265;
+    float oblique=float((f>>15u)&31u)/31.0;
+    float thickness=float((f>>20u)&7u)*0.5;
+    if(thickness<=0.0) return;
+    float blur=0.0, split=0.0, ghost=0.0;
+#if GLASS_FROST_FILTER
+    blur=smoothstep(0.13,0.65,rough)*min(thickness,1.0);
+#endif
+    float lateral=sqrt(max(0.0,oblique*(2.0-oblique)));
+#if GLASS_SPECTRAL_SHIFT
+    split=min(0.23,0.105*thickness*lateral)*(1.0-blur);
+#endif
+#if GLASS_INTERNAL_GHOST
+    if(profile==0u) ghost=0.24*smoothstep(0.45,1.8,thickness)*lateral;
+#endif
+    if(max(blur,max(split,ghost))<0.01) return;
+
+    vec2 axis=vec2(cos(angle),sin(angle));
+    float pxScale=clamp(float(size.y)/900.0,0.55,2.0);
+    // A rough slab broadens more as the receiver moves away from it.
+    float gap=max(0.0,rec[idx].a.y);
+    float radius=clamp((1.0+rough*rough*min(12.0,gap*3.0))*pxScale,1.0,4.0);
+    float front=max(0.0,gh[idx].b.w-gap);
+    vec3 sum=vec3(0.0), redSide=centre.rgb, blueSide=centre.rgb;
+    vec3 mirror=gh[idx].c.rgb, secondary=mirror;
+    float weight=0.0;
+#if GLASS_OPTICS_SPARSE_CLAMP_OPT
+    // 2026-12-16 Fix: cam.sparseParams.x is directLightMode (0 when off), while
+    // sparse sampling rate (e.g. 30.0 = 30%) lives in cam.sparseParams.y!
+    const bool sparseActive = (cam.sparseParams.y > 0.0 && cam.sparseParams.y < 100.0);
+    const float centreLuma = dot(max(centre.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+    if(sparseActive)
+    {
+        // Under sparse shading (e.g. 30%), adjacent pixels alternate between 3.33x fireflies
+        // and 0x dark pre-DLSS-RR; splitting R/B from independent sparse neighbors injects
+        // severe sand-grain & vertical chromatic noise across all glass faces.
+        split = 0.0;
+    }
+#endif
+    // Ice: a rounded radius of 2 picks only even-parity neighbours
+    // (+/-2,0), (0,+/-2), (+/-1,+/-1). Use a contiguous binomial
+    // footprint in the active sample lattice instead.
+    bool ice=profile==2u;
+    float centreWeight=ice ? 4.0 : 2.0;
+    // Two axial dispersion taps, one offset reflection, eight disc taps.
+    for(int i=0;i<11;++i)
+    {
+        if(i>=3 && blur<0.01) break;
+        if((i<2 && split<0.01) || (i==2 && ghost<0.01)) continue;
+        vec2 delta=axis*(i==0 ? 1.0 : -1.0)*max(1.0,pxScale);
+        if(i==2) delta=axis*clamp(1.0+thickness*lateral*pxScale,1.0,4.0);
+        if(i>=3)
+        {
+            float a=float(i-3)*0.78539816;
+            delta=vec2(cos(a),sin(a))*radius*((i&1)==0 ? 0.68 : 1.0);
+        }
+        if(ice && i>=3)
+        {
+            vec2 d=round(vec2(cos(float(i-3)*0.78539816),sin(float(i-3)*0.78539816)));
+            delta=cam.rtSampleParams.x<1.0 ? vec2(d.x-d.y,d.x+d.y) : d;
+        }
+        else if(cam.rtSampleParams.x<1.0) delta=2.0*round(delta*0.5+sign(delta)*0.15);
+        ivec2 q=p+ivec2(round(delta));
+        if(any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size)) || !sampled(q)) continue;
+        uint k=indexOf(q,size);
+        if(rec[k].a.x<1.5) continue;
+        vec4 tap=rec[k].d;
+        if(!(tap.w<=-1.0 && tap.w> -2.0)) continue;
+        uint other=floatBitsToUint(-tap.w);
+        if(((other>>1u)&7u)!=profile) continue;
+        float otherFront=gh[k].b.w-rec[k].a.y;
+        if(abs(front-otherFront)>0.15+0.035*front) continue;
+        if(distance(gh[k].d.rgb,gh[idx].d.rgb)>0.32) continue;
+        if(i==0)
+        {
+#if GLASS_OPTICS_SPARSE_CLAMP_OPT
+            vec3 tapRgb = tap.rgb;
+            if(sparseActive)
+            {
+                const float tapLuma = dot(max(tapRgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+                const float maxLuma = max(centreLuma * 1.5, 0.15);
+                const float minLuma = centreLuma * 0.5;
+                if(tapLuma > maxLuma && tapLuma > 1.0e-5) tapRgb *= (maxLuma / tapLuma);
+                else if(tapLuma < minLuma && tapLuma > 1.0e-5) tapRgb = mix(tapRgb, centre.rgb, 0.75);
+                else if(tapLuma <= 1.0e-5 && centreLuma > 0.05) tapRgb = centre.rgb;
+            }
+            redSide = tapRgb;
+#else
+            redSide=tap.rgb;
+#endif
+        }
+        else if(i==1)
+        {
+#if GLASS_OPTICS_SPARSE_CLAMP_OPT
+            vec3 tapRgb = tap.rgb;
+            if(sparseActive)
+            {
+                const float tapLuma = dot(max(tapRgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+                const float maxLuma = max(centreLuma * 1.5, 0.15);
+                const float minLuma = centreLuma * 0.5;
+                if(tapLuma > maxLuma && tapLuma > 1.0e-5) tapRgb *= (maxLuma / tapLuma);
+                else if(tapLuma < minLuma && tapLuma > 1.0e-5) tapRgb = mix(tapRgb, centre.rgb, 0.75);
+                else if(tapLuma <= 1.0e-5 && centreLuma > 0.05) tapRgb = centre.rgb;
+            }
+            blueSide = tapRgb;
+#else
+            blueSide=tap.rgb;
+#endif
+        }
+        else if(i==2) secondary=gh[k].c.rgb;
+        else
+        {
+            float w=(ice && (i&1)==1) ? 2.0 : 1.0;
+#if GLASS_OPTICS_SPARSE_CLAMP_OPT
+            vec3 tapRgb = tap.rgb;
+            if(sparseActive)
+            {
+                const float tapLuma = dot(max(tapRgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+                const float maxLuma = max(centreLuma * 2.0, 0.35);
+                if(tapLuma > maxLuma && tapLuma > 1.0e-5) tapRgb *= (maxLuma / tapLuma);
+            }
+            sum += tapRgb * w;
+#else
+            sum+=tap.rgb*w;
+#endif
+            weight+=w;
+        }
+    }
+    vec3 filtered=mix(centre.rgb,(centre.rgb*centreWeight+sum)/(weight+centreWeight),blur);
+    // Opposite chromatic offsets, leaving green and the reflected lobe alone.
+    filtered.rb=mix(filtered.rb,vec2(redSide.r,blueSide.b),split);
+    vec3 change=filtered-centre.rgb+ghost*(secondary-mirror);
+    vec4 original=imageLoad(scene,p);
+    if(any(isnan(change)) || any(isinf(change))) return;
+    // Limit deltas near emissive / clipped HDR highlights.
+    change=clamp(change,-original.rgb*0.8,original.rgb*1.5+vec3(0.35));
+    imageStore(scene,p,vec4(clamp(original.rgb+change,vec3(0),vec3(65000)),original.a));
+}

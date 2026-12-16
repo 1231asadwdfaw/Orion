@@ -5,24 +5,29 @@
 // Orion Built-in Far-Field LOD — Online-Trained Neural Radiance Cache (NRC-LOD)
 //
 // Pure Vulkan 1.3 Compute, ZERO local arrays (funcArr=0), ZERO atomic float ext.
-// Parameter layout in `nnWeights.w[]` (total = 1,216 floats = ~4.75 KB, zero spatial hash):
-//   [0    ..   383] : W0 (24 x 16 = 384)
-//   [384  ..   407] : b0 (24)
-//   [408  ..   983] : W1 (24 x 24 = 576)
-//   [984  ..  1007] : b1 (24)
-//   [1008 ..  1199] : W2 (8  x 24 = 192)
-//   [1200 ..  1207] : b2 (8)
-//   [1208 ..  1215] : pad (8)
+// Parameter layout in `nnWeights.w[]` (total = 17,696 floats = ~69 KB):
+//   [0    ..   479] : W0 (24 x 20 = 480)
+//   [480  ..   503] : b0 (24)
+//   [504  ..  1079] : W1 (24 x 24 = 576)
+//   [1080 ..  1103] : b1 (24)
+//   [1104 ..  1295] : W2 (8  x 24 = 192)
+//   [1296 ..  1303] : b2 (8)
+//   [1304 ..  1311] : pad (8)
+//   [1312 ..  9503] : Hash L0 (4096 x 2 = 8,192, cell=32 blocks)
+//   [9504 .. 17695] : Hash L1 (4096 x 2 = 8,192, cell=8 blocks)
 // ============================================================================
 
-#define LOD_NN_IN_DIM       16u
-#define LOD_NN_HID_DIM      24u
-#define LOD_NN_OUT_DIM      8u
-#define LOD_NN_HASH_SIZE    0u
-#define LOD_NN_MLP_PARAMS   1216u
-#define LOD_NN_TOTAL_PARAMS 1216u
-#define LOD_NN_GRAD_SCALE   16384.0
-#define LOD_NN_OUT_SCALE    0.75
+#define LOD_NN_IN_DIM           20u
+#define LOD_NN_HID_DIM          24u
+#define LOD_NN_OUT_DIM          8u
+#define LOD_NN_MLP_PARAMS       1312u
+#define LOD_NN_HASH_LEVEL_SLOTS 4096u
+#define LOD_NN_HASH_L0_BASE     1312u
+#define LOD_NN_HASH_L1_BASE     9504u
+#define LOD_NN_HASH_SIZE        16384u
+#define LOD_NN_TOTAL_PARAMS     17696u
+#define LOD_NN_GRAD_SCALE       16384.0
+#define LOD_NN_OUT_SCALE        0.75
 
 #ifdef LOD_NN_NEED_EVAL
 
@@ -225,38 +230,78 @@ void lodNnBuildFeatures(
         clamp(abs(N.y), 0.0, 1.0));
 }
 
-float lodNnDotW0(uint row, vec4 x0, vec4 x1, vec4 x2, vec4 x3)
+uint lodNnSpatialHashSlot(ivec3 c, uint salt)
 {
-    uint b = row * 16u;
+    uint h = (uint(c.x) * 73856093u) ^ (uint(c.y) * 19349663u) ^ (uint(c.z) * 83492791u) ^ salt;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    return h & (LOD_NN_HASH_LEVEL_SLOTS - 1u);
+}
+
+vec2 lodNnHashSampleLevel(vec3 worldPos, float invCellSize, uint tableBase, uint salt)
+{
+    vec3 p = worldPos * invCellSize;
+    ivec3 b = ivec3(floor(p));
+    vec3 f = clamp(p - vec3(b), vec3(0.0), vec3(1.0));
+    vec2 sum = vec2(0.0);
+    for(int dz = 0; dz <= 1; ++dz)
+    {
+        float wz = (dz == 0) ? (1.0 - f.z) : f.z;
+        for(int dy = 0; dy <= 1; ++dy)
+        {
+            float wyz = wz * ((dy == 0) ? (1.0 - f.y) : f.y);
+            for(int dx = 0; dx <= 1; ++dx)
+            {
+                float w = wyz * ((dx == 0) ? (1.0 - f.x) : f.x);
+                uint idx = tableBase + lodNnSpatialHashSlot(b + ivec3(dx, dy, dz), salt) * 2u;
+                sum += vec2(nnWeights.w[idx], nnWeights.w[idx + 1u]) * w;
+            }
+        }
+    }
+    return sum;
+}
+
+vec4 lodNnBuildHashFeature(vec3 worldPos)
+{
+    vec2 f0 = lodNnHashSampleLevel(worldPos, 1.0 / 32.0, LOD_NN_HASH_L0_BASE, 0x13579bdfu);
+    vec2 f1 = lodNnHashSampleLevel(worldPos, 1.0 / 8.0, LOD_NN_HASH_L1_BASE, 0x2468ace1u);
+    return clamp(vec4(f0, f1), vec4(-1.5), vec4(1.5));
+}
+
+float lodNnDotW0(uint row, vec4 x0, vec4 x1, vec4 x2, vec4 x3, vec4 x4)
+{
+    uint b = row * 20u;
     float s = dot(vec4(LOD_NN_MLP_READ(b + 0u), LOD_NN_MLP_READ(b + 1u), LOD_NN_MLP_READ(b + 2u), LOD_NN_MLP_READ(b + 3u)), x0)
             + dot(vec4(LOD_NN_MLP_READ(b + 4u), LOD_NN_MLP_READ(b + 5u), LOD_NN_MLP_READ(b + 6u), LOD_NN_MLP_READ(b + 7u)), x1)
             + dot(vec4(LOD_NN_MLP_READ(b + 8u), LOD_NN_MLP_READ(b + 9u), LOD_NN_MLP_READ(b + 10u), LOD_NN_MLP_READ(b + 11u)), x2)
-            + dot(vec4(LOD_NN_MLP_READ(b + 12u), LOD_NN_MLP_READ(b + 13u), LOD_NN_MLP_READ(b + 14u), LOD_NN_MLP_READ(b + 15u)), x3);
-    return s + LOD_NN_MLP_READ(384u + row);
+            + dot(vec4(LOD_NN_MLP_READ(b + 12u), LOD_NN_MLP_READ(b + 13u), LOD_NN_MLP_READ(b + 14u), LOD_NN_MLP_READ(b + 15u)), x3)
+            + dot(vec4(LOD_NN_MLP_READ(b + 16u), LOD_NN_MLP_READ(b + 17u), LOD_NN_MLP_READ(b + 18u), LOD_NN_MLP_READ(b + 19u)), x4);
+    return s + LOD_NN_MLP_READ(480u + row);
 }
 
 float lodNnDotW1(uint row, vec4 h0, vec4 h1, vec4 h2, vec4 h3, vec4 h4, vec4 h5)
 {
-    uint b = 408u + row * 24u;
+    uint b = 504u + row * 24u;
     float s = dot(vec4(LOD_NN_MLP_READ(b + 0u), LOD_NN_MLP_READ(b + 1u), LOD_NN_MLP_READ(b + 2u), LOD_NN_MLP_READ(b + 3u)), h0)
             + dot(vec4(LOD_NN_MLP_READ(b + 4u), LOD_NN_MLP_READ(b + 5u), LOD_NN_MLP_READ(b + 6u), LOD_NN_MLP_READ(b + 7u)), h1)
             + dot(vec4(LOD_NN_MLP_READ(b + 8u), LOD_NN_MLP_READ(b + 9u), LOD_NN_MLP_READ(b + 10u), LOD_NN_MLP_READ(b + 11u)), h2)
             + dot(vec4(LOD_NN_MLP_READ(b + 12u), LOD_NN_MLP_READ(b + 13u), LOD_NN_MLP_READ(b + 14u), LOD_NN_MLP_READ(b + 15u)), h3)
             + dot(vec4(LOD_NN_MLP_READ(b + 16u), LOD_NN_MLP_READ(b + 17u), LOD_NN_MLP_READ(b + 18u), LOD_NN_MLP_READ(b + 19u)), h4)
             + dot(vec4(LOD_NN_MLP_READ(b + 20u), LOD_NN_MLP_READ(b + 21u), LOD_NN_MLP_READ(b + 22u), LOD_NN_MLP_READ(b + 23u)), h5);
-    return s + LOD_NN_MLP_READ(984u + row);
+    return s + LOD_NN_MLP_READ(1080u + row);
 }
 
 float lodNnDotW2(uint row, vec4 h0, vec4 h1, vec4 h2, vec4 h3, vec4 h4, vec4 h5)
 {
-    uint b = 1008u + row * 24u;
+    uint b = 1104u + row * 24u;
     float s = dot(vec4(LOD_NN_MLP_READ(b + 0u), LOD_NN_MLP_READ(b + 1u), LOD_NN_MLP_READ(b + 2u), LOD_NN_MLP_READ(b + 3u)), h0)
             + dot(vec4(LOD_NN_MLP_READ(b + 4u), LOD_NN_MLP_READ(b + 5u), LOD_NN_MLP_READ(b + 6u), LOD_NN_MLP_READ(b + 7u)), h1)
             + dot(vec4(LOD_NN_MLP_READ(b + 8u), LOD_NN_MLP_READ(b + 9u), LOD_NN_MLP_READ(b + 10u), LOD_NN_MLP_READ(b + 11u)), h2)
             + dot(vec4(LOD_NN_MLP_READ(b + 12u), LOD_NN_MLP_READ(b + 13u), LOD_NN_MLP_READ(b + 14u), LOD_NN_MLP_READ(b + 15u)), h3)
             + dot(vec4(LOD_NN_MLP_READ(b + 16u), LOD_NN_MLP_READ(b + 17u), LOD_NN_MLP_READ(b + 18u), LOD_NN_MLP_READ(b + 19u)), h4)
             + dot(vec4(LOD_NN_MLP_READ(b + 20u), LOD_NN_MLP_READ(b + 21u), LOD_NN_MLP_READ(b + 22u), LOD_NN_MLP_READ(b + 23u)), h5);
-    return s + LOD_NN_MLP_READ(1200u + row);
+    return s + LOD_NN_MLP_READ(1296u + row);
 }
 
 vec4 lodNnSiLU(vec4 z)
@@ -271,7 +316,7 @@ vec4 lodNnDSiLU(vec4 z)
 }
 
 void lodNnForwardFull(
-    vec4 x0, vec4 x1, vec4 x2, vec4 x3,
+    vec4 x0, vec4 x1, vec4 x2, vec4 x3, vec4 x4,
     out vec4 z0_0, out vec4 z0_1, out vec4 z0_2, out vec4 z0_3, out vec4 z0_4, out vec4 z0_5,
     out vec4 h0_0, out vec4 h0_1, out vec4 h0_2, out vec4 h0_3, out vec4 h0_4, out vec4 h0_5,
     out vec4 z1_0, out vec4 z1_1, out vec4 z1_2, out vec4 z1_3, out vec4 z1_4, out vec4 z1_5,
@@ -279,12 +324,12 @@ void lodNnForwardFull(
     out vec4 yA, out vec4 yB,
     out vec4 t2A, out vec4 t2B)
 {
-    z0_0 = vec4(lodNnDotW0(0u, x0, x1, x2, x3), lodNnDotW0(1u, x0, x1, x2, x3), lodNnDotW0(2u, x0, x1, x2, x3), lodNnDotW0(3u, x0, x1, x2, x3));
-    z0_1 = vec4(lodNnDotW0(4u, x0, x1, x2, x3), lodNnDotW0(5u, x0, x1, x2, x3), lodNnDotW0(6u, x0, x1, x2, x3), lodNnDotW0(7u, x0, x1, x2, x3));
-    z0_2 = vec4(lodNnDotW0(8u, x0, x1, x2, x3), lodNnDotW0(9u, x0, x1, x2, x3), lodNnDotW0(10u, x0, x1, x2, x3), lodNnDotW0(11u, x0, x1, x2, x3));
-    z0_3 = vec4(lodNnDotW0(12u, x0, x1, x2, x3), lodNnDotW0(13u, x0, x1, x2, x3), lodNnDotW0(14u, x0, x1, x2, x3), lodNnDotW0(15u, x0, x1, x2, x3));
-    z0_4 = vec4(lodNnDotW0(16u, x0, x1, x2, x3), lodNnDotW0(17u, x0, x1, x2, x3), lodNnDotW0(18u, x0, x1, x2, x3), lodNnDotW0(19u, x0, x1, x2, x3));
-    z0_5 = vec4(lodNnDotW0(20u, x0, x1, x2, x3), lodNnDotW0(21u, x0, x1, x2, x3), lodNnDotW0(22u, x0, x1, x2, x3), lodNnDotW0(23u, x0, x1, x2, x3));
+    z0_0 = vec4(lodNnDotW0(0u, x0, x1, x2, x3, x4), lodNnDotW0(1u, x0, x1, x2, x3, x4), lodNnDotW0(2u, x0, x1, x2, x3, x4), lodNnDotW0(3u, x0, x1, x2, x3, x4));
+    z0_1 = vec4(lodNnDotW0(4u, x0, x1, x2, x3, x4), lodNnDotW0(5u, x0, x1, x2, x3, x4), lodNnDotW0(6u, x0, x1, x2, x3, x4), lodNnDotW0(7u, x0, x1, x2, x3, x4));
+    z0_2 = vec4(lodNnDotW0(8u, x0, x1, x2, x3, x4), lodNnDotW0(9u, x0, x1, x2, x3, x4), lodNnDotW0(10u, x0, x1, x2, x3, x4), lodNnDotW0(11u, x0, x1, x2, x3, x4));
+    z0_3 = vec4(lodNnDotW0(12u, x0, x1, x2, x3, x4), lodNnDotW0(13u, x0, x1, x2, x3, x4), lodNnDotW0(14u, x0, x1, x2, x3, x4), lodNnDotW0(15u, x0, x1, x2, x3, x4));
+    z0_4 = vec4(lodNnDotW0(16u, x0, x1, x2, x3, x4), lodNnDotW0(17u, x0, x1, x2, x3, x4), lodNnDotW0(18u, x0, x1, x2, x3, x4), lodNnDotW0(19u, x0, x1, x2, x3, x4));
+    z0_5 = vec4(lodNnDotW0(20u, x0, x1, x2, x3, x4), lodNnDotW0(21u, x0, x1, x2, x3, x4), lodNnDotW0(22u, x0, x1, x2, x3, x4), lodNnDotW0(23u, x0, x1, x2, x3, x4));
 
     h0_0 = lodNnSiLU(z0_0);
     h0_1 = lodNnSiLU(z0_1);
@@ -329,7 +374,7 @@ void lodNnForwardFull(
     t2B.w = yB.w;
 }
 
-void lodNnForwardEval(vec4 x0, vec4 x1, vec4 x2, vec4 x3, out vec4 yA, out vec4 yB)
+void lodNnForwardEval(vec4 x0, vec4 x1, vec4 x2, vec4 x3, vec4 x4, out vec4 yA, out vec4 yB)
 {
     vec4 z0_0, z0_1, z0_2, z0_3, z0_4, z0_5;
     vec4 h0_0, h0_1, h0_2, h0_3, h0_4, h0_5;
@@ -337,7 +382,7 @@ void lodNnForwardEval(vec4 x0, vec4 x1, vec4 x2, vec4 x3, out vec4 yA, out vec4 
     vec4 h1_0, h1_1, h1_2, h1_3, h1_4, h1_5;
     vec4 t2A, t2B;
     lodNnForwardFull(
-        x0, x1, x2, x3,
+        x0, x1, x2, x3, x4,
         z0_0, z0_1, z0_2, z0_3, z0_4, z0_5,
         h0_0, h0_1, h0_2, h0_3, h0_4, h0_5,
         z1_0, z1_1, z1_2, z1_3, z1_4, z1_5,

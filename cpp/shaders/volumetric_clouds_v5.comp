@@ -29,6 +29,8 @@ layout(set = 0, binding = 31) uniform sampler2D skyTransmittanceLut;
 layout(set = 0, binding = 32) uniform sampler3D skyAerialPerspectiveLut;
 layout(set = 0, binding = 33) uniform sampler3D froxelLight0;
 layout(set = 0, binding = 34) uniform sampler3D froxelLight1;
+layout(set = 0, binding = 37) uniform sampler2D udsProfile2dTex;
+#define UDS_PROFILE_2D_LUT 1
 
 #include "sky_hillaire_lut.glsl"
 #include "sky_model_common.glsl"
@@ -36,6 +38,8 @@ layout(set = 0, binding = 34) uniform sampler3D froxelLight1;
 #include "wind_common.glsl"
 #define TERRAIN_HEIGHT_CONSUMER
 #include "terrain_height.glsl"
+#define NC_MARCH_WEATHER_REUSE 1
+#define NC_MARCH_DENSITY_PRECOMPUTE 1
 #include "cloud_neural_core.glsl"
 
 const float V4_EMPTY = 1000000.0;
@@ -54,6 +58,44 @@ const float V4_EMPTY = 1000000.0;
 #endif
 #ifndef CLOUD_MOON_AMBIENT_BOTTOM
 #define CLOUD_MOON_AMBIENT_BOTTOM 0.35
+#endif
+// 2026-12-14 Perf Opt: Hoist 7 frame-uniform sky/sun LUT fetches, UDS ToD,
+// sun basis, wind, and lightning setup to workgroup shared memory (64x fewer
+// redundant LUT/ALU ops across 636K march threads) + lazy skyRayColor fetch.
+// Rollback: -DCLOUD_MARCH_WG_SHARED_OPT=0.
+#ifndef CLOUD_MARCH_WG_SHARED_OPT
+#define CLOUD_MARCH_WG_SHARED_OPT 1
+#endif
+
+#if CLOUD_MARCH_WG_SHARED_OPT
+shared vec3 s_lightDir0;
+shared float s_sunElevation;
+shared float s_moonDirectAmount;
+shared uint s_sunIsDirectLight;
+shared uint s_cloudHasSunAfterglow;
+shared vec3 s_lightDirection;
+shared vec3 s_sunColorBot;
+shared vec3 s_sunColorTop;
+shared vec3 s_subHorizAfterglowSunColor;
+shared vec3 s_twilightShadowTint;
+shared float s_eveningW;
+shared float s_goldenWindowTod;
+shared float s_fireWindowTod;
+shared float s_blueWindowTod;
+shared vec3 s_skyZenithColor;
+shared vec3 s_skySunSideColor;
+shared vec3 s_skyAntiSunColor;
+shared vec3 s_nightAmbientFloor;
+shared UdsTodLighting s_udsTod;
+shared vec2 s_windDir;
+shared vec2 s_windUV;
+shared vec3 s_eL;
+shared vec3 s_eU;
+shared vec3 s_eS;
+shared vec3 s_lightningPosA;
+shared vec3 s_lightningPosB;
+shared vec3 s_lightningColor;
+shared float s_boltEnv;
 #endif
 
 ivec2 bayer2x2Offset(uint m)
@@ -83,6 +125,176 @@ void storeEmptyPixel(ivec2 pixel)
 
 void main()
 {
+#if CLOUD_MARCH_WG_SHARED_OPT
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        const bool overworldDim0 = abs(cam.weatherParams.z - 1.0) < 0.25;
+        if((cam.cloudParams1.w >= 0.5) && overworldDim0)
+        {
+            NcCloudParams p0 = ncLoadCloudParams();
+            const bool isUds0 = udsCloudModeActive();
+            vec3 lightDir0 = sunDirection();
+            float sunElevation = lightDir0.y;
+            vec3 moonLightDir0 = moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
+
+            float sunDirectAmount = skyDirectSunAmount(sunElevation);
+            float moonDirectAmount = skyDirectMoonAmount(sunElevation);
+            bool sunIsDirectLight = skyDirectIsSun(sunElevation);
+            vec3 lightDirection = sunIsDirectLight ? lightDir0 : moonLightDir0;
+            float moonElevationMagnitude = clamp(moonLightDir0.y / 0.81915204429, 0.0, 1.0);
+
+            SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+            float cloudBotKm = clamp((p0.bottomHeight + p0.thickness * 0.12) * 0.001, 0.2, 10.0);
+            float cloudTopKm = clamp((p0.bottomHeight + p0.thickness * 0.88) * 0.001, 0.2, 10.0);
+            float rCloudBotKm = SKY_HIL_BOTTOM_KM + cloudBotKm;
+            float rCloudTopKm = SKY_HIL_BOTTOM_KM + cloudTopKm;
+            vec3 weatherScale = mix(1.0, 0.35, p0.rain) * mix(vec3(1.0), vec3(0.72, 0.78, 0.86), p0.thunder);
+
+            float cloudSubHorizSunAmt = smoothstep(-0.085, -0.015, sunElevation);
+            float effectiveCloudSunAmt = max(sunDirectAmount, cloudSubHorizSunAmt * 0.85);
+            bool cloudHasSunAfterglow = (sunElevation > -0.085);
+            float subHorizBlend = smoothstep(0.04, -0.04, sunElevation);
+            if(isUds0)
+            {
+                float udsSunTrans = smoothstep(-0.025, 0.045, sunElevation);
+                effectiveCloudSunAmt = mix(sunDirectAmount * 0.22, sunDirectAmount, udsSunTrans);
+                cloudSubHorizSunAmt *= smoothstep(-0.045, 0.015, sunElevation) * 0.22;
+                subHorizBlend *= 0.25;
+            }
+
+            vec3 sunTBotHigh = skyHilTransmittanceToSun(skyTransmittanceLut, rCloudBotKm, lightDir0.y);
+            vec3 sunTBotTang = skyHilTransmittanceToSun(skyTransmittanceLut, rCloudBotKm, max(lightDir0.y, 0.004));
+            vec3 sunTBot = mix(sunTBotHigh, sunTBotTang, subHorizBlend * 0.65);
+
+            vec3 sunTTopHigh = skyHilTransmittanceToSun(skyTransmittanceLut, rCloudTopKm, lightDir0.y);
+            vec3 sunTTopTang = skyHilTransmittanceToSun(skyTransmittanceLut, rCloudTopKm, max(lightDir0.y, 0.004));
+            vec3 sunTTop = mix(sunTTopHigh, sunTTopTang, subHorizBlend * 0.55);
+
+            vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceLut, 0.5 * (rCloudBotKm + rCloudTopKm), moonLightDir0.y);
+            vec3 directLightColorBot = sunIsDirectLight
+                ? (sunTBot * weatherScale)
+                : (moonT * skyModelMoonColor(-moonLightDir0.y) * weatherScale);
+            vec3 directLightColorTop = sunIsDirectLight
+                ? (sunTTop * weatherScale)
+                : directLightColorBot;
+
+            float moonStrength = cam.cloudMoonParams.x >= 0.0 ? cam.cloudMoonParams.x : 1.0;
+            float moonPhase = cam.cloudMoonParams.y >= 0.0 ? cam.cloudMoonParams.y : 1.0;
+            float moonPhaseDim = skyModelMoonPhaseDim(cam.sssParams.z, 0.35);
+
+            float directLightEnergy = sunIsDirectLight
+                ? (atmo.sunIrradianceTOA * effectiveCloudSunAmt)
+                : (atmo.moonIrradianceTOA * moonDirectAmount *
+                   moonStrength * clamp(moonPhase, 0.0, 1.0) * moonPhaseDim * CLOUD_MOONLIGHT_ENERGY_SCALE);
+            directLightEnergy *= clamp(cam.cloudParams5.z, 0.0, 3.0);
+
+            vec3 subHorizAfterglowSunColor = sunTBotTang * weatherScale *
+                (atmo.sunIrradianceTOA * clamp(cam.cloudParams5.z, 0.0, 3.0) * cloudSubHorizSunAmt * 0.72);
+
+            float eveningW = twilightEveningWeight();
+            float goldenWindowTod = smoothstep(-0.07, 0.02, sunElevation) * (1.0 - smoothstep(0.08, 0.26, sunElevation));
+            float fireWindowTod = smoothstep(-0.085, 0.01, sunElevation) * (1.0 - smoothstep(0.05, 0.16, sunElevation));
+            float blueWindowTod = smoothstep(-0.15, -0.05, sunElevation) * (1.0 - smoothstep(-0.03, 0.03, sunElevation));
+
+            vec3 todWarm = mix(vec3(1.14, 0.95, 0.80), vec3(1.24, 0.88, 0.66), eveningW);
+            vec3 warmBoost = mix(vec3(1.0), todWarm, goldenWindowTod * clamp(p0.sunsetWarmth, 0.0, 1.0))
+                * (1.0 + max(p0.sunsetWarmth - 1.0, 0.0) * goldenWindowTod * mix(vec3(0.22, 0.12, 0.06), vec3(0.30, 0.10, 0.03), eveningW));
+            vec3 alpenglowTopTint = mix(vec3(1.0), mix(vec3(1.18, 0.92, 0.76), vec3(1.28, 0.84, 0.58), eveningW), goldenWindowTod * p0.alpenglowContrast);
+            vec3 alpenglowBotDirect = mix(vec3(1.0), mix(vec3(1.12, 0.88, 0.78), vec3(1.24, 0.78, 0.56), eveningW), fireWindowTod * p0.alpenglowContrast * 0.75);
+            vec3 sunColorBot = isUds0
+                ? (directLightColorBot * directLightEnergy)
+                : (directLightColorBot * directLightEnergy * warmBoost * alpenglowBotDirect);
+            vec3 sunColorTop = isUds0
+                ? (directLightColorTop * directLightEnergy)
+                : (directLightColorTop * directLightEnergy * warmBoost * alpenglowTopTint);
+            vec3 twilightShadowTint = isUds0
+                ? vec3(1.0)
+                : mix(vec3(1.0), mix(vec3(0.68, 0.76, 1.06), vec3(0.54, 0.56, 0.96), eveningW),
+                    max(goldenWindowTod * p0.alpenglowContrast * 0.72, blueWindowTod * 0.85));
+            if(isUds0)
+            {
+                blueWindowTod = 0.0;
+                subHorizAfterglowSunColor = vec3(0.0);
+            }
+
+            float skyLightIntensity = clamp(cam.cloudParams5.w > 0.01 ? cam.cloudParams5.w : 1.0, 0.25, 2.0);
+            vec3 skyZenithColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(vec3(0.0, 1.0, 0.0)), 0.0).rgb, vec3(0.0));
+            vec3 sunHorizDir = normalize(vec3(lightDir0.x, 0.14, lightDir0.z));
+            vec3 antiSunHorizDir = normalize(vec3(-lightDir0.x, 0.14, -lightDir0.z));
+            vec3 skySunSideColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(sunHorizDir), 0.0).rgb, vec3(0.0));
+            vec3 skyAntiSunColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(antiSunHorizDir), 0.0).rgb, vec3(0.0));
+
+            float nightness = 1.0 - smoothstep(-0.14, 0.03, sunElevation);
+            float moonAmbientGain = clamp(moonStrength * (1.0 / 3.0), 0.0, 1.5) * clamp(moonPhase, 0.0, 1.0);
+            vec3 moonSkyAmbient = skyModelMoonColor(-moonLightDir0.y) *
+                moonElevationMagnitude * moonDirectAmount * moonAmbientGain * moonPhaseDim * 0.35 * CLOUD_MOON_AMBIENT_SCALE;
+            vec3 nightAmbientFloor = skyModelMoonColor(-0.35) * (0.35 * CLOUD_NIGHT_AMBIENT * nightness
+                * skyModelMoonPhaseDim(cam.sssParams.z, 0.55) * max(skyLightIntensity, 0.25));
+
+            skyZenithColor = skyZenithColor * skyLightIntensity + moonSkyAmbient;
+            skySunSideColor = skySunSideColor * skyLightIntensity + moonSkyAmbient;
+            skyAntiSunColor = skyAntiSunColor * skyLightIntensity + moonSkyAmbient * CLOUD_MOON_AMBIENT_BOTTOM;
+
+            s_lightDir0 = lightDir0;
+            s_sunElevation = sunElevation;
+            s_moonDirectAmount = moonDirectAmount;
+            s_sunIsDirectLight = sunIsDirectLight ? 1u : 0u;
+            s_cloudHasSunAfterglow = cloudHasSunAfterglow ? 1u : 0u;
+            s_lightDirection = lightDirection;
+            s_sunColorBot = sunColorBot;
+            s_sunColorTop = sunColorTop;
+            s_subHorizAfterglowSunColor = subHorizAfterglowSunColor;
+            s_twilightShadowTint = twilightShadowTint;
+            s_eveningW = eveningW;
+            s_goldenWindowTod = goldenWindowTod;
+            s_fireWindowTod = fireWindowTod;
+            s_blueWindowTod = blueWindowTod;
+            s_skyZenithColor = skyZenithColor;
+            s_skySunSideColor = skySunSideColor;
+            s_skyAntiSunColor = skyAntiSunColor;
+            s_nightAmbientFloor = nightAmbientFloor;
+            s_udsTod = udsEvalTodLighting(
+                sunElevation, eveningW, p0.rain, p0.coverage, p0.sunsetWarmth, p0.stormBuild);
+            s_windDir = windDirXZ();
+            s_windUV = ncWindOffsetXZ(p0.timeSec);
+            vec3 eL0, eU0, eS0;
+            ncSunBasis(lightDirection, eL0, eU0, eS0);
+            s_eL = eL0;
+            s_eU = eU0;
+            s_eS = eS0;
+
+            vec3 camPos0 = cam.viewInverse[3].xyz;
+            vec3 camAlt0 = vec3(camPos0.x - p0.anchorXZ.x, camPos0.y, camPos0.z - p0.anchorXZ.y);
+            float boltCellA;
+            float boltEnv0 = lightningFlashEnvelope(p0.timeSec, boltCellA) * p0.lightningStrength;
+            s_boltEnv = boltEnv0;
+            s_lightningPosA = vec3(0.0);
+            s_lightningPosB = vec3(0.0);
+            s_lightningColor = vec3(0.0);
+            if(boltEnv0 > 0.0001)
+            {
+                float h1 = fract(sin(boltCellA * 127.1 + 31.7) * 43758.5453);
+                float h2 = fract(sin(boltCellA * 269.5 + 183.3) * 43758.5453);
+                float h3 = fract(sin(boltCellA * 419.2 + 91.1) * 43758.5453);
+                float angleA = h1 * 6.2831853;
+                float radiusA = mix(350.0, 1900.0, h2);
+                s_lightningPosA = vec3(camAlt0.x + cos(angleA) * radiusA, mix(p0.bottomHeight + 120.0, p0.topHeight - 120.0, h3), camAlt0.z + sin(angleA) * radiusA);
+
+                float boltCellB = boltCellA + 4.7;
+                float g1 = fract(sin(boltCellB * 311.7 + 73.1) * 43758.5453);
+                float g2 = fract(sin(boltCellB * 197.3 + 241.9) * 43758.5453);
+                float g3 = fract(sin(boltCellB * 523.1 + 17.3) * 43758.5453);
+                float angleB = g1 * 6.2831853;
+                float radiusB = mix(500.0, 2600.0, g2);
+                s_lightningPosB = vec3(camAlt0.x + cos(angleB) * radiusB, mix(p0.bottomHeight + 120.0, p0.topHeight - 120.0, g3), camAlt0.z + sin(angleB) * radiusB);
+
+                s_lightningColor = vec3(0.58, 0.68, 1.00) * boltEnv0;
+            }
+        }
+    }
+    barrier();
+#endif
+
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(cloudOutput);
     int temporalMode = clamp(int(cam.cloudTemporalParams.x + 0.5), 0, 2);
@@ -130,7 +342,7 @@ void main()
     vec3 cameraPosition = cam.viewInverse[3].xyz;
 
     // Jitter-aligned conservative sceneDepth lookup (Reversed-Z: max = nearest blocker)
-    float rawSceneDepth = texelFetch(sceneDepth, pixel, 0).r;
+    float rawSceneDepth;
     ivec2 sceneSizeI = textureSize(sceneDepth, 0);
     if(sceneSizeI != size || dot(cam.cloudLightParams.xy, cam.cloudLightParams.xy) > 1.0e-8)
     {
@@ -146,12 +358,68 @@ void main()
         }
         rawSceneDepth = nearest;
     }
+    else
+    {
+        // Direct indexing is valid only when the cloud and depth grids match.
+        rawSceneDepth = texelFetch(sceneDepth, pixel, 0).r;
+    }
     float sceneDistance = sceneDistanceForDepth(ndc, rawSceneDepth);
 
     NcCloudParams p = ncLoadCloudParams();
+    // Resolve both original march intervals before doing any sky lighting.
+    // A blocked high deck can still leave a visible mountain cap in front.
+    const bool isUdsGlobal = udsCloudModeActive();
+    float oroEnd = min(sceneDistance, 420.0);
+    bool marchOro = !isUdsGlobal && p.orographicStrength > 0.01 && cameraPosition.y < 420.0
+                    && worldDirection.y < 0.38 && worldDirection.y > -0.65 && oroEnd > 24.0;
     bool skipHighCloudShell = (cameraPosition.y < p.bottomHeight && sceneDistance < (p.bottomHeight - cameraPosition.y) - 2.0);
+    float effViewDist = ncEffectiveViewDistance(p);
+    float marchStart = 0.0;
+    bool insideShell = false;
+    float totalDist = 0.0;
+    if(!skipHighCloudShell)
+    {
+        float cloudR = p.cloudCurvatureRadius;
+        vec3 rayOriginPlanet = vec3(0.0, cameraPosition.y + cloudR, 0.0);
+        float bottomR = cloudR + p.bottomHeight;
+        float topR = cloudR + p.topHeight;
+        float marchEnd = 0.0;
+        bool hasShellHit = ncComputeCloudShellRange(
+            rayOriginPlanet, worldDirection, bottomR, topR, marchStart, marchEnd, insideShell);
+        float maxDist = min(sceneDistance, effViewDist);
+        totalDist = hasShellHit ? min(marchEnd - marchStart, maxDist - marchStart) : 0.0;
+    }
+    if(!marchOro && !(totalDist > 0.0))
+    {
+        storeEmptyPixel(pixel);
+        return;
+    }
 
     // Physical Hillaire 2020 Lighting Setup (E_sun_TOA = 5.04; phases already include 1/(4*PI))
+#if CLOUD_MARCH_WG_SHARED_OPT
+    vec3 lightDir0 = s_lightDir0;
+    float sunElevation = s_sunElevation;
+    float moonDirectAmount = s_moonDirectAmount;
+    bool sunIsDirectLight = (s_sunIsDirectLight != 0u);
+    bool cloudHasSunAfterglow = (s_cloudHasSunAfterglow != 0u);
+    vec3 lightDirection = s_lightDirection;
+    vec3 sunColorBot = s_sunColorBot;
+    vec3 sunColorTop = s_sunColorTop;
+    vec3 subHorizAfterglowSunColor = s_subHorizAfterglowSunColor;
+    vec3 twilightShadowTint = s_twilightShadowTint;
+    float eveningW = s_eveningW;
+    float goldenWindowTod = s_goldenWindowTod;
+    float fireWindowTod = s_fireWindowTod;
+    float blueWindowTod = s_blueWindowTod;
+    vec3 skyZenithColor = s_skyZenithColor;
+    vec3 skySunSideColor = s_skySunSideColor;
+    vec3 skyAntiSunColor = s_skyAntiSunColor;
+    vec3 nightAmbientFloor = s_nightAmbientFloor;
+    float sunSideBias = pow(max(dot(worldDirection, lightDir0) * 0.5 + 0.5, 0.0), 1.5);
+    vec3 skyHoriz = mix(skyAntiSunColor, skySunSideColor, sunSideBias);
+    vec3 skyTop = mix(skyZenithColor, skyHoriz, 0.30);
+    UdsTodLighting udsTod = s_udsTod;
+#else
     vec3 lightDir0 = sunDirection();
     float sunElevation = lightDir0.y;
     vec3 moonLightDir0 = moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
@@ -173,6 +441,15 @@ void main()
     float effectiveCloudSunAmt = max(sunDirectAmount, cloudSubHorizSunAmt * 0.85);
     bool cloudHasSunAfterglow = (sunElevation > -0.085);
     float subHorizBlend = smoothstep(0.04, -0.04, sunElevation);
+    if(isUdsGlobal)
+    {
+        // Align with UE5 Sun_Atmosphere_LUT_Volume (y=31): direct sun fades sharply at/below horizon
+        // so civil/blue-hour twilight clouds read as dramatic dark silhouettes with crisp horizon rims.
+        float udsSunTrans = smoothstep(-0.025, 0.045, sunElevation);
+        effectiveCloudSunAmt = mix(sunDirectAmount * 0.22, sunDirectAmount, udsSunTrans);
+        cloudSubHorizSunAmt *= smoothstep(-0.045, 0.015, sunElevation) * 0.22;
+        subHorizBlend *= 0.25;
+    }
 
     vec3 sunTBotHigh = skyHilTransmittanceToSun(skyTransmittanceLut, rCloudBotKm, lightDir0.y);
     vec3 sunTBotTang = skyHilTransmittanceToSun(skyTransmittanceLut, rCloudBotKm, max(lightDir0.y, 0.004));
@@ -213,10 +490,21 @@ void main()
         * (1.0 + max(p.sunsetWarmth - 1.0, 0.0) * goldenWindowTod * mix(vec3(0.22, 0.12, 0.06), vec3(0.30, 0.10, 0.03), eveningW));
     vec3 alpenglowTopTint = mix(vec3(1.0), mix(vec3(1.18, 0.92, 0.76), vec3(1.28, 0.84, 0.58), eveningW), goldenWindowTod * p.alpenglowContrast);
     vec3 alpenglowBotDirect = mix(vec3(1.0), mix(vec3(1.12, 0.88, 0.78), vec3(1.24, 0.78, 0.56), eveningW), fireWindowTod * p.alpenglowContrast * 0.75);
-    vec3 sunColorBot = directLightColorBot * directLightEnergy * warmBoost * alpenglowBotDirect;
-    vec3 sunColorTop = directLightColorTop * directLightEnergy * warmBoost * alpenglowTopTint;
-    vec3 twilightShadowTint = mix(vec3(1.0), mix(vec3(0.68, 0.76, 1.06), vec3(0.54, 0.56, 0.96), eveningW),
-        max(goldenWindowTod * p.alpenglowContrast * 0.72, blueWindowTod * 0.85));
+    vec3 sunColorBot = isUdsGlobal
+        ? (directLightColorBot * directLightEnergy)
+        : (directLightColorBot * directLightEnergy * warmBoost * alpenglowBotDirect);
+    vec3 sunColorTop = isUdsGlobal
+        ? (directLightColorTop * directLightEnergy)
+        : (directLightColorTop * directLightEnergy * warmBoost * alpenglowTopTint);
+    vec3 twilightShadowTint = isUdsGlobal
+        ? vec3(1.0)
+        : mix(vec3(1.0), mix(vec3(0.68, 0.76, 1.06), vec3(0.54, 0.56, 0.96), eveningW),
+            max(goldenWindowTod * p.alpenglowContrast * 0.72, blueWindowTod * 0.85));
+    if(isUdsGlobal)
+    {
+        blueWindowTod = 0.0;
+        subHorizAfterglowSunColor = vec3(0.0);
+    }
 
     float skyLightIntensity = clamp(cam.cloudParams5.w > 0.01 ? cam.cloudParams5.w : 1.0, 0.25, 2.0);
     vec3 skyZenithColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(vec3(0.0, 1.0, 0.0)), 0.0).rgb, vec3(0.0));
@@ -240,6 +528,9 @@ void main()
     float sunSideBias = pow(max(dot(worldDirection, lightDir0) * 0.5 + 0.5, 0.0), 1.5);
     vec3 skyHoriz = mix(skyAntiSunColor, skySunSideColor, sunSideBias);
     vec3 skyTop = mix(skyZenithColor, skyHoriz, 0.30);
+    UdsTodLighting udsTod = udsEvalTodLighting(
+        sunElevation, eveningW, p.rain, p.coverage, p.sunsetWarmth, p.stormBuild);
+#endif
 
     vec3 scattering = vec3(0.0);
     float transmittance = 1.0;
@@ -250,8 +541,17 @@ void main()
     {
         vec3 camAlt = vec3(cameraPosition.x - p.anchorXZ.x, cameraPosition.y, cameraPosition.z - p.anchorXZ.y);
         float rayJitter = ign12(vec2(gid), cam.frameCount);
+#if CLOUD_MARCH_WG_SHARED_OPT
+        vec2 windDir = s_windDir;
+        vec2 windUV = s_windUV;
+#else
         vec2 windDir = windDirXZ();
         vec2 windUV = ncWindOffsetXZ(p.timeSec);
+#endif
+        // Reuse ray constants for both the view march and its light probes.
+        p.densityWindDir = windDir;
+        p.densityWindOffset = windUV;
+        p.densityViewDistance = effViewDist;
         float cosTheta = dot(worldDirection, lightDirection);
         float meanDistAccum = 0.0;
         float meanDistWeight = 0.0;
@@ -261,74 +561,44 @@ void main()
         float oroHitDist = V4_EMPTY;
         float oroDistAccum = 0.0;
         float oroDistWeight = 0.0;
-        if(p.orographicStrength > 0.01 && cameraPosition.y < 420.0 && worldDirection.y < 0.38 && worldDirection.y > -0.65)
+        if(marchOro && !(worldDirection.y >= 0.0 && (cameraPosition.y + worldDirection.y * 24.0) > 460.0))
         {
-            float oroEnd = min(sceneDistance, 420.0);
-            if(oroEnd > 24.0)
+            const int ORO_STEPS = 10;
+            float oroDt = (oroEnd - 24.0) / float(ORO_STEPS);
+            float oroPhase = 0.70 * ncHG(cosTheta, 0.65) + 0.30 * NC_INV_4PI;
+            for(int oi = 0; oi < ORO_STEPS; ++oi)
             {
-                const int ORO_STEPS = 10;
-                float oroDt = (oroEnd - 24.0) / float(ORO_STEPS);
-                float oroPhase = 0.70 * ncHG(cosTheta, 0.65) + 0.30 * NC_INV_4PI;
-                for(int oi = 0; oi < ORO_STEPS; ++oi)
+                float tOro = 24.0 + (float(oi) + rayJitter) * oroDt;
+                vec3 worldPos = cameraPosition + worldDirection * tOro;
+                if(worldDirection.y >= 0.0 && worldPos.y > 460.0) break;
+                float outEdge = 0.0;
+                float groundY = terrainGroundHeight(worldPos.xz, outEdge);
+                if(groundY > 128.0 && groundY < 1000.0 && outEdge <= 0.0 &&
+                   worldPos.y > groundY + 8.0 && worldPos.y < groundY + 135.0)
                 {
-                    float tOro = 24.0 + (float(oi) + rayJitter) * oroDt;
-                    vec3 worldPos = cameraPosition + worldDirection * tOro;
-                    float outEdge = 0.0;
-                    float groundY = terrainGroundHeight(worldPos.xz, outEdge);
-                    if(groundY > 128.0 && groundY < 1000.0 && outEdge <= 0.0 &&
-                       worldPos.y > groundY + 8.0 && worldPos.y < groundY + 135.0)
+                    float capH = ncRemap01(worldPos.y, groundY + 8.0, groundY + 135.0);
+                    float edgeFade = 1.0 - smoothstep(192.0, 256.0, max(abs(worldPos.x - cameraPosition.x), abs(worldPos.z - cameraPosition.z)));
+                    float capEnv = pow(max(sin(capH * NC_PI), 0.0), 1.4) * smoothstep(128.0, 205.0, groundY) * edgeFade;
+                    if(capEnv > 0.005)
                     {
-                        float capH = ncRemap01(worldPos.y, groundY + 8.0, groundY + 135.0);
-                        float edgeFade = 1.0 - smoothstep(192.0, 256.0, max(abs(worldPos.x - cameraPosition.x), abs(worldPos.z - cameraPosition.z)));
-                        float capEnv = pow(max(sin(capH * NC_PI), 0.0), 1.4) * smoothstep(128.0, 205.0, groundY) * edgeFade;
-                        if(capEnv > 0.005)
+                        vec3 oroUvw = vec3(worldPos.x - windUV.x, worldPos.y, worldPos.z - windUV.y) / 900.0;
+                        vec4 ob = textureLod(baseTex, oroUvw, 1.0);
+                        float capDens = capEnv * ncRemap01(mix(ob.r, ob.a, 0.45), 0.34, 0.85) * (p.orographicStrength * 0.012);
+                        if(capDens > 1.0e-5)
                         {
-                            vec3 oroUvw = vec3(worldPos.x - windUV.x, worldPos.y, worldPos.z - windUV.y) / 900.0;
-                            vec4 ob = textureLod(baseTex, oroUvw, 1.0);
-                            float capDens = capEnv * ncRemap01(mix(ob.r, ob.a, 0.45), 0.34, 0.85) * (p.orographicStrength * 0.012);
-                            if(capDens > 1.0e-5)
-                            {
-                                float sT = exp(-capDens * oroDt);
-                                float w = transmittance * (1.0 - sT);
-                                vec3 oroL = sunColorBot * oroPhase * 0.85 + skyTop * 0.55 + nightAmbientFloor * 0.5;
-                                scattering += oroL * w;
-                                oroHitDist = min(oroHitDist, tOro);
-                                oroDistAccum += tOro * w;
-                                oroDistWeight += w;
-                                transmittance *= sT;
-                            }
+                            float sT = exp(-capDens * oroDt);
+                            float w = transmittance * (1.0 - sT);
+                            vec3 oroL = sunColorBot * oroPhase * 0.85 + skyTop * 0.55 + nightAmbientFloor * 0.5;
+                            scattering += oroL * w;
+                            oroHitDist = min(oroHitDist, tOro);
+                            oroDistAccum += tOro * w;
+                            oroDistWeight += w;
+                            transmittance *= sT;
                         }
                     }
                 }
             }
         }
-
-        if(!skipHighCloudShell)
-        {
-        vec3 rayOriginPlanet = camAlt + vec3(0.0, NC_PLANET_RADIUS, 0.0);
-        float originR = length(rayOriginPlanet);
-        float bottomR = NC_PLANET_RADIUS + p.bottomHeight;
-        float topR = NC_PLANET_RADIUS + p.topHeight;
-
-        float tBottom = ncIntersectShell(originR, worldDirection.y, bottomR);
-        float tTop = ncIntersectShell(originR, worldDirection.y, topR);
-
-        float marchStart = 0.0;
-        float marchEnd = 0.0;
-        bool insideShell = (tBottom <= 0.0 && tTop > 0.0);
-        if(insideShell)
-        {
-            marchStart = 0.0;
-            marchEnd = (worldDirection.y >= 0.0) ? tTop : tBottom;
-        }
-        else
-        {
-            marchStart = max(min(tBottom, tTop), 0.0);
-            marchEnd = max(tBottom, tTop);
-        }
-
-        float maxDist = min(sceneDistance, p.viewDistance);
-        float totalDist = min(marchEnd - marchStart, maxDist - marchStart);
 
         if(totalDist > 0.0)
         {
@@ -336,14 +606,44 @@ void main()
             float phaseFloor = moonDirectAmount * (CLOUD_MOON_PHASE_FLOOR * NC_INV_4PI);
             float antiSun = smoothstep(0.25, -0.65, cosTheta);
 
+            // Angular terms are constant along this ray. V11 copies V5.yz
+            // unchanged; only the non-UDS path uses its per-sample RGB terms.
+            float icePhase = 0.65 * ncHG(cosTheta, 0.80) + 0.35 * ncHG(cosTheta, 0.25);
+            float silverFwdGate = smoothstep(0.55, 0.94, cosTheta);
+            // Only UDS restricts silver lining to sunlight. Keep the legacy moon term.
+            bool useSilver = silverFwdGate != 0.0 && p.backlitSilverLining != 0.0
+                          && (!isUdsGlobal || sunIsDirectLight);
+            float silverLobe = useSilver ? ncHG(cosTheta, 0.88) + 0.32 * ncHG(cosTheta, 0.72) : 0.0;
+            vec2 udsHigherPhases = vec2(0.0);
+            float udsBasePhase = 0.0;
+            float udsHorizRim = 0.0;
+            vec3 groundAlb = vec3(0.30);
+            if(isUdsGlobal)
+            {
+                udsHorizRim = exp(-max(worldDirection.y, 0.0) * 9.0) * smoothstep(-0.10, 0.85, cosTheta);
+                groundAlb = udsEvalBiomeGroundAlbedo(cam.waterBiomeTint);
+                udsHigherPhases = ncComputeV5Phases(cosTheta, p.silverSpread, phaseFloor).yz;
+                float udsPhaseG = clamp(cam.cloudParams5.x + udsTod.phaseGOffset, 0.08, 0.90);
+                float udsPhaseG2 = clamp(p.powderEffect - 1.0, -0.80, 0.80);
+                float udsPhaseBlend = mix(clamp(p.silverStrength, 0.0, 1.0), udsTod.phaseBlend, 0.45);
+                udsBasePhase = ncEvalDualHG(cosTheta, udsPhaseG, udsPhaseG2, udsPhaseBlend);
+            }
+
             // Dual-cell volumetric thunderstorm lightning
+#if CLOUD_MARCH_WG_SHARED_OPT
+            vec3 lightningPosA = s_lightningPosA;
+            vec3 lightningPosB = s_lightningPosB;
+            vec3 lightningColor = s_lightningColor;
+            float boltEnv = s_boltEnv;
+            vec3 eL = s_eL, eU = s_eU, eS = s_eS;
+#else
             vec3 lightningPosA = vec3(0.0);
             vec3 lightningPosB = vec3(0.0);
             vec3 lightningColor = vec3(0.0);
-            float boltEnv = lightningFlashEnvelope() * p.lightningStrength;
-            if(boltEnv > 0.01)
+            float boltCellA;
+            float boltEnv = lightningFlashEnvelope(p.timeSec, boltCellA) * p.lightningStrength;
+            if(boltEnv > 0.0001)
             {
-                float boltCellA = floor(float(cam.frameCount) * (1.0 / 60.0) * 1.6);
                 float h1 = fract(sin(boltCellA * 127.1 + 31.7) * 43758.5453);
                 float h2 = fract(sin(boltCellA * 269.5 + 183.3) * 43758.5453);
                 float h3 = fract(sin(boltCellA * 419.2 + 91.1) * 43758.5453);
@@ -351,7 +651,7 @@ void main()
                 float radiusA = mix(350.0, 1900.0, h2);
                 lightningPosA = vec3(camAlt.x + cos(angleA) * radiusA, mix(p.bottomHeight + 120.0, p.topHeight - 120.0, h3), camAlt.z + sin(angleA) * radiusA);
 
-                float boltCellB = floor(float(cam.frameCount) * (1.0 / 60.0) * 2.3 + 4.7);
+                float boltCellB = boltCellA + 4.7;
                 float g1 = fract(sin(boltCellB * 311.7 + 73.1) * 43758.5453);
                 float g2 = fract(sin(boltCellB * 197.3 + 241.9) * 43758.5453);
                 float g3 = fract(sin(boltCellB * 523.1 + 17.3) * 43758.5453);
@@ -364,42 +664,110 @@ void main()
 
             vec3 eL, eU, eS;
             ncSunBasis(lightDirection, eL, eU, eS);
+#endif
             vec3 viewInSun = vec3(dot(worldDirection, eL), dot(worldDirection, eU), dot(worldDirection, eS));
 
+            // 2026-12-16 4-Pack Opt #1: Empty-space coarse step acceleration (1.5x..1.85x after
+            // >=2 consecutive empty coarse hits; steps back on cloud shell hit for zero shape loss),
+            // emptyFine 3->2, skip log2(mip) in simpleMode, and low-weight shadow tap skip.
+#ifndef CLOUD_MARCH_EMPTY_SKIP_OPT
+#define CLOUD_MARCH_EMPTY_SKIP_OPT 1
+#endif
+            // 2026-12-16 Round 2: 100% bit-exact loop-invariant hoisting out of 96-step march
+            // to shrink live register footprint & per-step ALU on sky-heavy 3.1ms frames (0 = rollback).
+#ifndef CLOUD_MARCH_HOIST_INVARIANT_OPT
+#define CLOUD_MARCH_HOIST_INVARIANT_OPT 1
+#endif
+#if CLOUD_MARCH_HOIST_INVARIANT_OPT
+            const bool evalEarthShadow = cloudHasSunAfterglow && (sunElevation < 0.16);
+            const vec3 fireGoldInv = mix(vec3(1.42, 0.96, 0.42), vec3(1.52, 0.84, 0.22), eveningW);
+            const vec3 fireOrangeInv = mix(vec3(1.62, 0.54, 0.20), vec3(1.78, 0.36, 0.07), eveningW);
+            const vec3 fireCrimsonInv = mix(vec3(1.42, 0.24, 0.26), vec3(1.52, 0.14, 0.12), eveningW);
+            const float subHorizUnderlitInv = smoothstep(0.08, -0.025, sunElevation) * (1.0 - p.rain * 0.75);
+            const float fireTintScaleInv = 0.85 * (1.0 - p.rain * 0.70);
+            const float powderCoeffInv = 0.26 * clamp(p.powderEffect, 0.0, 1.5) * antiSun;
+            const float sunlitDiffuseCoeffInv = 0.065 * (0.45 + 0.55 * antiSun);
+            const float bellyDarkenInv = isUdsGlobal ? 0.0 : clamp(0.05 * p.stormDarkness + 0.24 * p.stormBuild * (0.5 + 0.5 * p.stormDarkness), 0.0, 0.42);
+            const float fireWindowDryInv = fireWindowTod * (1.0 - p.rain * 0.75);
+            const float rainStormProdInv = clamp(p.stormBuild, 0.0, 1.0) * p.rain;
+            const bool hasRainBaseInv = rainStormProdInv > 1.0e-4;
+            const bool hasBlueWindowInv = blueWindowTod > 1.0e-4;
+            const bool hasLightningInv = dot(lightningColor, vec3(1.0)) > 1.0e-4;
+            const float albedoStormInv = clamp(0.015 * p.stormDarkness + 0.08 * p.stormBuild, 0.0, 0.10);
+            const float udsTwilightSilInv = isUdsGlobal ? udsTod.twilightSilW : 0.0;
+            const float udsSunsetLowWInv = isUdsGlobal
+                ? (smoothstep(0.24, 0.02, sunElevation) * smoothstep(-0.08, 0.01, sunElevation) * (1.0 - p.rain * 0.55))
+                : 0.0;
+            const float udsMsEInv = clamp(0.20 * clamp(p.waveDeckStrength / 0.55, 0.35, 2.20) * udsTod.msOccMul, 0.06, 0.48);
+            const float udsMsE2Inv = udsMsEInv * udsMsEInv;
+            const float udsMsPInv = clamp(0.20 * clamp(p.silverSpread, 0.05, 1.50), 0.01, 0.45);
+            const float udsMsP2Inv = udsMsPInv * udsMsPInv;
+            const float udsEffMsInv = p.msStrength * udsTod.msStrengthMul;
+            const vec3 udsDirectTintScaleInv = udsTod.directTint * (sunIsDirectLight ? udsTod.sunScatterScale : udsTod.moonScatterScale);
+            const float udsTwilightMulInv = mix(1.0, mix(0.06, 0.38, udsHorizRim), udsTwilightSilInv);
+            const vec3 udsSkyTintBoostInv = udsTod.skyTint * udsTod.skyAtmoBoost;
+            const float groundAlbSunScaleInv = max(lightDirection.y, 0.0) * (0.73 / NC_PI);
+            const vec3 groundSkyHorizInv = skyHoriz * groundAlb;
+            const float invEffViewDistInv = 1.0 / max(effViewDist, 1.0);
+#endif
             bool froxelReady = cam.cloudLightParams.w > 0.5;
             bool inCloud = false;
             int emptyFine = 0;
+            int emptyCoarse = 0;
             float hitDist = cloudDistance;
 
-            int maxIter = (p.viewSteps >= 80) ? 80 : ((p.viewSteps >= 60) ? 64 : 52);
-            float dtFine0 = insideShell ? 10.0 : clamp(26.0 + marchStart * 0.0052, 26.0, 180.0);
-            float dist = rayJitter * dtFine0;
+            int maxIter = (p.viewSteps >= 80) ? 96 : ((p.viewSteps >= 60) ? 72 : 56);
+            float thickScale = udsCloudModeActive() ? clamp(sqrt(max(p.thickness / 2400.0, 1.0)), 1.0, 1.85) : 1.0;
+            float dtFine0 = insideShell ? 10.0 : clamp(26.0 * thickScale + marchStart * 0.0065, 26.0, 520.0);
+            float dist = rayJitter * (dtFine0 * 3.2);
             float fineUntilDist = -1.0;
 
             for(int iter = 0; iter < maxIter && dist < totalDist; ++iter)
             {
                 float absDist = marchStart + dist;
-                float fineFloor = insideShell ? mix(10.0, 26.0, smoothstep(0.0, 220.0, absDist)) : 26.0;
-                float dtFine = clamp(fineFloor + absDist * 0.0052, fineFloor, 180.0);
-                float dtCoarse = dtFine * 3.2;
-                float dt = inCloud ? dtFine : dtCoarse;
+                float fineFloor = insideShell ? mix(10.0, 26.0 * thickScale, smoothstep(0.0, 220.0, absDist)) : (26.0 * thickScale);
+                float dtFine = clamp(fineFloor + absDist * 0.0065 * thickScale, fineFloor, 520.0);
+                float dtCoarse = dtFine * mix(3.2, 5.0, smoothstep(4000.0, 18000.0, absDist));
+#if CLOUD_MARCH_EMPTY_SKIP_OPT
+                if(!inCloud && emptyCoarse >= 2)
+                {
+                    float emptyAccel = (emptyCoarse >= 4) ? 1.85 : 1.50;
+                    dtCoarse = min(dtCoarse * emptyAccel, min(p.thickness * 0.45, 900.0));
+                }
+#endif
+                if(isUdsGlobal && !inCloud && p.l2Coverage > 0.005)
+                {
+                    float curH01 = ncHeight01(camAlt + worldDirection * absDist, camAlt, p);
+                    if(curH01 > p.l2StartH - 0.08)
+                    {
+                        dtCoarse = min(dtCoarse, max(p.thickness * max(1.0 - p.l2StartH, 0.12) * 0.40, dtFine));
+                    }
+                }
+                float farStepMul = udsCloudModeActive() ? mix(1.0, 1.55, smoothstep(10000.0, 28000.0, absDist)) : 1.0;
+                float dt = inCloud ? (dtFine * farStepMul) : dtCoarse;
 
                 // Interval-midpoint sampling (zero asymmetric step bias)
                 float sampleDist = absDist + 0.5 * dt;
                 vec3 posAlt = camAlt + worldDirection * sampleDist;
+                bool useSimple = (!inCloud) || (transmittance < 0.12);
+#if CLOUD_MARCH_EMPTY_SKIP_OPT
+                float mip = useSimple ? 0.8 : log2(max(dt / 34.0, 1.0));
+#else
                 float mip = log2(max(dt / 34.0, 1.0));
+#endif
                 float h01 = 0.0;
-                bool useSimple = (!inCloud) || (absDist > 18000.0) || (transmittance < 0.12);
+                float weatherSkip;
                 float density = ncSampleDensity(posAlt, camAlt, mip, useSimple, p,
-                    cloudAtlas, baseTex, cloudWorley, h01);
+                    cloudAtlas, baseTex, cloudWorley, h01, weatherSkip);
 
                 if(density > 0.0005)
                 {
                     emptyFine = 0;
+                    emptyCoarse = 0;
                     if(!inCloud)
                     {
                         fineUntilDist = dist + dtCoarse;
-                        dist = max(dist - dtFine, rayJitter * dtFine0);
+                        dist = max(dist - max(dtCoarse - dtFine, dtFine), rayJitter * dtFine0);
                         inCloud = true;
                         continue;
                     }
@@ -407,16 +775,72 @@ void main()
                     hitDist = min(hitDist, sampleDist);
 
                     float dh = 0.0;
-                    // Disjoint local sun OD [0..1000 m] (far [1000..22000 m] comes from Clipmap f0.r)
                     float localSunOd = 0.0;
-                    if(absDist < 10000.0 && transmittance > 0.20)
+                    const bool isUds = isUdsGlobal;
+#ifndef CLOUD_MARCH_R2_OPT
+#define CLOUD_MARCH_R2_OPT 1
+#endif
+// 2026-12-13 R10-1a: 保持 2122x1129 满分辨清晰度不变，仅收紧云步进内层二次太阳阴影采样分档
+// （UDS >2.5km 关闭二次阴影 Worley 细节并按 3.5..7km/T 0.22..0.38 渐变；非 UDS 5.5km/14km 分档；
+// 透射早退 0.035->0.045）。回退：置 CLOUD_MARCH_R10_OPT 0。
+#ifndef CLOUD_MARCH_R10_OPT
+#define CLOUD_MARCH_R10_OPT 1
+#endif
+                    if(isUds)
+                    {
+                        float shScale = clamp(p.thickness / 2200.0, 0.85, 2.6);
+#if CLOUD_MARCH_R10_OPT
+                        float nearShW = (1.0 - smoothstep(3500.0, 7000.0, absDist)) * smoothstep(0.22, 0.38, transmittance);
+#else
+                        float nearShW = (1.0 - smoothstep(6000.0, 11500.0, absDist)) * smoothstep(0.14, 0.28, transmittance);
+#endif
+#if CLOUD_MARCH_EMPTY_SKIP_OPT
+                        if(transmittance < 0.08 && density * dt < 0.018)
+                        {
+                            nearShW = 0.0;
+                        }
+#elif CLOUD_MARCH_R2_OPT
+                        if(transmittance < 0.045 && density * dt < 0.025)
+                        {
+                            nearShW = 0.0;
+                        }
+#endif
+                        float baseShadow = ncSampleDensity(posAlt + lightDirection * (150.0 * shScale), camAlt, max(mip, 0.8), true, p, cloudAtlas, baseTex, cloudWorley, dh);
+                        if(nearShW > 0.01)
+                        {
+                            float nearStep = 32.0 * min(shScale, 1.6);
+#if CLOUD_MARCH_R10_OPT
+                            bool nearShadowSimple = (absDist > 2500.0) || (transmittance < 0.45);
+                            float dNear = ncSampleDensity(posAlt + lightDirection * nearStep, camAlt, max(mip, 0.45), nearShadowSimple, p, cloudAtlas, baseTex, cloudWorley, dh) * (48.0 * min(shScale, 1.6));
+#else
+                            float dNear = ncSampleDensity(posAlt + lightDirection * nearStep, camAlt, max(mip, 0.3), false, p, cloudAtlas, baseTex, cloudWorley, dh) * (48.0 * min(shScale, 1.6));
+#endif
+                            float dFar  = ncSampleDensity(posAlt + lightDirection * (480.0 * shScale), camAlt, 1.2, true, p, cloudAtlas, baseTex, cloudWorley, dh) * (460.0 * shScale);
+                            float odNear3 = dNear + baseShadow * (145.0 * shScale) + dFar;
+                            float odMid1  = baseShadow * (620.0 * shScale);
+                            localSunOd = mix(odMid1, odNear3, nearShW);
+                        }
+                        else
+                        {
+                            localSunOd = baseShadow * (620.0 * shScale);
+                        }
+                    }
+#if CLOUD_MARCH_R10_OPT
+                    else if(absDist < 5500.0 && transmittance > 0.25)
+#else
+                    else if(absDist < 10000.0 && transmittance > 0.20)
+#endif
                     {
                         localSunOd =
                             ncSampleDensity(posAlt + lightDirection *   55.0, camAlt, max(mip, 0.5), true, p, cloudAtlas, baseTex, cloudWorley, dh) * 140.0 +
                             ncSampleDensity(posAlt + lightDirection *  240.0, camAlt, 1.0,           true, p, cloudAtlas, baseTex, cloudWorley, dh) * 260.0 +
                             ncSampleDensity(posAlt + lightDirection *  680.0, camAlt, 1.2,           true, p, cloudAtlas, baseTex, cloudWorley, dh) * 600.0;
                     }
+#if CLOUD_MARCH_R10_OPT
+                    else if(absDist < 14000.0 && transmittance > 0.12)
+#else
                     else if(absDist < 22000.0 && transmittance > 0.08)
+#endif
                     {
                         localSunOd =
                             ncSampleDensity(posAlt + lightDirection *  110.0, camAlt, max(mip, 0.8), true, p, cloudAtlas, baseTex, cloudWorley, dh) * 300.0 +
@@ -429,11 +853,16 @@ void main()
                     }
                     float t1Local = exp(-localSunOd);
 
-                    vec4 f0 = vec4(1.0, 0.15 * exp(-localSunOd * 0.4), 0.08 * exp(-localSunOd * 0.15), 0.0);
-                    vec4 f1 = vec4(mix(0.30, 0.55, h01), 0.35, 0.0, 0.0);
+                    // The clipmap writes both vectors in full, including its cascade blend.
+                    vec4 f0, f1;
                     if(froxelReady)
                     {
                         ncSampleWorldClipmap(posAlt, h01, camAlt, froxelLight0, froxelLight1, f0, f1);
+                    }
+                    else
+                    {
+                        f0 = vec4(1.0, 0.15 * exp(-localSunOd * 0.4), 0.08 * exp(-localSunOd * 0.15), 0.0);
+                        f1 = vec4(mix(0.30, 0.55, h01), 0.35, 0.0, 0.0);
                     }
                     float t1 = t1Local * clamp(f0.r, 0.0, 1.0);
                     float shL = clamp(f0.a, -1.0, 1.0);
@@ -444,12 +873,17 @@ void main()
                     float shMod2  = clamp(1.0 + 0.68 * p.sh1Strength * shDot + sh2Quad, 0.48, 1.62);
                     float shMod3p = clamp(1.0 + 0.44 * p.sh1Strength * shDot + sh2Quad * 0.55, 0.62, 1.42);
                     float scatterDepth = mix(meanOrder, clamp(f0.b / max(f0.g * 1.4 + f0.b + 0.08, 0.08), 0.0, 1.0), 0.20);
-                    vec3 depthTint = mix(vec3(1.0), mix(vec3(1.03, 0.99, 0.96), vec3(0.85, 0.92, 1.06), scatterDepth), 1.0 - 0.55 * goldenWindow);
+                    vec3 msWarmTint = mix(vec3(1.03, 1.00, 0.97), vec3(0.99, 0.98, 1.00), scatterDepth * 0.55);
+                    vec3 skyDepthTint = mix(vec3(1.0), mix(vec3(1.00, 0.99, 0.98), vec3(0.82, 0.90, 1.08), scatterDepth), 1.0 - 0.55 * goldenWindow);
 
                     // Per-sample curved-Earth horizon shadow & fiery sub-horizon under-lighting
                     float earthShadowVis = 1.0;
                     float limbRed = 0.0;
+#if CLOUD_MARCH_HOIST_INVARIANT_OPT
+                    if(evalEarthShadow)
+#else
                     if(cloudHasSunAfterglow && sunElevation < 0.16)
+#endif
                     {
                         vec3 planetVec = posAlt + vec3(0.0, NC_PLANET_RADIUS, 0.0);
                         float rLocal = length(planetVec);
@@ -460,6 +894,166 @@ void main()
                         limbRed = 1.0 - smoothstep(earthHorizSin - 0.005, earthHorizSin + 0.085, localSunElev);
                     }
 
+#if CLOUD_MARCH_HOIST_INVARIANT_OPT
+                    vec3 limbSpectrum = fireGoldInv;
+                    if(limbRed > 1.0e-4 && (!isUds || !sunIsDirectLight))
+                    {
+                        limbSpectrum = mix(
+                            mix(fireGoldInv, fireOrangeInv, smoothstep(0.15, 0.58, limbRed)),
+                            fireCrimsonInv,
+                            smoothstep(0.58, 0.96, limbRed));
+                    }
+                    const float subHorizUnderlit = subHorizUnderlitInv;
+                    float underBaseMask = (subHorizUnderlit > 1.0e-4 || hasRainBaseInv) ? (1.0 - smoothstep(0.06, 0.62, h01)) : 0.0;
+                    float underBoost = (subHorizUnderlit > 1.0e-4) ? mix(1.0, 2.25, subHorizUnderlit * underBaseMask * clamp(p.alpenglowContrast, 0.0, 1.5)) : 1.0;
+                    float topCrownDim = (subHorizUnderlit > 1.0e-4) ? mix(1.0, 0.42, subHorizUnderlit * smoothstep(0.45, 0.92, h01)) : 1.0;
+
+                    float iceFrac = smoothstep(5.0, 7.8, (p.bottomHeight + h01 * p.thickness) * 0.001);
+
+                    // Parallel-sunlight physical direct + backscatter + calibrated powder contrast
+                    float farGuard = mix(1.0, 1.22, smoothstep(15000.0, 22000.0, absDist) * clamp(density * 60.0, 0.0, 1.0));
+                    float powder = 1.0 - (powderCoeffInv * farGuard) * exp(-localSunOd * 2.0);
+                    float sunlitDiffuse = t1 * sunlitDiffuseCoeffInv * powder;
+                    float deepGlowBoost = 1.0 + 0.35 * meanOrder;
+                    vec3 fireTint = (limbRed > 1.0e-4 && !isUds) ? mix(vec3(1.0), limbSpectrum, limbRed * fireTintScaleInv) : vec3(1.0);
+                    vec3 orionMod = (!isUds && sunIsDirectLight)
+                        ? (fireTint * underBoost * topCrownDim * earthShadowVis)
+                        : (sunIsDirectLight ? vec3(earthShadowVis) : vec3(1.0));
+                    vec3 localSunColor = mix(sunColorBot, sunColorTop, smoothstep(0.08, 0.85, h01)) * orionMod;
+                    vec3 backlitSilverAdd = vec3(0.0);
+                    if(useSilver)
+                    {
+                        float silverEdge = smoothstep(0.015, 0.24, t1) * (1.0 - smoothstep(0.58, 0.97, t1))
+                                         + 0.45 * exp(-localSunOd * 0.75) * (1.0 - exp(-localSunOd * 3.2));
+                        backlitSilverAdd = localSunColor
+                            * (silverLobe * silverEdge * silverFwdGate * p.backlitSilverLining * 0.22);
+                    }
+                    vec3 directL = vec3(0.0);
+                    float udsFloorDark = 1.0;
+                    const float udsTwilightSil = udsTwilightSilInv;
+                    const float udsSunsetLowW = udsSunsetLowWInv;
+                    float udsShadowCore = 0.0;
+                    if(isUds)
+                    {
+                        const float msS = 0.65;
+                        const float msE = udsMsEInv;
+                        const float msE2 = udsMsE2Inv;
+                        const float msP = udsMsPInv;
+                        const float msP2 = udsMsP2Inv;
+                        float farT = clamp(f0.r, 0.0, 1.0);
+                        float basePhase = mix(udsBasePhase, icePhase, iceFrac * 0.45);
+                        float p2Mie = udsHigherPhases.x;
+                        float p3pMie = mix(udsHigherPhases.y, NC_INV_4PI * 1.15, meanOrder * 0.35);
+                        float t0  = t1;
+                        float t1o = exp(-localSunOd * msE) * mix(1.0, farT, msE);
+                        float t2o = exp(-localSunOd * msE2) * mix(1.0, farT, msE2);
+                        float ph0 = max(basePhase, phaseFloor);
+                        float ph1 = max(mix(NC_INV_4PI, basePhase, msP), phaseFloor);
+                        float ph2 = max(mix(NC_INV_4PI, basePhase, msP2), phaseFloor);
+                        udsFloorDark = udsFloorColorDarken(h01, p.coverage, p.anvilStrength);
+                        udsShadowCore = 1.0 - smoothstep(0.02, 0.42, t1 * mix(0.65, 1.0, farT));
+                        float msDeepDamp = (udsSunsetLowW > 0.001) ? mix(1.0, mix(0.20, 0.48, udsHorizRim), udsSunsetLowW * udsShadowCore) : 1.0;
+                        float msOct = t0 * ph0 + (msS * t1o * ph1 + (msS * msS) * t2o * ph2) * (0.72 * udsEffMsInv * msDeepDamp);
+                        float msNeural = (f0.g * shMod2 * p2Mie + f0.b * shMod3p * p3pMie * deepGlowBoost) * (0.55 * udsEffMsInv * msDeepDamp);
+                        float udsUnderlit = mix(1.0, mix(1.16, 0.92, smoothstep(0.12, 0.82, h01)), udsTod.goldenW * (1.0 - udsShadowCore));
+                        vec3 udsScaledSun = localSunColor * udsDirectTintScaleInv * (udsFloorDark * udsUnderlit);
+                        directL = udsScaledSun * (msOct + msNeural * msWarmTint);
+                        if(sunIsDirectLight)
+                        {
+                            directL += backlitSilverAdd * udsDirectTintScaleInv * (udsFloorDark * udsUnderlit);
+                            directL *= udsTwilightMulInv;
+                        }
+                    }
+                    else
+                    {
+                        vec3 p1Rgb, pSilverRgb;
+                        float p2Mie, p3pMie;
+                        ncComputeV11MiePhases(cosTheta, p.silverSpread, phaseFloor, p.mieOpticsStrength, localSunOd,
+                            p1Rgb, p2Mie, p3pMie, pSilverRgb);
+                        p1Rgb = mix(p1Rgb, vec3(icePhase), iceFrac * 0.45);
+                        p3pMie = mix(p3pMie, NC_INV_4PI * 1.15, meanOrder * 0.35);
+                        vec3 p1EffRgb = p1Rgb / (vec3(1.0) + 0.35 * max(p1Rgb - vec3(0.55), vec3(0.0)));
+                        directL = localSunColor * (
+                            t1 * p1EffRgb * powder +
+                            f0.g * shMod2 * p2Mie * (p.msStrength * 1.35) +
+                            f0.b * shMod3p * p3pMie * (p.msStrength * 1.65 * deepGlowBoost) * msWarmTint +
+                            sunlitDiffuse
+                        ) + localSunColor * (t1 * t1) * pSilverRgb * (p.silverStrength * 0.14)
+                          + backlitSilverAdd * 0.85;
+                    }
+
+                    if(!sunIsDirectLight && cloudHasSunAfterglow)
+                    {
+                        float cosThetaSun = dot(worldDirection, lightDir0);
+                        float afterglowPhase = 0.45 * ncHG(cosThetaSun, 0.68) + 0.14;
+                        vec3 afterglowSun = subHorizAfterglowSunColor * limbSpectrum * (underBoost * topCrownDim * earthShadowVis);
+                        directL += afterglowSun * (
+                            t1 * afterglowPhase * powder +
+                            f0.g * (p.msStrength * 0.65) +
+                            f0.b * (p.msStrength * 0.45));
+                    }
+
+                    float stormBellyMod = (bellyDarkenInv > 1.0e-4) ? mix(1.0, 1.0 - bellyDarkenInv, smoothstep(0.80, 0.12, h01)) : 1.0;
+                    float shSkyMod = isUds ? 1.0 : clamp(1.0 + 0.18 * p.sh1Strength * shU, 0.84, 1.18);
+                    float shadowSilhouette = (isUds || fireWindowDryInv <= 1.0e-4) ? 1.0 : mix(1.0, mix(0.32, 1.0, earthShadowVis), fireWindowDryInv);
+                    vec3 skyL = (skyTop * (f1.r * stormBellyMod * shSkyMod) + nightAmbientFloor * f1.r)
+                        * skyDepthTint * twilightShadowTint * shadowSilhouette * udsFloorDark;
+                    if(isUds)
+                    {
+                        skyL *= udsSkyTintBoostInv;
+                    }
+                    if(hasBlueWindowInv)
+                    {
+                        skyL += skyTop * (0.14 * blueWindowTod * smoothstep(0.25, 0.85, h01) * f1.r);
+                    }
+                    if(hasRainBaseInv)
+                    {
+                        float rainBase = underBaseMask * rainStormProdInv;
+                        skyL *= mix(vec3(1.0), vec3(0.72, 0.79, 0.88), rainBase);
+                    }
+                    vec3 groundL = (localSunColor * groundAlbSunScaleInv * groundAlb + groundSkyHorizInv) * f1.g;
+                    if(isUds && udsSunsetLowW > 0.001)
+                    {
+                        float thickCoreSun = smoothstep(0.0004, 0.009, density);
+                        float backDark = udsSunsetLowW * udsShadowCore * mix(0.55, 1.0, thickCoreSun);
+                        skyL *= mix(vec3(1.0), vec3(0.24, 0.20, 0.32), backDark);
+                        groundL *= mix(1.0, 0.18, backDark);
+                    }
+                    if(isUds && udsTwilightSil > 0.001)
+                    {
+                        float thickCore = smoothstep(0.0004, 0.010, density);
+                        vec3 silTint = mix(vec3(0.28, 0.21, 0.28), vec3(0.14, 0.08, 0.12), thickCore);
+                        skyL *= mix(vec3(1.0), silTint, udsTwilightSil);
+                        groundL *= mix(1.0, 0.15, udsTwilightSil);
+                    }
+
+                    vec3 lightningTerm = vec3(0.0);
+                    if(hasLightningInv)
+                    {
+                        vec3 toBoltA = posAlt - lightningPosA;
+                        vec3 toBoltB = posAlt - lightningPosB;
+                        float d2A = dot(toBoltA, toBoltA);
+                        float d2B = dot(toBoltB, toBoltB);
+                        float falloffA = exp(-density * sqrt(d2A) * 0.045) / (1.0 + d2A * (1.0 / (520.0 * 520.0)));
+                        float falloffB = 0.72 * exp(-density * sqrt(d2B) * 0.045) / (1.0 + d2B * (1.0 / (620.0 * 620.0)));
+                        float coreA = exp(-d2A * (1.0 / (210.0 * 210.0)));
+                        vec3 boltTint = mix(vec3(0.42, 0.62, 1.05), vec3(0.95, 0.92, 1.25), coreA);
+                        lightningTerm = boltTint * boltEnv * (falloffA + falloffB) * mix(0.45, 1.0, h01);
+                    }
+
+                    float albedo = mix(0.996, 0.90, clamp((1.0 - h01) * albedoStormInv * 3.5, 0.0, 1.0));
+                    albedo = mix(albedo, min(albedo + 0.018, 0.998), iceFrac);
+                    vec3 udsEmissive = vec3(0.0);
+                    vec3 albedoRgb = vec3(albedo);
+                    if(isUds)
+                    {
+                        albedoRgb *= udsTod.albedoTint;
+                        udsEmissive = udsEvalEmissive(
+                            density, h01, clamp(sampleDist * invEffViewDistInv, 0.0, 1.0), udsTod, skyZenithColor, skyHoriz,
+                            p.stormBuild, p.coverage, p.sunsetWarmth);
+                        udsEmissive *= mix(1.0, 0.16, udsSunsetLowW * udsShadowCore);
+                    }
+#else
                     vec3 fireGold = mix(vec3(1.42, 0.96, 0.42), vec3(1.52, 0.84, 0.22), eveningW);
                     vec3 fireOrange = mix(vec3(1.62, 0.54, 0.20), vec3(1.78, 0.36, 0.07), eveningW);
                     vec3 fireCrimson = mix(vec3(1.42, 0.24, 0.26), vec3(1.52, 0.14, 0.12), eveningW);
@@ -474,27 +1068,80 @@ void main()
                     float topCrownDim = mix(1.0, 0.42, subHorizUnderlit * smoothstep(0.45, 0.92, h01));
 
                     float iceFrac = smoothstep(5.0, 7.8, (p.bottomHeight + h01 * p.thickness) * 0.001);
-                    vec3 p1Rgb, pSilverRgb;
-                    float p2Mie, p3pMie;
-                    ncComputeV11MiePhases(cosTheta, p.silverSpread, phaseFloor, p.mieOpticsStrength, localSunOd,
-                        p1Rgb, p2Mie, p3pMie, pSilverRgb);
-                    p1Rgb = mix(p1Rgb, vec3(0.65 * ncHG(cosTheta, 0.80) + 0.35 * ncHG(cosTheta, 0.25)), iceFrac * 0.45);
-                    p3pMie = mix(p3pMie, NC_INV_4PI * 1.15, meanOrder * 0.35);
-                    vec3 p1EffRgb = p1Rgb / (vec3(1.0) + 0.35 * max(p1Rgb - vec3(0.55), vec3(0.0)));
 
-                    // Parallel-sunlight physical direct + backscatter + Schneider powder billow contrast
-                    float farGuard = (absDist > 18000.0) ? mix(1.0, 1.22, clamp(density * 60.0, 0.0, 1.0)) : 1.0;
-                    float powder = 1.0 - (0.38 * p.powderEffect * farGuard * antiSun) * exp(-localSunOd * 2.0);
-                    float sunlitDiffuse = t1 * (0.145 * (0.45 + 0.55 * antiSun)) * powder;
+                    // Parallel-sunlight physical direct + backscatter + calibrated powder contrast
+                    float farGuard = mix(1.0, 1.22, smoothstep(15000.0, 22000.0, absDist) * clamp(density * 60.0, 0.0, 1.0));
+                    float powder = 1.0 - (0.26 * clamp(p.powderEffect, 0.0, 1.5) * farGuard * antiSun) * exp(-localSunOd * 2.0);
+                    float sunlitDiffuse = t1 * (0.065 * (0.45 + 0.55 * antiSun)) * powder;
+                    float deepGlowBoost = 1.0 + 0.35 * meanOrder;
                     vec3 fireTint = mix(vec3(1.0), limbSpectrum, limbRed * (0.85 * (1.0 - p.rain * 0.70)));
-                    vec3 localSunColor = mix(sunColorBot, sunColorTop, smoothstep(0.08, 0.85, h01))
-                        * (sunIsDirectLight ? (fireTint * underBoost * topCrownDim * earthShadowVis) : vec3(1.0));
-                    vec3 directL = localSunColor * (
-                        t1 * p1EffRgb * powder +
-                        f0.g * shMod2 * p2Mie * (p.msStrength * 1.15) +
-                        f0.b * shMod3p * p3pMie * p.msStrength * depthTint +
-                        sunlitDiffuse
-                    ) + localSunColor * (t1 * t1) * pSilverRgb * (p.silverStrength * 0.14);
+                    vec3 orionMod = (!isUds && sunIsDirectLight)
+                        ? (fireTint * underBoost * topCrownDim * earthShadowVis)
+                        : (sunIsDirectLight ? vec3(earthShadowVis) : vec3(1.0));
+                    vec3 localSunColor = mix(sunColorBot, sunColorTop, smoothstep(0.08, 0.85, h01)) * orionMod;
+                    vec3 backlitSilverAdd = vec3(0.0);
+                    if(useSilver)
+                    {
+                        float silverEdge = smoothstep(0.015, 0.24, t1) * (1.0 - smoothstep(0.58, 0.97, t1))
+                                         + 0.45 * exp(-localSunOd * 0.75) * (1.0 - exp(-localSunOd * 3.2));
+                        backlitSilverAdd = localSunColor
+                            * (silverLobe * silverEdge * silverFwdGate * p.backlitSilverLining * 0.22);
+                    }
+                    vec3 directL = vec3(0.0);
+                    float udsFloorDark = 1.0;
+                    float udsTwilightSil = isUds ? udsTod.twilightSilW : 0.0;
+                    float udsSunsetLowW = isUds
+                        ? (smoothstep(0.24, 0.02, sunElevation) * smoothstep(-0.08, 0.01, sunElevation) * (1.0 - p.rain * 0.55))
+                        : 0.0;
+                    float udsShadowCore = 0.0;
+                    if(isUds)
+                    {
+                        // UE5 VolumetricCloud.usf MSCOUNT=3 ParticipatingMedia octaves + ToD-driven MPC scattering
+                        float msS = 0.65;
+                        float msE = clamp(0.20 * clamp(p.waveDeckStrength / 0.55, 0.35, 2.20) * udsTod.msOccMul, 0.06, 0.48);
+                        float msP = clamp(0.20 * clamp(p.silverSpread, 0.05, 1.50), 0.01, 0.45);
+                        float farT = clamp(f0.r, 0.0, 1.0);
+                        float basePhase = mix(udsBasePhase, icePhase, iceFrac * 0.45);
+                        float p2Mie = udsHigherPhases.x;
+                        float p3pMie = mix(udsHigherPhases.y, NC_INV_4PI * 1.15, meanOrder * 0.35);
+                        float t0  = t1;
+                        float t1o = exp(-localSunOd * msE) * mix(1.0, farT, msE);
+                        float t2o = exp(-localSunOd * msE * msE) * mix(1.0, farT, msE * msE);
+                        float ph0 = max(basePhase, phaseFloor);
+                        float ph1 = max(mix(NC_INV_4PI, basePhase, msP), phaseFloor);
+                        float ph2 = max(mix(NC_INV_4PI, basePhase, msP * msP), phaseFloor);
+                        float effMs = p.msStrength * udsTod.msStrengthMul;
+                        udsFloorDark = udsFloorColorDarken(h01, p.coverage, p.anvilStrength);
+                        udsShadowCore = 1.0 - smoothstep(0.02, 0.42, t1 * mix(0.65, 1.0, farT));
+                        float msDeepDamp = mix(1.0, mix(0.20, 0.48, udsHorizRim), udsSunsetLowW * udsShadowCore);
+                        float msOct = t0 * ph0 + (msS * t1o * ph1 + msS * msS * t2o * ph2) * (0.72 * effMs * msDeepDamp);
+                        float msNeural = (f0.g * shMod2 * p2Mie + f0.b * shMod3p * p3pMie * deepGlowBoost) * (0.55 * effMs * msDeepDamp);
+                        float udsUnderlit = mix(1.0, mix(1.16, 0.92, smoothstep(0.12, 0.82, h01)), udsTod.goldenW * (1.0 - udsShadowCore));
+                        vec3 udsScatterCol = sunIsDirectLight ? udsTod.sunScatterScale : udsTod.moonScatterScale;
+                        directL = localSunColor * udsTod.directTint * udsScatterCol * (msOct + msNeural * msWarmTint) * (udsFloorDark * udsUnderlit);
+                        if(sunIsDirectLight)
+                        {
+                            directL += backlitSilverAdd * udsTod.directTint * udsScatterCol * (udsFloorDark * udsUnderlit);
+                            directL *= mix(1.0, mix(0.06, 0.38, udsHorizRim), udsTwilightSil);
+                        }
+                    }
+                    else
+                    {
+                        vec3 p1Rgb, pSilverRgb;
+                        float p2Mie, p3pMie;
+                        ncComputeV11MiePhases(cosTheta, p.silverSpread, phaseFloor, p.mieOpticsStrength, localSunOd,
+                            p1Rgb, p2Mie, p3pMie, pSilverRgb);
+                        p1Rgb = mix(p1Rgb, vec3(icePhase), iceFrac * 0.45);
+                        p3pMie = mix(p3pMie, NC_INV_4PI * 1.15, meanOrder * 0.35);
+                        vec3 p1EffRgb = p1Rgb / (vec3(1.0) + 0.35 * max(p1Rgb - vec3(0.55), vec3(0.0)));
+                        directL = localSunColor * (
+                            t1 * p1EffRgb * powder +
+                            f0.g * shMod2 * p2Mie * (p.msStrength * 1.35) +
+                            f0.b * shMod3p * p3pMie * (p.msStrength * 1.65 * deepGlowBoost) * msWarmTint +
+                            sunlitDiffuse
+                        ) + localSunColor * (t1 * t1) * pSilverRgb * (p.silverStrength * 0.14)
+                          + backlitSilverAdd * 0.85;
+                    }
 
                     if(!sunIsDirectLight && cloudHasSunAfterglow)
                     {
@@ -507,13 +1154,35 @@ void main()
                             f0.b * (p.msStrength * 0.45));
                     }
 
-                    float stormBellyMod = mix(1.0, clamp(1.0 - 0.14 * p.stormDarkness, 0.65, 1.0), smoothstep(0.80, 0.12, h01));
-                    float shSkyMod = clamp(1.0 + 0.18 * p.sh1Strength * shU, 0.84, 1.18);
-                    float shadowSilhouette = mix(1.0, mix(0.32, 1.0, earthShadowVis), fireWindowTod * (1.0 - p.rain * 0.75));
+                    float bellyDarken = isUds ? 0.0 : clamp(0.05 * p.stormDarkness + 0.24 * p.stormBuild * (0.5 + 0.5 * p.stormDarkness), 0.0, 0.42);
+                    float stormBellyMod = mix(1.0, 1.0 - bellyDarken, smoothstep(0.80, 0.12, h01));
+                    float shSkyMod = isUds ? 1.0 : clamp(1.0 + 0.18 * p.sh1Strength * shU, 0.84, 1.18);
+                    float shadowSilhouette = isUds ? 1.0 : mix(1.0, mix(0.32, 1.0, earthShadowVis), fireWindowTod * (1.0 - p.rain * 0.75));
                     vec3 skyL = (skyTop * (f1.r * stormBellyMod * shSkyMod) + nightAmbientFloor * f1.r)
-                        * depthTint * twilightShadowTint * shadowSilhouette;
+                        * skyDepthTint * twilightShadowTint * shadowSilhouette * udsFloorDark;
+                    if(isUds)
+                    {
+                        skyL *= udsTod.skyTint * udsTod.skyAtmoBoost;
+                    }
                     skyL += skyTop * (0.14 * blueWindowTod * smoothstep(0.25, 0.85, h01) * f1.r);
-                    vec3 groundL = (localSunColor * max(lightDirection.y, 0.0) * (0.22 / NC_PI) + skyHoriz * 0.30) * f1.g;
+                    // Cool the storm base without dimming sunlit crowns or lightning.
+                    float rainBase = underBaseMask * clamp(p.stormBuild, 0.0, 1.0) * p.rain;
+                    skyL *= mix(vec3(1.0), vec3(0.72, 0.79, 0.88), rainBase);
+                    vec3 groundL = (localSunColor * max(lightDirection.y, 0.0) * (0.73 * groundAlb / NC_PI) + skyHoriz * groundAlb) * f1.g;
+                    if(isUds && udsSunsetLowW > 0.001)
+                    {
+                        float thickCoreSun = smoothstep(0.0004, 0.009, density);
+                        float backDark = udsSunsetLowW * udsShadowCore * mix(0.55, 1.0, thickCoreSun);
+                        skyL *= mix(vec3(1.0), vec3(0.24, 0.20, 0.32), backDark);
+                        groundL *= mix(1.0, 0.18, backDark);
+                    }
+                    if(isUds && udsTwilightSil > 0.001)
+                    {
+                        float thickCore = smoothstep(0.0004, 0.010, density);
+                        vec3 silTint = mix(vec3(0.28, 0.21, 0.28), vec3(0.14, 0.08, 0.12), thickCore);
+                        skyL *= mix(vec3(1.0), silTint, udsTwilightSil);
+                        groundL *= mix(1.0, 0.15, udsTwilightSil);
+                    }
 
                     vec3 lightningTerm = vec3(0.0);
                     if(dot(lightningColor, vec3(1.0)) > 1.0e-4)
@@ -529,9 +1198,21 @@ void main()
                         lightningTerm = boltTint * boltEnv * (falloffA + falloffB) * mix(0.45, 1.0, h01);
                     }
 
-                    float albedo = mix(0.992, 0.90, clamp((1.0 - h01) * max(p.stormDarkness - 0.5, 0.0) * 0.25, 0.0, 0.35));
+                    float albedoStorm = clamp(0.015 * p.stormDarkness + 0.08 * p.stormBuild, 0.0, 0.10);
+                    float albedo = mix(0.996, 0.90, clamp((1.0 - h01) * albedoStorm * 3.5, 0.0, 1.0));
                     albedo = mix(albedo, min(albedo + 0.018, 0.998), iceFrac);
-                    vec3 stepL = (directL + skyL + groundL + lightningTerm) * albedo;
+                    vec3 udsEmissive = vec3(0.0);
+                    vec3 albedoRgb = vec3(albedo);
+                    if(isUds)
+                    {
+                        albedoRgb *= udsTod.albedoTint;
+                        udsEmissive = udsEvalEmissive(
+                            density, h01, clamp(sampleDist / max(effViewDist, 1.0), 0.0, 1.0), udsTod, skyZenithColor, skyHoriz,
+                            p.stormBuild, p.coverage, p.sunsetWarmth);
+                        udsEmissive *= mix(1.0, 0.16, udsSunsetLowW * udsShadowCore);
+                    }
+#endif
+                    vec3 stepL = (directL + skyL + groundL + lightningTerm) * albedoRgb + udsEmissive;
 
                     float sT = exp(-density * dt);
                     float w = transmittance * (1.0 - sT);
@@ -540,7 +1221,11 @@ void main()
                     meanDistWeight += w;
                     transmittance *= sT;
 
+#if CLOUD_MARCH_R10_OPT
+                    if(transmittance < 0.045)
+#else
                     if(transmittance < 0.035)
+#endif
                     {
                         transmittance = 0.0;
                         break;
@@ -550,25 +1235,47 @@ void main()
                 {
                     if(!inCloud)
                     {
-                        float normH = clamp((posAlt.y - p.bottomHeight) / p.thickness, 0.0, 1.0);
-                        vec2 mapXZ = posAlt.xz - windUV - windDir * (normH * (260.0 * p.windShearMul));
-                        float skipFrac = textureLod(cloudAtlas, mapXZ / (NC_WEATHER_TILE * p.weatherScale) + 0.5, 0.0).a;
-                        if(skipFrac > 0.001)
+                        emptyCoarse = min(emptyCoarse + 1, 8);
+                        float normH = clamp(h01, 0.0, 1.0);
+                        bool skipGuardL2 = isUdsGlobal && (p.l2Coverage > 0.005);
+                        if(!skipGuardL2 || normH < (p.l2StartH - 0.16))
                         {
-                            float skipWorld = skipFrac * (NC_WEATHER_TILE * p.weatherScale);
-                            float horizSpeed = max(length(worldDirection.xz), 0.15);
-                            float safeSkip = max(skipWorld / horizSpeed - dtCoarse, dt);
-                            dist += min(safeSkip, 3600.0);
-                            continue;
+                            // Both density paths fetch the same UV at mip 0 inside the shell.
+                            // At and beyond its boundaries they return before the fetch.
+                            float skipFrac = weatherSkip;
+                            if(h01 <= 0.0 || h01 >= 1.0)
+                            {
+                                vec2 mapXZ = posAlt.xz - windUV - windDir * (normH * (260.0 * p.windShearMul));
+                                skipFrac = textureLod(cloudAtlas, mapXZ / (NC_WEATHER_TILE * p.weatherScale) + 0.5, 0.0).a;
+                            }
+                            if(skipFrac > 0.001)
+                            {
+                                float skipWorld = skipFrac * (NC_WEATHER_TILE * p.weatherScale);
+                                float horizSpeed = max(length(worldDirection.xz), 0.15);
+                                float safeSkip = max(skipWorld / horizSpeed - dtCoarse, dt);
+                                float maxSkip = 3600.0;
+                                if(skipGuardL2 && worldDirection.y > 0.005)
+                                {
+                                    float altRemaining = max((p.l2StartH - 0.03 - normH) * p.thickness, 0.0);
+                                    maxSkip = min(maxSkip, max(altRemaining / max(worldDirection.y, 0.015) - dtCoarse, dt));
+                                }
+                                dist += min(safeSkip, maxSkip);
+                                continue;
+                            }
                         }
                     }
                     if(inCloud && dist >= fineUntilDist)
                     {
                         emptyFine++;
+#if CLOUD_MARCH_EMPTY_SKIP_OPT
+                        if(emptyFine >= 2)
+#else
                         if(emptyFine >= 3)
+#endif
                         {
                             inCloud = false;
                             emptyFine = 0;
+                            emptyCoarse = 0;
                         }
                     }
                 }
@@ -579,96 +1286,6 @@ void main()
             meanDistance = (meanDistWeight > 0.0) ? (meanDistAccum / meanDistWeight) : hitDist;
         }
 
-        // Thin fast Volumetric Layer 2 (6 fixed steps, early-out when covered by Layer 1)
-        float l2Str = ncLayer2Strength(p);
-        if(l2Str > 0.01 && transmittance > 0.04 && worldDirection.y > 0.004)
-        {
-            float l2Bot = p.topHeight + 650.0;
-            float l2Thick = 550.0;
-            float l2BotR = NC_PLANET_RADIUS + l2Bot;
-            float l2TopR = NC_PLANET_RADIUS + l2Bot + l2Thick;
-            float tL2A = max(ncIntersectShell(originR, worldDirection.y, l2BotR), 0.0);
-            float tL2B = ncIntersectShell(originR, worldDirection.y, l2TopR);
-            float l2Span = min(tL2B - tL2A, min(sceneDistance, p.viewDistance) - tL2A);
-            if(l2Span > 1.0 && tL2A < min(sceneDistance, p.viewDistance))
-            {
-                int l2Steps = (worldDirection.y < 0.08 || transmittance < 0.15) ? 4 : 6;
-                float dt2 = l2Span / float(l2Steps);
-                float l2Phase = 0.58 * ncHG(cosTheta, 0.72) + 0.30 * ncHG(cosTheta, 0.28) + 0.12 * NC_INV_4PI;
-                for(int s2 = 0; s2 < l2Steps; ++s2)
-                {
-                    if(transmittance < 0.035)
-                    {
-                        transmittance = 0.0;
-                        break;
-                    }
-                    float d2 = tL2A + (float(s2) + rayJitter) * dt2;
-                    vec3 pos2 = camAlt + worldDirection * d2;
-                    float h2 = 0.0;
-                    float dens2 = ncSampleLayer2Density(pos2, camAlt, p, cloudAtlas, baseTex, l2Bot, l2Thick, h2);
-                    if(dens2 > 0.0005)
-                    {
-                        cloudDistance = min(cloudDistance, d2);
-                        float dh2 = 0.0;
-                        float od2 = ncSampleLayer2Density(pos2 + lightDirection * 180.0, camAlt, p, cloudAtlas, baseTex, l2Bot, l2Thick, dh2) * 320.0;
-                        float t1L2 = exp(-od2);
-                        // Fast Layer 1 shadow cast upward onto Layer 2
-                        vec2 l1ShUv = (pos2.xz - lightDir0.xz * 700.0 - ncWindOffsetXZ(p.timeSec)) / (NC_WEATHER_TILE * p.weatherScale) + 0.5;
-                        float l1CastShadow = 1.0 - clamp(textureLod(cloudAtlas, l1ShUv, 0.0).r, 0.0, 1.0) * 0.45 * smoothstep(0.15, 0.0, lightDir0.y);
-                        t1L2 *= l1CastShadow;
-
-                        vec4 f0_2 = vec4(1.0, 0.12 * exp(-od2 * 0.4), 0.06 * exp(-od2 * 0.15), 0.0);
-                        vec4 f1_2 = vec4(0.65, 0.32, 0.0, 0.0);
-                        if(cam.cloudLightParams.w > 0.5)
-                        {
-                            ncSampleWorldClipmap(pos2, 0.95, camAlt, froxelLight0, froxelLight1, f0_2, f1_2);
-                        }
-
-                        float earthVis2 = 1.0;
-                        float limb2 = 0.0;
-                        if(cloudHasSunAfterglow && sunElevation < 0.16)
-                        {
-                            vec3 pv2 = pos2 + vec3(0.0, NC_PLANET_RADIUS, 0.0);
-                            float r2 = length(pv2);
-                            float lse2 = dot(pv2 / max(r2, 1.0), lightDir0);
-                            float alt2 = max(r2 - NC_PLANET_RADIUS, 10.0);
-                            float eh2 = -sqrt(max(2.0 * alt2 / NC_PLANET_RADIUS, 0.0)) - 0.010;
-                            earthVis2 = smoothstep(eh2 - 0.010, eh2 + 0.016, lse2);
-                            limb2 = 1.0 - smoothstep(eh2 - 0.005, eh2 + 0.085, lse2);
-                        }
-
-                        vec3 fg2 = mix(vec3(1.42, 0.96, 0.42), vec3(1.52, 0.84, 0.22), eveningW);
-                        vec3 fo2 = mix(vec3(1.62, 0.54, 0.20), vec3(1.78, 0.36, 0.07), eveningW);
-                        vec3 fc2 = mix(vec3(1.42, 0.24, 0.26), vec3(1.52, 0.14, 0.12), eveningW);
-                        vec3 ls2 = mix(mix(fg2, fo2, smoothstep(0.15, 0.58, limb2)), fc2, smoothstep(0.58, 0.96, limb2));
-                        float sub2 = smoothstep(0.08, -0.025, sunElevation) * (1.0 - p.rain * 0.75);
-                        float ub2 = mix(1.0, 2.35, sub2 * (1.0 - smoothstep(0.06, 0.72, h2)) * clamp(p.alpenglowContrast, 0.0, 1.5));
-                        vec3 fire2 = mix(vec3(1.0), ls2, limb2 * (0.88 * (1.0 - p.rain * 0.70)));
-
-                        vec3 sun2Col = mix(sunColorBot, sunColorTop, 0.75) * (sunIsDirectLight ? (fire2 * ub2 * earthVis2) : vec3(1.0));
-                        vec3 dirL2 = sun2Col * (t1L2 * l2Phase + f0_2.g * (p.msStrength * 0.55) + f0_2.b * (p.msStrength * 0.35));
-                        if(!sunIsDirectLight && cloudHasSunAfterglow)
-                        {
-                            float agPhase2 = 0.45 * ncHG(dot(worldDirection, lightDir0), 0.68) + 0.14;
-                            dirL2 += subHorizAfterglowSunColor * ls2 * (ub2 * earthVis2) * (t1L2 * agPhase2 + f0_2.g * 0.40);
-                        }
-                        float sil2 = mix(1.0, mix(0.32, 1.0, earthVis2), fireWindowTod * (1.0 - p.rain * 0.75));
-                        vec3 skyL2 = (skyTop * f1_2.r + nightAmbientFloor * f1_2.r) * twilightShadowTint * sil2;
-                        vec3 gndL2 = (sun2Col * max(lightDirection.y, 0.0) * (0.20 / NC_PI) + skyHoriz * 0.28) * f1_2.g;
-                        vec3 stepL2 = (dirL2 + skyL2 + gndL2) * 0.992;
-
-                        float sT2 = exp(-dens2 * dt2);
-                        float w2 = transmittance * (1.0 - sT2);
-                        scattering += stepL2 * w2;
-                        meanDistAccum += d2 * w2;
-                        meanDistWeight += w2;
-                        transmittance *= sT2;
-                    }
-                }
-                meanDistance = (meanDistWeight > 0.0) ? (meanDistAccum / meanDistWeight) : cloudDistance;
-            }
-        }
-        } // !skipHighCloudShell
         if(cloudDistance >= V4_EMPTY && oroDistWeight > 0.15)
         {
             cloudDistance = oroHitDist;
@@ -685,28 +1302,34 @@ void main()
             aerialStrength * (1.0 + clamp(cam.cloudProfileParams.w, 0.0, 2.0) * clamp(cam.cloudParams7.y / 14.0, 0.0, 0.60) * horizonW),
             2.5);
     }
-    if(aerialStrength > 0.001 && cloudDistance > 0.0 && cloudDistance < V4_EMPTY)
-    {
-        vec2 cloudUv = (vec2(pixel) + 0.5) / vec2(size);
-        float apDist = (meanDistance < V4_EMPTY) ? meanDistance : cloudDistance;
-        float slice = skyHilApDistKmToSlice(min(apDist, 16000.0) * 0.001);
-        vec4 ap = textureLod(skyAerialPerspectiveLut, vec3(cloudUv, slice), 0.0);
-        float T = pow(clamp(ap.a, 0.0, 1.0), aerialStrength);
-        float cloudOpacity = clamp(1.0 - transmittance, 0.0, 1.0);
-        scattering = scattering * T + max(ap.rgb, vec3(0.0)) * cloudOpacity * clamp(aerialStrength, 0.0, 1.5);
-    }
     if(cloudDistance > 0.0 && cloudDistance < V4_EMPTY)
     {
         float apDist = (meanDistance < V4_EMPTY) ? meanDistance : cloudDistance;
         float extraDist = max(apDist - 16000.0, 0.0);
-        float horizHazeMul = 1.0 + 1.85 * (1.0 - smoothstep(0.0, 0.22, max(worldDirection.y, 0.0)));
-        float farHazeFade = exp(-extraDist * (0.000052 * max(aerialStrength, 0.55) * horizHazeMul));
-        float horizFade = (cameraPosition.y < p.bottomHeight)
-            ? mix(1.0, smoothstep(0.005, 0.115, worldDirection.y), smoothstep(6000.0, 18000.0, apDist))
-            : 1.0;
-        float totalFarFade = clamp(farHazeFade * horizFade, 0.0, 1.0);
-        scattering *= totalFarFade;
-        transmittance = mix(1.0, transmittance, totalFarFade);
+        float cloudOpacity = clamp(1.0 - transmittance, 0.0, 1.0);
+        if(aerialStrength > 0.001)
+        {
+            vec2 cloudUv = (vec2(pixel) + 0.5) / vec2(size);
+            float slice = skyHilApDistKmToSlice(min(apDist, 16000.0) * 0.001);
+            vec4 ap = textureLod(skyAerialPerspectiveLut, vec3(cloudUv, slice), 0.0);
+            float T = pow(clamp(ap.a, 0.0, 1.0), aerialStrength);
+            scattering = scattering * T + max(ap.rgb, vec3(0.0)) * cloudOpacity * clamp(aerialStrength, 0.0, 1.5);
+            if(extraDist > 0.0)
+            {
+#if CLOUD_MARCH_WG_SHARED_OPT
+                vec3 skyRayColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(worldDirection), 0.0).rgb, vec3(0.0));
+#endif
+                float lutT16 = clamp(ap.a, 0.25, 0.995);
+                float kPerM = clamp(-log(lutT16) / 16000.0, 1.0 / 90000.0, 1.0 / 28000.0);
+                float horizonBoost = mix(0.75, 1.05, 1.0 - smoothstep(0.02, 0.22, max(worldDirection.y, 0.0)));
+                float extraRamp = smoothstep(14000.0, 26000.0, apDist);
+                float extraT = exp(-extraDist * kPerM * clamp(aerialStrength, 0.25, 1.5) * horizonBoost * extraRamp);
+                scattering = mix(skyRayColor * cloudOpacity, scattering, extraT);
+            }
+        }
+        float farEndFade = 1.0 - smoothstep(effViewDist * 0.80, effViewDist * 0.995, apDist);
+        scattering *= farEndFade;
+        transmittance = mix(1.0, transmittance, farEndFade);
     }
 
     float reprojectDistance = (meanDistance < V4_EMPTY) ? meanDistance : cloudDistance;

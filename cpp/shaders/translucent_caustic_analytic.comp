@@ -1,0 +1,1433 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+
+// ============================================================================
+// Analytic Cubic Glass Reverse Caustics v3 — Pure Flat-Cube Multi-Hop Glass Tree
+// + Exact TIR Hollow Shadow Carving (2026-12-14)
+//
+// Screen-driven O(visible pixels), O(1) w.r.t. glass block count.
+// Zero photon splatting, zero screen atomicAdd, zero temporal lag, funcArr=0.
+// Single screen dispatch directly updating k2DirectImage (binding 7).
+//
+// Physics (Axis-Aligned Cube Optical Closure Theorem, eta = 1.5 > sqrt(2)):
+//   For ANY arbitrary 3D axis-aligned glass structure (single block, stained
+//   window, or multi-branch 3D glass tree with air gaps & internal TIR):
+//     1) Direct +L   = (+Lx, +Ly, +Lz) — parallel pass & even-TIR bounces;
+//        carves out unrefracted rahit sunlight where TIR deflects rays away
+//        (crisp dark blue-gray hollow crystal shadows) and restores full ~92%
+//        sunlit holes where light escapes cleanly to open sky.
+//     2) Mirror X    = (-Lx, +Ly, +Lz) — odd X-TIR chains + outer X-wall Fresnel
+//     3) Mirror Z    = (+Lx, +Ly, -Lz) — odd Z-TIR chains + outer Z-wall Fresnel
+//     4) Mirror XZ   = (-Lx, +Ly, -Lz) — corner double-TIR + cross-branch chains
+//     5) Ice Prism   = exact 90-deg corner refraction for Ice (eta = 1.309)
+//
+// Modes:
+//   Mode 2 (1 workgroup): collect up to 64 nearby local + dynamic lights.
+//   Mode 0 (full screen): exact multi-hop glass <-> air <-> glass reverse trace
+//     + TIR shadow carving, writing directly into k2DirectImage (binding 7).
+// ============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0, set = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(binding = 1, set = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(std430, binding = 2, set = 0) readonly buffer SectionVertexAddressBuffer
+{
+    uvec4 vertexAddresses[];
+} sectionVertexAddressBuffer;
+
+layout(binding = 3, set = 0) uniform sampler2D blockAtlas;
+layout(binding = 4, set = 0) uniform sampler2D normalAtlas;
+
+struct MatReuseRec
+{
+    uvec4 a;
+    uvec4 b;
+};
+
+layout(std430, binding = 5, set = 0) readonly buffer MatReuseSSBO
+{
+    MatReuseRec matReuseRecords[];
+};
+
+layout(binding = 7, set = 0, rgba16f) uniform image2D k2DirectImage;
+
+layout(std430, binding = 8, set = 0) readonly buffer PageTable
+{
+    uint words[];
+} vliPageTableBuffer;
+
+layout(std430, binding = 10, set = 0) readonly buffer VPTEmitterIndexPagesBuffer
+{
+    uint words[];
+} vptEmitterIndexPagesBuffer;
+
+struct CausticLocalLight
+{
+    vec4 posRange;
+    vec4 colorPower;
+    uvec4 meta;
+    uvec4 dirMask;
+};
+
+layout(std430, binding = 11, set = 0) coherent buffer CausticLightListSSBO
+{
+    uint lightCount;
+    uint sunActiveCount;
+    int sunOriginU;
+    int sunOriginV;
+    float cdf[1024];
+    uint sunCellMask[128];
+    uint sunActiveCells[4096];
+    CausticLocalLight lights[1024];
+    uvec4 indirectCmds[5];
+    uvec4 persistentState;
+} causticLights;
+
+struct TcDynamic
+{
+    vec4 posEmission;
+    uvec4 meta;
+};
+
+layout(std430, binding = 16, set = 0) readonly buffer TcDynamicLights
+{
+    uvec4 header;
+    TcDynamic lights[];
+} tcDynamic;
+
+layout(push_constant) uniform PushConstants
+{
+    uint fullW;
+    uint fullH;
+    uint halfW;
+    uint halfH;
+    uint matReuseSlots;
+    uint hasNormalAtlas;
+    float strength;
+    float emitterExtent;
+} pc;
+
+struct CausticVert48
+{
+    float x, y, z;
+    float u, v;
+    float r, g, b, a;
+    float materialId;
+    float pad1;
+    float pad2;
+};
+
+struct CausticVert32
+{
+    float x, y, z;
+    float u, v;
+    uint color;
+    float materialId;
+    float pad2;
+};
+
+layout(buffer_reference, scalar) readonly buffer CausticVertices48
+{
+    CausticVert48 v[];
+};
+
+layout(buffer_reference, scalar) readonly buffer CausticVertices32
+{
+    CausticVert32 v[];
+};
+
+#include "glass_tint_common.glsl"
+#include "transparent_profile_common.glsl"
+#include "glass_dielectric_common.glsl"
+#include "local_light_profile.glsl"
+
+const uint TC_SBT_ALPHA = 2u;
+const uint TC_SBT_WATER = 3u;
+const uint VLI_PAGE_TABLE_CAPACITY = 8192u;
+const uint VPT_EMITTER_HEADER_WORDS = 4u;
+const uint VLI_SOURCE_WORDS = 4096u;
+const uint VPT_EMITTER_PAGE_WORDS = VPT_EMITTER_HEADER_WORDS + VLI_SOURCE_WORDS;
+const float VPT_LOCAL_MAX_DISTANCE = 30.0;
+const float VPT_LOCAL_FADE_START_FRACTION = 0.40;
+const uint TC_LOCAL_COLLECT_MAX = 64u;
+
+const float SOLAR_LATITUDE_35_SIN = 0.57357643635;
+const float SOLAR_LATITUDE_35_COS = 0.81915204429;
+const float TIME_DRIVEN_SUN_NOON_SCALE = 1.22077458876;
+
+bool tcLens(uint group, float materialId)
+{
+    return group == TC_SBT_ALPHA && materialId >= 1.95 && materialId < 2.5;
+}
+
+uint vliHash32(ivec3 sectionCoord)
+{
+    uint h = uint(sectionCoord.x) * 0x8da6b343u;
+    h ^= uint(sectionCoord.y) * 0xd8163841u;
+    h ^= uint(sectionCoord.z) * 0xcb1ab31fu;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return h;
+}
+
+bool vliLookupSectionPage(ivec3 sectionCoord, out uint pageIndex)
+{
+    uint slot = vliHash32(sectionCoord) & (VLI_PAGE_TABLE_CAPACITY - 1u);
+    for(uint probe = 0u; probe < 64u; ++probe)
+    {
+        uint base = slot * 4u;
+        uint pagePlusOne = vliPageTableBuffer.words[base + 3u];
+        if(pagePlusOne == 0u)
+        {
+            pageIndex = 0u;
+            return false;
+        }
+        if(int(vliPageTableBuffer.words[base + 0u]) == sectionCoord.x &&
+           int(vliPageTableBuffer.words[base + 1u]) == sectionCoord.y &&
+           int(vliPageTableBuffer.words[base + 2u]) == sectionCoord.z)
+        {
+            pageIndex = pagePlusOne - 1u;
+            return true;
+        }
+        slot = (slot + 1u) & (VLI_PAGE_TABLE_CAPACITY - 1u);
+    }
+    pageIndex = 0u;
+    return false;
+}
+
+int vliFloorDiv(int value, int divisor)
+{
+    return value >= 0 ? value / divisor : -((-value + divisor - 1) / divisor);
+}
+
+vec2 getDLSSFrameJitter(uint frameIndex)
+{
+    return (frameIndex == cam.frameCount) ? cam.cloudLightParams.xy : cam.historyParams.xy;
+}
+
+vec3 ptOctDecode(vec2 e)
+{
+    vec3 n = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if(n.z < 0.0)
+    {
+        vec2 sgn = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * sgn;
+    }
+    return normalize(n);
+}
+
+vec3 unpackAlbedo(uint p)
+{
+    return unpackUnorm4x8(p).rgb;
+}
+
+float exactDielectricFresnel(float cosI, float etaI, float etaT)
+{
+    cosI = clamp(cosI, 0.0, 1.0);
+    const float sinI2 = max(1.0 - cosI * cosI, 0.0);
+    const float eta = etaI / max(etaT, 1.0e-5);
+    const float sinT2 = eta * eta * sinI2;
+    if(sinT2 >= 1.0)
+    {
+        return 1.0;
+    }
+    const float cosT = sqrt(max(1.0 - sinT2, 0.0));
+    const float rs = (etaI * cosI - etaT * cosT) / max(etaI * cosI + etaT * cosT, 1.0e-6);
+    const float rp = (etaT * cosI - etaI * cosT) / max(etaT * cosI + etaI * cosT, 1.0e-6);
+    return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
+}
+
+float getTransparentProfileTransmissionAnyHit(uint transparentProfile)
+{
+    if(transparentProfile == 1u) return 0.06;
+    if(transparentProfile == 2u) return 0.55;
+    if(transparentProfile == 3u) return 0.45;
+    if(transparentProfile == 4u) return 0.32;
+    return 1.0;
+}
+
+vec3 glassSheetTransmissionScalarF(vec3 transmissionColor, float cosTheta)
+{
+    const float x = 1.0 - clamp(cosTheta, 0.0, 1.0);
+    const float x2 = x * x;
+    const float fresnel = 0.04 + 0.96 * (x2 * x2) * x;
+    const float oneMinusF = 1.0 - fresnel;
+    const vec3 a = clamp(transmissionColor, vec3(0.0), vec3(1.0));
+    const vec3 denom = max(vec3(1.0) - (fresnel * fresnel) * (a * a), vec3(1.0e-6));
+    return (oneMinusF * oneMinusF) * a / denom;
+}
+
+float localLightIntensity()
+{
+    const float user = uintBitsToFloat(cam.historyPadding1) - 1.0;
+    return (user >= 0.0 && user <= 16.0) ? user : 1.0;
+}
+
+float vptLocalLightRangeScale()
+{
+    const float user = cam.rainWallParams1.w;
+    return (user >= 0.05 && user <= 8.0) ? user : 1.0;
+}
+
+float vptLocalLightRange(uint typeCode, float emissionLevel)
+{
+    const float base = localLightProfileBaseRange(typeCode, emissionLevel);
+    return clamp(base * vptLocalLightRangeScale(), 1.5, VPT_LOCAL_MAX_DISTANCE);
+}
+
+float vptLocalLightRangeFade(float distanceToLight, uint typeCode, float emissionLevel)
+{
+    const float range = vptLocalLightRange(typeCode, emissionLevel);
+    return 1.0 - smoothstep(
+        range * VPT_LOCAL_FADE_START_FRACTION,
+        range,
+        distanceToLight);
+}
+
+vec3 getTimeDrivenSunDirection3D()
+{
+    if(abs(cam.weatherParams.z - 3.0) < 0.25)
+    {
+        return vec3(0.0, 1.0, 0.0);
+    }
+    const float TWO_PI = 6.28318530718;
+    const float dayAngle = fract(cam.historyParams.w) * TWO_PI;
+    return normalize(vec3(
+        cos(dayAngle),
+        SOLAR_LATITUDE_35_COS * sin(dayAngle),
+        SOLAR_LATITUDE_35_SIN * sin(dayAngle)
+    ));
+}
+
+// Photometrically aligned with K2-SUN (rgen_main_body.glsl:5513-5518 & rt_test.rgen:6687/6719)
+vec3 evalSunCausticRadiance(vec3 sunL)
+{
+    const float sunElev = clamp(sunL.y, 0.0, 1.0);
+    const vec3 sunWarm = mix(vec3(1.0, 0.56, 0.24), vec3(1.0, 0.98, 0.95), smoothstep(0.03, 0.38, sunElev));
+    const float weatherAtten = mix(1.0, 0.10, clamp(cam.weatherParams.x, 0.0, 1.0));
+    return sunWarm * (3.2 * TIME_DRIVEN_SUN_NOON_SCALE * sunElev * weatherAtten);
+}
+
+void causticLoadVertex(
+    uint64_t rawAddr,
+    uint stride,
+    uint index,
+    mat4x3 o2w,
+    out vec3 pos,
+    out vec2 uv,
+    out vec4 col,
+    out float matId)
+{
+    if(stride == 32u)
+    {
+        const CausticVert32 pv = CausticVertices32(rawAddr).v[index];
+        pos = o2w * vec4(pv.x, pv.y, pv.z, 1.0);
+        uv = vec2(pv.u, pv.v);
+        col = vec4(
+            float(pv.color & 0xFFu) / 255.0,
+            float((pv.color >> 8u) & 0xFFu) / 255.0,
+            float((pv.color >> 16u) & 0xFFu) / 255.0,
+            float((pv.color >> 24u) & 0xFFu) / 255.0
+        );
+        matId = pv.materialId;
+    }
+    else
+    {
+        const CausticVert48 pv = CausticVertices48(rawAddr).v[index];
+        pos = o2w * vec4(pv.x, pv.y, pv.z, 1.0);
+        uv = vec2(pv.u, pv.v);
+        col = vec4(pv.r, pv.g, pv.b, pv.a);
+        matId = pv.materialId;
+    }
+}
+
+bool loadRayQueryTriangleFast(
+    in rayQueryEXT rq,
+    vec3 rayDir,
+    out vec3 outPos,
+    out vec3 outGeoN,
+    out bool outEntering,
+    out vec2 outUv,
+    out vec4 outInterpCol,
+    out float outMatId)
+{
+    const float hitT = rayQueryGetIntersectionTEXT(rq, true);
+    const uint instanceIdx =
+        uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true)) +
+        uint(rayQueryGetIntersectionGeometryIndexEXT(rq, true));
+    const uvec4 sectionAddressEntry =
+        sectionVertexAddressBuffer.vertexAddresses[instanceIdx];
+    const uint64_t rawAddr = packUint2x32(sectionAddressEntry.xy);
+    if(rawAddr == 0ul)
+    {
+        return false;
+    }
+
+    const bool indexedQuads = (sectionAddressEntry.w & 1u) != 0u;
+    const uint sectionStride = sectionAddressEntry.w & ~1u;
+    const uint primitiveId = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    uint i0, i1, i2;
+    if(indexedQuads)
+    {
+        const uint quadBase = (primitiveId >> 1u) * 4u;
+        i0 = quadBase;
+        if((primitiveId & 1u) == 0u)
+        {
+            i1 = quadBase + 1u;
+            i2 = quadBase + 2u;
+        }
+        else
+        {
+            i1 = quadBase + 2u;
+            i2 = quadBase + 3u;
+        }
+    }
+    else
+    {
+        i0 = primitiveId * 3u;
+        i1 = i0 + 1u;
+        i2 = i0 + 2u;
+    }
+
+    const mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+    vec3 p0, p1, p2;
+    vec2 uv0, uv1, uv2;
+    vec4 c0, c1, c2;
+    float m0, m1, m2;
+    causticLoadVertex(rawAddr, sectionStride, i0, o2w, p0, uv0, c0, m0);
+    causticLoadVertex(rawAddr, sectionStride, i1, o2w, p1, uv1, c1, m1);
+    causticLoadVertex(rawAddr, sectionStride, i2, o2w, p2, uv2, c2, m2);
+
+    const vec2 b2 = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    const vec3 bary = vec3(1.0 - b2.x - b2.y, b2.x, b2.y);
+
+    const vec3 rawCross = cross(p1 - p0, p2 - p0);
+    const float nLen2 = dot(rawCross, rawCross);
+    if(nLen2 <= 1.0e-12)
+    {
+        return false;
+    }
+    const vec3 rawOutN = rawCross * inversesqrt(nLen2);
+    outEntering = (dot(rawOutN, rayDir) < 0.0);
+    outGeoN = outEntering ? rawOutN : -rawOutN;
+
+    outPos = p0 * bary.x + p1 * bary.y + p2 * bary.z;
+    const vec2 rawUv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+    const vec2 spriteMin = min(uv0, min(uv1, uv2));
+    const vec2 spriteMax = max(uv0, max(uv1, uv2));
+    const vec2 spriteRawSpan = max(spriteMax - spriteMin, vec2(0.0));
+    const vec2 atlasTexel = 1.0 / max(vec2(textureSize(blockAtlas, 0)), vec2(1.0));
+    const vec2 spriteCenter = (spriteMin + spriteMax) * 0.5;
+    const vec2 safeInset = min(atlasTexel * 0.5, spriteRawSpan * 0.499);
+    outUv = clamp(rawUv, min(spriteMin + safeInset, spriteCenter), max(spriteMax - safeInset, spriteCenter));
+
+    outInterpCol = c0 * bary.x + c1 * bary.y + c2 * bary.z;
+    outMatId = m0 * bary.x + m1 * bary.y + m2 * bary.z;
+    return hitT > 0.0;
+}
+
+vec3 tcTransmission(int profile, vec3 col, vec2 uv)
+{
+    if(profile == 0 && glassVertexFactorIsFaceShade(col))
+    {
+        return vec3(1.0);
+    }
+    const vec3 tex = textureLod(blockAtlas, uv, 0.0).rgb;
+    if(profile == 0)
+    {
+        return clamp(vptSaturateGlassTransmission(glassPaneTransmissionColor(tex, col)), vec3(0.04), vec3(1.0));
+    }
+    const float weight = (profile == 1) ? 0.14 : ((profile == 2) ? 0.72 : ((profile == 3) ? 0.58 : 0.46));
+    return weight * clamp(tex / max(max(tex.r, max(tex.g, tex.b)), 0.01), vec3(0.05), vec3(1.0));
+}
+
+// Reproduces K2-SUN's straight-line unrefracted rahit transmittance along +sunL
+// (rt_test_translucent.rahit:1358-1495) so TIR shadow carving is 100% photometrically exact.
+vec3 traceStraightRahitTrans(vec3 startPos, vec3 sunL)
+{
+    vec3 pos = startPos;
+    vec3 trans = vec3(1.0);
+    uint faceOrd = 0u;
+
+    for(int step = 0; step < 10; ++step)
+    {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, 0xcfu, pos, 0.002, sunL, 96.0);
+        while(rayQueryProceedEXT(rq))
+        {
+            if(rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+            const uint g = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, false);
+            if(g <= TC_SBT_WATER)
+            {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+        if(rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        {
+            return trans;
+        }
+        const uint gHit = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+        if(gHit != TC_SBT_ALPHA)
+        {
+            return vec3(0.0);
+        }
+
+        vec3 hP, hN;
+        vec2 hUv;
+        vec4 hCol;
+        float hMatId;
+        bool hEntering;
+        if(!loadRayQueryTriangleFast(rq, sunL, hP, hN, hEntering, hUv, hCol, hMatId))
+        {
+            return vec3(0.0);
+        }
+        if(!tcLens(gHit, hMatId))
+        {
+            return vec3(0.0);
+        }
+
+        const bool isExitFace = (faceOrd & 1u) == 0u;
+        ++faceOrd;
+        if(isExitFace)
+        {
+            const bool isClearBody = (hMatId < 2.05) && glassVertexFactorIsFaceShade(hCol.rgb);
+            if(isClearBody)
+            {
+                if(cam.glassCausticParams.x > 0.5)
+                {
+                    trans *= vec3(0.76);
+                }
+            }
+            else
+            {
+                const vec3 texRgb = textureLod(blockAtlas, hUv, 0.0).rgb;
+                const vec3 tint = vptSaturateGlassTransmission(
+                    clamp(glassPaneTransmissionColor(texRgb, hCol.rgb), vec3(0.0), vec3(1.0)));
+                const float cosTheta = clamp(abs(dot(hN, sunL)), 0.0, 1.0);
+                const uint prof = getTransparentProfileFromRawMaterialId(hMatId);
+                trans *= glassSheetTransmissionScalarF(tint, cosTheta) *
+                         getTransparentProfileTransmissionAnyHit(prof);
+            }
+        }
+        if(max(trans.r, max(trans.g, trans.b)) < 0.01)
+        {
+            return vec3(0.0);
+        }
+        pos = hP + sunL * 0.004;
+    }
+
+    return trans;
+}
+
+// Unified multi-hop glass <-> air <-> glass reverse ray tracer for arbitrary 3D
+// axis-aligned glass trees, arches, overhangs, and nested cubes.
+// Returns physical spectral transmittance to sunL (vec3(0.0) if occluded or deflected away).
+vec3 traceGlassTreeMultiHop(
+    vec3 startPos,
+    vec3 startDir,
+    bool startInside,
+    float startIor,
+    bool startIsClear,
+    vec3 startTrans,
+    vec3 startThru,
+    vec3 sunL,
+    float alignCosMin,
+    out int outTirCount)
+{
+    vec3 currPos = startPos;
+    vec3 currDir = normalize(startDir);
+    bool insideGlass = startInside;
+    float currIor = startIor;
+    bool currIsClear = startIsClear;
+    vec3 currTrans = startTrans;
+    vec3 thru = startThru;
+    outTirCount = 0;
+
+    for(int hop = 0; hop < 10; ++hop)
+    {
+        if(max(thru.r, max(thru.g, thru.b)) < 0.004)
+        {
+            return vec3(0.0);
+        }
+
+        const float maxT = insideGlass ? 16.0 : 96.0;
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, 0xcfu, currPos, 0.002, currDir, maxT);
+        while(rayQueryProceedEXT(rq))
+        {
+            if(rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+            const uint g = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, false);
+            if(g <= TC_SBT_WATER)
+            {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+
+        if(rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        {
+            // Escaped to open sky! Succeeds iff exiting air ray aligns with sunL.
+            if(!insideGlass && dot(currDir, sunL) > alignCosMin)
+            {
+                return thru;
+            }
+            return vec3(0.0);
+        }
+
+        const uint gHit = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+        if(gHit != TC_SBT_ALPHA)
+        {
+            // Blocked by opaque terrain or water.
+            return vec3(0.0);
+        }
+
+        vec3 wP, wN;
+        vec2 wUv;
+        vec4 wCol;
+        float wMatId;
+        bool wEntering;
+        if(!loadRayQueryTriangleFast(rq, currDir, wP, wN, wEntering, wUv, wCol, wMatId))
+        {
+            return vec3(0.0);
+        }
+        if(!tcLens(gHit, wMatId))
+        {
+            return vec3(0.0);
+        }
+
+        const float segT = rayQueryGetIntersectionTEXT(rq, true);
+        const int wProfile = int(getTransparentProfileFromRawMaterialId(wMatId));
+        const float wIor = max(glassIorForProfile(wProfile), 1.05);
+        const bool wIsClear = (wProfile == 0 && glassVertexFactorIsFaceShade(wCol.rgb));
+
+        if(insideGlass)
+        {
+            // Coplanar touching face between adjacent glass blocks (e.g. mixed colors):
+            // stay inside glass and adopt the neighbor block's optical properties.
+            if(wEntering && segT < 0.008)
+            {
+                currIor = wIor;
+                currIsClear = wIsClear;
+                currTrans = tcTransmission(wProfile, wCol.rgb, wUv);
+                currPos = wP - wN * 0.004;
+                continue;
+            }
+
+            // Volumetric Beer-Lambert absorption for colored / dense glass along this segment.
+            if(!currIsClear && segT > 0.004)
+            {
+                thru *= pow(max(currTrans, vec3(0.04)), vec3(min(segT, 1.8)));
+            }
+
+            if(segT < 0.004)
+            {
+                currPos = wP - wN * 0.004;
+                continue;
+            }
+
+            const vec3 dExit = refract(currDir, wN, currIor);
+            if(dot(dExit, dExit) <= 1.0e-6)
+            {
+                // Exact Total Internal Reflection (100% energy conserved, stays inside glass).
+                currDir = normalize(reflect(currDir, wN));
+                currPos = wP + wN * 0.004;
+                ++outTirCount;
+                continue;
+            }
+
+            // Refracted out of glass into air: keep tracing in case another branch lies ahead!
+            const float fOut = exactDielectricFresnel(abs(dot(currDir, wN)), currIor, 1.0);
+            thru *= (1.0 - fOut);
+            currDir = normalize(dExit);
+            currPos = wP - wN * 0.004;
+            insideGlass = false;
+            continue;
+        }
+        else
+        {
+            // In air: hitting another glass branch!
+            if(!wEntering)
+            {
+                // Back-face hit while in air (e.g. skipped coplanar seam): exit cleanly.
+                const vec3 dExit = refract(currDir, wN, wIor);
+                if(dot(dExit, dExit) <= 1.0e-6)
+                {
+                    currDir = normalize(reflect(currDir, wN));
+                    currPos = wP + wN * 0.004;
+                    insideGlass = true;
+                    currIor = wIor;
+                    currIsClear = wIsClear;
+                    currTrans = tcTransmission(wProfile, wCol.rgb, wUv);
+                    ++outTirCount;
+                }
+                else
+                {
+                    const float fOut = exactDielectricFresnel(abs(dot(currDir, wN)), wIor, 1.0);
+                    thru *= (1.0 - fOut);
+                    currDir = normalize(dExit);
+                    currPos = wP - wN * 0.004;
+                }
+                continue;
+            }
+
+            const float fIn = exactDielectricFresnel(abs(dot(currDir, wN)), 1.0, wIor);
+            const vec3 dIn = refract(currDir, wN, 1.0 / wIor);
+            if(dot(dIn, dIn) <= 1.0e-6)
+            {
+                return vec3(0.0);
+            }
+            thru *= (1.0 - fIn);
+            currDir = normalize(dIn);
+            currPos = wP - wN * 0.004;
+            insideGlass = true;
+            currIor = wIor;
+            currIsClear = wIsClear;
+            currTrans = tcTransmission(wProfile, wCol.rgb, wUv);
+            continue;
+        }
+    }
+
+    return vec3(0.0);
+}
+
+// Evaluates Path 0 (Direct +L): detects whether glass sits along +sunL, measures K2-SUN's
+// unrefracted straight-line rahit transmittance, and computes exact physical multi-hop
+// Direct +L transmittance (0 in TIR shadow bands, ~0.92 in sunlit parallel/2-TIR holes).
+void evalDirectSunGlassPath(
+    vec3 recvPos,
+    vec3 recvN,
+    vec3 sunL,
+    out bool outHitGlass,
+    out vec3 outStraightRahitTrans,
+    out vec3 outTrueDirectTrans)
+{
+    outHitGlass = false;
+    outStraightRahitTrans = vec3(1.0);
+    outTrueDirectTrans = vec3(0.0);
+
+    if(dot(recvN, sunL) <= 0.03)
+    {
+        return;
+    }
+
+    const vec3 rayStart = recvPos + recvN * 0.005;
+    rayQueryEXT rq0;
+    rayQueryInitializeEXT(rq0, topLevelAS, gl_RayFlagsNoneEXT, 0xcfu, rayStart, 0.002, sunL, 36.0);
+    while(rayQueryProceedEXT(rq0))
+    {
+        if(rayQueryGetIntersectionTypeEXT(rq0, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        const uint g = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq0, false);
+        if(g <= TC_SBT_WATER)
+        {
+            rayQueryConfirmIntersectionEXT(rq0);
+        }
+    }
+    if(rayQueryGetIntersectionTypeEXT(rq0, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        return;
+    }
+    const uint group0 = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq0, true);
+    if(group0 != TC_SBT_ALPHA)
+    {
+        return;
+    }
+
+    vec3 hitP, hitN;
+    vec2 hitUv;
+    vec4 hitCol;
+    float hitMatId;
+    bool hitEntering;
+    if(!loadRayQueryTriangleFast(rq0, sunL, hitP, hitN, hitEntering, hitUv, hitCol, hitMatId))
+    {
+        return;
+    }
+    if(!tcLens(group0, hitMatId))
+    {
+        return;
+    }
+
+    const float firstDist = rayQueryGetIntersectionTEXT(rq0, true);
+    if(!hitEntering && firstDist > 16.0)
+    {
+        return;
+    }
+
+    outHitGlass = true;
+    outStraightRahitTrans = traceStraightRahitTrans(rayStart, sunL);
+
+    const int profile = int(getTransparentProfileFromRawMaterialId(hitMatId));
+    const float iorG = max(glassIorForProfile(profile), 1.05);
+    const bool isClear = (profile == 0 && glassVertexFactorIsFaceShade(hitCol.rgb));
+    const vec3 trans = tcTransmission(profile, hitCol.rgb, hitUv);
+
+    vec3 entryP;
+    vec3 entryN;
+    if(hitEntering)
+    {
+        entryP = hitP;
+        entryN = hitN;
+    }
+    else
+    {
+        // Receiver sits directly beneath a floor-contacting glass block whose bottom face is culled.
+        entryP = recvPos + recvN * 0.002;
+        entryN = -recvN;
+    }
+
+    const float fIn = exactDielectricFresnel(abs(dot(sunL, entryN)), 1.0, iorG);
+    const vec3 dIn = refract(sunL, entryN, 1.0 / iorG);
+    if(dot(dIn, dIn) <= 1.0e-6)
+    {
+        return;
+    }
+
+    int tirCount = 0;
+    outTrueDirectTrans = traceGlassTreeMultiHop(
+        entryP - entryN * 0.004,
+        dIn,
+        true,
+        iorG,
+        isClear,
+        trans,
+        vec3(1.0 - fIn),
+        sunL,
+        0.995,
+        tirCount);
+}
+
+// Evaluates Paths 1/2/3 (Mirror X / Mirror Z / Mirror XZ):
+// Combines BOTH external Fresnel specular reflection off exposed vertical walls AND
+// internal multi-hop refraction + TIR across all branches of a 3D glass tree.
+vec3 evalDeflectedSunGlassPath(
+    vec3 recvPos,
+    vec3 recvN,
+    vec3 dRev,
+    vec3 sunL,
+    vec3 sunRad,
+    int pathKind)
+{
+    const float NdotD = dot(recvN, dRev);
+    if(NdotD <= 0.03)
+    {
+        return vec3(0.0);
+    }
+
+    const float maxLookupT = (pathKind == 3) ? 26.0 : 36.0;
+    const vec3 rayStart = recvPos + recvN * 0.005;
+    rayQueryEXT rq0;
+    rayQueryInitializeEXT(rq0, topLevelAS, gl_RayFlagsNoneEXT, 0xcfu, rayStart, 0.002, dRev, maxLookupT);
+    while(rayQueryProceedEXT(rq0))
+    {
+        if(rayQueryGetIntersectionTypeEXT(rq0, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        const uint g = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq0, false);
+        if(g <= TC_SBT_WATER)
+        {
+            rayQueryConfirmIntersectionEXT(rq0);
+        }
+    }
+    if(rayQueryGetIntersectionTypeEXT(rq0, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        return vec3(0.0);
+    }
+    const uint group0 = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq0, true);
+    if(group0 != TC_SBT_ALPHA)
+    {
+        return vec3(0.0);
+    }
+
+    vec3 hitP, hitN;
+    vec2 hitUv;
+    vec4 hitCol;
+    float hitMatId;
+    bool hitEntering;
+    if(!loadRayQueryTriangleFast(rq0, dRev, hitP, hitN, hitEntering, hitUv, hitCol, hitMatId))
+    {
+        return vec3(0.0);
+    }
+    if(!tcLens(group0, hitMatId))
+    {
+        return vec3(0.0);
+    }
+
+    const float firstDist = rayQueryGetIntersectionTEXT(rq0, true);
+    const float distFade = 1.0 - smoothstep(maxLookupT * 0.72, maxLookupT, firstDist);
+    if(distFade <= 0.001)
+    {
+        return vec3(0.0);
+    }
+
+    const int profile = int(getTransparentProfileFromRawMaterialId(hitMatId));
+    const float iorG = max(glassIorForProfile(profile), 1.05);
+    const bool isClear = (profile == 0 && glassVertexFactorIsFaceShade(hitCol.rgb));
+    const vec3 trans = tcTransmission(profile, hitCol.rgb, hitUv);
+
+    vec3 totalThru = vec3(0.0);
+
+    // Sub-path A: External dielectric Fresnel mirror reflection off exposed outer face
+    // (automatically continues through any upper glass branches via multi-hop trace!).
+    if(hitEntering)
+    {
+        const vec3 extReflDir = reflect(dRev, hitN);
+        if(dot(extReflDir, sunL) > 0.992)
+        {
+            const float fExt = exactDielectricFresnel(abs(dot(dRev, hitN)), 1.0, iorG);
+            int extTir = 0;
+            totalThru += traceGlassTreeMultiHop(
+                hitP + hitN * 0.004,
+                extReflDir,
+                false,
+                1.0,
+                true,
+                vec3(1.0),
+                vec3(fExt),
+                sunL,
+                0.992,
+                extTir);
+        }
+    }
+
+    // Sub-path B: Internal refraction + multi-hop TIR across branches & air gaps.
+    if(hitEntering || firstDist <= 16.0)
+    {
+        const vec3 entryP = hitEntering ? hitP : (recvPos + recvN * 0.002);
+        const vec3 entryN = hitEntering ? hitN : -recvN;
+        const float fIn = exactDielectricFresnel(abs(dot(dRev, entryN)), 1.0, iorG);
+        const vec3 dIn = refract(dRev, entryN, 1.0 / iorG);
+        if(dot(dIn, dIn) > 1.0e-6)
+        {
+            int intTir = 0;
+            const vec3 intThru = traceGlassTreeMultiHop(
+                entryP - entryN * 0.004,
+                dIn,
+                true,
+                iorG,
+                isClear,
+                trans,
+                vec3(1.0 - fIn),
+                sunL,
+                0.992,
+                intTir);
+            if(intTir >= 1)
+            {
+                totalThru += intThru;
+            }
+        }
+    }
+
+    return sunRad * totalThru * (NdotD * distFade);
+}
+
+// Path 4: Analytic Ice 90-degree corner prism (eta = 1.309 < sqrt(2)) with real prism dispersion.
+bool computeIcePrismReverseDir(vec3 sunL, out vec3 outRevDir)
+{
+    const float iceIor = 1.309;
+    const vec3 dSun = -sunL;
+
+    if(sunL.y < 0.56)
+    {
+        const vec3 dIn = refract(dSun, vec3(0.0, 1.0, 0.0), 1.0 / iceIor);
+        if(dot(dIn, dIn) > 1.0e-6)
+        {
+            const vec3 sideN = (abs(dIn.x) >= abs(dIn.z))
+                ? vec3(dIn.x < 0.0 ? 1.0 : -1.0, 0.0, 0.0)
+                : vec3(0.0, 0.0, dIn.z < 0.0 ? 1.0 : -1.0);
+            const vec3 dOut = refract(normalize(dIn), sideN, iceIor);
+            if(dot(dOut, dOut) > 1.0e-6)
+            {
+                outRevDir = -normalize(dOut);
+                return true;
+            }
+        }
+    }
+    else if(sunL.y > 0.80)
+    {
+        const vec3 sideInN = (abs(sunL.x) >= abs(sunL.z))
+            ? vec3(sunL.x >= 0.0 ? 1.0 : -1.0, 0.0, 0.0)
+            : vec3(0.0, 0.0, sunL.z >= 0.0 ? 1.0 : -1.0);
+        const vec3 dIn = refract(dSun, sideInN, 1.0 / iceIor);
+        if(dot(dIn, dIn) > 1.0e-6)
+        {
+            const vec3 dOut = refract(normalize(dIn), vec3(0.0, 1.0, 0.0), iceIor);
+            if(dot(dOut, dOut) > 1.0e-6)
+            {
+                outRevDir = -normalize(dOut);
+                return true;
+            }
+        }
+    }
+    outRevDir = vec3(0.0);
+    return false;
+}
+
+vec3 evalIcePrismSunPath(vec3 recvPos, vec3 recvN, vec3 dRev, vec3 sunL, vec3 sunRad)
+{
+    const float NdotD = dot(recvN, dRev);
+    if(NdotD <= 0.03)
+    {
+        return vec3(0.0);
+    }
+
+    const vec3 rayStart = recvPos + recvN * 0.005;
+    rayQueryEXT rq0;
+    rayQueryInitializeEXT(rq0, topLevelAS, gl_RayFlagsNoneEXT, 0xcfu, rayStart, 0.002, dRev, 24.0);
+    while(rayQueryProceedEXT(rq0))
+    {
+        if(rayQueryGetIntersectionTypeEXT(rq0, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        const uint g = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq0, false);
+        if(g <= TC_SBT_WATER)
+        {
+            rayQueryConfirmIntersectionEXT(rq0);
+        }
+    }
+    if(rayQueryGetIntersectionTypeEXT(rq0, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        return vec3(0.0);
+    }
+    const uint group0 = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq0, true);
+    if(group0 != TC_SBT_ALPHA)
+    {
+        return vec3(0.0);
+    }
+
+    vec3 hitP, hitN;
+    vec2 hitUv;
+    vec4 hitCol;
+    float hitMatId;
+    bool hitEntering;
+    if(!loadRayQueryTriangleFast(rq0, dRev, hitP, hitN, hitEntering, hitUv, hitCol, hitMatId))
+    {
+        return vec3(0.0);
+    }
+    if(!tcLens(group0, hitMatId))
+    {
+        return vec3(0.0);
+    }
+    const int profile = int(getTransparentProfileFromRawMaterialId(hitMatId));
+    if(profile != 2)
+    {
+        return vec3(0.0);
+    }
+
+    const float firstDist = rayQueryGetIntersectionTEXT(rq0, true);
+    const float distFade = 1.0 - smoothstep(18.0, 24.0, firstDist);
+    if(distFade <= 0.001 || (!hitEntering && firstDist > 16.0))
+    {
+        return vec3(0.0);
+    }
+
+    const float iorG = 1.309;
+    const vec3 entryP = hitEntering ? hitP : (recvPos + recvN * 0.002);
+    const vec3 entryN = hitEntering ? hitN : -recvN;
+    const float fIn = exactDielectricFresnel(abs(dot(dRev, entryN)), 1.0, iorG);
+    const vec3 dIn = refract(dRev, entryN, 1.0 / iorG);
+    if(dot(dIn, dIn) <= 1.0e-6)
+    {
+        return vec3(0.0);
+    }
+
+    const vec3 trans = tcTransmission(profile, hitCol.rgb, hitUv);
+    int tirCount = 0;
+    const vec3 thru = traceGlassTreeMultiHop(
+        entryP - entryN * 0.004,
+        dIn,
+        true,
+        iorG,
+        false,
+        trans,
+        vec3(1.0 - fIn),
+        sunL,
+        0.980,
+        tirCount);
+
+    return sunRad * thru * (NdotD * distFade);
+}
+
+// Clean, crisp local & dynamic light refraction/reflection through nearby cubic glass.
+vec3 evalLocalCubicCaustics(vec3 recvPos, vec3 recvN, float camDist)
+{
+    if((pc.hasNormalAtlas & 2u) == 0u || camDist >= 24.0)
+    {
+        return vec3(0.0);
+    }
+    const uint cnt = min(causticLights.lightCount, TC_LOCAL_COLLECT_MAX);
+    if(cnt == 0u)
+    {
+        return vec3(0.0);
+    }
+
+    int best0 = -1;
+    int best1 = -1;
+    float score0 = 0.0;
+    float score1 = 0.0;
+
+    for(uint i = 0u; i < cnt; ++i)
+    {
+        const vec4 pr = causticLights.lights[i].posRange;
+        const vec3 toL = pr.xyz - recvPos;
+        const float d2 = dot(toL, toL);
+        const float maxR = min(pr.w, 16.0);
+        if(d2 < 0.09 || d2 >= maxR * maxR)
+        {
+            continue;
+        }
+        const float invD = inversesqrt(d2);
+        const float ndotl = dot(recvN, toL * invD);
+        if(ndotl <= 0.04)
+        {
+            continue;
+        }
+        const float sc = causticLights.lights[i].colorPower.w * ndotl / (0.6 + d2);
+        if(sc > score0)
+        {
+            score1 = score0;
+            best1 = best0;
+            score0 = sc;
+            best0 = int(i);
+        }
+        else if(sc > score1)
+        {
+            score1 = sc;
+            best1 = int(i);
+        }
+    }
+
+    vec3 localSum = vec3(0.0);
+    const vec3 rayStart = recvPos + recvN * 0.005;
+
+    for(int slot = 0; slot < 2; ++slot)
+    {
+        const int idx = (slot == 0) ? best0 : best1;
+        if(idx < 0)
+        {
+            break;
+        }
+        const CausticLocalLight L = causticLights.lights[idx];
+        const vec3 toL = L.posRange.xyz - recvPos;
+        const float dist = length(toL);
+        const vec3 dir = toL / max(dist, 1.0e-4);
+        const float ndotl = dot(recvN, dir);
+        const float maxT = max(dist - 0.52, 0.05);
+
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, 0xcfu, rayStart, 0.002, dir, maxT);
+        while(rayQueryProceedEXT(rq))
+        {
+            if(rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+            const uint g = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, false);
+            if(g <= TC_SBT_WATER)
+            {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+        if(rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        {
+            continue;
+        }
+        const uint gHit = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+        if(gHit != TC_SBT_ALPHA)
+        {
+            continue;
+        }
+
+        vec3 hP, hN;
+        vec2 hUv;
+        vec4 hCol;
+        float hMatId;
+        bool hEntering;
+        if(!loadRayQueryTriangleFast(rq, dir, hP, hN, hEntering, hUv, hCol, hMatId))
+        {
+            continue;
+        }
+        if(!tcLens(gHit, hMatId))
+        {
+            continue;
+        }
+
+        const float hitT = rayQueryGetIntersectionTEXT(rq, true);
+        const float remT = max(dist - hitT - 0.55, 0.0);
+        if(remT > 0.05)
+        {
+            rayQueryEXT lq;
+            rayQueryInitializeEXT(
+                lq, topLevelAS,
+                gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                0x04u, hP + dir * 0.04, 0.02, dir, remT);
+            while(rayQueryProceedEXT(lq)) {}
+            if(rayQueryGetIntersectionTypeEXT(lq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+            {
+                continue;
+            }
+        }
+
+        const int profile = int(getTransparentProfileFromRawMaterialId(hMatId));
+        const float iorG = max(glassIorForProfile(profile), 1.05);
+        const bool isClear = (profile == 0 && glassVertexFactorIsFaceShade(hCol.rgb));
+        const vec3 trans = tcTransmission(profile, hCol.rgb, hUv);
+        const float fIn = exactDielectricFresnel(abs(dot(dir, hN)), 1.0, iorG);
+
+        const float rangeFade = vptLocalLightRangeFade(dist, L.meta.x, float(L.meta.y));
+        const float atten = (3.2 * 0.28 * rangeFade * ndotl) / (1.0 + 0.18 * dist + 0.035 * dist * dist);
+        const vec3 lightIrrad = L.colorPower.rgb * atten;
+        const vec3 beer = isClear ? vec3(0.24) : pow(max(trans, vec3(0.04)), vec3(0.85)) * 0.55;
+        localSum += lightIrrad * beer * ((1.0 - fIn) * (1.0 - fIn));
+    }
+
+    return localSum * (1.0 - smoothstep(16.0, 24.0, camDist));
+}
+
+#include "translucent_caustic_receiver.glsl"
+
+void main()
+{
+    const uint mode = (pc.hasNormalAtlas >> 2u) & 7u;
+    const vec3 camPos = cam.viewInverse[3].xyz;
+    const vec3 camForward = -normalize(cam.viewInverse[2].xyz);
+
+    // =========================================================================
+    // Mode 2: 1-workgroup GPU collection of up to 64 nearby local/dynamic lights
+    // =========================================================================
+    if(mode == 2u)
+    {
+        if((pc.hasNormalAtlas & 2u) == 0u || gl_WorkGroupID.x != 0u || gl_WorkGroupID.y != 0u)
+        {
+            return;
+        }
+        const float lIntensity = localLightIntensity();
+
+        if((pc.hasNormalAtlas & 256u) != 0u &&
+           gl_LocalInvocationIndex < min(tcDynamic.header.x, 32u))
+        {
+            const TcDynamic d = tcDynamic.lights[gl_LocalInvocationIndex];
+            const uint typeCode = d.meta.x;
+            const float level = clamp(d.posEmission.w, 0.0, 15.0);
+            const float user = uintBitsToFloat(tcDynamic.header.y) - 1.0;
+            const float intensity = (user >= 0.0 && user <= 16.0) ? user : 1.0;
+            const uint packedRgb = d.meta.y;
+            const vec3 color = (packedRgb != 0u)
+                ? vec3((uvec3(packedRgb) >> uvec3(16u, 8u, 0u)) & 255u) * (1.0 / 255.0)
+                : localLightProfileColor(typeCode);
+            const float dist = distance(camPos, d.posEmission.xyz);
+            const vec3 rgb = color * (lIntensity * intensity * localLightProfileBrightness(typeCode, level));
+            const float w = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+            if(level > 0.0 && dist <= 32.0 && w > 1.0e-5)
+            {
+                const uint dst = atomicAdd(causticLights.lightCount, 1u);
+                if(dst < TC_LOCAL_COLLECT_MAX)
+                {
+                    causticLights.lights[dst].posRange = vec4(d.posEmission.xyz, vptLocalLightRange(typeCode, level));
+                    causticLights.lights[dst].colorPower = vec4(rgb, w);
+                    causticLights.lights[dst].meta = uvec4(typeCode, uint(ceil(level)), 2u, 0u);
+                    causticLights.lights[dst].dirMask = uvec4(0u);
+                }
+            }
+        }
+        memoryBarrierBuffer();
+        barrier();
+
+        const ivec3 camSec = ivec3(
+            vliFloorDiv(int(floor(camPos.x)), 16),
+            vliFloorDiv(int(floor(camPos.y)), 16),
+            vliFloorDiv(int(floor(camPos.z)), 16));
+        const int side = 5;
+        const uint sections = ((pc.hasNormalAtlas & 1024u) != 0u) ? uint(side * side * side) : 0u;
+        for(uint sIdx = gl_LocalInvocationIndex; sIdx < sections; sIdx += 256u)
+        {
+            const int dx = int(sIdx) % side - 2;
+            const int dz = (int(sIdx) / side) % side - 2;
+            const int dy = int(sIdx) / (side * side) - 2;
+            uint pageIndex = 0u;
+            if(!vliLookupSectionPage(camSec + ivec3(dx, dy, dz), pageIndex))
+            {
+                continue;
+            }
+            const uint ec = min(
+                vptEmitterIndexPagesBuffer.words[pageIndex * VPT_EMITTER_PAGE_WORDS],
+                VLI_SOURCE_WORDS);
+            for(uint e = 0u; e < ec; ++e)
+            {
+                if(causticLights.lightCount >= TC_LOCAL_COLLECT_MAX)
+                {
+                    break;
+                }
+                const uint packedEmitter = vptEmitterIndexPagesBuffer.words[
+                    pageIndex * VPT_EMITTER_PAGE_WORDS + VPT_EMITTER_HEADER_WORDS + e];
+                const uint emission = (packedEmitter >> 12u) & 15u;
+                const uint typeCode = (packedEmitter >> 16u) & 31u;
+                if(emission == 0u) continue;
+                const ivec3 emitterBlock = (camSec + ivec3(dx, dy, dz)) * 16 + ivec3(
+                    int(packedEmitter & 15u),
+                    int((packedEmitter >> 4u) & 15u),
+                    int((packedEmitter >> 8u) & 15u));
+                const vec3 lPos = vec3(emitterBlock) + vec3(0.5);
+                const vec3 toL = lPos - camPos;
+                const float dist = length(toL);
+                if(dist > 32.0) continue;
+                if(dist > 14.0 && dot(toL / max(dist, 1.0e-4), camForward) <= -0.15) continue;
+                const vec3 lCol = localLightProfileColor(typeCode);
+                const float bright = localLightProfileBrightness(typeCode, float(emission)) * lIntensity;
+                const float luma = max(dot(lCol, vec3(0.2126, 0.7152, 0.0722)) * bright, 0.0);
+                if(luma <= 1.0e-4) continue;
+                const uint dst = atomicAdd(causticLights.lightCount, 1u);
+                if(dst < TC_LOCAL_COLLECT_MAX)
+                {
+                    causticLights.lights[dst].posRange = vec4(lPos, vptLocalLightRange(typeCode, float(emission)));
+                    causticLights.lights[dst].colorPower = vec4(lCol * bright, luma);
+                    causticLights.lights[dst].meta = uvec4(typeCode, emission, localLightProfilePointLike(typeCode) ? 1u : 0u, 0u);
+                    causticLights.lights[dst].dirMask = uvec4(0u);
+                }
+            }
+        }
+        memoryBarrierBuffer();
+        barrier();
+        if(gl_LocalInvocationIndex == 0u)
+        {
+            causticLights.lightCount = min(causticLights.lightCount, TC_LOCAL_COLLECT_MAX);
+        }
+        return;
+    }
+
+    // =========================================================================
+    // Mode 0: Single-pass exact multi-hop flat-cube caustics + TIR shadow carving
+    //         writing directly into k2DirectImage (binding 7)
+    // =========================================================================
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if(px.x >= pc.fullW || px.y >= pc.fullH)
+    {
+        return;
+    }
+    const ivec2 ipx = ivec2(px);
+    const uint frameTag = (cam.frameCount % 255u) + 1u;
+
+    const uint recIdx = (px.y * pc.fullW + px.x) * pc.matReuseSlots;
+    const MatReuseRec mr = matReuseRecords[recIdx];
+    float centerDist = uintBitsToFloat(mr.a.x);
+    const uint hitClass = (mr.a.y >> 3u) & 0x3u;
+    if((mr.b.w >> 24u) != frameTag || centerDist <= 0.0 || centerDist >= 56.0 || hitClass != 0u)
+    {
+        return;
+    }
+
+    const vec2 rf = unpackHalf2x16(mr.a.w);
+    const int f0Code = int(round(clamp(rf.y, 0.0, 1.0) * 255.0));
+    if(f0Code >= 230)
+    {
+        return;
+    }
+
+    const vec3 centerN = ptOctDecode(unpackSnorm2x16(mr.b.x));
+    const vec3 centerAlbedo = unpackAlbedo(mr.a.z);
+    const vec3 diffuseBrdf = centerAlbedo * 0.318309886;
+
+    vec3 worldPos;
+    if(!tcReceiverPosition(px, recIdx, mr.a.y, camPos, centerDist, worldPos)) return;
+
+    const float camFade = 1.0 - smoothstep(40.0, 56.0, centerDist);
+
+    bool directHitGlass = false;
+    vec3 straightRahitTrans = vec3(1.0);
+    vec3 trueDirectTrans = vec3(0.0);
+    vec3 sunRad = vec3(0.0);
+    float directNdotL = 0.0;
+    vec3 deflectedSunIrrad = vec3(0.0);
+
+    // A) Sunlight exact 4-direction cubic closure + Ice 90-degree prism.
+    const vec3 sunL = getTimeDrivenSunDirection3D();
+    if(sunL.y > 0.04 && abs(cam.weatherParams.z - 1.0) < 0.25)
+    {
+        sunRad = evalSunCausticRadiance(sunL);
+        directNdotL = max(dot(centerN, sunL), 0.0);
+
+        // Path 0: Direct +L (parallel pass, 2-TIR bounces, and exact TIR shadow carving).
+        evalDirectSunGlassPath(
+            worldPos, centerN, sunL,
+            directHitGlass, straightRahitTrans, trueDirectTrans);
+
+        // Path 1: Mirror X (odd X-TIR + external X-wall Fresnel mirror reflection).
+        if(abs(sunL.x) > 0.05)
+        {
+            deflectedSunIrrad += evalDeflectedSunGlassPath(
+                worldPos, centerN, vec3(-sunL.x, sunL.y, sunL.z), sunL, sunRad, 1);
+        }
+
+        // Path 2: Mirror Z (odd Z-TIR + external Z-wall Fresnel mirror reflection).
+        if(abs(sunL.z) > 0.05)
+        {
+            deflectedSunIrrad += evalDeflectedSunGlassPath(
+                worldPos, centerN, vec3(sunL.x, sunL.y, -sunL.z), sunL, sunRad, 2);
+        }
+
+        // Path 3: Mirror XZ (double-TIR corners & cross-branch chains).
+        if(centerDist < 40.0 && abs(sunL.x) > 0.12 && abs(sunL.z) > 0.12)
+        {
+            deflectedSunIrrad += evalDeflectedSunGlassPath(
+                worldPos, centerN, vec3(-sunL.x, sunL.y, -sunL.z), sunL, sunRad, 3);
+        }
+
+        // Path 4: Ice 90-degree prism refraction.
+        if(centerDist < 36.0)
+        {
+            vec3 iceRevDir;
+            if(computeIcePrismReverseDir(sunL, iceRevDir))
+            {
+                deflectedSunIrrad += evalIcePrismSunPath(
+                    worldPos, centerN, iceRevDir, sunL, sunRad);
+            }
+        }
+    }
+
+    // B) Local lights + dynamic held lights through cubic glass.
+    const vec3 localIrrad = evalLocalCubicCaustics(worldPos, centerN, centerDist);
+
+    const vec3 addedCaustics = (deflectedSunIrrad + localIrrad) * (pc.strength * camFade);
+    const bool hasAdded = any(greaterThan(addedCaustics, vec3(1.0e-5)));
+    if(!directHitGlass && !hasAdded)
+    {
+        return;
+    }
+
+    const vec4 prev = imageLoad(k2DirectImage, ipx);
+    vec3 finalDirect = prev.rgb;
+
+    // Exact TIR hollow shadow carving + sunlit hole restoration on Direct +L.
+    if(directHitGlass)
+    {
+        const float carveBlend = clamp(pc.strength, 0.0, 1.0) * camFade;
+        const vec3 expectedRahit = sunRad * (directNdotL * diffuseBrdf) * straightRahitTrans;
+        const float expectedLuma = dot(expectedRahit, vec3(0.2126, 0.7152, 0.0722));
+        if(expectedLuma > 1.0e-5)
+        {
+            const vec3 carveAmount = min(finalDirect, expectedRahit * 1.32);
+            const float actualLuma = dot(carveAmount, vec3(0.2126, 0.7152, 0.0722));
+            const float cloudScale = clamp(actualLuma / expectedLuma, 0.0, 1.32);
+            const vec3 newDirect = sunRad * (directNdotL * cloudScale * diffuseBrdf) * trueDirectTrans;
+            finalDirect = max(finalDirect + carveBlend * (newDirect - carveAmount), vec3(0.0));
+        }
+        else if(any(greaterThan(trueDirectTrans, vec3(1.0e-4))))
+        {
+            const vec3 newDirect = sunRad * (directNdotL * diffuseBrdf) * trueDirectTrans;
+            finalDirect += newDirect * (pc.strength * camFade);
+        }
+    }
+
+    // Add razor-sharp overlapping multi-hop TIR + external Fresnel caustics.
+    if(hasAdded)
+    {
+        const float cLuma = dot(addedCaustics, vec3(0.2126, 0.7152, 0.0722));
+        const float knee = (cLuma > 1.0e-5) ? (1.0 / (1.0 + cLuma / 24.0)) : 1.0;
+        finalDirect += (addedCaustics * knee) * diffuseBrdf;
+    }
+
+    imageStore(k2DirectImage, ipx, vec4(finalDirect, prev.a));
+}

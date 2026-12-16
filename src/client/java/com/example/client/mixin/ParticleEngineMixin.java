@@ -39,6 +39,7 @@ public abstract class ParticleEngineMixin {
         Particle particle = cir.getReturnValue();
         if (particle != null) {
             ParticleRtCapture.rememberEmissionType(particle, options);
+            com.example.client.AmbientParticles.onFlame(options.getType(), x, y, z);
         }
     }
 }

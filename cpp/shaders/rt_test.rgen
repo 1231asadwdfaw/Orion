@@ -332,6 +332,20 @@ layout(binding = 89, set = 0, rgba16f)
 uniform image2D k2DirectImage;
 #endif
 
+// ============================================================================
+// 2026-12-05 Q1-C：NRD 全屏降噪的 diffuse / specular 分量落盘图（rgba16f）。
+//   rgb = 已调制的漫反射 / 镜面辐射（含 albedo / EnvBRDF，未乘雾）
+//   a   = 1 表示本像素已拆分（K2 不透明主体），0 表示整像素旁路
+//         （K1：天空 / 水 / 玻璃 / 远场）。
+// K2-SUN / K2-D 只写太阳直射的拆分；K2-I 读回后补齐本地光 / 间接 / 环境项并
+// 写回最终拆分。非 NRD 模式下这两张图照常被写，但没有任何消费者。
+// ============================================================================
+layout(binding = 107, set = 0, rgba16f)
+uniform image2D nrdDiffuseColorImage;
+
+layout(binding = 108, set = 0, rgba16f)
+uniform image2D nrdSpecularColorImage;
+
 #if defined(ORION_K2_INDIRECT_STAGE) && !SHARC_UPDATE
 layout(binding = 92, set = 0, rgba16f)
 uniform image2D k2GiTraceImage;
@@ -480,11 +494,20 @@ vec2 glassBlueNoiseR2(uint index)
     return fract(vec2(float(index) / g, float(index) / (g * g)));
 }
 
+#ifndef BLUENOISE_64_CYCLE_DECORR
+#define BLUENOISE_64_CYCLE_DECORR 1
+#endif
 float glassBlueNoiseSample(uvec2 pixelIdx, uint temporalIdx, uint seedIndex)
 {
     const uvec2 seedOffset = uvec2(glassBlueNoiseR2(seedIndex) * vec2(128.0));
+#if BLUENOISE_64_CYCLE_DECORR
+    const uint cycle = temporalIdx >> 6u;
+    const uint x = (pixelIdx.x + seedOffset.x + cycle * 47u) & 127u;
+    const uint y = (pixelIdx.y + seedOffset.y + cycle * 79u) & 127u;
+#else
     const uint x = (pixelIdx.x + seedOffset.x) & 127u;
     const uint y = (pixelIdx.y + seedOffset.y) & 127u;
+#endif
     const uint layer = temporalIdx & 63u;
     const uint byteIndex = 16384u * layer + 128u * y + x;
     const uint word = glassBlueNoise.words[byteIndex >> 2u];
@@ -864,6 +887,7 @@ ivec2 rtLaunchSize()
 // 2026-10-31：本地光源档案表（每档自带色温/发射色、满级亮度、基础传播距离）。
 // 与 rt_vpt_irradiance.comp、volumetric_fog.glsl 共用同一份，避免多处调色板漂移。
 #include "local_light_profile.glsl"
+#include "guide_filter.glsl"
 
 // =====================================================
 // Perf-L10.1 - runtime GPU feature-isolation predicates
@@ -1201,15 +1225,12 @@ float perfL10TierScale()
 #define SHARC_UPDATE_FAST_CAP 1
 #endif
 
-float perfGiTraceMaxDistance(float baseMax)
+float perfGiTraceMaxDistance()
 {
-    const float limit =
-        uintBitsToFloat(cam.historyPadding0);
-    float dist = limit > 0.0 ? min(baseMax, limit) : baseMax;
-#if SHARC_UPDATE && SHARC_UPDATE_FAST_CAP
-    dist = min(dist, 128.0);
-#endif
-    return dist;
+    // Same finite Vulkan ray interval for ordinary GI, SER and SHARC updates.
+    // Zero disables the optional profiling cutoff; traversal ends at the TLAS.
+    float limit = uintBitsToFloat(cam.historyPadding0);
+    return limit > 0.0 && !isinf(limit) ? limit : uintBitsToFloat(0x7f7fffffu);
 }
 
 // =====================================================
@@ -1279,9 +1300,10 @@ uint g_secondaryCullMask = 0xcfu;
 // The native side still owns the pass and its descriptor; it is never
 // dispatched (kWATER_CAUSTIC_PASS_ENABLED = false), so it costs nothing.
 
-// v12 Neural Cloud 2D maps (cloudAtlas far fallback + cloudShadowMap +-512 blocks).
-layout(binding = 103, set = 0) uniform sampler2D cloudAtlas;
-layout(binding = 106, set = 0) uniform sampler2D cloudShadowMap;
+// Static Tyndall 3D fields uploaded once by VulkanCore. They are not tied to
+// the Minecraft atlas and therefore remain valid across resource-pack reloads.
+layout(binding = 38, set = 0) uniform sampler3D cloudShapeNoise;
+layout(binding = 39, set = 0) uniform sampler3D cloudCurlNoise;
 
 // =====================================================
 // Distant Horizons far field
@@ -1325,6 +1347,8 @@ layout(binding = 48, set = 0) uniform sampler2D dhFarDepth;
 layout(binding = 42, set = 0) uniform sampler2D skyScatteringTex;
 layout(binding = 43, set = 0) uniform sampler2D skyTransmittanceTex;
 layout(binding = 102, set = 0) uniform sampler3D skyAerialPerspectiveTex;
+layout(binding = 103, set = 0) uniform sampler2D rtCloudAtlasTex;
+layout(binding = 106, set = 0) uniform sampler2D rtCloudShadowMap;
 #include "sky_hillaire_lut.glsl"
 
 vec2 directionToEquirect(vec3 dir)
@@ -1372,6 +1396,12 @@ layout(binding = 69, set = 0) uniform sampler2D waterCausticMap;
 // 2026-11-22 Round 2: binding 70 repurposed from unused reflect caustic map
 // to 48x48 RGBA8 water biome tint (RGB) + water mask (A).
 layout(binding = 70, set = 0) uniform sampler2D waterBiomeMaskMap;
+
+// 2026-12-06 Neural Water Volume Multi-Scattering 3D LUT (32x32x16 RGBA16F).
+#ifndef WATER_NEURAL_VOLUME_LUT
+#define WATER_NEURAL_VOLUME_LUT 1
+#endif
+layout(binding = 109, set = 0) uniform sampler3D waterVolumeLut;
 
 // 正交基 / 投影 / 查询与生产者共用同一份，所以"写进去的位置"与"查出来的位置"
 // 结构上不可能对不上。消费者半边 + 远场转发档（sunShadowFarVisibility）。
@@ -1438,7 +1468,8 @@ layout(std430, binding = 18, set = 0) readonly buffer LocalLightGridBuffer
 // =====================================================
 layout(std430, binding = 22, set = 0) readonly buffer VLIPageTableBuffer
 {
-    uint words[];
+    // VLITableSlot: signed XYZ bit patterns and pagePlusOne, 16 bytes.
+    uvec4 slots[];
 } vliPageTableBuffer;
 
 layout(std430, binding = 23, set = 0) readonly buffer VLIPagesBuffer
@@ -1584,13 +1615,131 @@ layout(std430, binding = 80, set = 0) buffer VPTBestLightBuffer
     uint tiles[];
 } vptBestLightBuffer;
 
-layout(std430, binding = 99, set = 0) readonly buffer VPTLightGridBuffer
+layout(std430, binding = 99, set = 0) buffer VPTLightGridBuffer
 {
     uvec4 header;
     uvec4 cellMeta[32000];
     uint aliasWords[32000 * 32];
     uvec4 slots[32000 * 32];
+    uvec2 visCache[262144];
 } vptLightGridBuffer;
+
+#ifndef VPT_LOCAL_VIS_GUIDE
+#define VPT_LOCAL_VIS_GUIDE 1
+#endif
+#ifndef VPT_LOCAL_VIS_GUIDE_FLOOR
+#define VPT_LOCAL_VIS_GUIDE_FLOOR 0.08
+#endif
+
+void vptVisCacheHashKey(
+    vec3 hitPos,
+    ivec3 emitterBlock,
+    out uint outSlot,
+    out uint outTag)
+{
+    ivec3 cell4 = ivec3(floor(hitPos * 0.25));
+    vec3 cellCenter = vec3(cell4) * 4.0 + vec3(2.0);
+    vec3 lightCenter = vec3(emitterBlock) + vec3(0.5);
+    uint sideBit = uint(dot(hitPos - cellCenter, lightCenter - cellCenter) >= 0.0);
+
+    uint h1 = uint(cell4.x) * 0x8da6b343u ^
+              uint(cell4.y) * 0xd8163841u ^
+              uint(cell4.z) * 0xcb1ab31fu ^
+              uint(emitterBlock.x) * 0x9e3779b9u ^
+              uint(emitterBlock.y) * 0x85ebca6bu ^
+              uint(emitterBlock.z) * 0xc2b2ae35u ^
+              (sideBit * 0x27d4eb2fu);
+    h1 ^= h1 >> 16u;
+    h1 *= 0x7feb352du;
+    h1 ^= h1 >> 15u;
+    h1 *= 0x846ca68bu;
+    h1 ^= h1 >> 16u;
+
+    uint h2 = uint(cell4.x) * 0x45d9f3bu ^
+              uint(cell4.y) * 0x119de1f3u ^
+              uint(cell4.z) * 0x94d049bbu ^
+              uint(emitterBlock.x) * 0xbf58476du ^
+              uint(emitterBlock.y) * 0x517cc1b7u ^
+              uint(emitterBlock.z) * 0x27d4eb2fu ^
+              (sideBit * 0x165667b1u);
+    h2 ^= h2 >> 15u;
+    h2 *= 0x2c1b3c6du;
+    h2 ^= h2 >> 12u;
+    h2 *= 0x297a2d39u;
+    h2 ^= h2 >> 15u;
+
+    outSlot = h1 & 262143u;
+    outTag = (h2 == 0u) ? 1u : h2;
+}
+
+float vptQueryLocalVisGuide(vec3 hitPos, ivec3 emitterBlock)
+{
+    if(vptLightGridBuffer.header.w == 0u)
+    {
+        return 1.0;
+    }
+    uint slot = 0u;
+    uint tag = 0u;
+    vptVisCacheHashKey(hitPos, emitterBlock, slot, tag);
+    uvec2 entry = vptLightGridBuffer.visCache[slot];
+    if(entry.x != tag)
+    {
+        return 1.0;
+    }
+    uint total = (entry.y >> 16u) & 0x7FFFu;
+    if(total < 4u)
+    {
+        return 1.0;
+    }
+    uint vis = entry.y & 0x7FFFu;
+    float ratio = (float(vis) + 0.5) / (float(total) + 1.0);
+    return clamp(ratio, VPT_LOCAL_VIS_GUIDE_FLOOR, 1.0);
+}
+
+void vptRecordLocalVisSample(
+    vec3 hitPos,
+    ivec3 emitterBlock,
+    bool visible,
+    uint sampleHash)
+{
+    if(vptLightGridBuffer.header.w == 0u)
+    {
+        return;
+    }
+    if(((sampleHash ^ cam.frameCount) & 3u) != 0u)
+    {
+        return;
+    }
+    uint slot = 0u;
+    uint tag = 0u;
+    vptVisCacheHashKey(hitPos, emitterBlock, slot, tag);
+    uvec2 cur = vptLightGridBuffer.visCache[slot];
+    if(cur.x != tag)
+    {
+        vptLightGridBuffer.visCache[slot].x = tag;
+        atomicExchange(
+            vptLightGridBuffer.visCache[slot].y,
+            visible ? 0x00010001u : 0x00010000u
+        );
+        return;
+    }
+    uint total = (cur.y >> 16u) & 0x7FFFu;
+    uint vis = cur.y & 0x7FFFu;
+    if(total >= 64u)
+    {
+        uint decayed =
+            (((total >> 1u) + 1u) << 16u) |
+            ((vis >> 1u) + (visible ? 1u : 0u));
+        atomicExchange(vptLightGridBuffer.visCache[slot].y, decayed);
+    }
+    else
+    {
+        atomicAdd(
+            vptLightGridBuffer.visCache[slot].y,
+            visible ? 0x00010001u : 0x00010000u
+        );
+    }
+}
 
 const float VPT_SCREEN_POSITION_EPSILON = 0.35;
 const float VPT_SCREEN_NORMAL_COSINE = 0.92;
@@ -1980,7 +2129,7 @@ vec3 toneKeepHueLocal(vec3 value)
     return glassTintExposureFold(value);
 }
 // VPT-3.4A: one local-light indirect DDA from the primary receiver.
-const float VPT_LOCAL_BOUNCE_MAX_DISTANCE = 12.0;
+const float VPT_LOCAL_BOUNCE_MAX_DISTANCE = 20.0;
 
 
 uint vliHash32(ivec3 sectionCoord)
@@ -2002,24 +2151,13 @@ bool vliLookupSectionPage(ivec3 sectionCoord, out uint pageIndex)
     uint slot = vliHash32(sectionCoord) & (VLI_PAGE_TABLE_CAPACITY - 1u);
     for(uint probe = 0u; probe < VLI_PAGE_TABLE_CAPACITY; ++probe)
     {
-        uint base = slot * 4u;
-        uint pagePlusOne = vliPageTableBuffer.words[base + 3u];
-        if(pagePlusOne == 0u)
+        const uvec4 entry = vliPageTableBuffer.slots[slot];
+        if(entry.w == 0u) break;
+        if(all(equal(entry.xyz, uvec3(sectionCoord))))
         {
-            pageIndex = 0u;
-            return false;
-        }
-
-        if(
-            int(vliPageTableBuffer.words[base + 0u]) == sectionCoord.x &&
-            int(vliPageTableBuffer.words[base + 1u]) == sectionCoord.y &&
-            int(vliPageTableBuffer.words[base + 2u]) == sectionCoord.z
-        )
-        {
-            pageIndex = pagePlusOne - 1u;
+            pageIndex = entry.w - 1u;
             return true;
         }
-
         slot = (slot + 1u) & (VLI_PAGE_TABLE_CAPACITY - 1u);
     }
 
@@ -2028,66 +2166,43 @@ bool vliLookupSectionPage(ivec3 sectionCoord, out uint pageIndex)
 }
 
 
-int vliFloorDiv(int value, int divisor)
-{
-    return value >= 0 ? value / divisor : -((-value + divisor - 1) / divisor);
-}
-
-
-int vliPositiveMod(int value, int divisor)
-{
-    int result = value % divisor;
-    return result < 0 ? result + divisor : result;
-}
+// Sections are 16 blocks wide. Signed shifts round down even at
+// negative coordinates, and the low four bits give the local offset.
+ivec3 vliSectionCoord(ivec3 cell) { return cell >> 4; }
+ivec3 vliLocalCoord(ivec3 cell) { return cell & 15; }
 
 
 // =====================================================
-// VPT-P2（2026-09-29）单入口 section 页表 memo；2026-10-02 上移到本文件更前面，
-// 让**两条**读体素入口共用它。
-//
-// 二级弹射 / 玻璃透射 / 面缓存读取这些 DDA 每走一步都要把世界坐标换算成 section
-// 再做一次页表哈希（hash + 线性探测），而一条 ≤12 格的射线最多跨 2~3 个 section ——
-// 把"上一次查到的 (section → page)"留在寄存器里，绝大多数步只剩一次比较。
-// 页表在一次 dispatch 内不变，键值比对保证了正确性；未命中的 section 不进缓存
-// （不缓存"缺失"）。
-//
-// 为什么现在要合并：`vliReadSourceVoxel` 此前**不走** memo（每次都全量哈希 + 探测），
-// 而它与紧随其后的 `evaluateVPTRISDirectLightingSingle`（读 source 目录）在同一次
-// 调用里查的是**同一个 section** ⇒ 同一像素内重复一次哈希 + 线性探测。
-// 本改动只影响性能，取值逐位不变。A/B：-DVLI_SOURCE_MEMO=0
-// =====================================================
+// The table is immutable during a dispatch. Cache misses as well as hits
+// so a ray crossing an unmapped section only probes its hash chain once.
 #ifndef VLI_SOURCE_MEMO
 #define VLI_SOURCE_MEMO 1
 #endif
-bool g_vptMemoPageValid = false;
+bool g_vptMemoInitialized = false;
 ivec3 g_vptMemoSection = ivec3(0);
 uint g_vptMemoPage = 0u;
 
+bool vptLookupCachedPage(ivec3 sectionCoord, out uint pageIndex)
+{
+    // A real page is encoded as page + 1, so UINT_MAX cannot be a page.
+    if(!g_vptMemoInitialized || any(notEqual(g_vptMemoSection, sectionCoord)))
+    {
+        uint page;
+        bool found = vliLookupSectionPage(sectionCoord, page);
+        g_vptMemoSection = sectionCoord;
+        g_vptMemoPage = found ? page : 0xffffffffu;
+        g_vptMemoInitialized = true;
+    }
+    pageIndex = g_vptMemoPage;
+    return pageIndex != 0xffffffffu;
+}
 
 uint vliReadSourceVoxel(ivec3 worldBlock)
 {
-    ivec3 sectionCoord = ivec3(
-        vliFloorDiv(worldBlock.x, 16),
-        vliFloorDiv(worldBlock.y, 16),
-        vliFloorDiv(worldBlock.z, 16)
-    );
+    ivec3 sectionCoord = vliSectionCoord(worldBlock);
     uint pageIndex;
 #if VLI_SOURCE_MEMO
-    // 与 vptReadSourceVoxel 共用同一个 section memo（见文件前面的说明）。
-    if(g_vptMemoPageValid && all(equal(g_vptMemoSection, sectionCoord)))
-    {
-        pageIndex = g_vptMemoPage;
-    }
-    else
-    {
-        if(!vliLookupSectionPage(sectionCoord, pageIndex))
-        {
-            return 0u;
-        }
-        g_vptMemoSection = sectionCoord;
-        g_vptMemoPage = pageIndex;
-        g_vptMemoPageValid = true;
-    }
+    if(!vptLookupCachedPage(sectionCoord, pageIndex)) return 0u;
 #else
     if(!vliLookupSectionPage(sectionCoord, pageIndex))
     {
@@ -2095,11 +2210,7 @@ uint vliReadSourceVoxel(ivec3 worldBlock)
     }
 #endif
 
-    ivec3 local = ivec3(
-        vliPositiveMod(worldBlock.x, 16),
-        vliPositiveMod(worldBlock.y, 16),
-        vliPositiveMod(worldBlock.z, 16)
-    );
+    ivec3 local = vliLocalCoord(worldBlock);
     uint index = uint(local.x) + 16u * (uint(local.z) + 16u * uint(local.y));
     return vliPagesBuffer.words[pageIndex * VLI_PAGE_WORDS + index];
 }
@@ -2117,6 +2228,8 @@ vec3 sampleHemisphereCosine(vec3 normal, inout uint state);
 vec3 sampleHemisphereCosine2D(vec3 normal, vec2 u);
 vec3 sampleGGXVNDF(vec3 normal, vec3 viewDir, float roughness, vec2 u);
 float ggxVNDFMaskingG1(float NdotV, float roughness);
+vec3 sampleGGXVNDFAniso(vec3 normal, vec3 T, vec3 B, vec3 viewDir, float ax, float ay, vec2 u);
+float ggxVNDFMaskingG1Aniso(float NdotV, float TdotV, float BdotV, float ax, float ay);
 vec3 vptDominantBlockFaceNormal(vec3 normal);
 
 // Defined next to the glass optical model; needed by the local-light direct
@@ -2202,6 +2315,53 @@ vec3 evaluateOpaqueSurfaceRadiance(
 #define VLI_EMITTER_FACE_EPS 1.0e-3
 #endif
 
+// The page table tail is a compact, eight-way bucket of nonresident
+// emitters. Never use these sparse entries for visibility or DDA traversal.
+const uint VLI_COLD_COUNT = VLI_PAGE_TABLE_CAPACITY + 65536u;
+bool vliHasColdCells()
+{
+    return uint(vliPageTableBuffer.slots.length()) >= VLI_COLD_COUNT + 1u + 32768u &&
+           vliPageTableBuffer.slots[VLI_COLD_COUNT].w != 0u;
+}
+
+uint vliColdCell(ivec3 cell)
+{
+    uint base = VLI_COLD_COUNT + 1u + (vliHash32(cell) & 32760u);
+    for(uint i = 0u; i < 8u; ++i)
+    {
+        uvec4 entry = vliPageTableBuffer.slots[base + i];
+        if(entry.w == 0u) break;
+        if(all(equal(entry.xyz, uvec3(cell)))) return entry.w;
+    }
+    return 0u;
+}
+
+bool vliReadEmitterCell(ivec3 cell, out uint word)
+{
+    if(vptReadSourceVoxel(cell, word)) return true;
+    word = 0u;
+    if(uint(vliPageTableBuffer.slots.length()) < VLI_PAGE_TABLE_CAPACITY + 65536u)
+        return false;
+    uint base = VLI_PAGE_TABLE_CAPACITY + (vliHash32(cell) & 65528u);
+    for(uint i = 0u; i < 8u; ++i)
+    {
+        uvec4 entry = vliPageTableBuffer.slots[base + i];
+        if(entry.w == 0u) break;
+        if(all(equal(entry.xyz, uvec3(cell))))
+        {
+            word = entry.w;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool vliEmitterAtReceiver(ivec3 block)
+{
+    uint source;
+    return vliReadEmitterCell(block, source) && (source & 60u) != 0u;
+}
+
 vec3 evaluateVLIEmitterRadianceAtHit(
     vec3 hitPos,
     vec3 hitNormal,
@@ -2244,7 +2404,7 @@ vec3 evaluateVLIEmitterRadianceAtHit(
         if(nearestFace > VLI_EMITTER_FACE_EPS)
         {
             uint atSource = 0u;
-            if(vptReadSourceVoxel(cellAt, atSource) &&
+            if(vliReadEmitterCell(cellAt, atSource) &&
                ((atSource & 3u) == 2u) &&
                (((atSource >> 2u) & 15u) > 0u))
             {
@@ -2259,7 +2419,7 @@ vec3 evaluateVLIEmitterRadianceAtHit(
             // 这类部分遮挡方块——它们同样是命中面的所有者）。见 VLI_EMITTER_SOLID_SIDE。
             ivec3 cellInside = ivec3(floor(hitPos - blockFaceNormal * 0.5));
             uint insideSource = 0u;
-            if(vptReadSourceVoxel(cellInside, insideSource) &&
+            if(vliReadEmitterCell(cellInside, insideSource) &&
                vptVoxelOccupied(insideSource))
             {
                 sourceBlock = cellInside;
@@ -2269,7 +2429,7 @@ vec3 evaluateVLIEmitterRadianceAtHit(
             {
                 ivec3 cellOutside = ivec3(floor(hitPos + blockFaceNormal * 0.5));
                 uint outsideSource = 0u;
-                if(vptReadSourceVoxel(cellOutside, outsideSource) &&
+                if(vliReadEmitterCell(cellOutside, outsideSource) &&
                    vptVoxelOccupied(outsideSource))
                 {
                     // 法线符号在缝上翻了面：以**占用**为准，不信符号。
@@ -2279,7 +2439,7 @@ vec3 evaluateVLIEmitterRadianceAtHit(
                 else if(nearestFace <= VLI_EMITTER_FACE_EPS)
                 {
                     uint atSource = 0u;
-                    if(vptReadSourceVoxel(cellAt, atSource) &&
+                    if(vliReadEmitterCell(cellAt, atSource) &&
                        ((atSource & 3u) == 2u) &&
                        (((atSource >> 2u) & 15u) > 0u))
                     {
@@ -2302,7 +2462,7 @@ vec3 evaluateVLIEmitterRadianceAtHit(
     }
 #else
     sourceBlock = ivec3(floor(hitPos - blockFaceNormal * 0.02));
-    source = vliReadSourceVoxel(sourceBlock);
+    vliReadEmitterCell(sourceBlock, source);
 #endif
     uint emission = (source >> 2u) & 15u;
     if(emission == 0u)
@@ -2313,9 +2473,10 @@ vec3 evaluateVLIEmitterRadianceAtHit(
     // 诊断（B 通道）：唯一**既无玻璃过滤、也无可见性射线/遮挡**的本地光
     // 贡献——它直接把命中面背后那个发光方块的发射色当光叠加。
     vec3 safeAlbedo = max(hitAlbedo, vec3(0.0));
-    vec3 emitterTerm = vliDecodeEmitterColor((source >> 6u) & 31u) *
+    vec3 emitterTerm = vliDecodeEmitterColor((source >> 6u) & 31u) * guideFilter(source) *
         3.2 *
         LOCAL_LIGHT_ENERGY_SCALE * localLightIntensity() *
+        flameIntensity((source >> 6u) & 31u, sourceBlock) *
         localLightProfileBrightness((source >> 6u) & 31u, float(emission)) *
         safeAlbedo;
     // ===== DBG_KILL_VLI_EMITTER: 无玻璃过滤项归零（判决实验）=====
@@ -2481,11 +2642,7 @@ uint vptFaceIndexFromBlockFaceNormal(vec3 normal)
 // page as black -- that would draw seams along Section borders.
 bool vptBakedFaceSample(ivec3 block, uint dirIndex, out vec3 value)
 {
-    ivec3 sectionCoord = ivec3(
-        vliFloorDiv(block.x, 16),
-        vliFloorDiv(block.y, 16),
-        vliFloorDiv(block.z, 16)
-    );
+    ivec3 sectionCoord = vliSectionCoord(block);
     uint pageIndex;
     if(!vliLookupSectionPage(sectionCoord, pageIndex))
     {
@@ -2493,11 +2650,7 @@ bool vptBakedFaceSample(ivec3 block, uint dirIndex, out vec3 value)
         return false;
     }
 
-    ivec3 local = ivec3(
-        vliPositiveMod(block.x, 16),
-        vliPositiveMod(block.y, 16),
-        vliPositiveMod(block.z, 16)
-    );
+    ivec3 local = vliLocalCoord(block);
     uint voxelIndex = uint(local.x) + 16u *
         (uint(local.z) + 16u * uint(local.y));
     uint source = vliPagesBuffer.words[
@@ -2672,136 +2825,20 @@ bool vptProbeHasRadiance(uint packed)
 // （2026-10-02），由 vliReadSourceVoxel 与下面的 vptReadSourceVoxel 共用。
 bool vptReadSourceVoxel(ivec3 worldBlock, out uint source)
 {
-    ivec3 sectionCoord = ivec3(
-        vliFloorDiv(worldBlock.x, 16),
-        vliFloorDiv(worldBlock.y, 16),
-        vliFloorDiv(worldBlock.z, 16)
-    );
+    ivec3 sectionCoord = vliSectionCoord(worldBlock);
     uint pageIndex;
-    if(g_vptMemoPageValid && all(equal(g_vptMemoSection, sectionCoord)))
-    {
-        pageIndex = g_vptMemoPage;
-    }
-    else
-    {
-        if(!vliLookupSectionPage(sectionCoord, pageIndex)) return false;
-        g_vptMemoSection = sectionCoord;
-        g_vptMemoPage = pageIndex;
-        g_vptMemoPageValid = true;
-    }
-    ivec3 local = ivec3(
-        vliPositiveMod(worldBlock.x, 16),
-        vliPositiveMod(worldBlock.y, 16),
-        vliPositiveMod(worldBlock.z, 16)
-    );
+    if(!vptLookupCachedPage(sectionCoord, pageIndex)) return false;
+    ivec3 local = vliLocalCoord(worldBlock);
     uint index = uint(local.x) + 16u * (uint(local.z) + 16u * uint(local.y));
     source = vliPagesBuffer.words[pageIndex * VLI_PAGE_WORDS + index];
     return true;
 }
 
-// =====================================================
-// 2026-10-13 增量式体素读取（逐位等价）。
-//
-// 病灶：`vptReadSourceVoxel` 每步要算 3 次 `vliFloorDiv` + 3 次 `vliPositiveMod`。
-// 在 GPU 上整数除法与取模都是 emulated（高延迟、低吞吐单元），而 DDA 每步只动
-// **一个轴** ⇒ 这六次除法里有五次是白算的。两条热循环各要跑几十步，所以它值得消。
-//
-// 做法：把 (section, local) 做成游标，只在跨 16 边界时 ±1，其余步只做加减。
-//   · section = floorDiv(cell, 16)，local = cell − section*16 ∈ [0, 15]；
-//   · 不变量与 `vptReadSourceVoxel` 的算法**逐位一致**，含负坐标：floorDiv 向 −∞
-//     取整，所以 local 为 0 再退一步要回卷成 15 并把 section 减 1；反之亦然。
-//   · 页表 memo（g_vptMemo*）完全沿用：三条键值比对一条不少，未命中的 section
-//     依旧不进缓存 ⇒ 语义不变。
-//   · `cell` 本身在两条循环里照旧维护（别处还要用它），游标只是并行跟着走。
-//
-// 成分访问一律用静态分量（.x/.y/.z）而不是 `[axis]` 动态下标 —— 动态下标会把
-// 向量压到栈上，反而比除法更慢，这一点是刻意的。
-// =====================================================
-struct VptVoxelCursor
+vec3 selectedGuideFilter(ivec3 cell, float level)
 {
-    ivec3 section;
-    ivec3 local;
-};
-
-VptVoxelCursor vptMakeCursor(ivec3 cell)
-{
-    VptVoxelCursor cursor;
-    cursor.section = ivec3(
-        vliFloorDiv(cell.x, 16),
-        vliFloorDiv(cell.y, 16),
-        vliFloorDiv(cell.z, 16)
-    );
-    cursor.local = cell - cursor.section * 16;
-    return cursor;
-}
-
-// axis: 0/1/2；stepSign: ±1。只有跨 16 边界的那一步会改 section。
-void vptCursorStep(inout VptVoxelCursor cursor, int axis, int stepSign)
-{
-    if(axis == 0)
-    {
-        cursor.local.x += stepSign;
-        if(cursor.local.x >= 16)
-        {
-            cursor.local.x = 0;
-            cursor.section.x += 1;
-        }
-        else if(cursor.local.x < 0)
-        {
-            cursor.local.x = 15;
-            cursor.section.x -= 1;
-        }
-    }
-    else if(axis == 1)
-    {
-        cursor.local.y += stepSign;
-        if(cursor.local.y >= 16)
-        {
-            cursor.local.y = 0;
-            cursor.section.y += 1;
-        }
-        else if(cursor.local.y < 0)
-        {
-            cursor.local.y = 15;
-            cursor.section.y -= 1;
-        }
-    }
-    else
-    {
-        cursor.local.z += stepSign;
-        if(cursor.local.z >= 16)
-        {
-            cursor.local.z = 0;
-            cursor.section.z += 1;
-        }
-        else if(cursor.local.z < 0)
-        {
-            cursor.local.z = 15;
-            cursor.section.z -= 1;
-        }
-    }
-}
-
-// 与 vptReadSourceVoxel 同义，只是 section/local 由游标给出（见上面的推导）。
-bool vptReadSourceVoxelAt(VptVoxelCursor cursor, out uint source)
-{
-    uint pageIndex;
-    if(g_vptMemoPageValid && all(equal(g_vptMemoSection, cursor.section)))
-    {
-        pageIndex = g_vptMemoPage;
-    }
-    else
-    {
-        if(!vliLookupSectionPage(cursor.section, pageIndex)) return false;
-        g_vptMemoSection = cursor.section;
-        g_vptMemoPage = pageIndex;
-        g_vptMemoPageValid = true;
-    }
-
-    const uint index = uint(cursor.local.x) +
-        16u * (uint(cursor.local.z) + 16u * uint(cursor.local.y));
-    source = vliPagesBuffer.words[pageIndex * VLI_PAGE_WORDS + index];
-    return true;
+    uint word;
+    if(level <= 11.0 && vptReadSourceVoxel(cell, word)) return guideFilter(word);
+    return vec3(1.0);
 }
 
 // Analytic ray/AABB entry distance of one voxel.  The local-light transmission
@@ -3016,8 +3053,6 @@ bool vptVoxelPathBlocked(
     if(stepVector.y == 0) tMax.y = 1.0e30;
     if(stepVector.z == 0) tMax.z = 1.0e30;
 
-    // 2026-10-13：增量游标（见 vptMakeCursor / vptCursorStep 的说明）。
-    VptVoxelCursor vptCursor = vptMakeCursor(cell);
 
     for(int i = 0; i < VPT_VOXEL_PATH_MAX_STEPS; ++i)
     {
@@ -3038,9 +3073,11 @@ bool vptVoxelPathBlocked(
         float otherB = axis == 2 ? tMax.y : tMax.z;
         if(min(abs(otherA - t), abs(otherB - t)) <= cornerEps)
         {
-            const bool tieX = (axis == 0) || (abs(tMax.x - t) <= cornerEps);
-            const bool tieY = (axis == 1) || (abs(tMax.y - t) <= cornerEps);
-            const bool tieZ = (axis == 2) || (abs(tMax.z - t) <= cornerEps);
+            // The chosen axis is checked after stepping below, including
+            // the emitter exclusion. Only test the other tied cells here.
+            const bool tieX = (axis != 0) && (abs(tMax.x - t) <= cornerEps);
+            const bool tieY = (axis != 1) && (abs(tMax.y - t) <= cornerEps);
+            const bool tieZ = (axis != 2) && (abs(tMax.z - t) <= cornerEps);
             uint edgeSrc = 0u;
             if(tieX)
             {
@@ -3077,19 +3114,16 @@ bool vptVoxelPathBlocked(
         if(axis == 0)
         {
             cell.x += stepVector.x;
-            vptCursorStep(vptCursor, 0, stepVector.x);
             tMax.x += invAbs.x;
         }
         else if(axis == 1)
         {
             cell.y += stepVector.y;
-            vptCursorStep(vptCursor, 1, stepVector.y);
             tMax.y += invAbs.y;
         }
         else
         {
             cell.z += stepVector.z;
-            vptCursorStep(vptCursor, 2, stepVector.z);
             tMax.z += invAbs.z;
         }
 
@@ -3099,7 +3133,7 @@ bool vptVoxelPathBlocked(
         }
 
         uint source;
-        if(vptReadSourceVoxelAt(vptCursor, source) && ((source & 3u) == 1u))
+        if(vptReadSourceVoxel(cell, source) && ((source & 3u) == 1u))
         {
             return true;
         }
@@ -3391,6 +3425,255 @@ uint vptRisProposalCount()
 #ifndef VPT_LOCAL_SHAPE_SAMPLING
 #define VPT_LOCAL_SHAPE_SAMPLING 1
 #endif
+#ifndef VPT_LOCAL_EMITTER_SHAPE_SHADOW
+#if !defined(ORION_K2I_COMPOSE_COMPUTE) && \
+    !(defined(SHARC_UPDATE) && SHARC_UPDATE != 0) && \
+    !defined(ORION_K1_PRIMARY) && \
+    !defined(ORION_K2_DIRECT_SUN_STAGE) && \
+    !defined(ORION_K2_DIRECT_SUN_STAGE_A) && \
+    !defined(ORION_K2_DIRECT_SUN_STAGE_B) && \
+    !defined(ORION_K2_INDIRECT_TRACE_ONLY) && \
+    !defined(ORION_K2_INDIRECT_COMPOSE_ONLY) && \
+    !defined(ORION_K2_LOC_GLOSSY_ONLY)
+#define VPT_LOCAL_EMITTER_SHAPE_SHADOW 1
+#else
+#define VPT_LOCAL_EMITTER_SHAPE_SHADOW 0
+#endif
+#endif
+
+#if VPT_LOCAL_EMITTER_SHAPE_SHADOW
+#ifndef ORION_SECTION_VERTEX_ADDR_BUFFER_DEFINED
+#define ORION_SECTION_VERTEX_ADDR_BUFFER_DEFINED
+layout(std430, binding = 21, set = 0) readonly buffer SectionVertexAddressBuffer {
+    uvec4 vertexAddresses[];
+} sectionVertexAddressBuffer;
+#endif
+#ifndef ORION_BLOCK_ATLAS_DEFINED
+#define ORION_BLOCK_ATLAS_DEFINED
+layout(binding = 3, set = 0) uniform sampler2D blockAtlas;
+#endif
+#ifndef ORION_SPECULAR_ATLAS_DEFINED
+#define ORION_SPECULAR_ATLAS_DEFINED
+layout(binding = 5, set = 0) uniform sampler2D specularAtlas;
+#endif
+
+layout(buffer_reference, scalar) readonly buffer EmitterShapeVertex {
+    float x, y, z;
+    float u, v;
+};
+
+bool vptEmitterTexelAllowsLight(vec2 hitUV, uint typeCode)
+{
+    ivec2 blockSize = textureSize(blockAtlas, 0);
+    ivec2 blockPx = clamp(
+        ivec2(floor(hitUV * vec2(blockSize))),
+        ivec2(0),
+        blockSize - ivec2(1)
+    );
+    vec4 albedo = texelFetch(blockAtlas, blockPx, 0);
+    if(albedo.a < 0.5)
+    {
+        return true;
+    }
+
+    // LabPBR specularAtlas.a stores inverted linear emission (1.0 = 0%, 0.0 = 100%).
+    float specTileAvg = textureLod(specularAtlas, hitUV, 4.0).a;
+    if(specTileAvg < 0.992)
+    {
+        ivec2 specSize = textureSize(specularAtlas, 0);
+        ivec2 specPx = clamp(
+            ivec2(floor(hitUV * vec2(specSize))),
+            ivec2(0),
+            specSize - ivec2(1)
+        );
+        float specA0 = texelFetch(specularAtlas, specPx, 0).a;
+        return specA0 < 0.96;
+    }
+
+    float pixLuma = dot(albedo.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float pixMax = max(albedo.r, max(albedo.g, albedo.b));
+    if(typeCode == 23u)
+    {
+        return false;
+    }
+    if(typeCode == 2u || typeCode == 6u)
+    {
+        return (pixLuma > 0.52) || (pixMax > 0.72);
+    }
+    if(typeCode == 16u)
+    {
+        return pixLuma > 0.68;
+    }
+    if(typeCode == 26u)
+    {
+        return (pixMax > 0.62) && ((albedo.r - albedo.b) > 0.22);
+    }
+    if(typeCode == 17u)
+    {
+        return pixLuma > 0.70;
+    }
+    if(typeCode == 14u)
+    {
+        return pixLuma > 0.68;
+    }
+    if(typeCode == 10u)
+    {
+        return pixLuma > 0.48;
+    }
+    if(typeCode == 3u || typeCode == 7u)
+    {
+        return (pixLuma > 0.56) || (pixMax > 0.74);
+    }
+    if(typeCode == 1u || typeCode == 5u || typeCode == 9u)
+    {
+        return (pixLuma > 0.58) || (pixMax > 0.72);
+    }
+    return (pixLuma > 0.52) || (pixMax > 0.72);
+}
+
+float traceVptEmitterShapeVisibility(
+    vec3 hitPos,
+    vec3 receiverOrigin,
+    vec3 localGeometricN,
+    vec3 selectedSample,
+    ivec3 emitterBlock,
+    uint typeCode,
+    float targetVoxelEntryDistance,
+    uint cullMask
+)
+{
+    vec3 rayVec = selectedSample - receiverOrigin;
+    float segLen = length(rayVec);
+    if(segLen <= 0.006)
+    {
+        return 1.0;
+    }
+    vec3 rayDir = rayVec / segLen;
+
+    bool touchingEmitter = (targetVoxelEntryDistance <= 0.005);
+    vec3 qOrigin = receiverOrigin;
+    float tMin = max(targetVoxelEntryDistance - 0.004, 0.002);
+    float tMax = segLen - 0.002;
+    if(touchingEmitter)
+    {
+        qOrigin = hitPos - rayDir * 0.004;
+        tMin = 0.001;
+        tMax = distance(selectedSample, qOrigin) - 0.002;
+    }
+    if(tMax <= tMin + 0.001)
+    {
+        return 1.0;
+    }
+
+    rayQueryEXT shapeQuery;
+    #ifdef ORION_RT_STAGE_COUNTERS
+    rtCntRayIssued();
+    #endif
+    rayQueryInitializeEXT(
+        shapeQuery,
+        topLevelAS,
+        gl_RayFlagsNoOpaqueEXT,
+        cullMask,
+        qOrigin,
+        tMin,
+        rayDir,
+        tMax
+    );
+
+    int guard = 0;
+    while(rayQueryProceedEXT(shapeQuery) && ++guard < 8)
+    {
+        if(rayQueryGetIntersectionTypeEXT(shapeQuery, false) !=
+           gl_RayQueryCandidateIntersectionTriangleEXT)
+        {
+            continue;
+        }
+        uint candSbtOff =
+            rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(
+                shapeQuery, false);
+        // Only test block geometry (0=OPAQUE, 1=OMM, 2=ALPHA); skip water(3)/entity(4).
+        if(candSbtOff > 2u)
+        {
+            continue;
+        }
+
+        uint instanceIdx =
+            uint(rayQueryGetIntersectionInstanceCustomIndexEXT(shapeQuery, false)) +
+            uint(rayQueryGetIntersectionGeometryIndexEXT(shapeQuery, false));
+        uvec4 entry = sectionVertexAddressBuffer.vertexAddresses[instanceIdx];
+        uint64_t rawAddr = packUint2x32(entry.xy);
+        if(rawAddr == 0ul)
+        {
+            continue;
+        }
+
+        bool indexedQuads = (entry.w & 1u) != 0u;
+        uint sectionStride = entry.w & ~1u;
+        uint primitiveId = uint(rayQueryGetIntersectionPrimitiveIndexEXT(shapeQuery, false));
+        uint i0, i1, i2;
+        if(indexedQuads)
+        {
+            uint quadBase = (primitiveId >> 1u) * 4u;
+            i0 = quadBase;
+            if((primitiveId & 1u) == 0u)
+            {
+                i1 = quadBase + 1u;
+                i2 = quadBase + 2u;
+            }
+            else
+            {
+                i1 = quadBase + 2u;
+                i2 = quadBase + 3u;
+            }
+        }
+        else
+        {
+            i0 = primitiveId * 3u;
+            i1 = i0 + 1u;
+            i2 = i0 + 2u;
+        }
+
+        EmitterShapeVertex v0 = EmitterShapeVertex(rawAddr + uint64_t(i0) * uint64_t(sectionStride));
+        EmitterShapeVertex v1 = EmitterShapeVertex(rawAddr + uint64_t(i1) * uint64_t(sectionStride));
+        EmitterShapeVertex v2 = EmitterShapeVertex(rawAddr + uint64_t(i2) * uint64_t(sectionStride));
+
+        if(touchingEmitter && rayQueryGetIntersectionTEXT(shapeQuery, false) < 0.006)
+        {
+            vec3 p0 = vec3(v0.x, v0.y, v0.z);
+            vec3 p1 = vec3(v1.x, v1.y, v1.z);
+            vec3 p2 = vec3(v2.x, v2.y, v2.z);
+            vec3 triCross = cross(p1 - p0, p2 - p0);
+            float triLen2 = dot(triCross, triCross);
+            if(triLen2 > 1.0e-12)
+            {
+                vec3 triN = triCross * inversesqrt(triLen2);
+                if(dot(triN, localGeometricN) > 0.98)
+                {
+                    continue;
+                }
+            }
+        }
+
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(shapeQuery, false);
+        vec2 uv0 = vec2(v0.u, v0.v);
+        vec2 uv1 = vec2(v1.u, v1.v);
+        vec2 uv2 = vec2(v2.u, v2.v);
+        vec2 hitUV = uv0 * (1.0 - bary.x - bary.y) + uv1 * bary.x + uv2 * bary.y;
+
+        if(!vptEmitterTexelAllowsLight(hitUV, typeCode))
+        {
+            rayQueryConfirmIntersectionEXT(shapeQuery);
+            rayQueryTerminateEXT(shapeQuery);
+            break;
+        }
+    }
+
+    return (rayQueryGetIntersectionTypeEXT(shapeQuery, true) !=
+            gl_RayQueryCommittedIntersectionNoneEXT)
+        ? 0.0
+        : 1.0;
+}
+#endif
 #ifndef VPT_LOCAL_LIGHT_GRID
 #define VPT_LOCAL_LIGHT_GRID 1
 #endif
@@ -3512,6 +3795,66 @@ vec3 vptSampleLocalEmitterPoint(
 )
 {
     const vec3 bMin = vec3(emitterBlock);
+#if VPT_LOCAL_EMITTER_SHAPE_SHADOW
+    const bool useShapeShadowSample =
+        vptLocalEmitterShapeShadowEnabled() &&
+        vptEmitterUsesShapeShadow(typeCode);
+    if(useShapeShadowSample)
+    {
+        uint srcWord = 0u;
+        uint pose = 0u;
+        if(vptReadSourceVoxel(emitterBlock, srcWord) && ((srcWord & 3u) != 3u))
+        {
+            pose = (srcWord >> 27u) & 31u;
+        }
+        vec3 u3 = vec3(rand(rngState), rand(rngState), rand(rngState)) * 2.0 - 1.0;
+
+        if(typeCode == 2u || typeCode == 6u)
+        {
+            float cy = (pose == 2u) ? (4.5 / 16.0) : ((pose == 1u) ? (3.5 / 16.0) : 0.235);
+            return bMin + vec3(0.5, cy, 0.5) + u3 * vec3(0.085, 0.10, 0.085);
+        }
+        if(typeCode == 3u || typeCode == 7u)
+        {
+            return bMin + vec3(0.5, 0.42, 0.5) + u3 * vec3(0.14, 0.08, 0.14);
+        }
+        if(typeCode == 1u || typeCode == 5u || typeCode == 9u)
+        {
+            vec3 c = vec3(0.5, 0.58, 0.5);
+            if(pose == 2u) c = vec3(0.5, 0.72, 0.78);
+            else if(pose == 3u) c = vec3(0.5, 0.72, 0.22);
+            else if(pose == 4u) c = vec3(0.78, 0.72, 0.5);
+            else if(pose == 5u) c = vec3(0.22, 0.72, 0.5);
+            return bMin + c + u3 * 0.045;
+        }
+        if(typeCode == 23u)
+        {
+            return bMin + vec3(0.5, 0.44, 0.5) + u3 * vec3(0.10, 0.03, 0.10);
+        }
+        if(typeCode == 17u)
+        {
+            vec3 c = vec3(0.5, 0.58, 0.5);
+            vec3 r = vec3(0.04, 0.22, 0.04);
+            if(pose == 2u) { c = vec3(0.5, 0.42, 0.5); }
+            else if(pose == 3u) { c = vec3(0.5, 0.5, 0.42); r = vec3(0.04, 0.04, 0.22); }
+            else if(pose == 4u) { c = vec3(0.5, 0.5, 0.58); r = vec3(0.04, 0.04, 0.22); }
+            else if(pose == 5u) { c = vec3(0.42, 0.5, 0.5); r = vec3(0.22, 0.04, 0.04); }
+            else if(pose == 6u) { c = vec3(0.58, 0.5, 0.5); r = vec3(0.22, 0.04, 0.04); }
+            return bMin + c + u3 * r;
+        }
+        if(typeCode == 16u || typeCode == 26u)
+        {
+            float cy = (typeCode == 26u) ? 0.34 : 0.50;
+            vec3 c = vec3(0.5, cy, 0.5);
+            vec3 r = vec3(0.16);
+            if(pose == 2u) { c = vec3(0.5, cy, 0.18); r = vec3(0.14, 0.14, 0.06); }
+            else if(pose == 3u) { c = vec3(0.5, cy, 0.82); r = vec3(0.14, 0.14, 0.06); }
+            else if(pose == 4u) { c = vec3(0.18, cy, 0.5); r = vec3(0.06, 0.14, 0.14); }
+            else if(pose == 5u) { c = vec3(0.82, cy, 0.5); r = vec3(0.06, 0.14, 0.14); }
+            return bMin + c + u3 * r;
+        }
+    }
+#endif
     if(localLightProfilePointLike(typeCode))
     {
         float cosTheta = 1.0 - 2.0 * rand(rngState);
@@ -3584,18 +3927,25 @@ vec3 vptSampleLocalEmitterPoint(
     }
 
     vec2 uv = vec2(rand(rngState), rand(rngState)) * 0.960 + vec2(0.020);
+#if VPT_LOCAL_EMITTER_SHAPE_SHADOW
+    float faceCoord = useShapeShadowSample
+        ? (selectedSign > 0.0 ? 0.91 : 0.09)
+        : (selectedSign > 0.0 ? 0.998 : 0.002);
+#else
+    float faceCoord = selectedSign > 0.0 ? 0.998 : 0.002;
+#endif
     vec3 localPos = vec3(0.0);
     if(selectedAxis == 0)
     {
-        localPos = vec3(selectedSign > 0.0 ? 0.998 : 0.002, uv.x, uv.y);
+        localPos = vec3(faceCoord, uv.x, uv.y);
     }
     else if(selectedAxis == 1)
     {
-        localPos = vec3(uv.x, selectedSign > 0.0 ? 0.998 : 0.002, uv.y);
+        localPos = vec3(uv.x, faceCoord, uv.y);
     }
     else
     {
-        localPos = vec3(uv.x, uv.y, selectedSign > 0.0 ? 0.998 : 0.002);
+        localPos = vec3(uv.x, uv.y, faceCoord);
     }
     return bMin + localPos;
 }
@@ -3666,7 +4016,7 @@ bool vptValidateCachedEmitterVoxel(
     }
     ivec3 emitterBlock = ivec3(floor(candidateSample));
     uint sourceWord = 0u;
-    if(!vptReadSourceVoxel(emitterBlock, sourceWord))
+    if(!vliReadEmitterCell(emitterBlock, sourceWord))
     {
         return false;
     }
@@ -3975,14 +4325,25 @@ vec3 traceVptLocalLightVisibilityCached(
 #ifndef VPT_LOCAL_SKIP_BOUNCE_VOXEL_OCC
 #define VPT_LOCAL_SKIP_BOUNCE_VOXEL_OCC 1
 #endif
+// 2026-12-13 R10-7: 中远景 (>=48m) 主表面局部光 RIS 候选预算减半（MIS 6+2->3+1 / cap 8->4），
+// 压降高密灯城景 k2loc (1.31~1.59ms) 候选遍历开销，48m 内近景保持满精度。回退：置 0。
+#ifndef VPT_LIGHT_GRID_DIST_LOD_R10
+#define VPT_LIGHT_GRID_DIST_LOD_R10 1
+#endif
 
 // Dithered 128x128x64 blue noise in [0, 1) using shared binding-76 table.
 // Adding rand/256 removes 8-bit quantization bias while keeping blue-noise spectrum.
 float vptLocalBlueNoise01(uvec2 pixelIdx, uint temporalIdx, uint seedIndex, inout uint rngState)
 {
     const uvec2 seedOffset = uvec2(glassBlueNoiseR2(seedIndex) * vec2(128.0));
+#if BLUENOISE_64_CYCLE_DECORR
+    const uint cycle = temporalIdx >> 6u;
+    const uint x = (pixelIdx.x + seedOffset.x + cycle * 47u) & 127u;
+    const uint y = (pixelIdx.y + seedOffset.y + cycle * 79u) & 127u;
+#else
     const uint x = (pixelIdx.x + seedOffset.x) & 127u;
     const uint y = (pixelIdx.y + seedOffset.y) & 127u;
+#endif
     const uint layer = temporalIdx & 63u;
     const uint byteIndex = 16384u * layer + 128u * y + x;
     const uint word = glassBlueNoise.words[byteIndex >> 2u];
@@ -4026,6 +4387,21 @@ float vptEvalDirectoryPdf(
     }
     return pdf;
 }
+
+// Only active inside the primary receiver RIS evaluation. The four
+// horizon slopes are sampled once by the material producer.
+vec4 localPomWalls = vec4(0.0);
+vec3 localPomFace = vec3(0.0);
+float pomDirectionalVisibility(vec4 walls, vec3 face, vec3 L)
+{
+    vec2 uv = vec2(abs(face.x)>0.5 ? L.z : L.x, abs(face.y)>0.5 ? L.z : L.y);
+    float ridge = dot(walls,max(vec4(uv.x,-uv.x,uv.y,-uv.y),0.0));
+    return 1.0 - 0.68 * smoothstep(0.0,0.18, ridge * 1.55 - max(dot(face,L),0.0));
+}
+
+#ifndef VPT_RIS_PROXY_BEFORE_MIS_PDF
+#define VPT_RIS_PROXY_BEFORE_MIS_PDF 1
+#endif
 
 vec3 evaluateVPTRISDirectLightingSingle(
     vec3 hitPos,
@@ -4486,8 +4862,11 @@ vec3 evaluateVPTRISDirectLightingSingle(
 #else
         (!temporalMode && f0.x < 0.0);
 #endif
+#ifndef VPT_RESTIR_INITIAL_OPT
+#define VPT_RESTIR_INITIAL_OPT 1
+#endif
     uint baseBudget = temporalMode
-        ? min(vptRisProposalCount(), 6u)
+        ? min(vptRisProposalCount(), ((VPT_RESTIR_INITIAL_OPT != 0) && useLightGrid) ? 4u : 6u)
         : vptRisProposalCount();
     const bool useMisTwoStrategy =
         useLightGrid &&
@@ -4504,16 +4883,27 @@ vec3 evaluateVPTRISDirectLightingSingle(
     uint loopCount = 0u;
     float effectiveProposalCount = 1.0;
 
+#if VPT_LIGHT_GRID_DIST_LOD_R10
+    const vec3 vptCamDelta = hitPos - cam.viewInverse[3].xyz;
+    const bool farLocalRisLod =
+        !bounceCaller && !temporalMode && (dot(vptCamDelta, vptCamDelta) >= (48.0 * 48.0));
+#else
+    const bool farLocalRisLod = false;
+#endif
+
     if(useMisTwoStrategy)
     {
         uint misGridTarget = bounceCaller
             ? uint(VPT_LIGHT_GRID_BOUNCE_MIS_GRID_PROPOSALS)
-            : uint(VPT_LIGHT_GRID_MIS_GRID_PROPOSALS);
+            : (farLocalRisLod ? max(uint(VPT_LIGHT_GRID_MIS_GRID_PROPOSALS) >> 1u, 2u)
+                              : uint(VPT_LIGHT_GRID_MIS_GRID_PROPOSALS));
         uint misDirTarget = bounceCaller
             ? uint(VPT_LIGHT_GRID_BOUNCE_MIS_DIR_PROPOSALS)
-            : uint(VPT_LIGHT_GRID_MIS_DIR_PROPOSALS);
-        misDirProposals = min(misDirTarget, max(baseBudget / 2u, 1u));
-        misGridProposals = min(misGridTarget, baseBudget - misDirProposals);
+            : (farLocalRisLod ? max(uint(VPT_LIGHT_GRID_MIS_DIR_PROPOSALS) >> 1u, 1u)
+                              : uint(VPT_LIGHT_GRID_MIS_DIR_PROPOSALS));
+        const uint misBudgetCap = farLocalRisLod ? max(baseBudget >> 1u, 2u) : baseBudget;
+        misDirProposals = min(misDirTarget, max(misBudgetCap / 2u, 1u));
+        misGridProposals = min(misGridTarget, misBudgetCap - misDirProposals);
         loopCount = misGridProposals + misDirProposals;
         effectiveProposalCount = 1.0;
     }
@@ -4523,16 +4913,27 @@ vec3 evaluateVPTRISDirectLightingSingle(
         {
             const uint exhaustiveMax = bounceCaller
                 ? uint(VPT_LIGHT_GRID_BOUNCE_EXHAUSTIVE_MAX)
-                : uint(VPT_LIGHT_GRID_EXHAUSTIVE_MAX);
+                : (farLocalRisLod ? max(uint(VPT_LIGHT_GRID_EXHAUSTIVE_MAX) >> 1u, 4u)
+                                  : uint(VPT_LIGHT_GRID_EXHAUSTIVE_MAX));
             gridExhaustive = !gridHasResidual && (gridCellCount <= exhaustiveMax);
             const uint gridCap = bounceCaller
                 ? uint(VPT_LIGHT_GRID_BOUNCE_PROPOSAL_CAP)
-                : uint(VPT_LIGHT_GRID_PROPOSAL_CAP);
+                : (farLocalRisLod ? max(uint(VPT_LIGHT_GRID_PROPOSAL_CAP) >> 1u, 4u)
+                                  : uint(VPT_LIGHT_GRID_PROPOSAL_CAP));
             proposalBudget = min(proposalBudget, min(gridCellCount, gridCap));
         }
+#if VPT_RESTIR_INITIAL_OPT
+        else if(useLightGrid && temporalMode)
+        {
+            // Under ReSTIR DI, exact enumeration for tiny cells (<=4 lights) avoids
+            // alias-table reads and removes initial sampling variance completely.
+            gridExhaustive = !gridHasResidual && (gridCellCount <= 4u);
+            proposalBudget = min(proposalBudget, gridCellCount);
+        }
+#endif
         else if(hasDirectory && !temporalMode && !bounceCaller)
         {
-            proposalBudget = max(proposalBudget, 16u);
+            proposalBudget = max(proposalBudget, farLocalRisLod ? 8u : 16u);
         }
         loopCount = gridExhaustive ? gridCellCount : proposalBudget;
         effectiveProposalCount = gridExhaustive
@@ -4541,7 +4942,8 @@ vec3 evaluateVPTRISDirectLightingSingle(
     }
 
     const bool useBlueNoiseBucket =
-        (VPT_LOCAL_BLUE_NOISE_RIS != 0) && useLightGrid && !gridExhaustive && !temporalMode;
+        (VPT_LOCAL_BLUE_NOISE_RIS != 0) && useLightGrid && !gridExhaustive &&
+        (!temporalMode || (VPT_RESTIR_INITIAL_OPT != 0));
     float bnBucketPhase = useBlueNoiseBucket
         ? vptLocalBlueNoise01(rtLogicalPixelCoord(), cam.frameCount, 29u, rngState)
         : 0.0;
@@ -4575,6 +4977,223 @@ vec3 evaluateVPTRISDirectLightingSingle(
                 ? (proposalIndex < misGridProposals)
                 : useLightGrid;
 
+#if VPT_RIS_PROXY_BEFORE_MIS_PDF
+            float pCell = 0.0;
+            uint sourcePage = 0u;
+            float proposalDonorWeight = 1.0;
+            float dirSelectionProb = 1.0;
+
+            if(drawFromGrid)
+            {
+                uint chosenIdx = proposalIndex;
+                if(!gridExhaustive)
+                {
+                    float uBucket = useBlueNoiseBucket
+                        ? fract(bnBucketPhase + (float(proposalIndex) + 0.5) / float(gridStrata))
+                        : rand(rngState);
+                    uint bucket = min(
+                        uint(uBucket * float(gridCellCount)),
+                        gridCellCount - 1u
+                    );
+                    uint aw = vptLightGridBuffer.aliasWords[gridCellIdx * 32u + bucket];
+                    chosenIdx = rand(rngState) <= float(aw & 0xffffu) / 65535.0
+                        ? bucket
+                        : min(aw >> 16u, gridCellCount - 1u);
+                }
+                uvec4 slotData = vptLightGridBuffer.slots[gridCellIdx * 32u + chosenIdx];
+                pCell = uintBitsToFloat(slotData.w);
+                uint packedYMeta = slotData.y;
+                uint identity = packedYMeta >> 16u;
+                emission = (identity >> 5u) & 15u;
+                typeCode = identity & 31u;
+                if(emission == 0u || pCell <= 0.0) continue;
+                emitterBlock = ivec3(
+                    int(slotData.x),
+                    int(packedYMeta & 0xffffu) - 32768,
+                    int(slotData.z)
+                );
+            }
+            else
+            {
+                ivec3 proposalDirectorySection = directorySection;
+                uint proposalDirectoryBase = directoryBase;
+                uint proposalSectionCount = sourceSectionCount;
+                proposalDonorWeight = borrowDonorWeightA;
+                if(borrowDonorBValid && rand(rngState) >= borrowDonorWeightA)
+                {
+                    proposalDirectorySection = borrowDonorBSection;
+                    proposalDirectoryBase =
+                        borrowDonorBPage * VPT_SOURCE_DIRECTORY_ENTRIES_PER_PAGE;
+                    proposalSectionCount = min(
+                        vptSourceDirectoryPagesBuffer.entries[proposalDirectoryBase].pageIndex,
+                        VPT_SOURCE_DIRECTORY_MAX_SECTIONS
+                    );
+                    proposalDonorWeight = 1.0 - borrowDonorWeightA;
+                }
+                if(proposalSectionCount == 0u || proposalDonorWeight <= 0.0)
+                {
+                    continue;
+                }
+                uint sourceDirectoryBucket = min(
+                    uint(rand(rngState) * float(proposalSectionCount)),
+                    proposalSectionCount - 1u
+                );
+                VPTSourceDirectoryEntry sourceDirectoryBucketEntry =
+                    vptSourceDirectoryPagesBuffer.entries[
+                    proposalDirectoryBase + 1u + sourceDirectoryBucket
+                ];
+                uint sourceDirectoryIndex = rand(rngState) <=
+                    float(sourceDirectoryBucketEntry.aliasThresholdQ16) / 65535.0
+                    ? sourceDirectoryBucket
+                    : min(sourceDirectoryBucketEntry.aliasIndex, proposalSectionCount - 1u);
+                VPTSourceDirectoryEntry sourceDirectoryEntry =
+                    vptSourceDirectoryPagesBuffer.entries[
+                        proposalDirectoryBase + 1u + sourceDirectoryIndex
+                    ];
+                sourcePage = sourceDirectoryEntry.pageIndex;
+                uint sourceMetadata = sourceDirectoryEntry.emitterCountAndOffset;
+                uint emitterCount = sourceMetadata & 0x1fffu;
+                if(emitterCount == 0u)
+                {
+                    continue;
+                }
+
+                uint emitterBucket = min(
+                    uint(rand(rngState) * float(emitterCount)),
+                    emitterCount - 1u
+                );
+                uint emitterAliasWord = vptEmitterAliasPagesBuffer.words[
+                    sourcePage * VPT_EMITTER_PAGE_WORDS +
+                    VPT_EMITTER_HEADER_WORDS + emitterBucket
+                ];
+                uint emitterIndex = rand(rngState) <=
+                    float(emitterAliasWord & 0xffffu) / 65535.0
+                    ? emitterBucket
+                    : min(emitterAliasWord >> 16u, emitterCount - 1u);
+                uint packedEmitter = vptEmitterIndexPagesBuffer.words[
+                    sourcePage * VPT_EMITTER_PAGE_WORDS +
+                    VPT_EMITTER_HEADER_WORDS + emitterIndex
+                ];
+                emission = (packedEmitter >> 12u) & 15u;
+                if(emission == 0u) continue;
+                typeCode = (packedEmitter >> 16u) & 31u;
+
+                ivec3 sourceSection = proposalDirectorySection + ivec3(
+                    int((sourceMetadata >> 13u) & 7u) - 2,
+                    int((sourceMetadata >> 16u) & 7u) - 2,
+                    int((sourceMetadata >> 19u) & 7u) - 2
+                );
+                emitterBlock = sourceSection * 16 + ivec3(
+                    int(packedEmitter & 15u),
+                    int((packedEmitter >> 4u) & 15u),
+                    int((packedEmitter >> 8u) & 15u)
+                );
+                dirSelectionProb = sourceDirectoryEntry.selectionProbability;
+            }
+
+            vec3 emitterCenter = vec3(emitterBlock) + vec3(0.5);
+            float proxyTarget = vptLocalEmitterProxyTarget(
+                hitPos,
+                N,
+                viewDir,
+                albedoLuma,
+                specProxyGain,
+                waterColumnReceiver,
+                geometricFaceKnown,
+                geometricFaceRecovered,
+                emitterCenter,
+                emission,
+                typeCode
+            );
+            if(proxyTarget <= 0.0) continue;
+
+            if(drawFromGrid)
+            {
+                if(useMisTwoStrategy)
+                {
+                    float qG = pCell / max(gridCellSumP, pCell);
+                    float qD = vptEvalDirectoryPdf(
+                        emitterBlock,
+                        emission,
+                        directorySection,
+                        borrowDonorWeightA,
+                        donorAInvTotalW,
+                        borrowDonorBValid,
+                        borrowDonorBSection,
+                        donorBInvTotalW
+                    );
+                    float denom = float(misGridProposals) * qG + float(misDirProposals) * qD;
+                    invSourcePdf = (denom > 1.0e-12) ? (1.0 / denom) : 0.0;
+                }
+                else
+                {
+                    invSourcePdf = gridExhaustive
+                        ? 1.0
+                        : (max(gridCellSumP, pCell) / max(pCell, 1.0e-6));
+                }
+            }
+            else
+            {
+                uint totalEmitterPower = vptEmitterIndexPagesBuffer.words[
+                    sourcePage * VPT_EMITTER_PAGE_WORDS + 2u
+                ];
+                float proposalPdf = max(
+                    proposalDonorWeight *
+                    dirSelectionProb *
+                    (float(emission) / float(max(totalEmitterPower, 1u))),
+                    1.0e-8
+                );
+                if(useMisTwoStrategy)
+                {
+                    float qD = vptEvalDirectoryPdf(
+                        emitterBlock,
+                        emission,
+                        directorySection,
+                        borrowDonorWeightA,
+                        donorAInvTotalW,
+                        borrowDonorBValid,
+                        borrowDonorBSection,
+                        donorBInvTotalW
+                    );
+                    if(qD <= 0.0)
+                    {
+                        qD = proposalPdf;
+                    }
+                    float qG = 0.0;
+                    if(gridCellSumP > 0.0)
+                    {
+                        float pUnocc = vptGridBaseWeight(
+                            emitterBlock, emission, typeCode, gridPadMin, gridPadMax
+                        );
+                        if(pUnocc >= gridMinTopP * 0.999)
+                        {
+                            uint gridSlotBase = gridCellIdx * 32u;
+                            for(uint gi = 0u; gi < gridCellCount; ++gi)
+                            {
+                                uvec4 gSlot = vptLightGridBuffer.slots[gridSlotBase + gi];
+                                ivec3 gBlk = ivec3(
+                                    int(gSlot.x),
+                                    int(gSlot.y & 0xffffu) - 32768,
+                                    int(gSlot.z)
+                                );
+                                if(all(equal(gBlk, emitterBlock)))
+                                {
+                                    float gP = uintBitsToFloat(gSlot.w);
+                                    qG = gP / max(gridCellSumP, gP);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    float denom = float(misGridProposals) * qG + float(misDirProposals) * qD;
+                    invSourcePdf = (denom > 1.0e-12) ? (1.0 / denom) : 0.0;
+                }
+                else
+                {
+                    invSourcePdf = 1.0 / proposalPdf;
+                }
+            }
+#else
             if(drawFromGrid)
             {
                 uint chosenIdx = proposalIndex;
@@ -4778,8 +5397,16 @@ vec3 evaluateVPTRISDirectLightingSingle(
                 typeCode
             );
             if(proxyTarget <= 0.0) continue;
+#endif
 
-            float weight = proxyTarget * invSourcePdf;
+            float guidedProxy = proxyTarget;
+#if VPT_LOCAL_VIS_GUIDE
+            if(!bounceCaller)
+            {
+                guidedProxy *= vptQueryLocalVisGuide(hitPos, emitterBlock);
+            }
+#endif
+            float weight = guidedProxy * invSourcePdf;
             if(weight <= 0.0) continue;
             weightSum += weight;
             if(rand(rngState) * weightSum < weight)
@@ -4787,7 +5414,42 @@ vec3 evaluateVPTRISDirectLightingSingle(
                 selectedBlock = emitterBlock;
                 selectedEmission = emission;
                 selectedTypeCode = typeCode;
-                selectedProxyTarget = proxyTarget;
+                selectedProxyTarget = guidedProxy;
+            }
+        }
+    }
+
+    // Outside the dense grid (or with no valid candidate), merge cold lights
+    // into the same reservoir. One winning sample goes through normal visibility.
+    // The existing estimator divides by M, so scale each exhaustive term by M.
+    if(shadingActive && (!useLightGrid || weightSum <= 0.0) && vliHasColdCells())
+    {
+        ivec3 lower = ivec3(floor(hitPos * 0.125 - 0.5));
+        for(int k = 0; k < 8; ++k)
+        {
+            ivec3 cell = lower + ivec3(k & 1, (k >> 1) & 1, k >> 2);
+            uint data = vliColdCell(cell);
+            if(data == 0u) continue;
+            ivec3 block = cell * 8 + ivec3(uvec3(data, data >> 3u, data >> 6u) & 7u);
+            uint level = (data >> 9u) & 15u;
+            uint kind = (data >> 13u) & 31u;
+            vec3 center = vec3(block) + 0.5;
+            float proxy = vptLocalEmitterProxyTarget(hitPos, N, viewDir, albedoLuma,
+                specProxyGain, waterColumnReceiver, geometricFaceKnown,
+                geometricFaceRecovered, center, level, kind);
+            if(proxy <= 0.0) continue;
+            // Fade each representative before its cell leaves the stencil.
+            vec3 d = abs(hitPos - (vec3(cell) * 8.0 + 4.0));
+            float fade = 1.0 - smoothstep(4.0, 8.0, max(d.x, max(d.y, d.z)));
+            float gain = min(sqrt(float(data >> 18u)), 2.5);
+            float w = proxy * fade * gain * effectiveProposalCount;
+            weightSum += w;
+            if(rand(rngState) * weightSum < w)
+            {
+                selectedBlock = block;
+                selectedEmission = level;
+                selectedTypeCode = kind;
+                selectedProxyTarget = proxy;
             }
         }
     }
@@ -4945,6 +5607,12 @@ vec3 evaluateVPTRISDirectLightingSingle(
         );
     if(max(transmittance.r, max(transmittance.g, transmittance.b)) <= 0.0)
     {
+#if VPT_LOCAL_VIS_GUIDE
+        if(!bounceCaller && !temporalMode)
+        {
+            vptRecordLocalVisSample(hitPos, selectedBlock, false, rngState);
+        }
+#endif
         return vec3(0.0);
     }
 #if VPT_LOCAL_CONSERVATIVE_VOXEL_OCCLUSION && !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !(defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
@@ -4959,15 +5627,58 @@ vec3 evaluateVPTRISDirectLightingSingle(
         targetVoxelEntryDistance
     ))
     {
+#if VPT_LOCAL_VIS_GUIDE
+        if(!bounceCaller && !temporalMode)
+        {
+            vptRecordLocalVisSample(hitPos, selectedBlock, false, rngState);
+        }
+#endif
         return vec3(0.0);
     }
 #endif
 
+#if VPT_LOCAL_EMITTER_SHAPE_SHADOW
+    if(!bounceCaller &&
+       !waterColumnReceiver &&
+       vptLocalEmitterShapeShadowEnabled() &&
+       sampledPointInsideEmitterVoxel &&
+       targetVoxelEntryDistance >= 0.0 &&
+       vptEmitterUsesShapeShadow(selectedTypeCode))
+    {
+        const float shapeVis = traceVptEmitterShapeVisibility(
+            hitPos,
+            receiverOrigin,
+            geometricFaceKnown ? localGeometricN : N,
+            selectedSample,
+            selectedBlock,
+            selectedTypeCode,
+            targetVoxelEntryDistance,
+            g_secondaryCullMask
+        );
+        if(shapeVis <= 0.0)
+        {
+#if VPT_LOCAL_VIS_GUIDE
+            if(!bounceCaller && !temporalMode)
+            {
+                vptRecordLocalVisSample(hitPos, selectedBlock, false, rngState);
+            }
+#endif
+            return vec3(0.0);
+        }
+    }
+#endif
+
+#if VPT_LOCAL_VIS_GUIDE
+    if(!bounceCaller && !temporalMode)
+    {
+        vptRecordLocalVisSample(hitPos, selectedBlock, true, rngState);
+    }
+#endif
     // Local emitters are the only light this path handles, so the coloured
     // transmission - and the exposure guard that keeps its hue from being
     // clipped to white - are applied here and nowhere else.
     return applyLocalGlassTint(
-        selectedContribution * initialW,
+        selectedContribution * initialW * pomDirectionalVisibility(localPomWalls,localPomFace,neeRayDirection),
         transmittance
     );
 }
@@ -5299,7 +6010,7 @@ vec3 evaluateDynamicLightRISDirect(
     // 2026-10-07：这里不再乘 albedo / 0.92 —— 它们已经并进 dynamicLightBRDF
     //（无材质路径的 0.92 就是同一个 BSDF_LOCAL_DIFFUSE_SCALE，所以逐位等价）。
     return applyLocalGlassTint(
-        selectedContribution * (weightSum /
+        selectedContribution * pomDirectionalVisibility(localPomWalls,localPomFace,neeRayDirection) * (weightSum /
             (float(proposals) * selectedWeight)),
         transmittance
     );
@@ -5576,9 +6287,6 @@ vec3 evaluateVPTLocalSecondaryBounce(
         }
     }
 
-    // 2026-10-13：增量游标（见 vptMakeCursor / vptCursorStep 的说明）。起点一次性
-    // 算好 section/local，之后每步只做加减 —— 循环里再不做整数除法。
-    VptVoxelCursor vptCursor = vptMakeCursor(cell);
 
     for(int traversal = 0; traversal < maxTraversal; ++traversal)
     {
@@ -5592,21 +6300,18 @@ vec3 evaluateVPTLocalSecondaryBounce(
         if(axis == 0)
         {
             cell.x += step.x;
-            vptCursorStep(vptCursor, 0, step.x);
             tMax.x += invAbs.x;
             faceNormal = vec3(-step.x, 0.0, 0.0);
         }
         else if(axis == 1)
         {
             cell.y += step.y;
-            vptCursorStep(vptCursor, 1, step.y);
             tMax.y += invAbs.y;
             faceNormal = vec3(0.0, -step.y, 0.0);
         }
         else
         {
             cell.z += step.z;
-            vptCursorStep(vptCursor, 2, step.z);
             tMax.z += invAbs.z;
             faceNormal = vec3(0.0, 0.0, -step.z);
         }
@@ -5619,7 +6324,8 @@ vec3 evaluateVPTLocalSecondaryBounce(
         // 16-block Section grid -- the same failure mode already removed from the
         // direct local-light paths.  An unknown Section is skipped like air, so a
         // missing table entry can never change lighting.
-        if(!vptReadSourceVoxelAt(vptCursor, source)) continue;
+        // An unmapped page cannot certify an unobstructed path to a cached face.
+        if(!vptReadSourceVoxel(cell, source)) return vec3(0.0);
         // Same voxel classification as the comp's transmissionToEmitter: a
         // stained pane multiplies the RGB filter and stays transparent; the
         // 1/31 floor stops a quantized RGB555 zero becoming a hard shadow.
@@ -5648,16 +6354,15 @@ vec3 evaluateVPTLocalSecondaryBounce(
             continue;
         }
 
-        ivec3 sectionCoord = ivec3(
-            vliFloorDiv(cell.x, 16), vliFloorDiv(cell.y, 16),
-            vliFloorDiv(cell.z, 16)
-        );
+#if VPT_RIS_PROXY_BEFORE_MIS_PDF
+        uint pageIndex = g_vptMemoPage;
+        ivec3 local = vliLocalCoord(cell);
+#else
+        ivec3 sectionCoord = vliSectionCoord(cell);
         uint pageIndex;
         if(!vliLookupSectionPage(sectionCoord, pageIndex)) continue;
-        ivec3 local = ivec3(
-            vliPositiveMod(cell.x, 16), vliPositiveMod(cell.y, 16),
-            vliPositiveMod(cell.z, 16)
-        );
+        ivec3 local = vliLocalCoord(cell);
+#endif
         uint voxelIndex = uint(local.x) + 16u *
             (uint(local.z) + 16u * uint(local.y));
         uint packedDirect = vptSurfaceFaceBuffer.words[
@@ -5752,8 +6457,6 @@ vec3 traceVPTEmitterDDA(vec3 origin, vec3 direction, out vec3 blockerAlbedo,
     // light behind coloured glass stayed raw white.
     vec3 glassTransmission = vec3(1.0);
 
-    // 2026-10-13：增量游标（见 vptMakeCursor / vptCursorStep 的说明）。
-    VptVoxelCursor vptCursor = vptMakeCursor(cell);
 
     for(int i = 0; i < 64; ++i)
     {
@@ -5761,13 +6464,13 @@ vec3 traceVPTEmitterDDA(vec3 origin, vec3 direction, out vec3 blockerAlbedo,
                                     : (tMax.y < tMax.z ? 1 : 2);
         float t = axis == 0 ? tMax.x : (axis == 1 ? tMax.y : tMax.z);
         if(t > 30.0) break;
-        if(axis == 0) { cell.x += step.x; vptCursorStep(vptCursor,0,step.x); tMax.x += invAbs.x; blockerNormal=vec3(-step.x,0,0); }
-        else if(axis == 1) { cell.y += step.y; vptCursorStep(vptCursor,1,step.y); tMax.y += invAbs.y; blockerNormal=vec3(0,-step.y,0); }
-        else { cell.z += step.z; vptCursorStep(vptCursor,2,step.z); tMax.z += invAbs.z; blockerNormal=vec3(0,0,-step.z); }
+        if(axis == 0) { cell.x += step.x; tMax.x += invAbs.x; blockerNormal=vec3(-step.x,0,0); }
+        else if(axis == 1) { cell.y += step.y; tMax.y += invAbs.y; blockerNormal=vec3(0,-step.y,0); }
+        else { cell.z += step.z; tMax.z += invAbs.z; blockerNormal=vec3(0,0,-step.z); }
 
         uint source;
-        if(!vptReadSourceVoxelAt(vptCursor, source)) break;
-        if((source & VPT_STAINED_GLASS_BIT) != 0u)
+        if(!vptReadSourceVoxel(cell, source)) break;
+        if((source & VPT_STAINED_GLASS_BIT) != 0u && !filteredGuideTip(source))
         {
             glassTransmission *=
                 max(glassDecodeVoxelAlbedo(source), vec3(1.0 / 31.0));
@@ -5775,7 +6478,8 @@ vec3 traceVPTEmitterDDA(vec3 origin, vec3 direction, out vec3 blockerAlbedo,
         uint emission = (source >> 2u) & 15u;
         if(emission > 0u)
         {
-            return vliDecodeEmitterColor((source >> 6u) & 31u) *
+            return flameIntensity((source >> 6u) & 31u, cell) *
+                vliDecodeEmitterColor((source >> 6u) & 31u) * guideFilter(source) *
                 localLightProfileBrightness(
                     (source >> 6u) & 31u, float(emission)) * 3.2 *
                 LOCAL_LIGHT_ENERGY_SCALE * localLightIntensity() *
@@ -5820,19 +6524,18 @@ bool traceVoxelGiProbeDDA(vec3 origin, vec3 direction, out float hitT,
     hitT = 0.0;
     hitNormal = vec3(0.0);
 
-    VptVoxelCursor vptCursor = vptMakeCursor(cell);
     for(int i = 0; i < 64; ++i)
     {
         int axis = tMax.x < tMax.y ? (tMax.x < tMax.z ? 0 : 2)
                                     : (tMax.y < tMax.z ? 1 : 2);
         float t = axis == 0 ? tMax.x : (axis == 1 ? tMax.y : tMax.z);
         if(t > 30.0) return false;
-        if(axis == 0) { cell.x += step.x; vptCursorStep(vptCursor,0,step.x); tMax.x += invAbs.x; hitNormal=vec3(-step.x,0,0); }
-        else if(axis == 1) { cell.y += step.y; vptCursorStep(vptCursor,1,step.y); tMax.y += invAbs.y; hitNormal=vec3(0,-step.y,0); }
-        else { cell.z += step.z; vptCursorStep(vptCursor,2,step.z); tMax.z += invAbs.z; hitNormal=vec3(0,0,-step.z); }
+        if(axis == 0) { cell.x += step.x; tMax.x += invAbs.x; hitNormal=vec3(-step.x,0,0); }
+        else if(axis == 1) { cell.y += step.y; tMax.y += invAbs.y; hitNormal=vec3(0,-step.y,0); }
+        else { cell.z += step.z; tMax.z += invAbs.z; hitNormal=vec3(0,0,-step.z); }
 
         uint source;
-        if(!vptReadSourceVoxelAt(vptCursor, source)) return false;
+        if(!vptReadSourceVoxel(cell, source)) return false;
         if((source & VPT_STAINED_GLASS_BIT) != 0u) continue;
         uint voxelClass = source & 3u;
         if(voxelClass == 3u) continue;
@@ -6072,18 +6775,7 @@ float rainWallDripSpeedScale()
     return clamp(cam.rainWallParams0.w, 0.1, 4.0);
 }
 
-// 2026-10-07（用户要求）：墙面雨滴的**大小**旋钮，接管已退役的"拖尾长度"档。
-//
-// 这个 lane（rainWallParams1.x）原来是 RAIN_WALL_DRIP_HEARTFELT=0 旧档（水柱 trail
-// 模型）的周期倍率；旧档整段删除后它正好空出来，于是"大小"直接接手 —— 不新增 lane、
-// 不改结构体布局、不碰静态断言。
-//
-// 语义：它是**场域缩放的倒数倍率** —— heartfeltDrops 里三个 scale 都除以它，
-// 所以值越大 ⇒ 场域越小 ⇒ 水滴越大（并连带把格距变疏；要与密度分开调就用
-// "墙面水滴密度"）。1.0 = 出厂观感。
-//
-// 0 ⇒ 视为 1.0：这是"从未下发过"的哨兵（未初始化的 lane 写 0、旧 DLL 写 1.0，
-// 两种都要安全）。
+// The existing size dial controls the scale of both wall detail layers.
 float rainWallDripSize()
 {
     float raw = cam.rainWallParams1.x;
@@ -6092,7 +6784,7 @@ float rainWallDripSize()
 
 float rainWallDripBumpScale()
 {
-    return clamp(cam.rainWallParams1.z, 0.0, 2.0);
+    return clamp(cam.rainWallParams1.z, 0.0, 6.0);
 }
 
 // The single distance dial.  It is read as "how far from the camera the effect
@@ -6282,45 +6974,7 @@ float rainWallExposureRange()
 const float RAIN_WALL_ALBEDO_DARKENING = 0.30;
 const float RAIN_WALL_FILM_ROUGHNESS = 0.10;
 
-// 2026-10-07 退役：这一段原是旧"水柱/河沟 trail"模型的常量
-//   RAIN_WALL_DRIP_COLUMN_WIDTH / _SPEED_MIN,_MAX / _PERIOD /
-//   _TRAIL_STRENGTH / _HEAD_WIDTH
-// 旧档（RAIN_WALL_DRIP_HEARTFELT=0）整段删除后它们没有任何消费者，一并移除。
-// 现存墙面雨滴是 Heartfelt 水珠场，标定见下面 RAIN_WALL_HEARTFELT_* 与
-// rainWallDripSize()。
-
-// 2026-10-07：原来这里还有一条 RAIN_WALL_DRIP_BUMP（旧档"整列往外顶"的 bump 系数），
-// 随旧"水柱"模型删除后已无消费者，一并移除。下面这条仍是活代码 —— 湿膜与水珠共用。
-const float RAIN_WALL_DRIP_ROUGHNESS = 0.045;
-
-// Per-column salts.  These only need to decorrelate the column lookups from
-// one another; any distinct constants work.
-// =====================================================
-// 2026-10-03（用户要求）：**雨可见度统一 2× 增益**。
-// 只影响强度，不改机制、不加取样、不加开销；觉得过头/不够，只动这一个数。
-// 作用点三处：
-//   · rgen「雨滴涟漪」（evaluateRainPuddleRippleGradient，水面/地面的雨点圈）
-//   · rgen「墙面雨痕 bump」（RAIN_WALL_DRIP_BUMP 那条）
-//   · rchit「雨条本体的 albedo」（rt_test.rchit 的 isRtWeatherRain 分支，
-//     同名常量在那边重复定义，两边必须一起改）
-// =====================================================
-const float RAIN_VISIBILITY_GAIN = 2.0;
-
-#if 0
-// Superseded by the camera UBO dials above; kept as the record of the
-// hand-tuned look the defaults were calibrated against.
-//
-//   RAIN_WALL_WETNESS_DISTANCE   -> rainWallWetnessDistance()
-//   RAIN_WALL_DRIP_DISTANCE      -> rainWallDripDistance()
-//   RAIN_WALL_EXPOSURE_DISTANCE  -> rainWallExposureDistance()
-//   RAIN_WALL_EXPOSURE_RANGE     -> rainWallExposureRange()
-//   RAIN_WALL_DRIP_COLUMN_COVERAGE -> rainWallDripDensity()
-const float RAIN_WALL_WETNESS_DISTANCE = 64.0;
-const float RAIN_WALL_DRIP_DISTANCE = 48.0;
-const float RAIN_WALL_EXPOSURE_DISTANCE = 48.0;
-const float RAIN_WALL_EXPOSURE_RANGE = 64.0;
-const float RAIN_WALL_DRIP_COLUMN_COVERAGE = 0.38;
-#endif
+const float RAIN_WALL_DRIP_ROUGHNESS = 0.085;
 
 // Stable, low-frequency wet-patch field.  It is evaluated only after a
 // primary opaque hit has already used its existing sun-visibility rays.
@@ -6331,162 +6985,74 @@ float rainPuddleHash(vec2 p)
     return fract((p.x + p.y) * p.x);
 }
 
-// =====================================================
-// 2026-10-07 墙面雨滴换成 Heartfelt 风格（Martijn Steinrucken "Heartfelt",
-// Shadertoy, CC BY-NC-SA 3.0）。移植说明：
-//   · 原版是屏幕域 + 背景纹理折射；这里只移植"水珠形状场"（StaticDrops +
-//     两层 DropLayer2：主水珠 + 摆动 + 尾迹 + 卫星水珠），域接现有
-//     wallUV（tangent, height），水珠自然向下流、不随相机游动。
-//   · 雾玻璃 / 闪电 / 爱心段落对不透明墙面不适用，未移植。
-//   · "expensive normals"：对场做两次偏移采样求梯度，在应用处把法线沿
-//     切平面倾斜（替代旧的"整列往外顶"bump），这是水珠圆润高光的来源。
-//   · 旋钮映射：dripDensity→rainAmount 分层权重，dripSpeedScale→时间步，
-//     dripBumpScale→法线幅度；wetness/drip 距离门与天空暴露门全部沿用。
-//   · 旋钮映射补一条（2026-10-07）：`rainWallParams1.x` = **雨滴大小**（场域缩放的
-//     倒数倍率，见 rainWallDripSize）。
-//   · 2026-10-07 退役：原来 RAIN_WALL_DRIP_HEARTFELT 置 0 可逐位回**旧档**（水柱/河沟
-//     trail 模型：列哈希 + 周期下落 + 窄亮头 + 拖尾）。该模型连同它专用的常量
-//     （COLUMN_WIDTH / SPEED_MIN,MAX / PERIOD / TRAIL_STRENGTH / HEAD_WIDTH / 三个
-//     SALT）以及它的"拖尾长度"设置一起删除，宏本身也不再存在。
-// =====================================================
-// 2026-10-07：RAIN_WALL_DRIP_HEARTFELT 宏与它的 #if/#else 回退已随旧"水柱"档一起
-// 删除 —— 从这里往下是**唯一**的墙面雨滴实现（原 #if 分支那一段）。
-// World-space calibration.  The original domain is normalised screen height;
-// SCALE maps one main-layer cell to 2 blocks tall / 1/3 block wide, keeping
-// the original cell aspect (6:1) so droplets stay round.
-const float RAIN_WALL_HEARTFELT_SCALE = 0.25;
-const float RAIN_WALL_HEARTFELT_STATIC_SCALE = 0.15;
-const float RAIN_WALL_HEARTFELT_FLOW_SCALE = 0.4;
-const float RAIN_WALL_HEARTFELT_TIME_SCALE = 0.2;
-const float RAIN_WALL_HEARTFELT_NORMAL_EPSILON = 0.004;
-const float RAIN_WALL_HEARTFELT_BUMP = 6.0;
-
-// 2026-11-04：拖尾接回。heartfeltDropLayer 一直返回 .y = trail（水珠头后方的细流），
-// 但 2026-10-07 移植时调用处只取 .x，拖尾成了死计算（旧的"水柱 trail"模型同日退役，
-// 画面上从那天起就没有拖尾）。这条权重把 .y 并回场域：1.0 = 原版观感（拖尾本身
-// 已比主水珠细且弱）；0.0 = 逐位回到接回前的无拖尾画面。
-const float RAIN_WALL_HEARTFELT_TRAIL = 1.0;
-
-vec3 heartfeltN13(float p)
+// Scenery wetness: stationary beads and separate short runs. XY is
+// a signed slope in the wall plane, Z is the fraction of polished film.
+// A compact dome gives a continuous normal at both centre and perimeter.
+vec3 wallWaterBead(vec2 q)
 {
-    vec3 p3 = fract(vec3(p) * vec3(0.1031, 0.11369, 0.13787));
-    p3 += dot(p3, p3.yzx + 19.19);
-    return fract(vec3(
-        (p3.x + p3.y) * p3.z,
-        (p3.x + p3.z) * p3.y,
-        (p3.y + p3.z) * p3.x
-    ));
+    float h = max(0.0, 1.0-dot(q,q));
+    return vec3(2.55*q*h, h*h);
 }
 
-float heartfeltN(float t)
+vec3 wallRainDetail(vec2 uv, float seconds, float density, float size)
 {
-    return fract(sin(t * 12345.564) * 7658.76);
+    vec2 p = uv / sqrt(size);
+    vec2 beadGrid = p * 9.0;
+    vec2 id = floor(beadGrid);
+    float seed = rainPuddleHash(id+7.9);
+    vec2 centre = 0.24 + 0.52 * vec2(rainPuddleHash(id+12.1),rainPuddleHash(id-6.3));
+    float phase = fract(seconds*(0.13+seed*0.09)+rainPuddleHash(id+42.1));
+    float life = smoothstep(0.0,0.18,phase)*(1.0-smoothstep(0.61,1.0,phase));
+    float visible = smoothstep(seed,seed+0.14,density*1.14);
+    vec2 q = (fract(beadGrid)-centre)*vec2(1.0,0.82)/(0.10+0.09*life);
+    vec3 beads = wallWaterBead(q)*(visible*life);
+
+    // Stagger the height of each lane. The drop pauses, slips down the
+    // surface, then disappears before it can touch the next lane's cell.
+    vec2 grid = p*vec2(5.2,1.38);
+    grid.y += rainPuddleHash(vec2(floor(grid.x),9.1));
+    id = floor(grid);
+    vec2 f = fract(grid);
+    float gate = rainPuddleHash(id+53.7);
+    float activeRun = smoothstep(gate,gate+0.16,density*1.16);
+    float drift = rainPuddleHash(id-18.2);
+    float t = fract(seconds*(0.31+0.21*drift)+rainPuddleHash(id+3.5));
+    float travel = smoothstep(0.14,0.92,t);
+    float weight = activeRun*smoothstep(0.0,0.16,t)*(1.0-smoothstep(0.78,1.0,t));
+    float y = f.y-(0.79-0.62*travel);
+    float x = f.x-(0.24+0.52*rainPuddleHash(id+24.6))
+              -0.029*sin(14.0*f.y+drift*6.28);
+    vec3 head = wallWaterBead(vec2(x*7.3,y*16.0));
+    // A tapered, discontinuous wet trace. No extra pigment or long dark rim.
+    float width = mix(0.070,0.024,smoothstep(0.0,0.21,y));
+    float across = x/width;
+    float tail = max(0.0,1.0-across*across)*smoothstep(0.0,0.044,y)
+               * (1.0-smoothstep(0.05,0.21,y))*smoothstep(0.0,0.23,travel)
+               * (0.60+0.40*sin(f.y*54.0+drift*13.0));
+    vec3 run = head + vec3(0.36*across*tail,0.0,0.45*tail);
+    return beads*0.76 + run*weight;
 }
 
-float heartfeltSaw(float b, float t)
+// Smooth scalar field, rotated and warped before thresholding. The
+// shoreline is continuous across block edges, never a per-block hash.
+float puddleNoise(vec2 p)
 {
-    return smoothstep(0.0, b, t) * smoothstep(1.0, b, t);
+    vec2 i = floor(p), f = fract(p);
+    f = f*f*(3.0-2.0*f);
+    return mix(mix(rainPuddleHash(i),rainPuddleHash(i+vec2(1,0)),f.x),
+               mix(rainPuddleHash(i+vec2(0,1)),rainPuddleHash(i+1.0),f.x),f.y);
+}
+float evaluateRainPuddlePattern(vec2 xz, float amount)
+{
+    const mat2 rot = mat2(0.8,0.6,-0.6,0.8);
+    vec2 p = rot*xz*0.59;
+    p += 0.74 * (vec2(puddleNoise(p*1.39+7.3),puddleNoise(p*1.57-21.4))-0.5);
+    float height = 0.66*puddleNoise(p) + 0.25*puddleNoise(rot*p*2.37+11.4)
+                 + 0.09*puddleNoise(p*6.1-31.0);
+    float level = mix(0.79,0.548,smoothstep(0.08,1.0,amount));
+    return smoothstep(level-0.025,level+0.025,height);
 }
 
-float heartfeltStaticDrops(vec2 uv, float t)
-{
-    uv *= 40.0;
-
-    vec2 id = floor(uv);
-    uv = fract(uv) - 0.5;
-
-    vec3 n = heartfeltN13(id.x * 107.45 + id.y * 3543.654);
-    vec2 p = (n.xy - 0.5) * 0.7;
-    float d = length(uv - p);
-
-    float fade = heartfeltSaw(0.025, fract(t + n.z));
-    return smoothstep(0.3, 0.0, d) * fract(n.z * 10.0) * fade;
-}
-
-vec2 heartfeltDropLayer(vec2 uv, vec2 flowUv, float t)
-{
-    uv.y += t * 0.75;
-
-    vec2 a = vec2(6.0, 1.0);
-    vec2 grid = a * 2.0;
-    vec2 id = floor(uv * grid);
-
-    uv.y += heartfeltN(id.x);
-
-    id = floor(uv * grid);
-    vec3 n = heartfeltN13(id.x * 35.2 + id.y * 2376.1);
-    vec2 st = fract(uv * grid) - vec2(0.5, 0.0);
-
-    float x = n.x - 0.5;
-    float y = flowUv.y * 20.0;
-    float wiggle = sin(y + sin(y));
-    x += wiggle * (0.5 - abs(x)) * (n.z - 0.5);
-    x *= 0.7;
-
-    float ti = fract(t + n.z);
-    y = (heartfeltSaw(0.85, ti) - 0.5) * 0.9 + 0.5;
-    vec2 p = vec2(x, y);
-
-    float d = length((st - p) * a.yx);
-    float mainDrop = smoothstep(0.4, 0.0, d);
-
-    float r = sqrt(smoothstep(1.0, y, st.y));
-    float cd = abs(st.x - x);
-    float trail = smoothstep(0.23 * r, 0.15 * r * r, cd);
-    float trailFront = smoothstep(-0.02, 0.02, st.y - y);
-    trail *= trailFront * r * r;
-
-    y = fract(flowUv.y * 10.0) + (st.y - 0.5);
-    float dd = length(st - vec2(x, y));
-    float droplets = smoothstep(0.3, 0.0, dd);
-    float m = mainDrop + droplets * r * trailFront;
-
-    return vec2(m, trail);
-}
-
-// 2026-10-07：多了 sizeScale（用户"雨滴大小"旋钮，lane 见 rainWallDripSize）。
-// 三个场域缩放**同时**除以它，于是各自的宽高比不变 —— 上面 SCALE 那行注释的
-// "one main-layer cell = 2 blocks tall / 1/3 block wide"（6:1）标定在任意 size 下
-// 都成立，水滴仍是圆的，只是整体变大变小。sizeScale = 1.0 时逐位回到出厂观感。
-// 第二层的 uv * 1.85 与 heartfeltDropLayer 内部的固定网格故意不动：它们是"同一场域里
-// 的第二层 / 层内形状"，跟着主域一起缩放才对。
-vec2 heartfeltDrops(vec2 wallUV, float t, float l0, float l1, float l2, float sizeScale)
-{
-    float inverseSize = 1.0 / max(sizeScale, 1.0e-3);
-    vec2 uv = wallUV * (RAIN_WALL_HEARTFELT_SCALE * inverseSize);
-    vec2 flowUv = wallUV * (RAIN_WALL_HEARTFELT_FLOW_SCALE * inverseSize);
-
-    float s = heartfeltStaticDrops(
-        wallUV * (RAIN_WALL_HEARTFELT_STATIC_SCALE * inverseSize), t) * l0;
-
-    vec2 m1 = heartfeltDropLayer(uv, flowUv, t) * l1;
-    vec2 m2 = heartfeltDropLayer(uv * 1.85, flowUv, t) * l2;
-
-    float c = s + m1.x + m2.x;
-    return vec2(smoothstep(0.3, 1.0, c), max(m1.y * l0, m2.y * l1));
-}
-
-float evaluateRainPuddlePattern(vec2 worldXZ)
-{
-    vec2 p = worldXZ * 0.31;
-    vec2 cell = floor(p);
-    vec2 f = fract(p);
-    vec2 blend = f * f * (3.0 - 2.0 * f);
-
-    float n00 = rainPuddleHash(cell);
-    float n10 = rainPuddleHash(cell + vec2(1.0, 0.0));
-    float n01 = rainPuddleHash(cell + vec2(0.0, 1.0));
-    float n11 = rainPuddleHash(cell + vec2(1.0, 1.0));
-    float broad = mix(mix(n00, n10, blend.x), mix(n01, n11, blend.x), blend.y);
-    float detail = rainPuddleHash(floor(worldXZ * 1.73));
-    return smoothstep(0.56, 0.82, broad * 0.80 + detail * 0.20);
-}
-
-// Reference wetness uses a continuous noise modulation, never a binary
-// puddle mask.  The reference values are preserved here: world XZ is scaled
-// by 5.0, the second octave is 0.37x with weight 3.0, and the final wetness
-// multiplier is saturate(1 - n * 0.25) * 0.7 + 0.3.  The hash-backed value
-// field is used only until block 2 installs the reference pack's noise image.
 float evaluateContinuousRainWetnessNoise(vec2 worldXZ)
 {
     vec2 p0 = worldXZ * 5.0;
@@ -6513,68 +7079,22 @@ float evaluateContinuousRainWetnessNoise(vec2 worldXZ)
     return clamp(1.0 - n * 0.25, 0.0, 1.0) * 0.7 + 0.3;
 }
 
-// Wet ground uses the same no-allocation model as the water-rain path: one
-// deterministic impact per world-space cell, evaluated only on an already
-// visible, rain-exposed upward opaque surface.  It adds neither particles,
-// textures nor ray queries, and stays stable for RR/DLSS reprojection.
-vec2 evaluateRainPuddleRippleGradient(vec2 worldXZ)
+#include "rain_impacts.glsl"
+// Both producer and consumers derive the same normal and roughness.
+void rainFilmSurface(vec2 xz, float distanceToEye, float wet, float porosity,
+                     inout vec3 N, inout float rough)
 {
-    float rain = getOverworldRainStrength();
-    if(rain <= 0.01)
+    float film = smoothstep(0.38,0.89,wet);
+    float target = mix(mix(0.32,0.59,porosity),0.045,film);
+    rough = mix(rough,min(rough,target),wet);
+    N = normalize(mix(N,vec3(0,1,0),film*0.985));
+    if(film > 0.01 && distanceToEye < 32.0)
     {
-        return vec2(0.0);
+        vec2 slope = rainWavePacket(xz,getOverworldRainStrength(),
+            cam.godRayParams2.w,uintBitsToFloat(cam.padding),true);
+        slope *= 0.185 * film * (1.0-smoothstep(10.0,32.0,distanceToEye));
+        N = normalize(N-vec3(slope.x,0,slope.y));
     }
-
-    // All rain-impact dimensions are 40% smaller than the current dense
-    // field.  The matching frequency preserves the same ring count in the
-    // reduced footprint.
-    // 2026-11-11：UI 旋钮（与水面同口径）。godRayParams2.w = size + strength*8。
-    const float packedRipple = cam.godRayParams2.w;
-    float rippleSize = 1.0;
-    float rippleStrength = 1.0;
-    if(packedRipple > 0.0)
-    {
-        rippleStrength = clamp(floor(packedRipple / 8.0 + 1.0e-4), 0.0, 3.0);
-        const float rawSize = packedRipple - rippleStrength * 8.0;
-        rippleSize = clamp(rawSize <= 0.0 ? 1.0 : rawSize, 0.25, 4.0);
-    }
-    const float CELL_SIZE = 0.432 * rippleSize;
-    const float RING_SPEED = 0.336;
-    const float RING_FREQUENCY = 66.66667;
-    float time = uintBitsToFloat(cam.padding);
-    vec2 baseCell = floor(worldXZ / CELL_SIZE);
-    vec2 gradient = vec2(0.0);
-
-    for(int y = -1; y <= 1; ++y)
-    {
-        for(int x = -1; x <= 1; ++x)
-        {
-            vec2 cell = baseCell + vec2(float(x), float(y));
-            float seedX = rainPuddleHash(cell + vec2(17.0, 43.0));
-            float seedZ = rainPuddleHash(cell + vec2(71.0, 29.0));
-            float age = fract(time * mix(0.42, 1.08, rain) +
-                rainPuddleHash(cell + vec2(113.0, 7.0)));
-            vec2 impact = (cell + vec2(seedX, seedZ)) * CELL_SIZE;
-            vec2 delta = worldXZ - impact;
-            float distanceToImpact = length(delta);
-            float envelope = (1.0 - smoothstep(0.52, 1.0, age)) *
-                (1.0 - smoothstep(0.16, 0.30, distanceToImpact));
-            if(envelope <= 0.0 || distanceToImpact <= 1.0e-4)
-            {
-                continue;
-            }
-
-            float radius = age * RING_SPEED;
-            float slope = cos((distanceToImpact - radius) * RING_FREQUENCY);
-            gradient += normalize(delta) * slope * envelope;
-        }
-    }
-
-    // 2026-11-21 顾问轮1（修复②）：与水面两份副本同步口径——0.060 → 0.170
-    //（地面水洼旧口径在雨天整体变暗的画面里更弱）+ 环包络 0.204 → 0.30。
-    // RAIN_VISIBILITY_GAIN ×2（2026-10-03 用户要求）保留 ⇒ 地面有效振幅 0.34
-    //（平地薄膜无 FFT 波浪竞争，可以比水面 0.170 强）。
-    return gradient * (0.170 * rain * rippleStrength) * RAIN_VISIBILITY_GAIN;
 }
 
 // -------------------------------------------------------------------------
@@ -6603,14 +7123,14 @@ float c3Saturate(float value)
 #define CLOUD_SHADOWS 1
 #endif
 
-#if CLOUD_SHADOWS
 #include "wind_common.glsl"
-#endif
 
 // 云影总开关（CLOUD_SHADOWS，默认 1；置 0 回纯透射桩 = 无云影）。
-// 2026-12-03：全面切换至 v12 神经云体系，近/中景直接 1-tap 采样
-// `cloudShadowMap`（rt_cloud_shadow.comp 烘焙的 256x256 +-512 格软影图），
-// 超出范围（如 DH / Orion 远景）平滑过渡到 `cloudAtlas` 1-tap 远场云影。
+// 实现原本就在（此前被注释停用）：沿受光方向穿过云壳段取 5 个 cheap 密度
+// 样本积分透射率；8 个消费点（水面高光/POM/玻璃/DH 远场）早已乘好该系数，
+// 本体启用即全线生效。性能：仅主世界 + 光源在地平线上时走；浓影早退
+// （transmittance<0.10 即 break）；每次 ≈15 次 noise 读，只付给被直射
+// 命中的表面像素，不进 GI/反射循环。
 // =====================================================
 // 2026-10-02（帧率优化 B3）：云影透射的**单入口缓存**
 //
@@ -6669,55 +7189,81 @@ float c3CloudSunTransmittance(vec3 worldPos, vec3 sunDirection)
 float c3CloudSunTransmittanceUncached(vec3 worldPos, vec3 sunDirection)
 {
 #if CLOUD_SHADOWS
-    if(cam.cloudParams1.w < 0.5 || abs(cam.weatherParams.z - 1.0) >= 0.25 || sunDirection.y <= 0.02)
+    if(abs(cam.weatherParams.z - 1.0) >= 0.25 || cam.cloudParams1.w < 0.5 || sunDirection.y <= 1.0e-5)
+    {
+        return 1.0;
+    }
+    const float cloudBottom = max(cam.cloudParams0.x, 96.0);
+    const float cloudThickness = max(cam.cloudParams0.y, 256.0);
+    if(worldPos.y >= cloudBottom + cloudThickness)
     {
         return 1.0;
     }
 
     const vec3 cameraPos = cam.viewInverse[3].xyz;
-    const float cloudBottom = max(cam.cloudParams0.x, 96.0);
-    const float cloudThick = max(cam.cloudParams0.y, 256.0);
-
+    const float invSinSun = 1.0 / max(sunDirection.y, 0.12);
     const float camToCloud = max(cloudBottom - cameraPos.y, 0.0);
-    const float camSlant = min(camToCloud / max(sunDirection.y, 0.12), 4096.0);
+    const float camSlant = min(camToCloud * invSinSun, 4096.0);
     const vec2 shadowOriginXZ = cameraPos.xz + sunDirection.xz * camSlant;
 
     const float heightToCloud = max(cloudBottom - worldPos.y, 0.0);
-    const float slant = min(heightToCloud / max(sunDirection.y, 0.12), 4096.0);
+    const float slant = min(heightToCloud * invSinSun, 4096.0);
     const vec2 cloudHitXZ = worldPos.xz + sunDirection.xz * slant;
 
-    const vec2 relXZ = (cloudHitXZ - shadowOriginXZ) / 512.0;
+    const vec2 relXZ = (cloudHitXZ - shadowOriginXZ) * (1.0 / 512.0);
     const float edgeDist = max(abs(relXZ.x), abs(relXZ.y));
 
     float nearTrans = 1.0;
     if(edgeDist < 1.0)
     {
-        nearTrans = clamp(textureLod(cloudShadowMap, relXZ * 0.5 + 0.5, 0.0).r, 0.0, 1.0);
-        if(edgeDist <= 0.82)
-        {
-            return nearTrans;
-        }
+        const vec2 shadowUv = relXZ * 0.5 + 0.5;
+        nearTrans = clamp(textureLod(rtCloudShadowMap, shadowUv, 0.0).r, 0.0, 1.0);
     }
 
-    // Far-field 1-tap cloudAtlas fallback (DH / Orion far terrain beyond +-512 blocks)
-    const float cloudMidY = cloudBottom + cloudThick * 0.45;
-    const float midSlant = min(max(cloudMidY - worldPos.y, 0.0) / max(sunDirection.y, 0.12), 16000.0);
-    const vec2 windDir = windDirXZ();
-    const float timeSec = max(uintBitsToFloat(cam.padding), 0.0);
-    const float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
-    const vec2 windUV = windDir * (12.0 * driftMul * windStrength() * timeSec);
-    const float weatherScale = mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
-    const vec2 mapXZ = (worldPos.xz + sunDirection.xz * midSlant - cam.cloudParams3.xy) - windUV - windDir * (0.45 * 260.0);
-    const vec4 cmap = textureLod(cloudAtlas, mapXZ / (40000.0 * weatherScale) + 0.5, 0.0);
-    const float sigmaT = 0.026 * (clamp(cam.cloudParams0.w, 0.25, 5.0) / 1.80);
-    const float farOd = smoothstep(0.22, 0.85, clamp(cmap.r, 0.0, 1.0)) * max(cmap.b, 0.35) * sigmaT * (cloudThick * 0.28) / max(sunDirection.y, 0.15);
-    const float farTrans = exp(-farOd);
-
-    if(edgeDist >= 1.0)
+    float trans = nearTrans;
+    if(edgeDist > 0.78)
     {
-        return farTrans;
+        const float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
+        const float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
+        const float weatherCoupling = clamp(cam.cloudSkyHueParams.w, 0.0, 2.0);
+        const float stormBuild = clamp((rain * 0.85 + thunder * 0.70) * weatherCoupling, 0.0, 1.35);
+        const float covSetting = clamp(mix(cam.cloudParams0.z, 0.94, clamp(stormBuild * 0.85, 0.0, 1.0)), 0.05, 0.96);
+        const float sigmaT = 0.026 * (clamp(cam.cloudParams0.w, 0.10, 15.0) / 1.80) * (1.0 + stormBuild * 0.35);
+        const float wScale = mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
+        const float wTile = 40000.0 * wScale;
+        const float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
+        const float tSec = max(uintBitsToFloat(cam.padding), 0.0);
+        const vec2 wDir = windDirXZ();
+        const vec2 wOff = wDir * (12.0 * driftMul * windStrength() * tSec);
+        const float shearMul = clamp(cam.cloudShapeParams.y >= 0.0 ? cam.cloudShapeParams.y : 1.0, 0.0, 3.0);
+        const vec2 anchorXZ = cam.cloudParams3.xy;
+
+        const float midAlt = cloudBottom + 0.35 * cloudThickness;
+        const float midSlant = min(max(midAlt - worldPos.y, 0.0) / max(sunDirection.y, 0.15), 8192.0);
+        const vec2 atlasXZ = (worldPos.xz - anchorXZ) + sunDirection.xz * midSlant - wOff - wDir * (0.35 * 260.0 * shearMul);
+        const vec2 cmap = textureLod(rtCloudAtlasTex, atlasXZ / wTile + 0.5, 0.0).rg;
+
+        float farCover = 0.0;
+        if(cam.skyModelParams.x > 0.5)
+        {
+            const float breakup = clamp(cam.cloudTemporalParams.w, 0.0, 1.5);
+            const float baseD = mix(0.22, 2.85, covSetting);
+            const float finalD = clamp(baseD + (cmap.r - 0.5) * 1.85 * (0.65 + 0.35 * breakup), 0.10, 3.40);
+            farCover = smoothstep(0.62, 2.35, finalD);
+        }
+        else
+        {
+            farCover = smoothstep(0.18, 0.85, cmap.r) * (0.65 + 0.35 * cmap.g);
+        }
+        const float pathLen = min(cloudThickness / max(sunDirection.y, 0.18), 2400.0);
+        const float farTrans = exp(-farCover * sigmaT * pathLen * 0.42);
+        const float blendW = smoothstep(0.78, 1.0, edgeDist);
+        trans = mix(nearTrans, farTrans, blendW);
     }
-    return mix(nearTrans, farTrans, smoothstep(0.82, 1.0, edgeDist));
+
+    const float lowSunFade = smoothstep(0.015, 0.12, sunDirection.y);
+    const float shaped = mix(0.12, 1.0, clamp(trans, 0.0, 1.0));
+    return mix(1.0, shaped, lowSunFade);
 #else
     return 1.0;
 #endif
@@ -7041,9 +7587,14 @@ vec3 applyClearSkyAerialPerspective(
     vec3 surfaceRadiance,
     vec3 cameraOrigin,
     vec3 cameraDirection,
-    float cameraDistance
+    float cameraDistance,
+    out float transmittance
 )
 {
+    // 2026-12-05 Q1-C：额外输出大气的透过率，供 NRD 的 diffuse/specular
+    // 拆分项乘同一个衰减（否则 residual = color - diff - spec 会在雾天漏光）。
+    transmittance = 1.0;
+
     if(abs(cam.weatherParams.z - 1.0) >= 0.25)
     {
         return surfaceRadiance;
@@ -7074,6 +7625,7 @@ vec3 applyClearSkyAerialPerspective(
         }
 
         float T = mix(1.0, clamp(ap.a, 0.0, 1.0), nearFade);
+        transmittance = T;
         clearWeatherResult = surfaceRadiance * T + inscatter;
     }
 
@@ -7100,7 +7652,24 @@ vec3 applyClearSkyAerialPerspective(
         vec3(0.14, 0.16, 0.19),
         samplePhysicalClearSkyForAerialPerspective(hazeDir),
         0.45);
+    transmittance *= (1.0 - rainFogAmount);
     return mix(clearWeatherResult, rainFogColor, rainFogAmount);
+}
+
+vec3 applyClearSkyAerialPerspective(
+    vec3 surfaceRadiance,
+    vec3 cameraOrigin,
+    vec3 cameraDirection,
+    float cameraDistance
+)
+{
+    float ignoredTransmittance;
+    return applyClearSkyAerialPerspective(
+        surfaceRadiance,
+        cameraOrigin,
+        cameraDirection,
+        cameraDistance,
+        ignoredTransmittance);
 }
 
 
@@ -7191,6 +7760,15 @@ vec3 underwaterScatter(
         phase = vec3(underwaterHGPhase(worldDirection.y, UNDERWATER_SCATTER_G));
     }
     vec3 scatterColor = waterScatterColor() * waterScatteringAmount() * skyLight;
+#if WATER_NEURAL_VOLUME_LUT
+    {
+        float wvDepthU = clamp(sqrt(clamp(waterDistance, 0.0, 64.0) / 64.0), 0.0, 1.0);
+        float wvMuVU = clamp((clamp(abs(worldDirection.y), 0.08, 1.0) - 0.08) / 0.92, 0.0, 1.0);
+        float wvScatterU = clamp(dot(worldDirection, getTimeDrivenSkyLightDirection()) * 0.5 + 0.5, 0.0, 1.0);
+        vec4 wvMs = textureLod(waterVolumeLut, vec3(wvDepthU, wvMuVU, wvScatterU), 0.0);
+        scatterColor *= mix(vec3(1.0), clamp(wvMs.rgb, vec3(0.85), vec3(2.8)), 0.45);
+    }
+#endif
     vec3 absorbed = vec3(1.0) - underwaterAbsorption(waterDistance);
     vec3 nightCrush = exp(-vec3(UNDERWATER_NIGHT_CRUSH) *
         (1.0 - skyLight) * waterAbsorptionColor());
@@ -7198,6 +7776,45 @@ vec3 underwaterScatter(
     // UNDERWATER_COLUMN_SCATTER_BOOST 处的说明）。夜晚仍由 nightCrush 压制。
     return scatterColor * phase * skyColor * absorbed * nightCrush *
         UNDERWATER_COLUMN_SCATTER_BOOST;
+}
+
+// Sparse drifting particles on staggered world-space slices. The two
+// candidates cross-fade as the eye passes a slice; no frame-random noise.
+float waterMoteLayer(vec3 eye, vec3 dir, float limit)
+{
+    if(abs(dir.z) < 0.34) return 0.0;
+    float travelSign = sign(dir.z);
+    float slice = floor(eye.z * 0.5 * travelSign) + 1.0;
+    float light = 0.0;
+    for(int i = 0; i < 2; ++i)
+    {
+        float plane = (slice + float(i)) * travelSign;
+        float t = (plane * 2.0 - eye.z) / dir.z;
+        if(t >= limit || t >= 5.0) break;
+        vec2 loc = (eye.xy + dir.xy * t) * 2.0;
+        vec3 h = fract(vec3(floor(loc), plane) * vec3(0.1031, 0.11369, 0.13787));
+        h += dot(h, h.yzx + 19.19);
+        vec3 rnd = fract((h.xxy + h.yzz) * h.zyx);
+        vec2 d = fract(loc) - (0.12 + 0.76 * rnd.xy);
+        float radius = 0.008 + 0.006 * rnd.z + 0.002 * t;
+        float spot = 1.0 - smoothstep(0.0, radius * radius, dot(d, d));
+        light += spot * smoothstep(0.38, 1.0, t) * (1.0 - smoothstep(2.25, 4.0, t * abs(dir.z))) *
+            (1.0 - smoothstep(3.0, 5.0, t)) * smoothstep(0.0, 0.18, limit - t);
+    }
+    return light * smoothstep(0.34, 0.78, abs(dir.z));
+}
+
+vec3 underwaterMotes(vec3 dir, float hitDistance)
+{
+    float daylight = smoothstep(0.01, 0.38, getTimeDrivenSunElevation()) *
+        clamp(cam.fogMoodParams.z, 0.0, 1.0) * (1.0 - 0.72 * clamp(cam.weatherParams.x, 0.0, 1.0));
+    float limit = hitDistance > 0.0 ? min(hitDistance, 5.0) : 5.0;
+    if(daylight < 0.01 || limit < 0.38) return vec3(0.0);
+    vec3 eye = cam.viewInverse[3].xyz - vec3(0.031, 0.012, -0.019) * uintBitsToFloat(cam.padding);
+    float dots = waterMoteLayer(eye, dir, limit) +
+        waterMoteLayer(eye.yzx + vec3(0.3, 0.4, 0.7), dir.yzx, limit) +
+        waterMoteLayer(eye.zxy + vec3(0.6, 0.8, 0.1), dir.zxy, limit);
+    return vec3(0.075, 0.13, 0.15) * (dots * daylight);
 }
 
 vec3 applyUnderwaterWaterColumn(
@@ -7310,11 +7927,9 @@ float vptJitterCompensatedPositionEpsilon(vec3 hitPosition)
     vec2 jitterCurrent =
         getDLSSFrameJitter(cam.frameCount);
 
-    // 上一帧：抖动序列按 frameIndex % 32 循环，用 +31 走"上一相位"，
-    // 与宿主 GetDLSSFrameJitter(frameIndex) 同源（宿主的 frameCount 是 uint32，
-    // 这里的 cam.frameCount 同源）。
+    // 2026-12-11 RR 画质包: 直接读取宿主上一帧真实抖动快照（支持动态相位周期）。
     vec2 jitterPrevious =
-        getDLSSFrameJitter(cam.frameCount + 31u);
+        cam.historyParams.xy;
 
     float jitterPixels = max(
         abs(jitterCurrent.x - jitterPrevious.x),
@@ -7777,7 +8392,7 @@ vec3 evaluateTransparentReceiverDirectLighting(
         hitNormal,
         hitAlbedo,
         receiverGeometricNormal,
-        ivec2(gl_LaunchIDEXT.xy),
+        ivec2(rtLogicalPixelCoord()),
         ivec2(rtLaunchSize())
     );
 #endif
@@ -8369,7 +8984,9 @@ bool vptLocalEmitterContributionAt(
         vptLocalLightDistanceAttenuation(distanceToLight) *
         vptLocalLightRangeFade(distanceToLight, typeCode, emissionLevel);
     contribution =
-        vliDecodeEmitterColor(typeCode) * scale * angularWeight * brdfTerm;
+        vliDecodeEmitterColor(typeCode) * selectedGuideFilter(emitterBlock, emissionLevel) *
+        flameIntensity(typeCode, emitterBlock) *
+        scale * angularWeight * brdfTerm;
     return max(contribution.r, max(contribution.g, contribution.b)) > 0.0;
 }
 
@@ -8377,7 +8994,9 @@ bool vptLocalEmitterContributionAt(
 // 的长注释），只对合并后的**一个**样本发一次射线。
 vec3 vptLocalEmitterSampleTransmittance(
     vec3 hitPos,
-    vec3 selectedSample
+    vec3 selectedSample,
+    uint typeCode,
+    vec3 localGeometricN
 )
 {
     ivec3 selectedBlock = ivec3(floor(selectedSample));
@@ -8447,6 +9066,29 @@ vec3 vptLocalEmitterSampleTransmittance(
         return vec3(0.0);
     }
 #endif
+#if VPT_LOCAL_EMITTER_SHAPE_SHADOW
+    if(max(transmittance.r, max(transmittance.g, transmittance.b)) > 0.0 &&
+       vptLocalEmitterShapeShadowEnabled() &&
+       sampledPointInsideEmitterVoxel &&
+       targetVoxelEntryDistance >= 0.0 &&
+       vptEmitterUsesShapeShadow(typeCode))
+    {
+        const float shapeVis = traceVptEmitterShapeVisibility(
+            hitPos,
+            receiverOrigin,
+            localGeometricN,
+            selectedSample,
+            selectedBlock,
+            typeCode,
+            targetVoxelEntryDistance,
+            g_secondaryCullMask
+        );
+        if(shapeVis <= 0.0)
+        {
+            return vec3(0.0);
+        }
+    }
+#endif
     return transmittance;
 }
 
@@ -8485,6 +9127,11 @@ bool vptReservoirReceiverMatches(
 // Official RTXDI 4x4 XOR block permutation (ResamplingFunctions.slangh:346-356),
 // enabled every frame under DLSS-RR (rtx_options.cpp:328 permutationSamplingNthFrame=1)
 // to break temporal sample lock-in so DLSS-RR sees decorrelated noise.
+// 2026-12-16 RR Decorrelation upgrade: cycle non-identity 2-bit XOR masks (1,2,3)
+// across frames in addition to random 4x4 block origin shift to break period-2 ping-pong.
+#ifndef VPT_RESTIR_RR_DECORR_OPT
+#define VPT_RESTIR_RR_DECORR_OPT 1
+#endif
 ivec2 vptApplyPermutationSampling(ivec2 prevPixelPos, uint frameIdx)
 {
     const uint mask = 3u;
@@ -8492,10 +9139,19 @@ ivec2 vptApplyPermutationSampling(ivec2 prevPixelPos, uint frameIdx)
     h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
     h ^= (h >> 22u);
     ivec2 offset = ivec2(int(h & mask), int((h >> 2u) & mask));
+#if VPT_RESTIR_RR_DECORR_OPT
+    const int xorX = int(1u + ((frameIdx + (h >> 4u)) % 3u));
+    const int xorY = int(1u + ((frameIdx * 2u + (h >> 6u)) % 3u));
+    prevPixelPos += offset;
+    prevPixelPos.x ^= xorX;
+    prevPixelPos.y ^= xorY;
+    prevPixelPos -= offset;
+#else
     prevPixelPos += offset;
     prevPixelPos.x ^= int(mask);
     prevPixelPos.y ^= int(mask);
     prevPixelPos -= offset;
+#endif
     return prevPixelPos;
 }
 
@@ -8595,7 +9251,11 @@ vec3 evaluateVPTDirectLightReservoirTail(
         return vec3(0.0);
     }
 
-    const ivec2 pixelCoord = ivec2(gl_LaunchIDEXT.xy);
+    // 2026-12-16 Critical fix: under Mega-Compact (K2-Loc-NEE), gl_LaunchIDEXT.xy
+    // is the 1D compacted index (compactIdx, 0), NOT the 2D screen pixel coordinate!
+    // Using rtLogicalPixelCoord() writes the ReSTIR reservoir to its true 2D slot
+    // so both temporal reprojection and vpt_restir_spatial.comp read valid reservoirs.
+    const ivec2 pixelCoord = ivec2(rtLogicalPixelCoord());
     const ivec2 renderSize = ivec2(rtLaunchSize());
     const uint currentIndex =
         uint(pixelCoord.y * renderSize.x + pixelCoord.x);
@@ -8631,7 +9291,12 @@ vec3 evaluateVPTDirectLightReservoirTail(
        currentEmission > 0u &&
        (initialProxyTarget * initialW) >= ORION_LOCAL_NEE_MIN_CONTRIB)
     {
-        vec3 initTrans = vptLocalEmitterSampleTransmittance(hitPos, currentSample);
+        vec3 initTrans = vptLocalEmitterSampleTransmittance(
+            hitPos,
+            currentSample,
+            currentTypeCode,
+            receiverNormal
+        );
         if(max(initTrans.r, max(initTrans.g, initTrans.b)) > 0.0)
         {
             qTargetPdf = initialProxyTarget;
@@ -8652,6 +9317,7 @@ vec3 evaluateVPTDirectLightReservoirTail(
     uint hTypeCode = 0u;
     vec3 hTrans = vec3(1.0);
     float candidateConfidence = 0.0;
+    float histSampleAge = 0.0;
 
     if(cam.historyValid != 0u)
     {
@@ -8690,7 +9356,20 @@ vec3 evaluateVPTDirectLightReservoirTail(
                     hTypeCode = candTypeCode;
                     hTargetAtCurr = targetNow;
                     hW = candW;
+                    histSampleAge = clamp(hist.reservoirNormalAndPadding.w, 0.0, 32.0);
+#if VPT_RESTIR_RR_DECORR_OPT
+                    // NVIDIA RTXDI 3.2 stagnancy-driven unbiased history reduction:
+                    // Cap historical M as sample age grows (>= 2 frames) before Pairwise MIS
+                    // so fresh current-frame sample q gets higher MIS share, breaking
+                    // temporal lock-in and boiling under DLSS-RR without extra rays or bias.
+                    float stagnancyCap = max(
+                        1.0,
+                        VPT_DIRECT_WRS_HISTORY_LENGTH /
+                            (1.0 + 0.65 * max(histSampleAge - 1.0, 0.0)));
+                    hM = min(candM, stagnancyCap);
+#else
                     hM = candM;
+#endif
                     hTrans = vptUnpackTransmittance24(hist.hitPositionAndValid.z);
                     candidateConfidence = hist.reservoirNormalAndPadding.w;
                     hTargetAtHist = max(hist.normalAndPadding.w, 1.0e-6);
@@ -8759,9 +9438,17 @@ vec3 evaluateVPTDirectLightReservoirTail(
     float rawMergedM = min(
         qM + (hasHistory ? hM : 0.0), VPT_DIRECT_WRS_HISTORY_LENGTH);
     float storedM = (finalW > 0.0) ? rawMergedM : min(rawMergedM, 2.0);
-    float accumulatedConfidence = (finalW > 0.0)
+#if VPT_RESTIR_RR_DECORR_OPT
+    // Store consecutive sample retention age in unused reservoirNormalAndPadding.w
+    // for stagnancy-driven decorrelation (0 on fresh draw / invalid, +1 on history win).
+    float storedAgeOrConf = (finalW > 0.0 && winnerEmission > 0u && pickHistory)
+        ? min(histSampleAge + 1.0, 32.0)
+        : 0.0;
+#else
+    float storedAgeOrConf = (finalW > 0.0)
         ? clamp(storedM / VPT_DIRECT_WRS_HISTORY_LENGTH, 0.0, 1.0)
         : 0.0;
+#endif
 
     VPTDirectHistory outputHistory;
     outputHistory.radianceAndSampleCount = vec4(
@@ -8776,7 +9463,7 @@ vec3 evaluateVPTDirectLightReservoirTail(
     );
     outputHistory.normalAndPadding = vec4(hitPos, winnerTargetPdf);
     outputHistory.reservoirNormalAndPadding =
-        vec4(receiverNormal, accumulatedConfidence);
+        vec4(receiverNormal, storedAgeOrConf);
     vptWritePrimaryHistory(currentIndex, outputHistory);
 
     if(!shadingActive || finalW <= 0.0 || winnerEmission == 0u)
@@ -9323,6 +10010,9 @@ bool tryOpaqueSunVisibilityQuery(
 #include "rgen_trace_helpers.glsl"
 #include "rgen_rng.glsl"
 #include "rgen_glass_profile.glsl"
+#if defined(ORION_K2_DIRECT_SUN_STAGE_B) || (defined(ORION_K2_DIRECT_LOCAL_STAGE) && !defined(ORION_K2_LOC_GLOSSY_ONLY)) || defined(ORION_K2I_COMPOSE_COMPUTE) || defined(ORION_K2_INDIRECT_COMPOSE_ONLY)
+#include "rgen_local_sss.glsl"
+#endif
 #if !defined(ORION_K2_DIRECT_SUN_STAGE_B) && !defined(ORION_K2_LOC_NEE_ONLY)
 #include "rgen_water_sun.glsl"
 #else
@@ -9332,6 +10022,9 @@ const float PI = 3.14159265358979323846;
 #include "rgen_sun_lighting.glsl"
 #if !defined(ORION_K2_DIRECT_SUN_STAGE_B)
 #include "rgen_local_lights.glsl"
+#endif
+#if !defined(ORION_K2I_COMPOSE_COMPUTE) && !defined(ORION_K1_DEFER_GLASS) && !defined(ORION_K2_LOC_NEE_ONLY) && !defined(ORION_K2_LOC_GLOSSY_ONLY) && !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !defined(ORION_K1_GLASS_ONLY) && !SHARC_UPDATE
+#include "rgen_water_caustic_pattern.glsl"
 #endif
 #if !defined(ORION_K2I_COMPOSE_COMPUTE) && !defined(ORION_K1_DEFER_GLASS) && !defined(ORION_K2_LOC_NEE_ONLY) && !defined(ORION_K2_DIRECT_SUN_STAGE_B) && !SHARC_UPDATE
 #if !defined(ORION_K2_LOC_GLOSSY_ONLY) && !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !defined(ORION_K2_DIRECT_SUN_STAGE_A)

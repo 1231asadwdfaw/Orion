@@ -1,4 +1,7 @@
 #version 460
+#ifndef ORION_LOD_FRAG_R3_OPT
+#define ORION_LOD_FRAG_R3_OPT 1
+#endif
 #ifdef ORION_LOD_SOLID_NO_DISCARD
 layout(early_fragment_tests) in;
 #endif
@@ -96,12 +99,42 @@ void main()
     {
         vec2 tileGrid = vec2(float(vAtlasTileId & 63u), float(vAtlasTileId >> 6u));
         vec2 tileOrigin = tileGrid * TILE_UV_SIZE;
-        vec3 texMacro = textureLod(lodBlockAtlas, tileOrigin + vec2(0.5 * TILE_UV_SIZE), 4.0).rgb;
-        if (linearDist >= 480.0)
+#if ORION_LOD_FRAG_R3_OPT
+        vec4 texSample;
+        if (linearDist < 480.0)
         {
-            albedo = texMacro * vTint;
+            vec2 dUvDx = dFdx(vLocalUv) * (TILE_UV_SIZE * 0.60);
+            vec2 dUvDy = dFdy(vLocalUv) * (TILE_UV_SIZE * 0.60);
+            vec2 localFrac = clamp(fract(vLocalUv), vec2(INSET_LOCAL), vec2(1.0 - INSET_LOCAL));
+            vec2 sampleUv = tileOrigin + localFrac * TILE_UV_SIZE;
+
+            vec4 texDetail = textureGrad(lodBlockAtlas, sampleUv, dUvDx, dUvDy);
+#ifndef ORION_LOD_SOLID_NO_DISCARD
+            if (vMatId == 2u && linearDist < 220.0 && texDetail.a < 0.20)
+            {
+                discard;
+            }
+#endif
+
+            if (linearDist <= 220.0)
+            {
+                texSample = texDetail;
+            }
+            else
+            {
+                vec4 texMacro = textureLod(lodBlockAtlas, tileOrigin + vec2(0.5 * TILE_UV_SIZE), 4.0);
+                float macroBlend = smoothstep(220.0, 480.0, linearDist);
+                texSample = mix(texDetail, texMacro, macroBlend);
+            }
         }
         else
+        {
+            texSample = textureLod(lodBlockAtlas, tileOrigin + vec2(0.5 * TILE_UV_SIZE), 4.0);
+        }
+#else
+        vec4 texMacro = textureLod(lodBlockAtlas, tileOrigin + vec2(0.5 * TILE_UV_SIZE), 4.0);
+        vec4 texSample = texMacro;
+        if (linearDist < 480.0)
         {
             vec2 dUvDx = dFdx(vLocalUv) * (TILE_UV_SIZE * 0.60);
             vec2 dUvDy = dFdy(vLocalUv) * (TILE_UV_SIZE * 0.60);
@@ -117,7 +150,18 @@ void main()
 #endif
 
             float macroBlend = smoothstep(220.0, 480.0, linearDist);
-            albedo = mix(texDetail.rgb, texMacro, macroBlend) * vTint;
+            texSample = mix(texDetail, texMacro, macroBlend);
+        }
+#endif
+
+        if (vMatId == 0u && abs(vNormal.y) < 0.5)
+        {
+            float overlayMask = clamp(1.0 - texSample.a, 0.0, 1.0);
+            albedo = texSample.rgb * mix(vec3(1.0), vTint, overlayMask);
+        }
+        else
+        {
+            albedo = texSample.rgb * vTint;
         }
     }
 

@@ -1,0 +1,186 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// ============================================================================
+// 2026-12-05 NRD 全屏降噪 · 输入准备（顾问回答：Gemini 4 Neon 2026-12-05）
+//
+// Q1-C 正式口径：光追腿已经在 K2-SUN/K2-D 出口把太阳直射拆成 diffuse /
+// specular 两路，K2-I 再把本地光/间接/环境补进 diffuse、glossy/水面太阳补进
+// specular，分别写入：
+//   nrdDiffuseColorImage  (binding 10, rgba16f) 已调制漫反射辐射，a=1 可拆分
+//   nrdSpecularColorImage (binding 11, rgba16f) 已调制镜面辐射，  a=1 可拆分
+// 本 pass 把它们解调成辐照度（除以 max(albedo, 0.04)），按 NRD REBLUR 的
+// YCoCg 口径打包，并把 residual = color - diff - spec 就地写回颜色图：
+//   residualImage.rgb = 残差（自发光 / 雾散射 / 天空 / 整像素旁路）
+//   residualImage.a   = T_surface（1 = 表面辐照度已交给 NRD，0 = 整像素旁路）
+//
+// 输出：
+//   IN_VIEWZ                 (binding 6, r32f)     视空间深度（带符号，米）
+//   IN_NORMAL_ROUGHNESS      (binding 7, rgb10_a2) 世界空间法线 + 线性粗糙度
+//   IN_DIFF_RADIANCE_HITDIST (binding 8, rgba16f)  YCoCg 解调辐照度 + 归一化命中距离
+//   IN_SPEC_RADIANCE_HITDIST (binding 9, rgba16f)  同上（镜面通道）
+//
+// Q4 深度换算：深度图是 reversed-Z NDC（近=1、远/天空=0），由投影矩阵解析：
+//     z_v = (d * P[3][3] - P[3][2]) / (P[2][2] - d * P[2][3])
+// 右手系相机朝 -Z ⇒ 表面 viewZ 为负；天空写 projSign * 65504（NRD 禁止 INF/NaN）。
+//
+// Q6 法线编码：逐字移植本地 NRD 4.18 的
+// NRD.hlsli::_NRD_EncodeNormalRoughness101010（改进型八面体：RG = 折叠法线，
+// B = 带符号线性粗糙度，符号取 n.z）。**不要**换成教科书八面体编码。
+// ============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// binding 0 既是输入（1-spp 合并颜色）也是输出（残差 + T_surface），同一像素
+// 先读后写，没有跨像素依赖。
+layout(binding = 0, rgba16f) uniform image2D residualImage;
+layout(binding = 1, r32f) readonly uniform image2D depthImage;
+layout(binding = 2, rgba16f) readonly uniform image2D normalRoughnessImage;
+layout(binding = 3, rgba16f) readonly uniform image2D diffuseAlbedoImage;
+layout(binding = 4, rgba16f) readonly uniform image2D specularAlbedoImage;
+layout(binding = 5) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(binding = 6, r32f) uniform image2D nrdInViewZImage;
+layout(binding = 7, rgb10_a2) uniform image2D nrdInNormalRoughnessImage;
+layout(binding = 8, rgba16f) uniform image2D nrdInDiffRadianceHitDistImage;
+layout(binding = 9, rgba16f) uniform image2D nrdInSpecRadianceHitDistImage;
+
+// Q1-C 拆分分量（a = 1 表示本像素可拆分；0 = 整像素旁路）。
+layout(binding = 10, rgba16f) readonly uniform image2D nrdDiffuseColorImage;
+layout(binding = 11, rgba16f) readonly uniform image2D nrdSpecularColorImage;
+
+layout(push_constant) uniform NrdPreparePush
+{
+    // 与 C++ NRD_FULLSCREEN_DENOISING_RANGE 同值；超出该距离的像素整像素旁路。
+    float denoisingRange;
+    float normDiffHitDist;
+    float maxInputLuma;
+    float normSpecHitDist;
+} pc;
+
+// NRD 4.18 NRD.hlsli::_NRD_LinearToYCoCg（REBLUR 的 IN/OUT 都是 YCoCg）。
+vec3 nrdLinearToYCoCg(vec3 color)
+{
+    float y = dot(color, vec3(0.25, 0.5, 0.25));
+    float co = dot(color, vec3(0.5, 0.0, -0.5));
+    float cg = dot(color, vec3(-0.25, 0.5, -0.25));
+    return vec3(y, co, cg);
+}
+
+// NRD 4.18 NRD.hlsli::_NRD_EncodeNormalRoughness101010（逐字移植）。
+vec3 nrdEncodeNormalRoughness101010(vec3 n, float roughness)
+{
+    n /= (abs(n.x) + abs(n.y) + abs(n.z));
+
+    vec3 r;
+    r.y = n.y * 0.5 + 0.5;
+    r.x = n.x * 0.5 + r.y;
+    r.y -= n.x * 0.5;
+
+    // 粗糙度不能为 0：0 会抹掉 n.z 的符号位。
+    roughness = max(roughness, 1.5 / 512.0);
+    float s = n.z < 0.0 ? -roughness : roughness;
+    r.z = s * 0.5 + 0.5;
+
+    return r;
+}
+
+vec3 nrdSanitize(vec3 v)
+{
+    if(any(isnan(v)) || any(isinf(v)))
+    {
+        return vec3(0.0);
+    }
+    return max(v, vec3(0.0));
+}
+
+vec3 nrdClampLuma(vec3 v, float maxLuma)
+{
+    float luma = dot(v, vec3(0.2126, 0.7152, 0.0722));
+    if(luma > maxLuma)
+    {
+        v *= maxLuma / luma;
+    }
+    return v;
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 extent = imageSize(residualImage);
+    if(any(greaterThanEqual(pixel, extent)))
+    {
+        return;
+    }
+
+    vec4 src = imageLoad(residualImage, pixel);
+    float depth = imageLoad(depthImage, pixel).r;
+    vec4 normalRoughness = imageLoad(normalRoughnessImage, pixel);
+    vec3 diffuseAlbedo = nrdSanitize(imageLoad(diffuseAlbedoImage, pixel).rgb);
+    vec3 specularAlbedo = nrdSanitize(imageLoad(specularAlbedoImage, pixel).rgb);
+    vec4 diffuseSrc = imageLoad(nrdDiffuseColorImage, pixel);
+    vec4 specularSrc = imageLoad(nrdSpecularColorImage, pixel);
+
+    // Q4：通用 depth -> viewZ。
+    mat4 proj = inverse(cam.projInverse);
+    float projSign = (proj[2][3] < 0.0) ? -1.0 : 1.0;
+
+    float viewZ = projSign * 65504.0;
+    if(depth > 0.0)
+    {
+        float denom = proj[2][2] - depth * proj[2][3];
+        if(abs(denom) > 1.0e-7)
+        {
+            viewZ = (depth * proj[3][3] - proj[3][2]) / denom;
+        }
+    }
+
+    bool finiteViewZ = !isnan(viewZ) && !isinf(viewZ);
+    bool bypass = !finiteViewZ || abs(viewZ) > pc.denoisingRange;
+    bool splittable = diffuseSrc.a > 0.5 && specularSrc.a > 0.5;
+
+    vec3 color = nrdSanitize(src.rgb);
+
+    // 法线无效时给一个确定的向上法线，避免 normalize(0) 产生 NaN。
+    vec3 n = normalRoughness.xyz;
+    float nLen2 = dot(n, n);
+    n = nLen2 > 1.0e-12 ? n * inversesqrt(nLen2) : vec3(0.0, 1.0, 0.0);
+    float roughness = clamp(normalRoughness.w, 0.0, 1.0);
+
+    imageStore(nrdInViewZImage, pixel, vec4(finiteViewZ ? viewZ : projSign * 65504.0, 0.0, 0.0, 0.0));
+    imageStore(nrdInNormalRoughnessImage, pixel,
+        vec4(nrdEncodeNormalRoughness101010(n, roughness), 0.0));
+
+    if(bypass || !splittable)
+    {
+        // 天空 / 超出降噪距离 / 水·玻璃·远场等整像素旁路：不进 NRD，颜色原样。
+        imageStore(nrdInDiffRadianceHitDistImage, pixel, vec4(0.0));
+        imageStore(nrdInSpecRadianceHitDistImage, pixel, vec4(0.0));
+        imageStore(residualImage, pixel, vec4(color, 0.0));
+        return;
+    }
+
+    vec3 diffRadiance = nrdSanitize(diffuseSrc.rgb);
+    vec3 specRadiance = nrdSanitize(specularSrc.rgb);
+
+    // 残差 = 最终色 - 两路已调制辐射（都含同一份大气候透过率，逐像素守恒）。
+    vec3 residual = nrdSanitize(color - diffRadiance - specRadiance);
+
+    // Q6：解调用的下限与 composite 重调必须完全同一个表达式。
+    const vec3 kMinAlbedo = vec3(0.04);
+    vec3 diffAlbedo = max(diffuseAlbedo, kMinAlbedo);
+    vec3 specAlbedo = max(specularAlbedo, kMinAlbedo);
+
+    vec3 diffIrradiance = nrdClampLuma(diffRadiance / diffAlbedo, pc.maxInputLuma);
+    vec3 specIrradiance = nrdClampLuma(specRadiance / specAlbedo, pc.maxInputLuma);
+
+    imageStore(nrdInDiffRadianceHitDistImage, pixel,
+        vec4(nrdLinearToYCoCg(diffIrradiance), clamp(pc.normDiffHitDist, 0.0, 1.0)));
+    imageStore(nrdInSpecRadianceHitDistImage, pixel,
+        vec4(nrdLinearToYCoCg(specIrradiance), clamp(pc.normSpecHitDist, 0.0, 1.0)));
+
+    imageStore(residualImage, pixel, vec4(residual, 1.0));
+}

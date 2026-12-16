@@ -88,9 +88,9 @@ loom {
 			vmArg "-XX:+UseG1GC"
 			vmArg "-XX:+UnlockExperimentalVMOptions"
 			vmArg "-XX:G1HeapRegionSize=16M"
-			vmArg "-XX:MaxGCPauseMillis=25"
-			vmArg "-XX:G1NewSizePercent=30"
-			vmArg "-XX:G1MaxNewSizePercent=50"
+			vmArg "-XX:MaxGCPauseMillis=12"
+			vmArg "-XX:G1NewSizePercent=15"
+			vmArg "-XX:G1MaxNewSizePercent=30"
 			vmArg "-XX:G1ReservePercent=20"
 			vmArg "-XX:InitiatingHeapOccupancyPercent=35"
 			vmArg "-XX:+AlwaysPreTouch"
@@ -274,133 +274,26 @@ tasks.named("jar") {
 	exclude "rtx_backend.dll"
 }
 
-def rtxRuntimeShaderFiles = [
-		// Split-only native backend: these are required even when legacy rgen is bundled.
-		"rt_test_k1.rgen.spv",
-		"rt_test_k1_ser.rgen.spv",
-		"rt_test_k1.rchit.spv",
-		"rt_test_k2.rgen.spv",
-		"rt_test_k2_ser.rgen.spv",
-		"rt_test_k2d.rgen.spv",
-		"rt_test_k2d_ser.rgen.spv",
-		"rt_test_k2i.rgen.spv",
-		"rt_test_k2i_ser.rgen.spv",
-		"rt_test_k2sun.rgen.spv",
-		"rt_test_k2sun_ser.rgen.spv",
-		"rt_test_k2sunA.rgen.spv",
-		"rt_test_k2sunA_ser.rgen.spv",
-		"rt_test_k2water.rgen.spv",
-		"rt_test_k2water_ser.rgen.spv",
-		"rt_test_k2sunB.rgen.spv",
-		"rt_test_k2sunB_ser.rgen.spv",
-		"rt_test_k2loc.rgen.spv",
-		"rt_test_k2loc_ser.rgen.spv",
-		"rt_test_material.spv",
-		"rt_test_k1_primary.rchit.spv",
-		"rt_vis_dummy.rchit.spv",
-		"rt_vis_only.rmiss.spv",
-		"rt_secondary_gi.rchit.spv",
-		"rt_secondary.rahit.spv",
-		"rt_secondary_translucent.rahit.spv",
-		"rt_test_k1_glass.rgen.spv",
-		"rt_test_k1_glass_ser.rgen.spv",
-		"rt_test_k2loc_nee.rgen.spv",
-		"rt_test_k2loc_nee_ser.rgen.spv",
-		"rt_test_k2loc_glossy.rgen.spv",
-		"rt_test_k2loc_glossy_ser.rgen.spv",
-		"rt_test_k2i_compose.comp.spv",
-		"rt_test_sharc_update.rgen.spv",
-		"rt_test_sharc_update_ser.rgen.spv",
-		"rt_test_nocloud.rmiss.spv",
-		"vpt_k1_glass_compact.comp.spv",
-		"vpt_k2loc_compact.comp.spv",
-		"vpt_sparse_compact.comp.spv",
-		"vpt_sharc_compact.comp.spv",
-		"vpt_k2_mega_compact.comp.spv",
-		"rt_k2_mat_resolve.comp.spv",
-		"aces2_bake_lut.comp.spv",
-		"rt_test.rgen.spv",
-		"rt_test_ser.rgen.spv",
-		"rt_test.rchit.spv",
-		"rt_test_translucent.rchit.spv",
-		"rt_test_translucent.rahit.spv",
-		"rt_test.rmiss.spv",
-		"rt_test.rahit.spv",
-		"rt_vpt_irradiance.comp.spv",
-		// 跨 delta 的 RR guide 核半径定向放宽（2026-10-01）。漏打包会在接线后的
-		// 第一次 dispatch 处抛 "Failed shader:" 中断。
-		"rr_guide_relax.comp.spv",
-		"volumetric_clouds.comp.spv",
-		"volumetric_cloud_resolve.comp.spv",
-		"volumetric_cloud_composite.comp.spv",
-		"cloud_neural_map.comp.spv",
-		"cloud_neural_ms_cache.comp.spv",
-		"cloud_online_residual.comp.spv",
-		"cloud_refl_dome.comp.spv",
-	// 2026-10-04：体积光合成 pass（1/2 分辨率 {散射,透射率} → 全分辨率深度感知
-	// 上采样并 scene*a+rgb）。漏打包 ⇒ createVolumetricCloudPipeline 里 loadSpv
-	// 抛 "Failed shader:"，整个体积云/雾/光初始化中断。
-	"god_ray_composite.comp.spv",
-		"volumetric_light.comp.spv",
-		// 太阳阴影图生产者（2026-09-25）。体积光与体积雾都要采样它，
-		// 漏打包会在体积云 pass 里抛 "Failed shader:" 直接中断。
-		"rt_sun_shadow.comp.spv",
-		// 地形高度场生产者（2026-09-30）。与太阳阴影图同构，漏打包同样会让
-		// 体积云 pass 抛 "Failed shader:" 中断。
-		"rt_terrain_height.comp.spv",
-		// 远场太阳阴影图生产者（2026-10-01）。1024²，rgen 的远场分支采样它；
-		// 漏打包会在 createSunShadowFarResources 的 loadSpv 处直接抛异常。
-		"rt_sun_shadow_far.comp.spv",
-		// 体积光 froxel + ReSTIR 的 INITIAL 阶段（2026-10-26，ORION_VOL_RESTIR
-		// 默认 0）。缺这个 SPV 时宿主会打印 "[VOL RESTIR] pipeline unavailable"
-		// 并整体降级（不 dispatch），不会中断其余渲染 —— 但开了开关就等于没效果。
-		"vol_restir.comp.spv",
-		"vol_restir_temporal.comp.spv",
-		"vol_restir_spatial.comp.spv",
-		"vol_restir_visibility.comp.spv",
-		"vol_restir_integrate.comp.spv",
-		"vol_restir_composite.comp.spv",
-		"rr_display_post.comp.spv",
-		"rr_ae_histogram.comp.spv",
-		"rr_ae_adapt.comp.spv",
-		"fg_ui_mask.comp.spv",
-		// v15 补齐:以下 3 个由 VulkanCore.cpp 的 loadSpv 引用,原先漏打包,
-		// 缺失会在对应特性路径抛 "Failed shader: ..." 直接中断。
-		//   天空大气 / 水面焦散 / 水面模拟
-		"sky_atmosphere.comp.spv",
-		"water_caustics.comp.spv",
-		"water_sim.comp.spv",
-		// v16 补齐（2026-10-04）：对"运行时 loadSpv 实参全表"做反向对账后补上的 13 个。
-		// 它们全都存在于 run/shaders/，此前只是没进这份白名单 ⇒ 开发机（整套 spv 齐全）
-		// 看不出任何异常，**只有玩家机器上才会暴露**。两类后果：
-		//   ① createBrunetonResources 里那 6 个 precompute_*：宿主函数没有 try/catch，
-		//      内部 check() 直通 ⇒ 缺任一即 "Failed shader:" 抛异常，
-		//      **天空大气 / Bruneton LUT 初始化直接失败**（启动即坏）。
-		//      ⚠ 它们按 ("shaders/" + passNames[i]) 动态拼接，不是字面量，
-		//        上一版按字面量对账时正好漏过去。
-		//   ② NRD/DI 链 6 个 + 水面 FFT：各自都有 try/catch ⇒ 只静默禁用对应特性；
-		//      但 water_fft 的总开关默认就是 true（g_waterFftEnabled{true}），
-		//      ⇒ 玩家会看到"FFT 海面无声失效"。一并补上，同时消掉将来把
-		//      kNrdLocalDiEnabled 翻回 true 时的地雷。
-		"precompute_transmittance.comp.spv",
-		"precompute_direct_irradiance.comp.spv",
-		"precompute_single_scattering.comp.spv",
-		"precompute_scattering_density.comp.spv",
-		"precompute_indirect_irradiance.comp.spv",
-		"precompute_multiple_scattering.comp.spv",
-		"rt_nrd_composite.comp.spv",
-		"rt_di_prepare.comp.spv",
-		"rt_di_reproject.comp.spv",
-		"rt_di_moments.comp.spv",
-		"rt_di_confidence.comp.spv",
-		"rt_direct_atrous.comp.spv",
-		"water_fft.comp.spv",
-		"water_fft_fused.comp.spv",
-		"water_caustic_resolve.comp.spv",
-		"rt_cloud_shadow.comp.spv",
-		"orion_lod.vert.spv",
-		"orion_lod.frag.spv"
-]
+// 2026-12-15: 运行时 shader 资源清单直接从 src/main/resources/shaders 递归扫描生成，
+// 不再手工维护白名单（旧白名单缺 fog_froxel_* / volumetric_clouds_v5 / uds/*.bin 等
+// 78 个运行时文件 ⇒ distZip 缺文件导致 fog/cloud/UDS 初始化回退或报 "Failed shader"）。
+// 排除备份 (.bak*) 与隐藏文件；保留 uds/ 等子目录相对路径。
+// Keep optional local cloud data available in development only.
+tasks.withType(Jar).configureEach {
+	exclude "shaders/uds/**", "shaders/cloud_weather_nubis_512.rgba8"
+}
+def rtxRuntimeShaderFiles = []
+def rtxShaderRoot = file("src/main/resources/shaders")
+rtxShaderRoot.eachFileRecurse { f ->
+	if (f.isFile()) {
+		def rel = f.path.substring(rtxShaderRoot.path.length() + 1).replace('\\', '/')
+		if (!f.name.startsWith('.') && !rel.contains('.bak') && !rel.endsWith('_bak_pre_20261002b') &&
+				(rel.endsWith('.spv') || rel.endsWith('.bin') || rel.endsWith('.rgba8') || rel.endsWith('.r8'))) {
+			rtxRuntimeShaderFiles << rel
+		}
+	}
+}
+rtxRuntimeShaderFiles.sort()
 
 // Check the actual JAR resource source, not only the distribution ZIP whitelist.
 tasks.register("verifyBundledShaders") {
@@ -412,7 +305,7 @@ tasks.register("verifyBundledShaders") {
 		if (!missing.isEmpty()) {
 			throw new GradleException("Missing bundled runtime shaders: " + missing.join(", "))
 		}
-		println "[RTX shaders] Verified ${rtxRuntimeShaderFiles.size()} required SPIR-V files"
+		println "[RTX shaders] Verified ${rtxRuntimeShaderFiles.size()} required shader resources"
 	}
 }
 
@@ -445,6 +338,7 @@ tasks.register("distZip", Zip) {
 
 	from(rtxShaderSrc) {
 		include rtxRuntimeShaderFiles
+		exclude "uds/**", "cloud_weather_nubis_512.rgba8"
 		into "shaders"
 	}
 

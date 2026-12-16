@@ -4,9 +4,16 @@
 
 #include "OrionInternal.h"
 #include "TrackingHooks.h"
+#include "WaterCausticNeuralWeights.h"
+#include "WaterVolumeNeuralWeights.h"
 
 namespace {
+// Binding 59 sees slopes (layer 0) and near-field height (layer 1).
+// Caustics and simulation retain their original 2D view of layer 0.
+VkImageView s_waterFftRayView = VK_NULL_HANDLE;
 std::vector<uint8_t> s_waterSimMaskHostStaging;
+VkBuffer g_waterCausticNeuralWeightsBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_waterCausticNeuralWeightsMemory = VK_NULL_HANDLE;
 }
 
 void updateWaterSimulationRayDescriptor() {
@@ -287,12 +294,20 @@ void createWaterCausticPipeline() {
 // 用户在设置里关掉「海浪」时恒写 0，着色端（Seascape 与 FFT 皆然）直接早退。
 // 2026-10-03 方案 B：y 改为 **GUI 口径**（1 = 出厂），FFT 回退路径在宿主侧把
 // 视觉倍率乘回 120（见 waterFftDispatch），着色器两分支拿到同一口径。
+inline float effectiveWaterTilePeriod() {
+  return (g_waterFftWaveShape.load() == 0) ? g_waterFftTilePeriod.load() : 32.0f;
+}
+
+inline float effectiveWaterDetailTile() {
+  return (g_waterFftWaveShape.load() == 0) ? kWATER_FFT_DETAIL_TILE : 16.0f;
+}
+
 void populateWaterFftParams(float *params) {
   if (params == nullptr) {
     return;
   }
   const bool enabled = g_waterFftEnabled.load();
-  params[0] = g_waterFftTilePeriod.load();
+  params[0] = effectiveWaterTilePeriod();
   params[1] = enabled ? g_waterFftAmplitude.load() : 0.0f;
   params[2] = g_waterFftChoppiness.load();
   params[3] = g_waterFftWindSpeed.load() / 7.0f;
@@ -316,14 +331,14 @@ void populateWaterFftParams(float *params) {
 // 把斜率图绑到 RT set 的 binding 59（水面着色消费端）。创建成功后才调用。
 void updateWaterFftRayDescriptor() {
   if (g_rayTracingDescriptorSet == VK_NULL_HANDLE ||
-      g_waterFftSlopeView == VK_NULL_HANDLE ||
+      s_waterFftRayView == VK_NULL_HANDLE ||
       g_waterFftSlopeSampler == VK_NULL_HANDLE) {
     return;
   }
 
   VkDescriptorImageInfo info{};
   info.sampler = g_waterFftSlopeSampler;
-  info.imageView = g_waterFftSlopeView;
+  info.imageView = s_waterFftRayView;
   info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
   VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -341,8 +356,8 @@ Java_com_example_vulkan_NativeVulkan_setWaterFftParams(JNIEnv *env, jclass,
                                                        jfloatArray params) {
   if (params == nullptr || env->GetArrayLength(params) < 1)
     return JNI_FALSE;
-  const jsize count = std::min<jsize>(env->GetArrayLength(params), 8);
-  jfloat values[8] = {1.0f, 1.0f, 1.0f, 10.0f, 1.0f, 0.45f, 0.90f, 3.5f};
+  const jsize count = std::min<jsize>(env->GetArrayLength(params), 9);
+  jfloat values[9] = {1.0f, 0.5f, 3.0f, 36.0f, 0.3f, 2.0f, 3.0f, 2.0f, 0.0f};
   env->GetFloatArrayRegion(params, 0, count, values);
   for (int i = 0; i < count; ++i) {
     if (!std::isfinite(static_cast<float>(values[i])))
@@ -367,6 +382,11 @@ Java_com_example_vulkan_NativeVulkan_setWaterFftParams(JNIEnv *env, jclass,
   // ⇒ 只传 5 个的老 JNI 调用照样合法，缺位落默认。
   g_waterFftWindSpeed.store(
       std::min(std::max(static_cast<float>(values[7]), 0.5f), 14.0f));
+  const int nextShape =
+      std::min(std::max(static_cast<int>(std::lround(values[8])), 0), 3);
+  if (g_waterFftWaveShape.exchange(nextShape) != nextShape) {
+    g_waterFftForceUpdate.store(true);
+  }
   return JNI_TRUE;
 }
 
@@ -396,7 +416,7 @@ void waterFftDispatch(VkCommandBuffer cmd, int32_t sourceLayer,
   push.axis = axis;
   push.detailSourceLayer = detailSourceLayer;
   push.timeSeconds = g_waterFftTimeSeconds;
-  push.windSpeed = 0.0f;
+  push.windSpeed = g_waterFftWindSpeed.load();
   push.rainStrength = g_waterWeatherRain.load();
   push.spectrumScale = 0.0f;
   push.visualScale = baseAmplitude;
@@ -404,7 +424,7 @@ void waterFftDispatch(VkCommandBuffer cmd, int32_t sourceLayer,
   push.texelWorldSize =
       texelWorldSizeOverride > 0.0f
           ? texelWorldSizeOverride
-          : g_waterFftTilePeriod.load() / float(WATER_FFT_RESOLUTION);
+          : effectiveWaterTilePeriod() / float(WATER_FFT_RESOLUTION);
   push.detailTexelWorldSize = detailTexelWorldSize;
   push.detailVisualScale = detailVisualScale;
   push.minWaveRadius = minWaveRadius;
@@ -413,6 +433,8 @@ void waterFftDispatch(VkCommandBuffer cmd, int32_t sourceLayer,
   const float windAngleRad = g_windAngle.load() * (3.14159265f / 180.0f);
   push.windDirX = std::cos(windAngleRad);
   push.windDirY = std::sin(windAngleRad);
+  push.waveShape = g_waterFftWaveShape.load();
+  push.reserved0 = 0;
 
   vkCmdPushConstants(cmd, g_waterFftPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                      0u, static_cast<uint32_t>(sizeof(push)), &push);
@@ -424,17 +446,18 @@ void waterFftDispatch(VkCommandBuffer cmd, int32_t sourceLayer,
 void waterFftFusedDispatch(VkCommandBuffer cmd, int32_t sourceLayer,
                            int32_t destinationLayer, int32_t axis,
                            float texelWorldSizeOverride = -1.0f,
-                           float minWaveRadius = 0.0f) {
+                           float minWaveRadius = 0.0f,
+                           int32_t mode = 0) {
   const float baseAmplitude = g_waterFftAmplitude.load();
   WaterFftPushConstants push{};
   push.sourceLayer = sourceLayer;
   push.destinationLayer = destinationLayer;
   push.stageLength = 0;
-  push.mode = 0;
+  push.mode = mode;
   push.axis = axis;
   push.detailSourceLayer = 0;
   push.timeSeconds = g_waterFftTimeSeconds;
-  push.windSpeed = 0.0f;
+  push.windSpeed = g_waterFftWindSpeed.load();
   push.rainStrength = g_waterWeatherRain.load();
   push.spectrumScale = 0.0f;
   push.visualScale = baseAmplitude;
@@ -442,13 +465,15 @@ void waterFftFusedDispatch(VkCommandBuffer cmd, int32_t sourceLayer,
   push.texelWorldSize =
       texelWorldSizeOverride > 0.0f
           ? texelWorldSizeOverride
-          : g_waterFftTilePeriod.load() / float(WATER_FFT_RESOLUTION);
+          : effectiveWaterTilePeriod() / float(WATER_FFT_RESOLUTION);
   push.detailTexelWorldSize = 0.0f;
   push.detailVisualScale = 0.0f;
   push.minWaveRadius = minWaveRadius;
   const float windAngleRad = g_windAngle.load() * (3.14159265f / 180.0f);
   push.windDirX = std::cos(windAngleRad);
   push.windDirY = std::sin(windAngleRad);
+  push.waveShape = g_waterFftWaveShape.load();
+  push.reserved0 = 0;
 
   vkCmdPushConstants(cmd, g_waterFftPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                      0u, static_cast<uint32_t>(sizeof(push)), &push);
@@ -565,7 +590,7 @@ void createWaterFftResources() {
     slopeInfo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
     slopeInfo.extent = {WATER_FFT_RESOLUTION, WATER_FFT_RESOLUTION, 1u};
     slopeInfo.mipLevels = WATER_FFT_SLOPE_MIPS;
-    slopeInfo.arrayLayers = 1u;
+    slopeInfo.arrayLayers = 2u;
     slopeInfo.samples = VK_SAMPLE_COUNT_1_BIT;
     slopeInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     slopeInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -603,16 +628,21 @@ void createWaterFftResources() {
                             &g_waterFftSlopeView),
           "vkCreateImageView waterFftSlope");
 
+    slopeViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    slopeViewInfo.subresourceRange.layerCount = 2u;
+    check(vkCreateImageView(g_device, &slopeViewInfo, nullptr, &s_waterFftRayView),
+          "vkCreateImageView waterFftRay");
+
     VkImageViewCreateInfo slopeStorageViewInfo{
         VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     slopeStorageViewInfo.image = g_waterFftSlopeImage;
-    slopeStorageViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    slopeStorageViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     slopeStorageViewInfo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
     slopeStorageViewInfo.subresourceRange.aspectMask =
         VK_IMAGE_ASPECT_COLOR_BIT;
     slopeStorageViewInfo.subresourceRange.baseMipLevel = 0u;
     slopeStorageViewInfo.subresourceRange.levelCount = 1u;
-    slopeStorageViewInfo.subresourceRange.layerCount = 1u;
+    slopeStorageViewInfo.subresourceRange.layerCount = 2u;
     check(vkCreateImageView(g_device, &slopeStorageViewInfo, nullptr,
                             &g_waterFftSlopeStorageView),
           "vkCreateImageView waterFftSlope storage");
@@ -799,8 +829,9 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
   }();
   (void)s_waterFftRateEnvApplied;
 
+  const bool forceUpdate = g_waterFftForceUpdate.exchange(false);
   const float interval = 1.0f / std::max(g_waterFftRateHz.load(), 1.0f);
-  if (elapsed < interval) {
+  if (!forceUpdate && elapsed < interval) {
     return;
   }
   g_waterFftLastUpdate = now;
@@ -833,7 +864,7 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
     initial[1] = initial[0];
     initial[1].image = g_waterFftSlopeImage;
     initial[1].subresourceRange.levelCount = WATER_FFT_SLOPE_MIPS;
-    initial[1].subresourceRange.layerCount = 1u;
+    initial[1].subresourceRange.layerCount = 2u;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr,
                          0u, nullptr, 2u, initial);
@@ -847,7 +878,7 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
     slopeBarrier.image = g_waterFftSlopeImage;
     slopeBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     slopeBarrier.subresourceRange.levelCount = WATER_FFT_SLOPE_MIPS;
-    slopeBarrier.subresourceRange.layerCount = 1u;
+    slopeBarrier.subresourceRange.layerCount = 2u;
     slopeBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
     slopeBarrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     vkCmdPipelineBarrier(cmd,
@@ -858,97 +889,144 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
   }
 
   const float detailTexel =
-      kWATER_FFT_DETAIL_TILE / float(WATER_FFT_RESOLUTION);
+      effectiveWaterDetailTile() / float(WATER_FFT_RESOLUTION);
   const float detailVisualScale = g_waterFftAmplitude.load() *
                                   kWATER_FFT_DETAIL_BOOST *
                                   g_waterFftDetail.load();
 
+  const int waveShape = g_waterFftWaveShape.load();
   int32_t finalBaseLayer = 0;
   int32_t finalDetailLayer = 2;
-  if (g_waterFftFusedPipeline != VK_NULL_HANDLE) {
+  if (waveShape == 3) {
+    // WaveShape 3 (Silky Flowing Waves): single analytic compute pass directly
+    // populates 512x512 waterFftSlope layer 0 + moments layer 1 (skips all FFT passes).
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_waterFftPipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            g_waterFftPipelineLayout, 0u, 1u,
+                            &g_waterFftDescriptorSet, 0u, nullptr);
+    waterFftDispatch(cmd, 0, -1, 0, 3, 0, 0, -1.0f, detailTexel,
+                     detailVisualScale, 0.0f);
+    g_waterFftWorkingLayer = 0;
+  } else if ((waveShape == 1 || waveShape == 2) &&
+             g_waterFftFusedPipeline != VK_NULL_HANDLE) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                       g_waterFftFusedPipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                             g_waterFftPipelineLayout, 0u, 1u,
                             &g_waterFftDescriptorSet, 0u, nullptr);
 
-    waterFftFusedDispatch(cmd, -1, 0, 0);
+    // Base exact slope (Sx, Sz) -> layer 1
+    waterFftFusedDispatch(cmd, -1, 0, 0, -1.0f, 0.0f, 10);
     waterFftPassBarrier(cmd);
-    waterFftFusedDispatch(cmd, 0, 1, 1);
+    waterFftFusedDispatch(cmd, 0, 1, 1, -1.0f, 0.0f, 10);
     waterFftPassBarrier(cmd);
-    finalBaseLayer = 1;
 
+    // Base exact horizontal Jacobian (Jxx, Jzz) -> layer 2
+    waterFftFusedDispatch(cmd, -1, 0, 0, -1.0f, 0.0f, 11);
+    waterFftPassBarrier(cmd);
+    waterFftFusedDispatch(cmd, 0, 2, 1, -1.0f, 0.0f, 11);
+    waterFftPassBarrier(cmd);
+
+    // Detail exact slope (dSx, dSz) -> layer 3 (16m detail tile, minWaveRadius=4 -> lambda<=4m)
     if (detailVisualScale > 0.0f) {
-      waterFftFusedDispatch(cmd, -1, 0, 0, detailTexel,
-                            kWATER_FFT_DETAIL_MIN_WAVE_RADIUS);
+      waterFftFusedDispatch(cmd, -1, 0, 0, detailTexel, 4.0f, 10);
       waterFftPassBarrier(cmd);
-      waterFftFusedDispatch(cmd, 0, 2, 1, detailTexel,
-                            kWATER_FFT_DETAIL_MIN_WAVE_RADIUS);
+      waterFftFusedDispatch(cmd, 0, 3, 1, detailTexel, 4.0f, 10);
       waterFftPassBarrier(cmd);
-      finalDetailLayer = 2;
     }
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_waterFftPipeline);
+    waterFftDispatch(cmd, 1, -1, 2, 3, 0, 3, -1.0f, detailTexel,
+                     detailVisualScale, 0.0f);
+    g_waterFftWorkingLayer = 1;
   } else {
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_waterFftPipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                            g_waterFftPipelineLayout, 0u, 1u,
-                            &g_waterFftDescriptorSet, 0u, nullptr);
+    if (g_waterFftFusedPipeline != VK_NULL_HANDLE) {
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        g_waterFftFusedPipeline);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              g_waterFftPipelineLayout, 0u, 1u,
+                              &g_waterFftDescriptorSet, 0u, nullptr);
 
-    int32_t layer = 0;
-
-    waterFftDispatch(cmd, -1, layer, 0, 0, 0);
-    waterFftPassBarrier(cmd);
-    layer ^= 1;
-
-    for (uint32_t stage = 0u; stage < WATER_FFT_LOG2; ++stage) {
-      const int32_t length = static_cast<int32_t>(2u << stage);
-      waterFftDispatch(cmd, layer ^ 1, layer, length, 1, 0);
+      waterFftFusedDispatch(cmd, -1, 0, 0);
       waterFftPassBarrier(cmd);
-      layer ^= 1;
-    }
-
-    waterFftDispatch(cmd, layer ^ 1, layer, 0, 2, 0);
-    waterFftPassBarrier(cmd);
-    layer ^= 1;
-
-    for (uint32_t stage = 0u; stage < WATER_FFT_LOG2; ++stage) {
-      const int32_t length = static_cast<int32_t>(2u << stage);
-      waterFftDispatch(cmd, layer ^ 1, layer, length, 1, 1);
+      waterFftFusedDispatch(cmd, 0, 1, 1);
       waterFftPassBarrier(cmd);
-      layer ^= 1;
-    }
+      finalBaseLayer = 1;
 
-    finalBaseLayer = layer ^ 1;
-    const int32_t freeBaseLayer = finalBaseLayer ^ 1;
-    if (detailVisualScale > 0.0f) {
-      int32_t dSrc = freeBaseLayer;
-      int32_t dDst = 2;
-      auto detailDispatch = [&](int32_t src, int32_t stage, int32_t mode,
-                                int32_t axis) {
-        waterFftDispatch(cmd, src, dDst, stage, mode, axis, -1, detailTexel,
-                         0.0f, 0.0f, kWATER_FFT_DETAIL_MIN_WAVE_RADIUS);
+      if (detailVisualScale > 0.0f) {
+        waterFftFusedDispatch(cmd, -1, 0, 0, detailTexel,
+                              kWATER_FFT_DETAIL_MIN_WAVE_RADIUS);
         waterFftPassBarrier(cmd);
-        std::swap(dSrc, dDst);
-      };
+        waterFftFusedDispatch(cmd, 0, 2, 1, detailTexel,
+                              kWATER_FFT_DETAIL_MIN_WAVE_RADIUS);
+        waterFftPassBarrier(cmd);
+        finalDetailLayer = 2;
+      }
 
-      detailDispatch(-1, 0, 0, 0);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        g_waterFftPipeline);
+    } else {
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        g_waterFftPipeline);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              g_waterFftPipelineLayout, 0u, 1u,
+                              &g_waterFftDescriptorSet, 0u, nullptr);
+
+      int32_t layer = 0;
+
+      waterFftDispatch(cmd, -1, layer, 0, 0, 0);
+      waterFftPassBarrier(cmd);
+      layer ^= 1;
+
       for (uint32_t stage = 0u; stage < WATER_FFT_LOG2; ++stage) {
         const int32_t length = static_cast<int32_t>(2u << stage);
-        detailDispatch(dSrc, length, 1, 0);
+        waterFftDispatch(cmd, layer ^ 1, layer, length, 1, 0);
+        waterFftPassBarrier(cmd);
+        layer ^= 1;
       }
-      detailDispatch(dSrc, 0, 2, 0);
+
+      waterFftDispatch(cmd, layer ^ 1, layer, 0, 2, 0);
+      waterFftPassBarrier(cmd);
+      layer ^= 1;
+
       for (uint32_t stage = 0u; stage < WATER_FFT_LOG2; ++stage) {
         const int32_t length = static_cast<int32_t>(2u << stage);
-        detailDispatch(dSrc, length, 1, 1);
+        waterFftDispatch(cmd, layer ^ 1, layer, length, 1, 1);
+        waterFftPassBarrier(cmd);
+        layer ^= 1;
       }
-      finalDetailLayer = dSrc;
+
+      finalBaseLayer = layer ^ 1;
+      const int32_t freeBaseLayer = finalBaseLayer ^ 1;
+      if (detailVisualScale > 0.0f) {
+        int32_t dSrc = freeBaseLayer;
+        int32_t dDst = 2;
+        auto detailDispatch = [&](int32_t src, int32_t stage, int32_t mode,
+                                  int32_t axis) {
+          waterFftDispatch(cmd, src, dDst, stage, mode, axis, -1, detailTexel,
+                           0.0f, 0.0f, kWATER_FFT_DETAIL_MIN_WAVE_RADIUS);
+          waterFftPassBarrier(cmd);
+          std::swap(dSrc, dDst);
+        };
+
+        detailDispatch(-1, 0, 0, 0);
+        for (uint32_t stage = 0u; stage < WATER_FFT_LOG2; ++stage) {
+          const int32_t length = static_cast<int32_t>(2u << stage);
+          detailDispatch(dSrc, length, 1, 0);
+        }
+        detailDispatch(dSrc, 0, 2, 0);
+        for (uint32_t stage = 0u; stage < WATER_FFT_LOG2; ++stage) {
+          const int32_t length = static_cast<int32_t>(2u << stage);
+          detailDispatch(dSrc, length, 1, 1);
+        }
+        finalDetailLayer = dSrc;
+      }
     }
-  }
 
-  waterFftDispatch(cmd, finalBaseLayer, -1, 0, 3, 0, finalDetailLayer, -1.0f,
-                   detailTexel, detailVisualScale, 0.0f);
-  g_waterFftWorkingLayer = finalBaseLayer;
+    waterFftDispatch(cmd, finalBaseLayer, -1, 0, 3, 0, finalDetailLayer, -1.0f,
+                     detailTexel, detailVisualScale, 0.0f);
+    g_waterFftWorkingLayer = finalBaseLayer;
+  }
 
   VkImageMemoryBarrier preMip{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
   preMip.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -959,7 +1037,7 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
   preMip.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
   preMip.subresourceRange.baseMipLevel = 0u;
   preMip.subresourceRange.levelCount = WATER_FFT_SLOPE_MIPS;
-  preMip.subresourceRange.layerCount = 1u;
+  preMip.subresourceRange.layerCount = 2u;
   preMip.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   preMip.dstAccessMask =
       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -974,13 +1052,13 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
     VkImageBlit blit{};
     blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     blit.srcSubresource.mipLevel = level - 1u;
-    blit.srcSubresource.layerCount = 1u;
+    blit.srcSubresource.layerCount = 2u;
     blit.srcOffsets[0] = {0, 0, 0};
     blit.srcOffsets[1] = {static_cast<int32_t>(srcSize),
                           static_cast<int32_t>(srcSize), 1};
     blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     blit.dstSubresource.mipLevel = level;
-    blit.dstSubresource.layerCount = 1u;
+    blit.dstSubresource.layerCount = 2u;
     blit.dstOffsets[0] = {0, 0, 0};
     blit.dstOffsets[1] = {static_cast<int32_t>(dstSize),
                           static_cast<int32_t>(dstSize), 1};
@@ -997,7 +1075,7 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
     midMip.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     midMip.subresourceRange.baseMipLevel = level;
     midMip.subresourceRange.levelCount = 1u;
-    midMip.subresourceRange.layerCount = 1u;
+    midMip.subresourceRange.layerCount = 2u;
     midMip.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     midMip.dstAccessMask =
         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1015,7 +1093,7 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
   consumeBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
   consumeBarrier.subresourceRange.baseMipLevel = 0u;
   consumeBarrier.subresourceRange.levelCount = WATER_FFT_SLOPE_MIPS;
-  consumeBarrier.subresourceRange.layerCount = 1u;
+  consumeBarrier.subresourceRange.layerCount = 2u;
   consumeBarrier.srcAccessMask =
       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
   consumeBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -1054,6 +1132,10 @@ void destroyWaterFftResources() {
   if (g_waterFftSlopeSampler) {
     vkDestroySampler(g_device, g_waterFftSlopeSampler, nullptr);
     g_waterFftSlopeSampler = VK_NULL_HANDLE;
+  }
+  if (s_waterFftRayView) {
+    vkDestroyImageView(g_device, s_waterFftRayView, nullptr);
+    s_waterFftRayView = VK_NULL_HANDLE;
   }
   if (g_waterFftSlopeView) {
     vkDestroyImageView(g_device, g_waterFftSlopeView, nullptr);
@@ -1114,6 +1196,14 @@ void destroyWaterCausticMapResources() {
   if (g_waterCausticMapPipeline != VK_NULL_HANDLE) {
     vkDestroyPipeline(g_device, g_waterCausticMapPipeline, nullptr);
     g_waterCausticMapPipeline = VK_NULL_HANDLE;
+  }
+  if (g_waterCausticNeuralWeightsBuffer != VK_NULL_HANDLE) {
+    vkDestroyBuffer(g_device, g_waterCausticNeuralWeightsBuffer, nullptr);
+    g_waterCausticNeuralWeightsBuffer = VK_NULL_HANDLE;
+  }
+  if (g_waterCausticNeuralWeightsMemory != VK_NULL_HANDLE) {
+    vkFreeMemory(g_device, g_waterCausticNeuralWeightsMemory, nullptr);
+    g_waterCausticNeuralWeightsMemory = VK_NULL_HANDLE;
   }
   if (g_waterCausticResolvePipeline != VK_NULL_HANDLE) {
     vkDestroyPipeline(g_device, g_waterCausticResolvePipeline, nullptr);
@@ -1465,7 +1555,7 @@ void createWaterCausticMapResources() {
       vkFreeCommandBuffers(g_device, g_rtCommandPool, 1u, &commandBuffer);
     }
 
-    VkDescriptorSetLayoutBinding bindings[2]{};
+    VkDescriptorSetLayoutBinding bindings[3]{};
     bindings[0].binding = 0u;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     bindings[0].descriptorCount = 1u;
@@ -1474,24 +1564,30 @@ void createWaterCausticMapResources() {
     bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     bindings[1].descriptorCount = 1u;
     bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[2].binding = 2u;
+    bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    bindings[2].descriptorCount = 1u;
+    bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layoutInfo.bindingCount = 2u;
+    layoutInfo.bindingCount = 3u;
     layoutInfo.pBindings = bindings;
     check(vkCreateDescriptorSetLayout(g_device, &layoutInfo, nullptr,
                                       &g_waterCausticMapSetLayout),
           "water caustic map create descriptor set layout failed");
 
-    VkDescriptorPoolSize poolSizes[2]{};
+    VkDescriptorPoolSize poolSizes[3]{};
     poolSizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     poolSizes[0].descriptorCount = 2u;
     poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     poolSizes[1].descriptorCount = 2u;
+    poolSizes[2].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    poolSizes[2].descriptorCount = 2u;
     VkDescriptorPoolCreateInfo poolInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = 2u;
-    poolInfo.poolSizeCount = 2u;
+    poolInfo.poolSizeCount = 3u;
     poolInfo.pPoolSizes = poolSizes;
     check(vkCreateDescriptorPool(g_device, &poolInfo, nullptr,
                                  &g_waterCausticMapDescriptorPool),
@@ -1512,6 +1608,20 @@ void createWaterCausticMapResources() {
                                    &g_waterCausticResolveDescriptorSet),
           "water caustic resolve allocate descriptor set failed");
 
+    if (g_waterCausticNeuralWeightsBuffer == VK_NULL_HANDLE) {
+      const WaterCausticNeuralWeightsUbo causticWeights =
+          getTrainedWaterCausticNeuralWeights();
+      uploadDeviceLocalBufferOnce(&causticWeights,
+                                  sizeof(WaterCausticNeuralWeightsUbo),
+                                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                                  g_waterCausticNeuralWeightsBuffer,
+                                  g_waterCausticNeuralWeightsMemory);
+    }
+    VkDescriptorBufferInfo causticNnInfo{};
+    causticNnInfo.buffer = g_waterCausticNeuralWeightsBuffer;
+    causticNnInfo.offset = 0u;
+    causticNnInfo.range = sizeof(WaterCausticNeuralWeightsUbo);
+
     VkDescriptorImageInfo slopeInfo{};
     slopeInfo.sampler = g_waterFftSlopeSampler;
     slopeInfo.imageView = g_waterFftSlopeView;
@@ -1522,7 +1632,7 @@ void createWaterCausticMapResources() {
     // 焦散图 mip0 作为解析 pass 的输出（见下面的 resolve set）。
     storageInfo.imageView = g_waterCausticAccumView;
     storageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    VkWriteDescriptorSet writes[2]{};
+    VkWriteDescriptorSet writes[3]{};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].dstSet = g_waterCausticMapDescriptorSet;
     writes[0].dstBinding = 0u;
@@ -1535,7 +1645,13 @@ void createWaterCausticMapResources() {
     writes[1].descriptorCount = 1u;
     writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     writes[1].pImageInfo = &storageInfo;
-    vkUpdateDescriptorSets(g_device, 2u, writes, 0u, nullptr);
+    writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[2].dstSet = g_waterCausticMapDescriptorSet;
+    writes[2].dstBinding = 2u;
+    writes[2].descriptorCount = 1u;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[2].pBufferInfo = &causticNnInfo;
+    vkUpdateDescriptorSets(g_device, 3u, writes, 0u, nullptr);
 
     // 解析 set：binding0 = 累加图（整数采样），binding1 = 焦散图 mip0
     // 存储视图。
@@ -1547,7 +1663,7 @@ void createWaterCausticMapResources() {
     resolveOutput.sampler = VK_NULL_HANDLE;
     resolveOutput.imageView = g_waterCausticMapStorageView;
     resolveOutput.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    VkWriteDescriptorSet resolveWrites[2]{};
+    VkWriteDescriptorSet resolveWrites[3]{};
     resolveWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     resolveWrites[0].dstSet = g_waterCausticResolveDescriptorSet;
     resolveWrites[0].dstBinding = 0u;
@@ -1560,7 +1676,13 @@ void createWaterCausticMapResources() {
     resolveWrites[1].descriptorCount = 1u;
     resolveWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     resolveWrites[1].pImageInfo = &resolveOutput;
-    vkUpdateDescriptorSets(g_device, 2u, resolveWrites, 0u, nullptr);
+    resolveWrites[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    resolveWrites[2].dstSet = g_waterCausticResolveDescriptorSet;
+    resolveWrites[2].dstBinding = 2u;
+    resolveWrites[2].descriptorCount = 1u;
+    resolveWrites[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    resolveWrites[2].pBufferInfo = &causticNnInfo;
+    vkUpdateDescriptorSets(g_device, 3u, resolveWrites, 0u, nullptr);
 
     VkPushConstantRange pushRange{};
     pushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -1641,6 +1763,389 @@ void createWaterCausticMapResources() {
         error.what());
     destroyWaterCausticMapResources();
   }
+}
+
+void updateWaterVolumeLutRayDescriptor() {
+  if (g_waterVolumeLutView == VK_NULL_HANDLE ||
+      g_waterVolumeLutSampler == VK_NULL_HANDLE) {
+    return;
+  }
+  VkDescriptorImageInfo info{};
+  info.sampler = g_waterVolumeLutSampler;
+  info.imageView = g_waterVolumeLutView;
+  info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+  uint32_t updatedSets = 0u;
+  for (uint32_t i = 0u; i < RT_DESCRIPTOR_RING_SIZE; ++i) {
+    VkDescriptorSet set = g_rtDescriptorRingSets[i];
+    if (set == VK_NULL_HANDLE) {
+      continue;
+    }
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = set;
+    write.dstBinding = 109u;
+    write.descriptorCount = 1u;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &info;
+    vkUpdateDescriptorSets(g_device, 1u, &write, 0u, nullptr);
+    ++updatedSets;
+  }
+  if (g_rayTracingDescriptorSet != VK_NULL_HANDLE && updatedSets == 0u) {
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = g_rayTracingDescriptorSet;
+    write.dstBinding = 109u;
+    write.descriptorCount = 1u;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &info;
+    vkUpdateDescriptorSets(g_device, 1u, &write, 0u, nullptr);
+  }
+  g_rtDescriptorWrittenBindingCount[109u] = 1u;
+  RTLog("[WATER VOLUME LUT] bound 32x32x16 3D LUT to RT binding 109 (sets=" +
+        std::to_string(updatedSets) + ")");
+}
+
+void destroyWaterVolumeLutResources() {
+  g_waterVolumeLutAvailable.store(false);
+  if (g_waterVolumeLutPipeline != VK_NULL_HANDLE) {
+    vkDestroyPipeline(g_device, g_waterVolumeLutPipeline, nullptr);
+    g_waterVolumeLutPipeline = VK_NULL_HANDLE;
+  }
+  if (g_waterVolumeLutPipelineLayout != VK_NULL_HANDLE) {
+    vkDestroyPipelineLayout(g_device, g_waterVolumeLutPipelineLayout, nullptr);
+    g_waterVolumeLutPipelineLayout = VK_NULL_HANDLE;
+  }
+  if (g_waterVolumeLutDescriptorPool != VK_NULL_HANDLE) {
+    vkDestroyDescriptorPool(g_device, g_waterVolumeLutDescriptorPool, nullptr);
+    g_waterVolumeLutDescriptorPool = VK_NULL_HANDLE;
+    g_waterVolumeLutDescriptorSet = VK_NULL_HANDLE;
+  }
+  if (g_waterVolumeLutSetLayout != VK_NULL_HANDLE) {
+    vkDestroyDescriptorSetLayout(g_device, g_waterVolumeLutSetLayout, nullptr);
+    g_waterVolumeLutSetLayout = VK_NULL_HANDLE;
+  }
+  if (g_waterVolumeLutWeightsBuffer != VK_NULL_HANDLE) {
+    vkDestroyBuffer(g_device, g_waterVolumeLutWeightsBuffer, nullptr);
+    g_waterVolumeLutWeightsBuffer = VK_NULL_HANDLE;
+  }
+  if (g_waterVolumeLutWeightsMemory != VK_NULL_HANDLE) {
+    vkFreeMemory(g_device, g_waterVolumeLutWeightsMemory, nullptr);
+    g_waterVolumeLutWeightsMemory = VK_NULL_HANDLE;
+  }
+  if (g_waterVolumeLutSampler != VK_NULL_HANDLE) {
+    vkDestroySampler(g_device, g_waterVolumeLutSampler, nullptr);
+    g_waterVolumeLutSampler = VK_NULL_HANDLE;
+  }
+  if (g_waterVolumeLutView != VK_NULL_HANDLE) {
+    vkDestroyImageView(g_device, g_waterVolumeLutView, nullptr);
+    g_waterVolumeLutView = VK_NULL_HANDLE;
+  }
+  if (g_waterVolumeLutImage != VK_NULL_HANDLE) {
+    vkDestroyImage(g_device, g_waterVolumeLutImage, nullptr);
+    g_waterVolumeLutImage = VK_NULL_HANDLE;
+  }
+  if (g_waterVolumeLutMemory != VK_NULL_HANDLE) {
+    vkFreeMemory(g_device, g_waterVolumeLutMemory, nullptr);
+    g_waterVolumeLutMemory = VK_NULL_HANDLE;
+  }
+}
+
+void createWaterVolumeLutResources() {
+  if (g_waterVolumeLutAvailable.load()) {
+    return;
+  }
+  if (g_cameraUboBuffer == VK_NULL_HANDLE) {
+    RTLog("[WATER VOLUME LUT] camera UBO unavailable; disabled");
+    return;
+  }
+  try {
+    VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    imageInfo.imageType = VK_IMAGE_TYPE_3D;
+    imageInfo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    imageInfo.extent = {32u, 32u, 16u};
+    imageInfo.mipLevels = 1u;
+    imageInfo.arrayLayers = 1u;
+    imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    check(vkCreateImage(g_device, &imageInfo, nullptr, &g_waterVolumeLutImage),
+          "water volume lut create image failed");
+
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(g_device, g_waterVolumeLutImage, &req);
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = findMemoryType(
+        g_physicalDevice, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    check(vkAllocateMemory(g_device, &alloc, nullptr, &g_waterVolumeLutMemory),
+          "water volume lut alloc image failed");
+    check(vkBindImageMemory(g_device, g_waterVolumeLutImage,
+                            g_waterVolumeLutMemory, 0u),
+          "water volume lut bind image failed");
+
+    VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    viewInfo.image = g_waterVolumeLutImage;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_3D;
+    viewInfo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    viewInfo.subresourceRange.baseMipLevel = 0u;
+    viewInfo.subresourceRange.levelCount = 1u;
+    viewInfo.subresourceRange.baseArrayLayer = 0u;
+    viewInfo.subresourceRange.layerCount = 1u;
+    check(vkCreateImageView(g_device, &viewInfo, nullptr, &g_waterVolumeLutView),
+          "water volume lut create view failed");
+
+    VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    samplerInfo.magFilter = VK_FILTER_LINEAR;
+    samplerInfo.minFilter = VK_FILTER_LINEAR;
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.minLod = 0.0f;
+    samplerInfo.maxLod = 0.0f;
+    check(vkCreateSampler(g_device, &samplerInfo, nullptr, &g_waterVolumeLutSampler),
+          "water volume lut create sampler failed");
+
+    {
+      VkCommandBufferAllocateInfo cmdAlloc{
+          VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+      cmdAlloc.commandPool = g_rtCommandPool;
+      cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      cmdAlloc.commandBufferCount = 1u;
+      VkCommandBuffer cmd = VK_NULL_HANDLE;
+      check(vkAllocateCommandBuffers(g_device, &cmdAlloc, &cmd),
+            "water volume lut init cmd alloc failed");
+      VkCommandBufferBeginInfo begin{
+          VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+      check(vkBeginCommandBuffer(cmd, &begin),
+            "water volume lut init cmd begin failed");
+
+      VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+      barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.image = g_waterVolumeLutImage;
+      barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      barrier.subresourceRange.baseMipLevel = 0u;
+      barrier.subresourceRange.levelCount = 1u;
+      barrier.subresourceRange.baseArrayLayer = 0u;
+      barrier.subresourceRange.layerCount = 1u;
+      barrier.srcAccessMask = 0u;
+      barrier.dstAccessMask =
+          VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+      vkCmdPipelineBarrier(
+          cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+              VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+          0u, 0u, nullptr, 0u, nullptr, 1u, &barrier);
+      check(vkEndCommandBuffer(cmd), "water volume lut init cmd end failed");
+
+      VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+      submit.commandBufferCount = 1u;
+      submit.pCommandBuffers = &cmd;
+      check(vkQueueSubmit(g_queue, 1u, &submit, VK_NULL_HANDLE),
+            "water volume lut init submit failed");
+      check(vkQueueWaitIdle(g_queue),
+            "water volume lut init wait idle failed");
+      vkFreeCommandBuffers(g_device, g_rtCommandPool, 1u, &cmd);
+    }
+
+    {
+      const WaterVolumeNeuralWeightsUbo weights =
+          getTrainedWaterVolumeNeuralWeights();
+      VkBufferCreateInfo bufInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+      bufInfo.size = sizeof(WaterVolumeNeuralWeightsUbo);
+      bufInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+      bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+      check(vkCreateBuffer(g_device, &bufInfo, nullptr,
+                           &g_waterVolumeLutWeightsBuffer),
+            "water volume lut weights buffer failed");
+      VkMemoryRequirements wReq{};
+      vkGetBufferMemoryRequirements(g_device, g_waterVolumeLutWeightsBuffer,
+                                    &wReq);
+      VkMemoryAllocateInfo wAlloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      wAlloc.allocationSize = wReq.size;
+      wAlloc.memoryTypeIndex = findMemoryType(
+          g_physicalDevice, wReq.memoryTypeBits,
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+      check(vkAllocateMemory(g_device, &wAlloc, nullptr,
+                             &g_waterVolumeLutWeightsMemory),
+            "water volume lut weights memory failed");
+      check(vkBindBufferMemory(g_device, g_waterVolumeLutWeightsBuffer,
+                               g_waterVolumeLutWeightsMemory, 0u),
+            "water volume lut weights bind failed");
+      void *mapped = nullptr;
+      check(vkMapMemory(g_device, g_waterVolumeLutWeightsMemory, 0u,
+                        sizeof(WaterVolumeNeuralWeightsUbo), 0u, &mapped),
+            "water volume lut weights map failed");
+      std::memcpy(mapped, &weights, sizeof(WaterVolumeNeuralWeightsUbo));
+      vkUnmapMemory(g_device, g_waterVolumeLutWeightsMemory);
+    }
+
+    VkDescriptorSetLayoutBinding bindings[3]{};
+    bindings[0].binding = 0u;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    bindings[0].descriptorCount = 1u;
+    bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[1].binding = 1u;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    bindings[1].descriptorCount = 1u;
+    bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[2].binding = 2u;
+    bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[2].descriptorCount = 1u;
+    bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+    VkDescriptorSetLayoutCreateInfo layoutInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    layoutInfo.bindingCount = 3u;
+    layoutInfo.pBindings = bindings;
+    check(vkCreateDescriptorSetLayout(g_device, &layoutInfo, nullptr,
+                                      &g_waterVolumeLutSetLayout),
+          "water volume lut set layout failed");
+
+    VkDescriptorPoolSize poolSizes[2]{
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u},
+    };
+    VkDescriptorPoolCreateInfo poolInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    poolInfo.maxSets = 1u;
+    poolInfo.poolSizeCount = 2u;
+    poolInfo.pPoolSizes = poolSizes;
+    check(vkCreateDescriptorPool(g_device, &poolInfo, nullptr,
+                                 &g_waterVolumeLutDescriptorPool),
+          "water volume lut descriptor pool failed");
+
+    VkDescriptorSetAllocateInfo setAlloc{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    setAlloc.descriptorPool = g_waterVolumeLutDescriptorPool;
+    setAlloc.descriptorSetCount = 1u;
+    setAlloc.pSetLayouts = &g_waterVolumeLutSetLayout;
+    check(vkAllocateDescriptorSets(g_device, &setAlloc,
+                                   &g_waterVolumeLutDescriptorSet),
+          "water volume lut descriptor set failed");
+
+    VkDescriptorBufferInfo camInfo{g_cameraUboBuffer, 0u, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo nnInfo{g_waterVolumeLutWeightsBuffer, 0u,
+                                  sizeof(WaterVolumeNeuralWeightsUbo)};
+    VkDescriptorImageInfo outInfo{};
+    outInfo.imageView = g_waterVolumeLutView;
+    outInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+    VkWriteDescriptorSet writes[3]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = g_waterVolumeLutDescriptorSet;
+    writes[0].dstBinding = 0u;
+    writes[0].descriptorCount = 1u;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[0].pBufferInfo = &camInfo;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = g_waterVolumeLutDescriptorSet;
+    writes[1].dstBinding = 1u;
+    writes[1].descriptorCount = 1u;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[1].pBufferInfo = &nnInfo;
+    writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[2].dstSet = g_waterVolumeLutDescriptorSet;
+    writes[2].dstBinding = 2u;
+    writes[2].descriptorCount = 1u;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[2].pImageInfo = &outInfo;
+    vkUpdateDescriptorSets(g_device, 3u, writes, 0u, nullptr);
+
+    VkPipelineLayoutCreateInfo pipeLayoutInfo{
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pipeLayoutInfo.setLayoutCount = 1u;
+    pipeLayoutInfo.pSetLayouts = &g_waterVolumeLutSetLayout;
+    check(vkCreatePipelineLayout(g_device, &pipeLayoutInfo, nullptr,
+                                 &g_waterVolumeLutPipelineLayout),
+          "water volume lut pipeline layout failed");
+
+    const std::vector<uint8_t> code = loadSpv("shaders/water_volume_lut.comp.spv");
+    VkShaderModule mod = createShaderModule(g_device, code);
+    try {
+      VkPipelineShaderStageCreateInfo stage{
+          VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+      stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+      stage.module = mod;
+      stage.pName = "main";
+      VkComputePipelineCreateInfo pipeInfo{
+          VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+      pipeInfo.stage = stage;
+      pipeInfo.layout = g_waterVolumeLutPipelineLayout;
+      check(vkCreateComputePipelines(g_device, getSharedPipelineCache(), 1u,
+                                     &pipeInfo, nullptr,
+                                     &g_waterVolumeLutPipeline),
+            "water volume lut pipeline failed");
+    } catch (...) {
+      vkDestroyShaderModule(g_device, mod, nullptr);
+      throw;
+    }
+    vkDestroyShaderModule(g_device, mod, nullptr);
+
+    g_waterVolumeLutAvailable.store(true);
+    updateWaterVolumeLutRayDescriptor();
+    RTLog("[WATER VOLUME LUT] 32x32x16 RGBA16F neural LUT created");
+  } catch (const std::exception &error) {
+    RTLog(std::string("[WATER VOLUME LUT] creation failed: ") + error.what());
+    destroyWaterVolumeLutResources();
+  }
+}
+
+void recordWaterVolumeLut(VkCommandBuffer cmd) {
+  if (cmd == VK_NULL_HANDLE || !g_waterVolumeLutAvailable.load() ||
+      g_waterVolumeLutPipeline == VK_NULL_HANDLE ||
+      g_waterVolumeLutPipelineLayout == VK_NULL_HANDLE ||
+      g_waterVolumeLutDescriptorSet == VK_NULL_HANDLE ||
+      g_waterVolumeLutImage == VK_NULL_HANDLE ||
+      g_cameraUboMapped == nullptr) {
+    return;
+  }
+
+  static uint32_t s_warmupFrames = 0u;
+  const bool warmup = s_warmupFrames < 2u;
+  if (warmup) {
+    ++s_warmupFrames;
+  }
+
+  CameraUBO *ubo = static_cast<CameraUBO *>(g_cameraUboMapped);
+  if (!warmup && ubo->weatherParams[2] > 1.5f) {
+    return;
+  }
+
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                    g_waterVolumeLutPipeline);
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                          g_waterVolumeLutPipelineLayout, 0u, 1u,
+                          &g_waterVolumeLutDescriptorSet, 0u, nullptr);
+  vkCmdDispatch(cmd, 4u, 4u, 4u);
+
+  VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+  barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.image = g_waterVolumeLutImage;
+  barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  barrier.subresourceRange.baseMipLevel = 0u;
+  barrier.subresourceRange.levelCount = 1u;
+  barrier.subresourceRange.baseArrayLayer = 0u;
+  barrier.subresourceRange.layerCount = 1u;
+  barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(
+      cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      0u, 0u, nullptr, 0u, nullptr, 1u, &barrier);
 }
 
 // ===========================================================================
@@ -1833,15 +2338,18 @@ void recordWaterCausticMap(VkCommandBuffer cmd) {
 
   // 2026-11-01：一次 dispatch 出两层（z = 0 折射 / 1 反射）。
   // params.y = 折射参考深度，params.z = 反射参考高度，params.w = 色散强度。
+  const int causticWaveShape = g_waterFftWaveShape.load();
   WaterCausticMapPushConstants push{};
   push.sunDirection[0] = sunX;
   push.sunDirection[1] = sunY;
   push.sunDirection[2] = sunZ;
   push.sunDirection[3] = 0.0f;
   push.params[0] = tilePeriod;
-  push.params[1] = WATER_CAUSTIC_MAP_REFERENCE_DEPTH;
+  // 2026-12-14 HPWater 焦散重做：新液态波面聚焦甜区 2.35m（旧 1.0m 仅适配高斜率碎噪 Phillips）；
+  // params[3] = 1.0 启用 HPWater 同源泼溅 + À-trous 保边解析（经典原版仍走 0.0）。
+  push.params[1] = (causticWaveShape == 0) ? WATER_CAUSTIC_MAP_REFERENCE_DEPTH : 2.35f;
   push.params[2] = WATER_REFLECT_CAUSTIC_MAP_HEIGHT;
-  push.params[3] = 0.45f;
+  push.params[3] = (causticWaveShape == 0) ? 0.0f : 1.0f;
 
   const uint32_t causticGroups = (WATER_CAUSTIC_MAP_RESOLUTION + 7u) / 8u;
   // 2026-11-21 性能优先：WATER_REFLECT_CAUSTIC_ENABLED=false（Remix

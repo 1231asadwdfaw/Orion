@@ -25,7 +25,7 @@
 #ifndef WATER_WAVE_FIELD_NO_DESCRIPTORS
 layout(binding = 33, set = 0) uniform sampler2DArray waterSimulationState;
 
-layout(binding = 59, set = 0) uniform sampler2D waterFftSlope;
+layout(binding = 59, set = 0) uniform sampler2DArray waterFftSlope;
 #endif
 #if !defined(WATER_WAVE_FIELD_NO_DESCRIPTORS)
 #define WATER_WAVES_FFT_SWELL 1
@@ -306,6 +306,14 @@ const float WATER_FFT_DETAIL_WEIGHT = 0.90;
 // 总增益：海况默认从"中浪"降到"微风"。
 const float WATER_FFT_TOTAL_GAIN = 0.62;
 
+// Layer 1 shares the exact world phase of the long-wave slope.
+vec4 waterSwellMoments(vec2 xz, float lod)
+{
+    float timeSec = uintBitsToFloat(cam.padding) * clamp(cam.waterFftParams.w, 0.0, 4.0);
+    vec2 uv = fract(xz / max(cam.waterFftParams.x, 1e-3) - windDirXZ() * 0.0629 * timeSec);
+    return textureLod(waterFftSlope, vec3(uv, 1.0), clamp(lod, 0.0, 9.0));
+}
+
 // horizonFade = HORIZON_WAVE_FADE = 1 − exp(−4·|NoV|)，由调用方按
 // 相机→水面的视线与竖直方向的夹角算好传入（NoV = 该夹角的余弦 = |viewDir.y|）。
 // waveLod = 上面算好的 mip 级（0 = 最清，8 = 最糊）。
@@ -324,16 +332,18 @@ vec2 waterFftSwellSlope(vec2 worldXZ, float horizonFade, float waveLod)
     // 长波级（128 格）：谱的低频段。
     vec2 uvSwell = fract(worldXZ / tilePeriod + drift);
     vec2 swellSlope =
-        textureLod(waterFftSlope, uvSwell, clamp(waveLod, 0.0, 9.0)).rg;
+        textureLod(waterFftSlope, vec3(uvSwell, 0.0), clamp(waveLod, 0.0, 9.0)).rg;
 
-    // 短波级（32 格）：同一张图的 .ba 通道，宿主按 detail band 单独算过。
+    // 短波级：新波面模式（tilePeriod >= 24）用 16m 形成精确 2:1 级联（零接缝、去 10m 重复）；
+    // 经典原版（tilePeriod < 24）保持原 32m 级联不变。
+    const float activeDetailTile = (tilePeriod >= 24.0) ? 16.0 : WATER_FFT_DETAIL_TILE;
     const float detailLod = clamp(
-        waveLod + log2(max(tilePeriod / WATER_FFT_DETAIL_TILE, 1.0e-4)),
+        waveLod + log2(max(tilePeriod / activeDetailTile, 1.0e-4)),
         0.0,
         9.0);
-    vec2 detailUv = fract(worldXZ / WATER_FFT_DETAIL_TILE + drift * 1.7);
+    vec2 detailUv = fract(worldXZ / activeDetailTile + drift * 1.45);
     vec2 detailSlope =
-        textureLod(waterFftSlope, detailUv, detailLod).ba;
+        textureLod(waterFftSlope, vec3(detailUv, 0.0), detailLod).ba;
 
 #if WATER_FFT_CASCADE_BALANCE
     // 2026-11-20：权重改由 GUI 驱动（设置页「涌浪权重 / 短波权重」）：
@@ -350,73 +360,95 @@ vec2 waterFftSwellSlope(vec2 worldXZ, float horizonFade, float waveLod)
     {
         detailWeight = WATER_FFT_DETAIL_WEIGHT;
     }
-    return (
-        swellSlope * swellWeight +
-        detailSlope * detailWeight
-    ) * (WATER_FFT_TOTAL_GAIN * horizonFade);
+    // The projected mip already filters unresolved slopes. Preserve the
+    // resolved swell at grazing angles without reviving short-wave aliasing.
+    // Smooth max(horizonFade, 0.50) over [0.38, 0.62].
+#ifndef WATER_KEEP_DISTANT_SWELL
+#define WATER_KEEP_DISTANT_SWELL 1
+#endif
+#if WATER_KEEP_DISTANT_SWELL
+    float blendWidth = max(0.12 - abs(horizonFade - 0.50), 0.0);
+    float swellFade = max(horizonFade, 0.50) + blendWidth * blendWidth / 0.48;
+    // Retain only resolved detail at grazing angles. The projected mip
+    // still removes subpixel waves, including the entire band at the horizon.
+    float detailFade = horizonFade + 0.25 * (1.0 - smoothstep(0.0, 0.55, horizonFade));
+    return (swellSlope * (swellWeight * swellFade) +
+            detailSlope * (detailWeight * detailFade)) * WATER_FFT_TOTAL_GAIN;
+#else
+    return (swellSlope * swellWeight + detailSlope * detailWeight)
+        * (WATER_FFT_TOTAL_GAIN * horizonFade);
+#endif
 #else
     return (swellSlope + detailSlope) * horizonFade;
 #endif
 }
 
-// ── 2026-11-15 程序化微波细法线层（用户要求新增；见文件头契约更新）──
-//
-// 背景：FFT 细节瓦片 512² / 32 格，谱 Nyquist 把可表示的最细波限制在
-// ~0.32 格 —— 更细的碎浪微法线（0.2~0.5 格的闪烁颗粒）数据里没有 ⇒ 近看
-// 水面仍偏"CG 光滑"。本层在斜率空间加**两层解析 value-noise 梯度**
-// （waterSundialValueNoise：pcg2d hash + 解析导数，零纹理采样），特征尺度
-// 在 FFT Nyquist 之下，填补微波段。只在完整波面路径启用（classify 降本
-// 路径直接调 Capped 变体、不经过 waterNaturalWaveGradient，不付这层）。
-//
-// 消隐：按 waveLod（屏幕足迹）衰减 —— 足迹逼近微波尺度（~0.6 格/px）整层
-// 收掉，防远处噪点与逐帧闪烁；波幅旋钮 cam.waterFftParams.y = 0 时恒 0。
-// 强度定标：value-noise 梯度 |g|~O(1)，两层合成 ~6.8×O(1)，系数 0.006 把
-// 微斜率压到 ~0.04（约 FFT 涌浪斜率的 1/5）—— 观感偏弱/偏强改这个系数。
+// Short wind ripples. Differentiate a compact 2D simplex kernel directly:
+// d(w^4 * dot(g,r)) = w^3 * (w*g - 8*r*dot(g,r)). No texture reads.
+vec2 waterRippleCorner(ivec2 cell, vec2 r)
+{
+    float x = 2.0 * waterSundialHash(cell) - 1.0;
+    vec2 g = vec2(x - floor(x + 0.5), abs(x) - 0.5);
+    float w = max(0.5 - dot(r, r), 0.0);
+    return (w * w * w) * (w * g - (8.0 * dot(g, r)) * r);
+}
+
+vec2 waterRippleGradient(vec2 p)
+{
+    const float F = 0.366025404;
+    const float G = 0.211324865;
+    vec2 cell = floor(p + (p.x + p.y) * F);
+    vec2 a = (p - cell) + (cell.x + cell.y) * G;
+    ivec2 offset = a.x > a.y ? ivec2(1,0) : ivec2(0,1);
+    ivec2 c = ivec2(cell);
+    return waterRippleCorner(c, a)
+         + waterRippleCorner(c + offset, a - vec2(offset) + G)
+         + waterRippleCorner(c + ivec2(1), a - (1.0 - 2.0 * G));
+}
+
 vec2 waterFftMicroSlope(vec2 worldXZ, float waveLod)
 {
-    const float amplitude = cam.waterFftParams.y;
-    if(amplitude <= 0.0)
-    {
-        return vec2(0.0);
-    }
-    // lod > 1.2 ⇒ 足迹 ≥ ~0.6 格/px，微波已低于像素 ⇒ 收掉（顺带省 hash）。
-    if(waveLod > 1.2)
-    {
-        return vec2(0.0);
-    }
-    // lod 0（0.25 格/px）全量，lod 1.2 收到 ~0.15。
-    const float fade = exp2(-max(waveLod, 0.0) * 2.5);
+    float amplitude = cam.waterFftParams.y;
+    float footprint = exp2(waveLod) * (cam.waterFftParams.x / 512.0);
+    if(amplitude <= 0.0 || footprint >= 0.18) return vec2(0.0);
 
-    const float speedMul = clamp(cam.waterFftParams.w, 0.0, 4.0);
-    const float waveTime = uintBitsToFloat(cam.padding) * speedMul;
-
-    // 两层：旋转错开 + 不同漂移速度/方向，避免同向对齐的"条纹感"。
-    // 世界斜率 = 噪声梯度（cell 单位）/ cellSize；权重 1 : 0.55。
-    const float c1 = cos(0.6109);
-    const float s1 = sin(0.6109);
-    const float c2 = cos(-1.9387);
-    const float s2 = sin(-1.9387);
-
-    vec2 total = vec2(0.0);
+    float speedMul = clamp(cam.waterFftParams.w, 0.0, 4.0);
+    float waveTime = uintBitsToFloat(cam.padding) * speedMul;
+    vec2 wind = windDirXZ();
+    mat2 basis = mat2(wind, vec2(-wind.y, wind.x));
+    vec2 local = transpose(basis) * worldXZ;
+    // Crests are longer across the wind. Apply the transpose Jacobian
+    // to each derivative before mixing it with the world-space FFT slope.
+    vec2 axis = vec2(1.0, 0.44);
+    vec2 p = (local - vec2(0.34, 0.0) * waveTime) * (axis / 0.40);
+    vec2 broad = axis * waterRippleGradient(p);
+    float resolved = 1.0 - smoothstep(0.045, 0.18, footprint);
+    vec2 total = broad * (3.25 * resolved);
+    if(footprint < 0.082)
     {
-        const float cellSize = 0.30;
-        const vec2 p =
-            mat2(c1, -s1, s1, c1) * (worldXZ / cellSize) +
-            waveTime * vec2(0.13, 0.07);
-        const ivec2 cell = ivec2(floor(p));
-        const vec3 n = waterSundialValueNoise(cell, p - vec2(cell));
-        total += n.yz * (1.0 / cellSize);
+        // A slightly oblique, slower band breaks up long straight highlights.
+        mat2 crossWind = mat2(0.96, 0.28, -0.28, 0.96);
+        vec2 narrow = vec2(1.0, 0.62);
+        vec2 q = (transpose(crossWind) * local - vec2(0.21, 0.0) * waveTime)
+               * (narrow / 0.18) + vec2(17.2, 53.7);
+        float fine = 1.0 - smoothstep(0.022, 0.082, footprint);
+        total += crossWind * (narrow * waterRippleGradient(q)) * (1.65 * fine);
     }
+    total = basis * total;
+    // Same gust clock as the foliage, applied only to resolved micro waves.
+#ifndef WATER_WIND_MICRO
+#define WATER_WIND_MICRO 1
+#endif
+    float rippleGain = 1.0;
+#if WATER_WIND_MICRO
+    float gust = windGust();
+    if(gust > 0.001 && speedMul > 0.0)
     {
-        const float cellSize = 0.16;
-        const vec2 p =
-            mat2(c2, -s2, s2, c2) * (worldXZ / cellSize) +
-            waveTime * vec2(-0.09, 0.16);
-        const ivec2 cell = ivec2(floor(p));
-        const vec3 n = waterSundialValueNoise(cell, p - vec2(cell));
-        total += n.yz * (0.55 / cellSize);
+        float gustPatch = windGustField(worldXZ, uintBitsToFloat(cam.padding));
+        rippleGain += gust * min(windStrength(), 1.5) * (gustPatch - 0.38);
     }
-    return total * (0.006 * amplitude * fade);
+#endif
+    return total * (amplitude * rippleGain);
 }
 #endif
 // ---------------------------------------------------------------------------
@@ -466,11 +498,12 @@ vec2 waterNaturalWaveGradient(vec2 worldXZ, out float cameraDistance, float hori
         horizonFade,
         waveLod
     );
-#if WATER_WAVES_FFT_SWELL
-    // 2026-11-15：程序化微波细法线层（waterFftMicroSlope）。只在完整波面
-    // 路径加 —— classify 降本路径调的是上面的 Capped 变体，微波层不参与
-    // 界面能量 march，符合"第 3/4 八度在 Beer-Lambert 积分里不可见"的
-    // 既有降本口径。
+// 2026-12-14 HPWater 液态波面重做：关闭无条件叠在近景的 Simplex 碎噪微纹层
+// （此前 0.40m/0.18m 系数 3.25+1.65 会把所有波面糊成磨砂塑料膜）。回退：置 1。
+#ifndef WATER_LEGACY_MICRO_NOISE
+#define WATER_LEGACY_MICRO_NOISE 0
+#endif
+#if WATER_WAVES_FFT_SWELL && WATER_LEGACY_MICRO_NOISE
     slope += waterFftMicroSlope(worldXZ, waveLod);
 #endif
     return slope;

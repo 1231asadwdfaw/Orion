@@ -167,6 +167,16 @@ vec3 evaluateDirectSunLightingInMedium(
             hitAlbedo
         );
 
+    vec3 effHitAlbedo = hitAlbedo;
+#if ORION_SUBMERGED_MATERIAL_PHYSICS
+    // 2026-12-06 Item 12: Underwater surfaces see Water(1.333) -> Solid interface,
+    // dropping dielectric F0 (e.g. stone 0.04 -> 0.0035) and deepening porous albedo.
+    if(startInWater && metallic < 0.5)
+    {
+        F0 = computeSubmergedDielectricF0(F0);
+        effHitAlbedo = computeSubmergedAlbedo(hitAlbedo, hitRoughness);
+    }
+#endif
 
     float roughness =
         clamp(
@@ -185,7 +195,8 @@ vec3 evaluateDirectSunLightingInMedium(
             metallic,
             roughness,
             NdotV,
-            false
+            false,
+            f0MetalCode
         );
 
 
@@ -194,7 +205,7 @@ vec3 evaluateDirectSunLightingInMedium(
     // Only replace Lambert NdotL with Burley angular response.
     vec3 diffuseTerm =
         bsdf.kD *
-        hitAlbedo *
+        effHitAlbedo *
         BSDF_SUN_DIFFUSE_SCALE *
         evaluateBurleyDiffuseAngular(
             N,

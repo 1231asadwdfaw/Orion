@@ -69,10 +69,22 @@ layout(push_constant) uniform SparseMaskPush
     uint pad2;
 } pc;
 // 与 rt_test.rgen 的 vptSparseBlueNoiseThreshold 逐行相同。
+// 2026-12-16 Batch 6: 每 64 帧周期对 128x128 蓝噪声瓦片做互质环面平移（47, 79），
+// 保留 64 帧窗内 100% 3D 时空蓝噪声同时彻底消除 lag=64 相关峰（0.1014 -> ~0）。
+// 回退：-DBLUENOISE_64_CYCLE_DECORR=0。
+#ifndef BLUENOISE_64_CYCLE_DECORR
+#define BLUENOISE_64_CYCLE_DECORR 1
+#endif
 float sparseBlueNoiseThreshold(uvec2 pixelCoord, uint frameIdx)
 {
+#if BLUENOISE_64_CYCLE_DECORR
+    const uint cycle = frameIdx >> 6u;
+    const uint x = (pixelCoord.x + cycle * 47u) & 127u;
+    const uint y = (pixelCoord.y + cycle * 79u) & 127u;
+#else
     const uint x = pixelCoord.x & 127u;
     const uint y = pixelCoord.y & 127u;
+#endif
     const uint layer = frameIdx & 63u;
     const uint byteIndex = 16384u * layer + 128u * y + x;
     const uint word = blueNoise.words[byteIndex >> 2u];

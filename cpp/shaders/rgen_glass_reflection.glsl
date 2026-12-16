@@ -12,6 +12,49 @@
 #define ORION_GLASS_REFL_CLUSTER_ESCAPE 1
 #endif
 
+vec3 evaluateGlassWaterWaveNormal(vec3 hitPos, vec3 geoNormal, vec3 rayDir)
+{
+    vec3 geoFaceN = (dot(geoNormal, rayDir) > 0.0) ? -geoNormal : geoNormal;
+    if(abs(geoFaceN.y) <= 0.5)
+    {
+        return geoFaceN;
+    }
+    const vec3 toWater = hitPos - cam.viewInverse[3].xyz;
+    const float distCam = max(length(toWater), 1.0e-3);
+    const float noV = abs(toWater.y) / distCam;
+    const float horizonFade = 1.0 - exp(-4.0 * noV);
+    const float projScale = float(gl_LaunchSizeEXT.y) /
+        (2.0 * max(tan(cam.cameraParams.z * 0.5), 0.05));
+    const float waveLod = waterFftSlopeLodFromProj(hitPos, distCam, projScale);
+    float dummyCamDist = 0.0;
+    const vec2 natSlope = waterNaturalWaveGradient(
+        hitPos.xz, dummyCamDist, horizonFade, waveLod);
+    float stateMask = 0.0;
+    const vec2 intSlope = waterInteractionSlope(hitPos.xz, stateMask);
+    const float elevMatch = 1.0 - smoothstep(
+        0.65, 1.50, abs(hitPos.y - cam.waterSimSurfaceAndOrigin.x));
+    const vec2 grad = waterBlendWaveSlopes(
+        natSlope,
+        intSlope * (stateMask * elevMatch),
+        waterWaveBlendMode());
+    const vec3 rawWaveN = normalize(vec3(-grad.x, 1.0, -grad.y));
+    const float waveWeight = smoothstep(0.55, 0.88, abs(geoFaceN.y));
+    vec3 n = normalize(mix(geoFaceN, (geoFaceN.y < 0.0) ? -rawWaveN : rawWaveN, waveWeight));
+    if(dot(n, geoFaceN) < 0.0)
+    {
+        n = -n;
+    }
+    const float ndotv = dot(n, -rayDir);
+    const float kMinNoV = 0.025;
+    if(ndotv < kMinNoV)
+    {
+        const float gdotv = max(dot(geoFaceN, -rayDir), kMinNoV);
+        const float tBend = clamp((kMinNoV - ndotv) / max(gdotv - ndotv, 1.0e-4), 0.0, 1.0);
+        n = normalize(mix(n, geoFaceN, tBend));
+    }
+    return n;
+}
+
 
 vec3 traceGlassSceneReflectionOneRay(
     vec3 glassSurfacePosition,
@@ -33,10 +76,21 @@ vec3 traceGlassSceneReflectionOneRay(
 
     const float glassReflCamDist =
         length(glassSurfacePosition - cam.viewInverse[3].xyz);
-    // 2026-11-29 (Batch AW): 堆叠玻璃群内部反射允许 3 步有效穿透并免费跳过共面，
-    // 耗尽时补一发 0x04u 不透明/天空逃逸射线，彻底消除玻璃簇反射变黑。
+    // 2026-11-29 (Batch AW) + 2026-12-13 (R10-6): 玻璃反射步数恢复距相机分级
+    // （<24m:3 / 24~64m:2 / >=64m:1），远景摩天楼配合 ORION_GLASS_REFL_CLUSTER_ESCAPE
+    // 0x04u 逃逸射线绝不发黑，显著压降城景 k1 玻璃反射开销。回退：置 ORION_GLASS_REFL_LOD_R10 0。
+#ifndef ORION_GLASS_REFL_LOD_R10
+#define ORION_GLASS_REFL_LOD_R10 1
+#endif
+#if ORION_GLASS_REFL_LOD_R10
+    const int glassReflTierSteps =
+        (glassReflCamDist < 24.0) ? 3 : ((glassReflCamDist < 64.0) ? 2 : 1);
+    const int maxGlassReflectSteps =
+        (cam.frameCount != 0xFFFFFFFFu) ? glassReflTierSteps : 0;
+#else
     const int maxGlassReflectSteps =
         (cam.frameCount != 0xFFFFFFFFu) ? 3 : 0;
+#endif
 
     vec3 currentOrigin =
         glassSurfacePosition + N * 0.002 + reflectionDirection * 0.001;
@@ -173,6 +227,42 @@ vec3 traceGlassSceneReflectionOneRay(
                 rrGlassReflectionDemodValid = true;
             }
 
+            float reflSkyOpen = 0.0;
+            if(hitNormal.y < -0.25)
+            {
+                reflSkyOpen = 0.0;
+            }
+#if ORION_OPAQUE_VIS_FASTPATH && !defined(ORION_K2I_COMPOSE_COMPUTE)
+            else
+            {
+                rayQueryEXT reflSkyQ;
+                rayQueryInitializeEXT(
+                    reflSkyQ,
+                    topLevelAS,
+                    gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                    0x04u,
+                    hitPos + hitNormal * 0.05,
+                    0.02,
+                    normalize(hitNormal * 0.35 + vec3(0.0, 0.85, 0.0)),
+                    40.0
+                );
+                while(rayQueryProceedEXT(reflSkyQ)) {}
+                if(rayQueryGetIntersectionTypeEXT(reflSkyQ, true) ==
+                   gl_RayQueryCommittedIntersectionNoneEXT)
+                {
+                    reflSkyOpen = 1.0;
+                }
+                else
+                {
+                    reflSkyOpen = 0.0;
+                }
+            }
+#else
+            else
+            {
+                reflSkyOpen = 0.35;
+            }
+#endif
             const vec3 reflSkyZenith =
                 samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
             vec3 reflSkyHemiDir =
@@ -189,8 +279,9 @@ vec3 traceGlassSceneReflectionOneRay(
                 clamp(hitNormal.y * 0.5 + 0.5, 0.0, 1.0));
             const vec3 reflIndirect =
                 hitAlbedo * (
-                    reflSkyGi * (0.55 * 1.8 * 0.60) * reflHemiLift +
-                    evaluateDeterministicIndirectAmbient(hitNormal, 0.60)
+                    reflSkyGi * (0.55 * 1.8 * reflSkyOpen) * reflHemiLift +
+                    evaluateDeterministicIndirectAmbient(hitNormal, reflSkyOpen) *
+                        mix(0.15, 1.0, reflSkyOpen)
                 );
 
             // 2026-11-27: 玻璃反射禁用 SHaRC 短窗有噪缓存查询，统一走 100% 确定性着色，
@@ -227,21 +318,43 @@ vec3 traceGlassSceneReflectionOneRay(
         else if(hitMatId < 2.5)
         {
             vec3 waterNormal =
-                dot(hitNormal, currentDirection) > 0.0
-                    ? -hitNormal
-                    : hitNormal;
+                evaluateGlassWaterWaveNormal(hitPos, hitNormal, currentDirection);
             float waterCos =
                 clamp(-dot(currentDirection, waterNormal), 0.0, 1.0);
             float waterF = fresnelSchlickScalar(waterCos, 0.02);
             vec3 waterMirrorDir =
                 normalize(reflect(currentDirection, waterNormal));
+            float waterReflSkyOpen = 1.0;
+#if ORION_OPAQUE_VIS_FASTPATH && !defined(ORION_K2I_COMPOSE_COMPUTE)
+            {
+                rayQueryEXT wReflSkyQ;
+                rayQueryInitializeEXT(
+                    wReflSkyQ,
+                    topLevelAS,
+                    gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                    0x04u,
+                    hitPos + vec3(0.0, 0.05, 0.0),
+                    0.02,
+                    vec3(0.0, 1.0, 0.0),
+                    40.0
+                );
+                while(rayQueryProceedEXT(wReflSkyQ)) {}
+                if(rayQueryGetIntersectionTypeEXT(wReflSkyQ, true) !=
+                   gl_RayQueryCommittedIntersectionNoneEXT)
+                {
+                    waterReflSkyOpen = 0.0;
+                }
+            }
+#endif
             vec3 waterReflSky = mix(
-                waterScatterColorAt(hitPos.xz) * getSurfaceAmbientRadiance() * 0.6,
-                samplePhysicalClearSkyForAerialPerspective(waterMirrorDir),
+                waterScatterColorAt(hitPos.xz) * getSurfaceAmbientRadiance() * 0.6 *
+                    mix(0.15, 1.0, waterReflSkyOpen),
+                samplePhysicalClearSkyForAerialPerspective(waterMirrorDir) * waterReflSkyOpen,
                 smoothstep(-0.05, 0.25, waterMirrorDir.y)
             );
             vec3 waterTransBase =
-                hitAlbedo * evaluateDeterministicIndirectAmbient(waterNormal, 0.85);
+                hitAlbedo * evaluateDeterministicIndirectAmbient(waterNormal, waterReflSkyOpen) *
+                mix(0.15, 1.0, waterReflSkyOpen);
 
             reflectedSceneRadiance +=
                 throughput * mix(waterTransBase, waterReflSky, waterF);
@@ -341,21 +454,43 @@ vec3 traceGlassSceneReflectionOneRay(
             {
                 rrGlassReflectionDemodValid = false;
                 vec3 waterNormal =
-                    dot(escNormal, currentDirection) > 0.0
-                        ? -escNormal
-                        : escNormal;
+                    evaluateGlassWaterWaveNormal(escPos, escNormal, currentDirection);
                 float waterCos =
                     clamp(-dot(currentDirection, waterNormal), 0.0, 1.0);
                 float waterF = fresnelSchlickScalar(waterCos, 0.02);
                 vec3 waterMirrorDir =
                     normalize(reflect(currentDirection, waterNormal));
+                float escWaterSkyOpen = 1.0;
+#if ORION_OPAQUE_VIS_FASTPATH && !defined(ORION_K2I_COMPOSE_COMPUTE)
+                {
+                    rayQueryEXT escWSkyQ;
+                    rayQueryInitializeEXT(
+                        escWSkyQ,
+                        topLevelAS,
+                        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                        0x04u,
+                        escPos + vec3(0.0, 0.05, 0.0),
+                        0.02,
+                        vec3(0.0, 1.0, 0.0),
+                        40.0
+                    );
+                    while(rayQueryProceedEXT(escWSkyQ)) {}
+                    if(rayQueryGetIntersectionTypeEXT(escWSkyQ, true) !=
+                       gl_RayQueryCommittedIntersectionNoneEXT)
+                    {
+                        escWaterSkyOpen = 0.0;
+                    }
+                }
+#endif
                 vec3 waterReflSky = mix(
-                    waterScatterColorAt(escPos.xz) * getSurfaceAmbientRadiance() * 0.6,
-                    samplePhysicalClearSkyForAerialPerspective(waterMirrorDir),
+                    waterScatterColorAt(escPos.xz) * getSurfaceAmbientRadiance() * 0.6 *
+                        mix(0.15, 1.0, escWaterSkyOpen),
+                    samplePhysicalClearSkyForAerialPerspective(waterMirrorDir) * escWaterSkyOpen,
                     smoothstep(-0.05, 0.25, waterMirrorDir.y)
                 );
                 vec3 waterTransBase =
-                    escAlbedo * evaluateDeterministicIndirectAmbient(waterNormal, 0.85);
+                    escAlbedo * evaluateDeterministicIndirectAmbient(waterNormal, escWaterSkyOpen) *
+                    mix(0.15, 1.0, escWaterSkyOpen);
                 reflectedSceneRadiance +=
                     throughput * mix(waterTransBase, waterReflSky, waterF);
             }
@@ -374,6 +509,42 @@ vec3 traceGlassSceneReflectionOneRay(
                     rrGlassReflectionDemodAlbedo = escHitDiffuse;
                     rrGlassReflectionDemodValid = true;
                 }
+                float escSkyOpen = 0.0;
+                if(escNormal.y < -0.25)
+                {
+                    escSkyOpen = 0.0;
+                }
+#if ORION_OPAQUE_VIS_FASTPATH && !defined(ORION_K2I_COMPOSE_COMPUTE)
+                else
+                {
+                    rayQueryEXT escSkyQ;
+                    rayQueryInitializeEXT(
+                        escSkyQ,
+                        topLevelAS,
+                        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                        0x04u,
+                        escPos + escNormal * 0.05,
+                        0.02,
+                        normalize(escNormal * 0.35 + vec3(0.0, 0.85, 0.0)),
+                        40.0
+                    );
+                    while(rayQueryProceedEXT(escSkyQ)) {}
+                    if(rayQueryGetIntersectionTypeEXT(escSkyQ, true) ==
+                       gl_RayQueryCommittedIntersectionNoneEXT)
+                    {
+                        escSkyOpen = 1.0;
+                    }
+                    else
+                    {
+                        escSkyOpen = 0.0;
+                    }
+                }
+#else
+                else
+                {
+                    escSkyOpen = 0.35;
+                }
+#endif
                 const vec3 reflSkyZenith =
                     samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
                 vec3 reflSkyHemiDir =
@@ -390,8 +561,9 @@ vec3 traceGlassSceneReflectionOneRay(
                     clamp(escNormal.y * 0.5 + 0.5, 0.0, 1.0));
                 const vec3 reflIndirect =
                     escAlbedo * (
-                        reflSkyGi * (0.55 * 1.8 * 0.60) * reflHemiLift +
-                        evaluateDeterministicIndirectAmbient(escNormal, 0.60)
+                        reflSkyGi * (0.55 * 1.8 * escSkyOpen) * reflHemiLift +
+                        evaluateDeterministicIndirectAmbient(escNormal, escSkyOpen) *
+                            mix(0.15, 1.0, escSkyOpen)
                     );
                 reflectedSceneRadiance +=
                     throughput * (

@@ -1,0 +1,1671 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0, set = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(binding = 1, set = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(std430, binding = 2, set = 0) readonly buffer SectionVertexAddressBuffer
+{
+    uvec4 vertexAddresses[];
+} sectionVertexAddressBuffer;
+
+layout(binding = 3, set = 0) uniform sampler2D blockAtlas;
+layout(binding = 4, set = 0) uniform sampler2D normalAtlas;
+
+struct MatReuseRec
+{
+    uvec4 a;
+    uvec4 b;
+};
+
+layout(std430, binding = 5, set = 0) readonly buffer MatReuseSSBO
+{
+    MatReuseRec matReuseRecords[];
+};
+
+layout(std430, binding = 6, set = 0) buffer TranslucentCausticAccumSSBO
+{
+    uint rgb[];
+} causticAccum;
+
+layout(std430, binding = 8, set = 0) readonly buffer PageTable
+{
+    uint words[];
+} vliPageTableBuffer;
+
+layout(std430, binding = 10, set = 0) readonly buffer VPTEmitterIndexPagesBuffer
+{
+    uint words[];
+} vptEmitterIndexPagesBuffer;
+
+struct TcDynamic { vec4 posEmission; uvec4 meta; };
+layout(std430,binding=16,set=0) readonly buffer TcDynamicLights
+{
+    uvec4 header;
+    TcDynamic lights[];
+} tcDynamic;
+
+struct CausticLocalLight
+{
+    vec4 posRange;
+    vec4 colorPower;
+    uvec4 meta;
+    uvec4 dirMask;
+};
+
+layout(std430, binding = 11, set = 0) coherent buffer CausticLightListSSBO
+{
+    uint lightCount;
+    uint sunActiveCount;
+    int sunOriginU;
+    int sunOriginV;
+    float cdf[1024];
+    uint sunCellMask[128];
+    uint sunActiveCells[4096];
+    CausticLocalLight lights[1024];
+    uvec4 indirectCmds[5];
+    uvec4 persistentState; // x = consecutive clean frames without caustic portals/history
+} causticLights;
+
+layout(push_constant) uniform PushConstants
+{
+    uint fullW;
+    uint fullH;
+    uint halfW;
+    uint halfH;
+    uint matReuseSlots;
+    uint hasNormalAtlas;
+    float strength;
+    float emitterExtent;
+} pc;
+
+bool tcHQ() { return (pc.hasNormalAtlas & 32u)!=0u; }
+uint tcLimit() { return tcHQ() ? 1024u : 256u; }
+
+struct CausticVert48
+{
+    float x, y, z;
+    float u, v;
+    float r, g, b, a;
+    float materialId;
+    float pad1;
+    float pad2;
+};
+
+struct CausticVert32
+{
+    float x, y, z;
+    float u, v;
+    uint color;
+    float materialId;
+    float pad2;
+};
+
+layout(buffer_reference, scalar) readonly buffer CausticVertices48
+{
+    CausticVert48 v[];
+};
+
+layout(buffer_reference, scalar) readonly buffer CausticVertices32
+{
+    CausticVert32 v[];
+};
+
+#include "glass_tint_common.glsl"
+#include "transparent_profile_common.glsl"
+#include "glass_dielectric_common.glsl"
+
+// Geometry.cpp places optical solids in split.alpha along with cutouts.
+// Confirm water as an occluder; never treat it as a lens or a receiver.
+const uint TC_SBT_ALPHA = 2u;
+const uint TC_SBT_WATER = 3u;
+bool tcLens(uint group, float materialId)
+{
+    return group == TC_SBT_ALPHA && materialId >= 1.95 && materialId < 2.5;
+}
+#include "local_light_profile.glsl"
+
+const uint VLI_PAGE_TABLE_CAPACITY = 8192u;
+const uint VLI_PAGE_WORDS = 4096u;
+const uint VPT_EMITTER_HEADER_WORDS = 4u;
+const uint VLI_SOURCE_WORDS = 4096u;
+const uint VPT_EMITTER_PAGE_WORDS = VPT_EMITTER_HEADER_WORDS + VLI_SOURCE_WORDS;
+const float VPT_LOCAL_MAX_DISTANCE = 30.0;
+const float VPT_LOCAL_FADE_START_FRACTION = 0.40;
+
+uint pcgNext(inout uint state)
+{
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(inout uint state)
+{
+    return float(pcgNext(state)) * (1.0 / 4294967296.0);
+}
+
+uint vliHash32(ivec3 sectionCoord)
+{
+    uint h = uint(sectionCoord.x) * 0x8da6b343u;
+    h ^= uint(sectionCoord.y) * 0xd8163841u;
+    h ^= uint(sectionCoord.z) * 0xcb1ab31fu;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return h;
+}
+
+bool vliLookupSectionPage(ivec3 sectionCoord, out uint pageIndex)
+{
+    uint slot = vliHash32(sectionCoord) & (VLI_PAGE_TABLE_CAPACITY - 1u);
+    for(uint probe = 0u; probe < VLI_PAGE_TABLE_CAPACITY; ++probe)
+    {
+        uint base = slot * 4u;
+        uint pagePlusOne = vliPageTableBuffer.words[base + 3u];
+        if(pagePlusOne == 0u)
+        {
+            pageIndex = 0u;
+            return false;
+        }
+        if(
+            int(vliPageTableBuffer.words[base + 0u]) == sectionCoord.x &&
+            int(vliPageTableBuffer.words[base + 1u]) == sectionCoord.y &&
+            int(vliPageTableBuffer.words[base + 2u]) == sectionCoord.z
+        )
+        {
+            pageIndex = pagePlusOne - 1u;
+            return true;
+        }
+        slot = (slot + 1u) & (VLI_PAGE_TABLE_CAPACITY - 1u);
+    }
+    pageIndex = 0u;
+    return false;
+}
+
+int vliFloorDiv(int value, int divisor)
+{
+    return value >= 0 ? value / divisor : -((-value + divisor - 1) / divisor);
+}
+
+vec2 getDLSSFrameJitter(uint frameIndex)
+{
+    return (frameIndex == cam.frameCount) ? cam.cloudLightParams.xy : cam.historyParams.xy;
+}
+
+// 完整非偏振电介质 Fresnel 方程（含 TIR = 1.0）
+float exactDielectricFresnel(float cosI, float etaI, float etaT)
+{
+    cosI = clamp(cosI, 0.0, 1.0);
+    const float sinI2 = max(1.0 - cosI * cosI, 0.0);
+    const float eta = etaI / max(etaT, 1.0e-5);
+    const float sinT2 = eta * eta * sinI2;
+    if(sinT2 >= 1.0)
+    {
+        return 1.0;
+    }
+    const float cosT = sqrt(max(1.0 - sinT2, 0.0));
+    const float rs = (etaI * cosI - etaT * cosT) / max(etaI * cosI + etaT * cosT, 1.0e-6);
+    const float rp = (etaT * cosI - etaI * cosT) / max(etaT * cosI + etaI * cosT, 1.0e-6);
+    return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
+}
+
+void buildOrthonormalBasis(vec3 n, out vec3 t, out vec3 b)
+{
+    const vec3 upRef = abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    t = normalize(cross(upRef, n));
+    b = cross(n, t);
+}
+
+float localLightIntensity()
+{
+    const float user = uintBitsToFloat(cam.historyPadding1) - 1.0;
+    return (user >= 0.0 && user <= 16.0) ? user : 1.0;
+}
+
+float vptLocalLightRangeScale()
+{
+    const float user = cam.rainWallParams1.w;
+    return (user >= 0.05 && user <= 8.0) ? user : 1.0;
+}
+
+float vptLocalLightRange(uint typeCode, float emissionLevel)
+{
+    const float base = localLightProfileBaseRange(typeCode, emissionLevel);
+    return clamp(base * vptLocalLightRangeScale(), 1.5, VPT_LOCAL_MAX_DISTANCE);
+}
+
+float vptLocalLightRangeFade(float distanceToLight, uint typeCode, float emissionLevel)
+{
+    const float range = vptLocalLightRange(typeCode, emissionLevel);
+    return 1.0 - smoothstep(
+        range * VPT_LOCAL_FADE_START_FRACTION,
+        range,
+        distanceToLight
+    );
+}
+
+vec3 evalSunCausticRadiance(vec3 sunL)
+{
+    const float sunElev = clamp(sunL.y, 0.0, 1.0);
+    const vec3 sunWarm = mix(vec3(1.0, 0.56, 0.24), vec3(1.0, 0.98, 0.95), smoothstep(0.03, 0.38, sunElev));
+    const float weatherAtten = mix(1.0, 0.22, clamp(cam.weatherParams.x, 0.0, 1.0));
+    return sunWarm * (3.2 * 1.2208 * smoothstep(0.02, 0.12, sunElev) * weatherAtten);
+}
+
+const float SOLAR_LATITUDE_35_SIN = 0.57357643635;
+const float SOLAR_LATITUDE_35_COS = 0.81915204429;
+
+vec3 getTimeDrivenSunDirection3D()
+{
+    if(abs(cam.weatherParams.z - 3.0) < 0.25)
+    {
+        return vec3(0.0, 1.0, 0.0);
+    }
+    const float TWO_PI = 6.28318530718;
+    const float dayAngle = fract(cam.historyParams.w) * TWO_PI;
+    return normalize(vec3(
+        cos(dayAngle),
+        SOLAR_LATITUDE_35_COS * sin(dayAngle),
+        SOLAR_LATITUDE_35_SIN * sin(dayAngle)
+    ));
+}
+
+vec3 ptOctDecode(vec2 e)
+{
+    vec3 n = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if(n.z < 0.0)
+    {
+        vec2 sgn = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * sgn;
+    }
+    return normalize(n);
+}
+
+void causticLoadVertex(
+    uint64_t rawAddr,
+    uint stride,
+    uint index,
+    mat4x3 o2w,
+    out vec3 pos,
+    out vec2 uv,
+    out vec4 col,
+    out float matId,
+    out float pad2)
+{
+    if(stride == 32u)
+    {
+        const CausticVert32 pv = CausticVertices32(rawAddr).v[index];
+        pos = o2w * vec4(pv.x, pv.y, pv.z, 1.0);
+        uv = vec2(pv.u, pv.v);
+        col = vec4(
+            float(pv.color & 0xFFu) / 255.0,
+            float((pv.color >> 8u) & 0xFFu) / 255.0,
+            float((pv.color >> 16u) & 0xFFu) / 255.0,
+            float((pv.color >> 24u) & 0xFFu) / 255.0
+        );
+        matId = pv.materialId;
+        const bool rainPuddle = pv.pad2 >= 64.0;
+        pad2 = rainPuddle ? (pv.pad2 - 64.0) : pv.pad2;
+    }
+    else
+    {
+        const CausticVert48 pv = CausticVertices48(rawAddr).v[index];
+        pos = o2w * vec4(pv.x, pv.y, pv.z, 1.0);
+        uv = vec2(pv.u, pv.v);
+        col = vec4(pv.r, pv.g, pv.b, pv.a);
+        matId = pv.materialId;
+        pad2 = pv.pad2;
+    }
+}
+
+void buildTangentFrame(
+    vec3 p0, vec3 p1, vec3 p2,
+    vec2 uv0, vec2 uv1, vec2 uv2,
+    vec3 n,
+    out vec3 outT, out vec3 outB, out float outVSign)
+{
+    const vec3 dp1 = p1 - p0;
+    const vec3 dp2 = p2 - p0;
+    const vec2 duv1 = uv1 - uv0;
+    const vec2 duv2 = uv2 - uv0;
+    const float detUv = duv1.x * duv2.y - duv2.x * duv1.y;
+    outVSign = 1.0;
+    if(abs(detUv) > 1.0e-12)
+    {
+        const float invDet = 1.0 / detUv;
+        vec3 rawT = (dp1 * duv2.y - dp2 * duv1.y) * invDet;
+        rawT -= n * dot(rawT, n);
+        if(dot(rawT, rawT) > 1.0e-12)
+        {
+            outT = normalize(rawT);
+            outVSign = (detUv < 0.0) ? -1.0 : 1.0;
+            outB = normalize(cross(n, outT)) * outVSign;
+            return;
+        }
+    }
+    const vec3 cA = cross(n, vec3(0.0, 0.0, 1.0));
+    const vec3 cB = cross(n, vec3(0.0, 1.0, 0.0));
+    outT = normalize(dot(cA, cA) > dot(cB, cB) ? cA : cB);
+    outB = normalize(cross(n, outT));
+}
+
+bool loadRayQueryTriangle(
+    in rayQueryEXT rq,
+    vec3 rayDir,
+    out vec3 outPos,
+    out vec3 outGeoN,
+    out bool outEntering,
+    out vec3 outT,
+    out vec3 outB,
+    out float outVSign,
+    out vec2 outUv,
+    out vec2 outLocalUv,
+    out vec2 outSafeMin,
+    out vec2 outSafeMax,
+    out vec4 outInterpCol,
+    out float outMatId,
+    out float outPad2, out mat2x3 uvGrad)
+{
+    const float hitT = rayQueryGetIntersectionTEXT(rq, true);
+    const uint instanceIdx =
+        uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true)) +
+        uint(rayQueryGetIntersectionGeometryIndexEXT(rq, true));
+    const uvec4 sectionAddressEntry =
+        sectionVertexAddressBuffer.vertexAddresses[instanceIdx];
+    const uint64_t rawAddr = packUint2x32(sectionAddressEntry.xy);
+    if(rawAddr == 0ul)
+    {
+        return false;
+    }
+
+    const bool indexedQuads = (sectionAddressEntry.w & 1u) != 0u;
+    const uint sectionStride = sectionAddressEntry.w & ~1u;
+    const uint primitiveId = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    uint i0;
+    uint i1;
+    uint i2;
+    if(indexedQuads)
+    {
+        const uint quadBase = (primitiveId >> 1u) * 4u;
+        i0 = quadBase;
+        if((primitiveId & 1u) == 0u)
+        {
+            i1 = quadBase + 1u;
+            i2 = quadBase + 2u;
+        }
+        else
+        {
+            i1 = quadBase + 2u;
+            i2 = quadBase + 3u;
+        }
+    }
+    else
+    {
+        i0 = primitiveId * 3u;
+        i1 = i0 + 1u;
+        i2 = i0 + 2u;
+    }
+
+    const mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+    vec3 p0, p1, p2;
+    vec2 uv0, uv1, uv2;
+    vec4 c0, c1, c2;
+    float m0, m1, m2;
+    float pad2_0, pad2_1, pad2_2;
+    causticLoadVertex(rawAddr, sectionStride, i0, o2w, p0, uv0, c0, m0, pad2_0);
+    causticLoadVertex(rawAddr, sectionStride, i1, o2w, p1, uv1, c1, m1, pad2_1);
+    causticLoadVertex(rawAddr, sectionStride, i2, o2w, p2, uv2, c2, m2, pad2_2);
+
+    const vec2 b2 = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    const vec3 bary = vec3(1.0 - b2.x - b2.y, b2.x, b2.y);
+
+    const vec3 rawCross = cross(p1 - p0, p2 - p0);
+    const float nLen2 = dot(rawCross, rawCross);
+    if(nLen2 <= 1.0e-12)
+    {
+        return false;
+    }
+    const vec3 rawOutN = rawCross * inversesqrt(nLen2);
+    outEntering = (dot(rawOutN, rayDir) < 0.0);
+    outGeoN = outEntering ? rawOutN : -rawOutN;
+
+    outPos = p0 * bary.x + p1 * bary.y + p2 * bary.z;
+    outUv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+    outInterpCol = c0 * bary.x + c1 * bary.y + c2 * bary.z;
+    outMatId = m0 * bary.x + m1 * bary.y + m2 * bary.z;
+    outPad2 = pad2_0 * bary.x + pad2_1 * bary.y + pad2_2 * bary.z;
+
+    const vec2 spriteMin = min(uv0, min(uv1, uv2));
+    const vec2 spriteMax = max(uv0, max(uv1, uv2));
+    const vec2 spriteRawSpan = max(spriteMax - spriteMin, vec2(0.0));
+    const vec2 atlasTexel = 1.0 / max(vec2(textureSize(blockAtlas, 0)), vec2(1.0));
+    const vec2 spriteSpan = max(spriteRawSpan, atlasTexel);
+    const vec2 spriteCenter = (spriteMin + spriteMax) * 0.5;
+    const vec2 safeInset = min(atlasTexel * 0.5, spriteRawSpan * 0.499);
+    outSafeMin = min(spriteMin + safeInset, spriteCenter);
+    outSafeMax = max(spriteMax - safeInset, spriteCenter);
+    outLocalUv = clamp((outUv - spriteMin) / spriteSpan, vec2(0.0), vec2(1.0));
+
+    // Dual basis of this triangle, including mirrored UVs and thin panes.
+    vec3 g1=cross(p2-p0,rawCross)/nLen2;
+    vec3 g2=cross(rawCross,p1-p0)/nLen2;
+    uvGrad=outerProduct(g1,(uv1-uv0)/spriteSpan)+outerProduct(g2,(uv2-uv0)/spriteSpan);
+    buildTangentFrame(p0, p1, p2, uv0, uv1, uv2, outGeoN, outT, outB, outVSign);
+    return hitT > 0.0;
+}
+
+vec3 perturbTranslucentNormal(
+    vec3 geoN, vec3 t, vec3 b, float vSign,
+    vec2 uv, vec2 safeMin, vec2 safeMax)
+{
+    if((pc.hasNormalAtlas & 1u) != 0u)
+    {
+        const vec4 nSamp = textureLod(normalAtlas, clamp(uv, safeMin, safeMax), 0.0);
+        if(length(nSamp.rgb) >= 0.01)
+        {
+            vec2 microXY = (nSamp.rg * 2.0 - 1.0) * 0.35;
+            if(abs(microXY.x) < 0.02) microXY.x = 0.0;
+            if(abs(microXY.y) < 0.02) microXY.y = 0.0;
+            return normalize(geoN + t * microXY.x + b * (microXY.y * vSign));
+        }
+    }
+    return normalize(geoN);
+}
+
+// Fixed-point R2 sequence, independently shifted for each cell/bin and frame.
+vec2 tcPair(uint ordinal,uint key)
+{
+    uint seed=key ^ (cam.frameCount*0x9e3779b9u);
+    uint sx=pcgNext(seed);
+    uint sy=pcgNext(seed);
+    uvec2 q=ordinal*uvec2(3242174889u,2447445414u)+uvec2(sx,sy);
+    return (vec2(q>>8u)+0.5)*(1.0/16777216.0);
+}
+float tcSelfSkip(vec3 dir,uint kind)
+{
+    if(!tcHQ()) return 0.48;
+    if(kind==2u) return 0.01;
+    vec3 a=abs(dir);
+    return 0.5/max(a.x,max(a.y,a.z))+0.001;
+}
+
+uint pickNthSetBit64(uint lo, uint hi, uint k)
+{
+    const uint cLo = uint(bitCount(lo));
+    uint word = lo;
+    uint base = 0u;
+    if(k >= cLo)
+    {
+        k -= cLo;
+        word = hi;
+        base = 32u;
+    }
+    while(k > 0u)
+    {
+        word &= (word - 1u);
+        --k;
+    }
+    const int lsb = findLSB(word);
+    return base + uint(max(lsb, 0));
+}
+
+vec3 sampleEqualAreaBinDir(uint binIdx, float u1, float u2)
+{
+    const uint bx = binIdx & 7u;
+    const uint by = binIdx >> 3u;
+    const float z = 1.0 - 2.0 * ((float(by) + u1) * 0.125);
+    const float r = sqrt(max(1.0 - z * z, 0.0));
+    const float phi = 6.28318530718 * ((float(bx) + u2) * 0.125);
+    return normalize(vec3(r * cos(phi), z, r * sin(phi)));
+}
+
+vec3 tcCubeOrigin(vec3 center, vec3 dir, vec3 xi, out float selfSkipMaxT)
+{
+    const vec3 ad = abs(dir);
+    const float sumAd = max(ad.x + ad.y + ad.z, 1.0e-5);
+    const float pX = ad.x / sumAd;
+    const float pY = ad.y / sumAd;
+    const float uFace = xi.x;
+
+    vec3 fN;
+    vec3 fT;
+    vec3 fB;
+    if(uFace < pX)
+    {
+        const float sx = (dir.x >= 0.0) ? 1.0 : -1.0;
+        fN = vec3(sx, 0.0, 0.0);
+        fT = vec3(0.0, 1.0, 0.0);
+        fB = vec3(0.0, 0.0, sx);
+    }
+    else if(uFace < pX + pY)
+    {
+        const float sy = (dir.y >= 0.0) ? 1.0 : -1.0;
+        fN = vec3(0.0, sy, 0.0);
+        fT = vec3(1.0, 0.0, 0.0);
+        fB = vec3(0.0, 0.0, sy);
+    }
+    else
+    {
+        const float sz = (dir.z >= 0.0) ? 1.0 : -1.0;
+        fN = vec3(0.0, 0.0, sz);
+        fT = vec3(sz, 0.0, 0.0);
+        fB = vec3(0.0, 1.0, 0.0);
+    }
+
+    const float cosFace = max(abs(dot(dir, fN)), 0.10);
+    selfSkipMaxT = 0.015 / cosFace;
+    return center + fN * 0.495 + fT * (xi.y - 0.5) + fB * (xi.z - 0.5);
+}
+
+vec3 sampleCubeLightOriginForDir(vec3 center, vec3 dir, inout uint rng, out float skipT)
+{
+    float f=rand01(rng);
+    float u=rand01(rng);
+    float v=rand01(rng);
+    return tcCubeOrigin(center,dir,vec3(f,u,v),skipT);
+}
+
+// Shifted R5 lattice: two angular coordinates, projected face, two surface coordinates.
+// Independent shifts for each proposal, emitter, angular bin and source lobe.
+void tcCubeSample(uint index, uint key, out vec2 pair, out vec3 face)
+{
+    uint state=key ^ (cam.frameCount*0x9e3779b9u);
+    uint a=pcgNext(state);
+    uint b=pcgNext(state);
+    uint c=pcgNext(state);
+    uint d=pcgNext(state);
+    uint e=pcgNext(state);
+    uvec2 q=index*uvec2(3785032106u,3335640776u)+uvec2(a,b);
+    uvec3 r=index*uvec3(2939605022u,2590590015u,2283013049u)+uvec3(c,d,e);
+    pair=(vec2(q>>9u)+0.5)*(1.0/8388608.0);
+    face=(vec3(r>>9u)+0.5)*(1.0/8388608.0);
+}
+
+const float SUN_CELL_SIZE = 0.75;
+
+ivec2 computeSunGridOrigin(vec3 camPos, vec3 camForward, vec3 sunT, vec3 sunB)
+{
+    const vec3 focus = camPos + camForward * 10.0;
+    return ivec2(
+        int(floor(dot(focus, sunT) / SUN_CELL_SIZE)),
+        int(floor(dot(focus, sunB) / SUN_CELL_SIZE))
+    );
+}
+
+void splatHalfPixelRgb(ivec2 hp, vec3 energy, inout uint rng)
+{
+    if(hp.x < 0 || hp.y < 0 || hp.x >= int(pc.halfW) || hp.y >= int(pc.halfH))
+    {
+        return;
+    }
+    const uint baseIdx = (uint(hp.y) * pc.halfW + uint(hp.x)) * 3u;
+    const vec3 jitter = tcHQ()?vec3(rand01(rng)):vec3(rand01(rng),rand01(rng),rand01(rng));
+    const uvec3 q = uvec3(clamp(floor(energy * 1024.0 + jitter), vec3(0.0), vec3(262143.0)));
+    if(q.r > 0u) atomicAdd(causticAccum.rgb[baseIdx + 0u], q.r);
+    if(q.g > 0u) atomicAdd(causticAccum.rgb[baseIdx + 1u], q.g);
+    if(q.b > 0u) atomicAdd(causticAccum.rgb[baseIdx + 2u], q.b);
+}
+
+void splatFootprint(
+    vec2 hfCoord,
+    vec3 irrad,
+    uint frameTag,
+    float primaryDist,
+    vec3 recvN,
+    inout uint rng)
+{
+    const float maxC = max(irrad.r, max(irrad.g, irrad.b));
+    if(maxC <= 1.0e-5)
+    {
+        return;
+    }
+    // Normalized quadratic B-spline. Bound individual photon energy
+    // before scattering, never renormalize over a silhouette.
+    irrad *= min(1.0,12.0/maxC);
+    const ivec2 baseHp = ivec2(floor(hfCoord+0.5));
+    const vec2 f = hfCoord-vec2(baseHp);
+    for(int ty = -1; ty <= 1; ++ty)
+    {
+        for(int tx = -1; tx <= 1; ++tx)
+        {
+            vec2 d = abs(vec2(tx,ty)-f);
+            vec2 q = max(1.5-d,vec2(0));
+            vec2 weights = mix(0.75-d*d,0.5*q*q,greaterThan(d,vec2(0.5)));
+            float w = weights.x*weights.y;
+            if(w <= 1.0e-4)
+            {
+                continue;
+            }
+            const ivec2 tapHp = baseHp + ivec2(tx, ty);
+            if(tapHp.x < 0 || tapHp.y < 0 || tapHp.x >= int(pc.halfW) || tapHp.y >= int(pc.halfH))
+            {
+                continue;
+            }
+            const uint tapFullX = min(uint(tapHp.x), pc.fullW - 1u);
+            const uint tapFullY = min(uint(tapHp.y), pc.fullH - 1u);
+            const MatReuseRec tapMr = matReuseRecords[(tapFullY * pc.fullW + tapFullX) * pc.matReuseSlots];
+            if((tapMr.b.w >> 24u) != frameTag)
+            {
+                continue;
+            }
+            const float tapDist = uintBitsToFloat(tapMr.a.x);
+            if(tapDist <= 0.0 || (((tapMr.a.y >> 3u) & 0x3u) != 0u))
+            {
+                continue;
+            }
+            if(abs(tapDist - primaryDist) > max(0.045, primaryDist * 0.009))
+            {
+                continue;
+            }
+            const vec3 tapN = ptOctDecode(unpackSnorm2x16(tapMr.b.x));
+            if(dot(recvN, tapN) <= 0.5)
+            {
+                continue;
+            }
+            splatHalfPixelRgb(tapHp, irrad * w, rng);
+        }
+    }
+}
+
+// Optical rounding is limited to the photon pass. Use the UV connectivity
+// from SectionCompilerMixin instead of tracing the side of a neighbouring
+// block. The two independent slopes meet continuously at a corner.
+// Axis signs are for the outward normal; the hit frame flips B on exit.
+#ifndef TC_OPTICAL_ROLLOFF
+#define TC_OPTICAL_ROLLOFF 1
+#endif
+vec3 tcOpticalNormal(vec3 n, bool entering, vec3 ray, int profile, vec3 micro,
+                     vec2 uv, vec3 t, vec3 b, float pad2)
+{
+#if TC_OPTICAL_ROLLOFF
+    uint links = uint(round(clamp(pad2,0.0,31.0))) & 15u;
+    vec2 edge = uv-0.5;
+    vec2 roll = smoothstep(vec2(0.39),vec2(0.5),abs(edge))*sign(edge);
+    if((links & (edge.x<0.0 ? 1u : 2u)) != 0u) roll.x=0.0;
+    if((links & (edge.y<0.0 ? 4u : 8u)) != 0u) roll.y=0.0;
+    float slope = profile==2 ? 0.15 : (profile>=3 ? 0.19 : 0.12);
+    vec3 rim = t*(entering ? roll.x : -roll.x) + b*roll.y;
+    vec3 optical = normalize(micro + slope*rim);
+#else
+    vec3 optical = micro;
+#endif
+    return dot(optical,ray) < -0.001 ? optical : n;
+}
+
+// Per-unit transmittance of the medium currently traversed. Profile IDs
+// and reference weights follow rgen_glass_profile, including dark glass.
+vec3 tcTransmission(int profile, vec3 col, vec2 uv)
+{
+    if(profile == 0 && glassVertexFactorIsFaceShade(col)) return vec3(1);
+    vec3 tex = textureLod(blockAtlas,uv,0.0).rgb;
+    if(profile == 0)
+        return clamp(vptSaturateGlassTransmission(glassPaneTransmissionColor(tex,col)),vec3(0.01),vec3(1));
+    float weight = profile == 1 ? 0.06 : profile == 2 ? 0.55 : profile == 3 ? 0.45 : 0.32;
+    return weight * clamp(tex / max(max(tex.r,max(tex.g,tex.b)),0.01),vec3(0.04),vec3(1));
+}
+
+// Local photons already spread as 1/r^2. Match the reference diffuse
+// response of rt_test.rgen + dynamicLightBRDF before applying the optical
+// excess. 4*pi is the emission solid angle, pi cancels resolve's Lambert
+// divisor. Keep projected area, visibility, range fade and tint separate.
+const float TC_POINT_FLUX = 22.0;
+const float TC_CUBE_FLUX = 28.0;
+float tcLocalFluxGain(float r, uint typeCode)
+{
+    const float pi = 3.14159265;
+    float power = localLightProfilePointLike(typeCode) ? TC_POINT_FLUX : TC_CUBE_FLUX;
+    float reference = (3.2 * 0.35 * 0.92 * 0.55) / (1.0 + 0.18*r + 0.025*r*r);
+    // Keep near-field contact and bound rare long-path photon spikes.
+    return clamp(reference * (4.0*pi*pi) * r*r / power, 1.0, 8.0);
+}
+
+// World-anchored 1/8-block photon track-length estimator. The SSBO
+// tail exists only in hardcore mode. Store flux per cell volume, in RGB.
+void tcMediumTrack(vec3 start,vec3 dir,float len,vec3 flux,vec3 dye,uint seed)
+{
+    vec3 origin = floor(cam.viewInverse[3].xyz)-8.0;
+    vec3 p = start-origin;
+    float extent = min(len,16.0);
+    if(any(greaterThan(abs(p-8.0),vec3(8.0+extent)))) return;
+    int count=clamp(int(ceil(extent*8.0)),1,128);
+    float stepLen=extent/float(count);
+    vec3 fall=pow(dye,vec3(stepLen));
+    vec3 energy=flux*(stepLen*512.0*4096.0)*sqrt(fall);
+    for(int i=0;i<count;++i)
+    {
+        ivec3 cell=ivec3(floor((p+dir*((float(i)+0.5)*stepLen))*8.0));
+        if(all(lessThan(uvec3(cell),uvec3(128u))))
+        {
+            uint base=3u*(pc.halfW*pc.halfH+uint(cell.x+128*(cell.y+128*cell.z)));
+            // A common random threshold preserves neutral hue and sub-LSB flux.
+            uvec3 q=uvec3(clamp(energy+rand01(seed),vec3(0),vec3(65535)));
+            if(q.x>0u) atomicAdd(causticAccum.rgb[base],q.x);
+            if(q.y>0u) atomicAdd(causticAccum.rgb[base+1u],q.y);
+            if(q.z>0u) atomicAdd(causticAccum.rgb[base+2u],q.z);
+        }
+        energy*=fall;
+    }
+}
+
+// Columns 0/1 span one launch sample. Column 2 differentiates the
+// path with respect to glass IOR, measured in green-to-blue increments.
+mat3 tcRimGradient(vec2 uv,vec3 t,vec3 b,bool entering,int profile,
+                   float pad2,vec3 micro,vec3 optical,mat2x3 uvGrad)
+{
+#if TC_OPTICAL_ROLLOFF
+    vec2 e=uv-0.5;
+    uint links=uint(round(clamp(pad2,0.0,31.0)))&15u;
+    vec2 u=clamp((abs(e)-0.39)/0.11,0.0,1.0);
+    if((links & (e.x<0.0?1u:2u))!=0u) u.x=0.0;
+    if((links & (e.y<0.0?4u:8u))!=0u) u.y=0.0;
+    float slope=profile==2?0.15:(profile>=3?0.19:0.12);
+    vec2 roll=sign(e)*u*u*(3.0-2.0*u);
+    vec2 deriv=(6.0*slope/0.11)*u*(1.0-u);
+    vec3 tx=entering?t:-t;
+    vec3 raw=micro+slope*(tx*roll.x+b*roll.y);
+    float len=max(length(raw),1e-5);
+    if(dot(raw,optical)<0.99999*len) return mat3(0);
+    mat3 grad=outerProduct(tx*deriv.x,uvGrad[0])+outerProduct(b*deriv.y,uvGrad[1]);
+    return (grad-outerProduct(optical,optical*grad))/len;
+#else
+    return mat3(0);
+#endif
+}
+
+vec2 tcPixelDelta(vec3 dp,vec4 clip)
+{
+    vec4 dc=cam.viewProj*vec4(dp,0);
+    return (dc.xy-clip.xy*(dc.w/clip.w))*vec2(pc.fullW,pc.fullH)*vec2(0.5,-0.5)/clip.w;
+}
+
+// Compact elliptical density. Integrate color over overlapping lobes
+// using one shared path, with a neutral component at high dispersion.
+vec3 tcDensity(vec2 d,mat2 invC,vec2 blue)
+{
+    vec2 m=invC*d;
+    vec2 h=invC*blue;
+    float q=dot(d,m);
+    float b=dot(blue,h);
+    float t=2.0*dot(d,h);
+    const float r=-0.00248/0.005574;
+    vec3 w=max(vec3(0),1.0-0.125*vec3(q-r*t+r*r*b,q,q-t+b));
+    w*=w;
+    return mix(w,vec3(w.g),0.18);
+}
+
+void tcDifferentialSplat(vec2 pos,vec4 clip,mat3 dp,vec3 flux,vec3 recvPos,
+                         vec3 recvN,uint tag,vec2 jitter,inout uint rng)
+{
+    vec2 x=tcPixelDelta(dp[0],clip), y=tcPixelDelta(dp[1],clip);
+    vec2 blue=tcPixelDelta(dp[2],clip);
+    if(any(isnan(vec4(x,y))) || any(isinf(vec4(x,y))) ||
+       any(isnan(blue)) || any(isinf(blue))) { x=y=blue=vec2(0); }
+    // Bound each principal variance separately so a stretched footprint
+    // never broadens the focused minor axis. Pixel reconstruction floor.
+    x=clamp(x,vec2(-128),vec2(128));
+    y=clamp(y,vec2(-128),vec2(128));
+    mat2 C=0.25*(outerProduct(x,x)+outerProduct(y,y));
+    vec2 a=vec2(C[0].x-C[1].y,2.0*C[0].y);
+    float gap=length(a), tr=C[0].x+C[1].y;
+    vec2 var=clamp(0.5*vec2(tr+gap,tr-gap)+0.36,vec2(0.36),vec2(2.25));
+    a/=max(gap,1e-7);
+    C=mat2(0.5*(var.x+var.y))+0.5*(var.x-var.y)*mat2(a.x,a.y,a.y,-a.x);
+    mat2 invC=inverse(C);
+    blue=clamp(blue,vec2(-32),vec2(32));
+    blue*=inversesqrt(1.0+dot(blue,invC*blue)/0.49);
+    ivec2 R=ivec2(ceil(sqrt(8.0*vec2(C[0].x,C[1].y))+abs(blue)-0.5));
+    ivec2 base=ivec2(floor(pos+0.5));
+    vec2 f=pos-vec2(base);
+    // Normalize over the full discrete support BEFORE receiver clipping.
+    vec3 norm=vec3(0);
+    for(int j=-R.y;j<=R.y;++j)
+    for(int i=-R.x;i<=R.x;++i)
+        norm+=tcDensity(vec2(i,j)-f,invC,blue);
+    float peak=max(flux.r,max(flux.g,flux.b));
+    if(!(peak>1e-5) || isinf(peak)) return;
+    flux*=min(1.0,12.0/peak)/max(norm,vec3(1e-6));
+    vec3 eye=cam.viewInverse[3].xyz;
+    for(int j=-R.y;j<=R.y;++j)
+    for(int i=-R.x;i<=R.x;++i)
+    {
+        ivec2 p=base+ivec2(i,j);
+        if(any(lessThan(p,ivec2(0))) || any(greaterThanEqual(p,ivec2(pc.fullW,pc.fullH)))) continue;
+        vec3 w=tcDensity(vec2(i,j)-f,invC,blue);
+        if(max(w.r,max(w.g,w.b))<1e-6) continue;
+        MatReuseRec m=matReuseRecords[(uint(p.y)*pc.fullW+uint(p.x))*pc.matReuseSlots];
+        if((m.b.w>>24u)!=tag || ((m.a.y>>3u)&3u)!=0u) continue;
+        float dist=uintBitsToFloat(m.a.x);
+        if(!(dist>0.0) || dot(recvN,ptOctDecode(unpackSnorm2x16(m.b.x)))<0.90) continue;
+        vec2 ndc=((vec2(p)+0.5+jitter)/vec2(pc.fullW,pc.fullH)*2.0-1.0)*vec2(1,-1);
+        vec4 v=cam.projInverse*vec4(ndc,1,1);
+        vec3 ray=normalize(mat3(cam.viewInverse)*v.xyz)*sign(v.w);
+        if(abs(dot(eye-recvPos+dist*ray,recvN))>0.012+0.0005*dist) continue;
+        splatHalfPixelRgb(p,flux*w,rng);
+    }
+}
+
+void traceOpticalPhoton(
+    vec3 photonOrigin, vec3 photonDir, uint rq1Flags, float rq1MinT,
+    float rq1MaxT, float selfSkipMaxT, bool isLocalLight, float spacing, vec3 lightCenter,
+    vec3 photonFlux, uint localTypeCode, uint localEmission, float lightRange,
+    vec3 camPos, uint frameTag, inout uint rng)
+{
+    mat3 dp=mat3(0), dd=mat3(0);
+    float dIor=0.0;
+    if(tcHQ())
+    {
+        vec3 u,v;
+        buildOrthonormalBasis(photonDir,u,v);
+        mat3 launch=mat3(u*spacing,v*spacing,vec3(0));
+        if(isLocalLight) dd=launch;
+        else dp=launch;
+    }
+    vec3 currPos = photonOrigin, currDir = photonDir;
+    vec3 throughput = vec3(1), transmission = vec3(1);
+    float totalPathDist = 0.0, reducedOffset = 0.0;
+    float ior = 1.0;
+    vec3 recvPos, recvN;
+    bool hitReceiver = false;
+    // Five optical boundaries plus receiver. Do not invent an endpoint
+    // when the budget runs out, or when the path encounters water.
+    for(int stepIdx = 0; stepIdx < 6; ++stepIdx)
+    {
+        bool first = stepIdx == 0;
+        float limit = first ? rq1MaxT : (isLocalLight ? min(lightRange-totalPathDist,tcHQ()?30.0:16.0) : 28.0);
+        if(limit <= 0.005) return;
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq,topLevelAS,first ? rq1Flags : gl_RayFlagsNoneEXT,
+            0xcfu,currPos,first ? rq1MinT : 0.002,currDir,limit);
+        while(rayQueryProceedEXT(rq))
+        {
+            if(rayQueryGetIntersectionTypeEXT(rq,false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+            uint group = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq,false);
+            if(first && group < TC_SBT_ALPHA && rayQueryGetIntersectionTEXT(rq,false) <= selfSkipMaxT) continue;
+            if(group <= TC_SBT_WATER) rayQueryConfirmIntersectionEXT(rq);
+        }
+        if(rayQueryGetIntersectionTypeEXT(rq,true) == gl_RayQueryCommittedIntersectionNoneEXT) return;
+        uint group = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq,true);
+        if((first && group != TC_SBT_ALPHA) || group >= TC_SBT_WATER) return;
+        vec3 p,n,t,b;
+        vec2 uv,luv,smin,smax;
+        vec4 col;
+        float vs,matId,pad2;
+        bool entering;
+        mat2x3 uvGrad;
+        if(!loadRayQueryTriangle(rq,currDir,p,n,entering,t,b,vs,uv,luv,smin,smax,col,matId,pad2,uvGrad)) return;
+        float segment = rayQueryGetIntersectionTEXT(rq,true);
+        if(tcHQ())
+        {
+            dp+=segment*dd;
+            // Differentiate ray/plane intersection, including travel time.
+            dp-=outerProduct(currDir,(n*dp)/min(dot(n,currDir),-1e-5));
+        }
+        totalPathDist += segment;
+        int profile = int(getTransparentProfileFromRawMaterialId(matId));
+        bool lens = tcLens(group,matId);
+        if(group == TC_SBT_ALPHA && !lens) return;
+        if(first && !entering)
+        {
+            // A lamp touching the block may have no mesh at the entry.
+            if(!isLocalLight) return;
+            ior=glassIorForProfile(profile);
+            dIor=profile<=1?0.005574:0.0;
+            transmission = tcTransmission(profile,col.rgb,clamp(uv,smin,smax));
+        }
+        if(ior > 1.0)
+        {
+            if(tcHQ() && (pc.hasNormalAtlas & 512u)!=0u)
+            {
+                float power = isLocalLight ? tcLocalFluxGain(length(currPos+currDir*(0.5*segment)-photonOrigin),localTypeCode) *
+                    vptLocalLightRangeFade(totalPathDist-0.5*segment,localTypeCode,float(localEmission)) : 1.0;
+                tcMediumTrack(currPos,currDir,segment,photonFlux*throughput*power,transmission,
+                              rng ^ (uint(stepIdx)*0x9e3779b9u));
+            }
+            throughput *= pow(transmission,vec3(segment));
+            reducedOffset += segment * (1.0 - 1.0/ior);
+            if(max(throughput.r,max(throughput.g,throughput.b)) < 0.001) return;
+        }
+        if(!lens)
+        {
+            if(isLocalLight && all(lessThan(abs(p-lightCenter),vec3(0.55)))) return;
+            recvPos = p;
+            recvN = n;
+            hitReceiver = true;
+            break;
+        }
+        float nextIor=entering?glassIorForProfile(profile):1.0;
+        float dNext=entering && profile<=1?0.005574:0.0;
+        vec3 micro = perturbTranslucentNormal(n,t,b,vs,uv,smin,smax);
+        vec3 optical = tcOpticalNormal(n,entering,currDir,profile,micro,luv,t,b,pad2);
+        vec3 bent = refract(currDir,optical,ior/nextIor);
+        if(tcHQ())
+        {
+            mat3 dn=tcRimGradient(luv,t,b,entering,profile,pad2,micro,optical,uvGrad)*dp;
+            float c=-dot(currDir,optical);
+            vec3 dc=-(optical*dd+currDir*dn);
+            if(dot(bent,bent)<1e-6)
+                dd+=2.0*(outerProduct(optical,dc)+c*dn);
+            else
+            {
+                float eta=ior/nextIor;
+                vec3 de=vec3(0,0,(dIor-eta*dNext)/nextIor);
+                float ct=max(-dot(bent,optical),0.025);
+                vec3 dct=(eta*eta*c*dc-eta*(1.0-c*c)*de)/ct;
+                dd=eta*dd+outerProduct(currDir,de)+(eta*c-ct)*dn+
+                   outerProduct(optical,c*de+eta*dc-dct);
+                dd-=outerProduct(bent,bent*dd);
+            }
+        }
+        if(dot(bent,bent) < 1e-6)
+        {
+            currDir = reflect(currDir,optical);
+            if(dot(currDir,n) <= 0.0) return;
+            currPos = p + n*0.003;
+            continue;
+        }
+        if(dot(bent,n) >= 0.0) return;
+        throughput *= 1.0-exactDielectricFresnel(-dot(currDir,optical),ior,nextIor);
+        currDir = normalize(bent);
+        currPos = p - n*0.003;
+        ior = nextIor;
+        dIor=dNext;
+        if(entering) transmission = tcTransmission(profile,col.rgb,clamp(uv,smin,smax));
+    }
+    if(!hitReceiver || dot(recvN,-currDir) <= 0.005) return;
+
+    // Direct visibility already carries straight tinted light. A plane
+    // parallel slab cannot focus collimated sunlight. For a finite source
+    // use the paraxial reduced distance to estimate the excess density.
+    float angular = smoothstep(0.00465,0.035,length(currDir-photonDir));
+    float ratio = clamp(1.0-reducedOffset/max(totalPathDist,0.001),0.0,1.0);
+    float excess = isLocalLight ? max(angular,1.0-ratio*ratio) : angular;
+    if(excess <= 0.0) return;
+
+    const vec4 clip = cam.viewProj * vec4(recvPos, 1.0);
+    if(clip.w <= 0.05)
+    {
+        return;
+    }
+    const vec2 uvScr = clip.xy / clip.w * vec2(0.5, -0.5) + vec2(0.5);
+    if(uvScr.x <= 0.001 || uvScr.x >= 0.999 || uvScr.y <= 0.001 || uvScr.y >= 0.999)
+    {
+        return;
+    }
+
+    vec2 raster = uvScr * vec2(pc.fullW,pc.fullH) - getDLSSFrameJitter(cam.frameCount);
+    uvec2 pixel = uvec2(clamp(raster,vec2(0),vec2(pc.fullW,pc.fullH)-1.0));
+    uint fullPx = pixel.x, fullPy = pixel.y;
+    const uint recIdx = (fullPy * pc.fullW + fullPx) * pc.matReuseSlots;
+    const MatReuseRec mr = matReuseRecords[recIdx];
+    const float primaryDist = uintBitsToFloat(mr.a.x);
+    const bool isOpaqueForeground =
+        ((mr.b.w >> 24u) == frameTag) &&
+        (primaryDist > 0.0) &&
+        (primaryDist < 64.0) &&
+        (((mr.a.y >> 3u) & 0x3u) == 0u);
+    if(!isOpaqueForeground)
+    {
+        return;
+    }
+
+    const vec2 frameJitter = getDLSSFrameJitter(cam.frameCount);
+    const vec2 pUv = (vec2(fullPx, fullPy) + vec2(0.5) + frameJitter) / vec2(pc.fullW, pc.fullH);
+    vec2 pNdc = pUv * 2.0 - 1.0;
+    pNdc.y = -pNdc.y;
+    const vec4 pTarget = cam.projInverse * vec4(pNdc.x, pNdc.y, 1.0, 1.0);
+    const vec3 pViewT = abs(pTarget.w) > 1.0e-6 ? (pTarget.xyz / pTarget.w) : pTarget.xyz;
+    const vec3 viewRayDir = normalize((cam.viewInverse * vec4(normalize(pViewT), 0.0)).xyz);
+    const vec3 primaryPos = camPos + viewRayDir * primaryDist;
+    const vec3 primaryNormal = ptOctDecode(unpackSnorm2x16(mr.b.x));
+
+    float planeTol = 0.012 + 0.0005 * primaryDist;
+    if(abs(dot(recvPos-primaryPos,recvN)) > planeTol ||
+       length(recvPos-primaryPos) > max(0.08,primaryDist*0.012) ||
+       dot(recvN, primaryNormal) <= 0.25)
+    {
+        return;
+    }
+
+    // Differential solid angle of a perspective pixel projected on
+    // the receiver. Photon density already contains the light cosine.
+    float axial = max(dot(viewRayDir,-cam.viewInverse[2].xyz),0.01);
+    float dOmega = 4.0 * abs(cam.projInverse[0][0]*cam.projInverse[1][1]) *
+        axial*axial*axial / (float(pc.fullW)*float(pc.fullH));
+    float pxArea = max(primaryDist*primaryDist*dOmega/max(dot(recvN,-viewRayDir),0.05),1e-8);
+    float fade = isLocalLight ? vptLocalLightRangeFade(totalPathDist,localTypeCode,float(localEmission)) : 1.0;
+    if(isLocalLight)
+        fade *= tcLocalFluxGain(length(recvPos - photonOrigin), localTypeCode);
+    vec3 irrad = photonFlux * throughput * (fade * excess / pxArea);
+    // Validate against jittered geometry above. Store HQ energy on a fixed
+    // grid; the final reconstruction evaluates the current RR phase once.
+    if(tcHQ())
+    {
+        tcDifferentialSplat(uvScr*vec2(pc.fullW,pc.fullH)-0.5,clip,dp,irrad,
+                            recvPos,recvN,frameTag,frameJitter,rng);
+        return;
+    }
+    vec2 phase=frameJitter;
+    splatFootprint(uvScr*vec2(pc.fullW,pc.fullH)-0.5-phase,irrad,frameTag,primaryDist,recvN,rng);
+}
+
+bool probeTranslucentHit(
+    vec3 origin,
+    vec3 dir,
+    uint rqFlags,
+    float minT,
+    float maxT,
+    float selfSkipMaxT,
+    vec3 camPos,
+    vec3 camForward,
+    bool frustumCull)
+{
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS, rqFlags, 0xcfu, origin, minT, dir, maxT);
+    while(rayQueryProceedEXT(rq))
+    {
+        if(rayQueryGetIntersectionTypeEXT(rq, false) ==
+           gl_RayQueryCandidateIntersectionTriangleEXT)
+        {
+            const uint sbtOff =
+                rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, false);
+            if(sbtOff <= TC_SBT_WATER)
+            {
+                if(selfSkipMaxT > 0.0 && sbtOff < TC_SBT_ALPHA &&
+                   rayQueryGetIntersectionTEXT(rq, false) <= selfSkipMaxT)
+                {
+                    continue;
+                }
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    if(rayQueryGetIntersectionTypeEXT(rq, true) ==
+       gl_RayQueryCommittedIntersectionNoneEXT ||
+       rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true) != TC_SBT_ALPHA)
+    {
+        return false;
+    }
+
+    vec3 p, n, t, b;
+    vec2 uv, luv, smin, smax;
+    vec4 col;
+    float vs, matId, pad2;
+    bool entering;
+    mat2x3 unusedGrad;
+    if(!loadRayQueryTriangle(
+        rq, dir, p, n, entering, t, b, vs, uv, luv, smin, smax, col, matId, pad2, unusedGrad))
+    {
+        return false;
+    }
+    if(!tcLens(TC_SBT_ALPHA,matId))
+    {
+        return false;
+    }
+    if(frustumCull)
+    {
+        const vec3 toP = p - camPos;
+        const float distP = length(toP);
+        if(distP > 36.0)
+        {
+            return false;
+        }
+        if(distP > 14.0 && dot(toP / max(distP, 1.0e-4), camForward) < -0.25)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void main()
+{
+    const uint mode = (pc.hasNormalAtlas >> 2u) & 7u;
+    const vec3 camPos = cam.viewInverse[3].xyz;
+    const vec3 camForward = -normalize(cam.viewInverse[2].xyz);
+
+    // 模式 2：全场景 ±64m 本地光源 GPU 收集（1 个工作组 256 线程；CDF 在模式 6 引导后构建）
+    if(mode == 2u)
+    {
+        if((pc.hasNormalAtlas & 2u) == 0u || gl_WorkGroupID.x != 0u || gl_WorkGroupID.y != 0u)
+        {
+            return;
+        }
+        const ivec3 camSec = ivec3(
+            vliFloorDiv(int(floor(camPos.x)), 16),
+            vliFloorDiv(int(floor(camPos.y)), 16),
+            vliFloorDiv(int(floor(camPos.z)), 16)
+        );
+        const float lIntensity = localLightIntensity();
+        // Reserve dynamic slots before collecting terrain emitters.
+        if(tcHQ() && (pc.hasNormalAtlas&256u)!=0u &&
+           gl_LocalInvocationIndex<min(tcDynamic.header.x,128u))
+        {
+            TcDynamic d=tcDynamic.lights[gl_LocalInvocationIndex];
+            uint typeCode=d.meta.x;
+            float level=clamp(d.posEmission.w,0.0,15.0);
+            float user=uintBitsToFloat(tcDynamic.header.y)-1.0;
+            float intensity=(user>=0.0 && user<=16.0)?user:1.0;
+            uint packedRgb=d.meta.y;
+            vec3 color=packedRgb!=0u ? vec3((uvec3(packedRgb)>>uvec3(16,8,0))&255u)/255.0 :
+                localLightProfileColor(typeCode);
+            float dist=distance(camPos,d.posEmission.xyz);
+            vec3 rgb=color*(lIntensity*intensity*localLightProfileBrightness(typeCode,level));
+            float w=dot(rgb,vec3(.2126,.7152,.0722))/(4.0+dist*.25);
+            if(level>0.0 && dist<=64.0 && w>1e-5)
+            {
+                uint dst=atomicAdd(causticLights.lightCount,1u);
+                causticLights.lights[dst].posRange=vec4(d.posEmission.xyz,vptLocalLightRange(typeCode,level));
+                causticLights.lights[dst].colorPower=vec4(rgb,w);
+                causticLights.lights[dst].meta=uvec4(typeCode,uint(ceil(level)),2u,0u);
+                causticLights.lights[dst].dirMask=uvec4(0);
+            }
+        }
+        memoryBarrierBuffer();
+        barrier();
+        int side=tcHQ()?9:5;
+        uint sections=(pc.hasNormalAtlas&1024u)!=0u ? uint(side*side*side) : 0u;
+        for(uint sIdx=gl_LocalInvocationIndex;sIdx<sections;sIdx+=256u)
+        {
+            int dx=int(sIdx)%side-side/2;
+            int dz=(int(sIdx)/side)%side-side/2;
+            int dy=int(sIdx)/(side*side)-side/2;
+            const ivec3 sec = camSec + ivec3(dx, dy, dz);
+            uint pageIndex = 0u;
+            if(!vliLookupSectionPage(sec, pageIndex))
+            {
+                continue;
+            }
+            const uint ec = min(
+                vptEmitterIndexPagesBuffer.words[pageIndex * VPT_EMITTER_PAGE_WORDS],
+                VLI_SOURCE_WORDS);
+            for(uint e = 0u; e < ec; ++e)
+            {
+                const uint packedEmitter = vptEmitterIndexPagesBuffer.words[
+                    pageIndex * VPT_EMITTER_PAGE_WORDS + VPT_EMITTER_HEADER_WORDS + e];
+                const uint emission = (packedEmitter >> 12u) & 15u;
+                const uint typeCode = (packedEmitter >> 16u) & 31u;
+                if(emission == 0u)
+                {
+                    continue;
+                }
+                const ivec3 emitterBlock = sec * 16 + ivec3(
+                    int(packedEmitter & 15u),
+                    int((packedEmitter >> 4u) & 15u),
+                    int((packedEmitter >> 8u) & 15u)
+                );
+                const vec3 lPos = vec3(emitterBlock) + vec3(0.5);
+                const vec3 toL = lPos - camPos;
+                const float dist = length(toL);
+                if(dist>(tcHQ()?64.0:36.0)) continue;
+                if(!tcHQ() && dist>20.0 && dot(toL/max(dist,1e-4),camForward)<=-0.15) continue;
+                const vec3 lCol = localLightProfileColor(typeCode);
+                const float luma = max(dot(lCol, vec3(0.2126, 0.7152, 0.0722)), 0.08);
+                const float bright = localLightProfileBrightness(typeCode, float(emission)) * lIntensity;
+                const float powerWeight = (luma * bright) / (4.0 + dist * 0.25);
+                if(powerWeight <= 1.0e-5)
+                {
+                    continue;
+                }
+                const uint dst = atomicAdd(causticLights.lightCount, 1u);
+                if(dst < tcLimit())
+                {
+                    causticLights.lights[dst].posRange =
+                        vec4(lPos, vptLocalLightRange(typeCode, float(emission)));
+                    causticLights.lights[dst].colorPower =
+                        vec4(lCol * bright, powerWeight);
+                    causticLights.lights[dst].meta =
+                        uvec4(typeCode, emission, localLightProfilePointLike(typeCode) ? 1u : 0u, 0u);
+                    causticLights.lights[dst].dirMask = uvec4(0u);
+                }
+            }
+        }
+        memoryBarrierBuffer();
+        barrier();
+        if(gl_LocalInvocationIndex == 0u)
+        {
+            const uint clampedCnt = min(causticLights.lightCount, tcLimit());
+            causticLights.lightCount = clampedCnt;
+            const uint mode5Groups = (clampedCnt + 3u) >> 2u;
+            causticLights.indirectCmds[0] = (mode5Groups > 0u)
+                ? uvec4(mode5Groups, 1u, 1u, 0u)
+                : uvec4(0u, 0u, 0u, 0u);
+        }
+        return;
+    }
+
+    // 模式 3：太阳平面 64x64 门户发现（4x4 工作组，每个 0.75m x 0.75m 格发射 4 条分层探测线并 3x3 膨胀）
+    if(mode == 3u)
+    {
+        const vec3 sunL = getTimeDrivenSunDirection3D();
+        if(sunL.y <= 0.04)
+        {
+            return;
+        }
+        const uint gx = gl_GlobalInvocationID.x;
+        const uint gy = gl_GlobalInvocationID.y;
+        if(gx >= 64u || gy >= 64u)
+        {
+            return;
+        }
+
+        vec3 sunT, sunB;
+        buildOrthonormalBasis(sunL, sunT, sunB);
+        const ivec2 originUV = computeSunGridOrigin(camPos, camForward, sunT, sunB);
+        if(gx == 0u && gy == 0u)
+        {
+            causticLights.sunOriginU = originUV.x;
+            causticLights.sunOriginV = originUV.y;
+        }
+
+        const float baseU = float(originUV.x + int(gx) - 32) * SUN_CELL_SIZE;
+        const float baseV = float(originUV.y + int(gy) - 32) * SUN_CELL_SIZE;
+        const float nStart = dot(camPos + camForward * 10.0, sunL) + 48.0;
+
+        bool hitGlass = false;
+        uint pRng = (gx * 73856093u) ^ (gy * 19349663u) ^ (cam.frameCount * 83492791u);
+        int grid=tcHQ()?4:2;
+        if(tcHQ()) pRng=vliHash32(ivec3(originUV+ivec2(gx,gy),0));
+        for(int sy = 0; sy < grid && !hitGlass; ++sy)
+        {
+            for(int sx = 0; sx < grid && !hitGlass; ++sx)
+            {
+                const float u = baseU + (float(sx) + 0.15 + 0.70 * rand01(pRng)) * (SUN_CELL_SIZE/float(grid));
+                const float v = baseV + (float(sy) + 0.15 + 0.70 * rand01(pRng)) * (SUN_CELL_SIZE/float(grid));
+                const vec3 pOrig = sunT * u + sunB * v + sunL * nStart;
+                if(probeTranslucentHit(pOrig, -sunL, gl_RayFlagsNoneEXT, 0.05, 112.0, 0.0, camPos, camForward, true))
+                {
+                    hitGlass = true;
+                }
+            }
+        }
+        if(hitGlass)
+        {
+            for(int dy = -1; dy <= 1; ++dy)
+            {
+                const int ny = int(gy) + dy;
+                if(ny < 0 || ny >= 64) continue;
+                for(int dx = -1; dx <= 1; ++dx)
+                {
+                    const int nx = int(gx) + dx;
+                    if(nx < 0 || nx >= 64) continue;
+                    const uint bit = uint(ny) * 64u + uint(nx);
+                    atomicOr(causticLights.sunCellMask[bit >> 5u], 1u << (bit & 31u));
+                }
+            }
+        }
+        return;
+    }
+
+    // 模式 4：压缩太阳有效门户格列表（1 个工作组 256 线程）
+    if(mode == 4u)
+    {
+        if(gl_WorkGroupID.x != 0u || gl_WorkGroupID.y != 0u)
+        {
+            return;
+        }
+        for(uint i = gl_LocalInvocationIndex; i < 4096u; i += 256u)
+        {
+            if((causticLights.sunCellMask[i >> 5u] & (1u << (i & 31u))) != 0u)
+            {
+                const uint dst = atomicAdd(causticLights.sunActiveCount, 1u);
+                if(dst < 4096u)
+                {
+                    causticLights.sunActiveCells[dst] = i;
+                }
+            }
+        }
+        memoryBarrierBuffer();
+        barrier();
+        if(gl_LocalInvocationIndex == 0u)
+        {
+            const uint activeCnt = min(causticLights.sunActiveCount, 4096u);
+            causticLights.sunActiveCount = activeCnt;
+            const uint dispatchY = uint(pc.emitterExtent)/16384u;
+            causticLights.indirectCmds[1] = (activeCnt > 0u)
+                ? uvec4(64u, dispatchY, 1u, 0u)
+                : uvec4(0u, 0u, 0u, 0u);
+            if((pc.hasNormalAtlas & 2u) == 0u)
+            {
+                const uvec4 stage0Full = uvec4((pc.fullW + 15u) / 16u, (pc.fullH + 15u) / 16u, 1u, 0u);
+                if(activeCnt > 0u)
+                {
+                    causticLights.persistentState.x = 0u;
+                    causticLights.indirectCmds[4] = stage0Full;
+                }
+                else if(causticLights.persistentState.x < 2u)
+                {
+                    causticLights.persistentState.x += 1u;
+                    causticLights.indirectCmds[4] = stage0Full;
+                }
+                else
+                {
+                    causticLights.indirectCmds[4] = uvec4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
+        return;
+    }
+
+    // 模式 5：本地光源 64 等面积方向桶门户发现（256x1 工作组）
+    if(mode == 5u)
+    {
+        if((pc.hasNormalAtlas & 2u) == 0u)
+        {
+            return;
+        }
+        const uint linear = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+        const uint lightIdx = linear >> 6u;
+        const uint binIdx = linear & 63u;
+        const uint cnt = min(causticLights.lightCount, tcLimit());
+        if(lightIdx >= cnt)
+        {
+            return;
+        }
+
+        const CausticLocalLight L = causticLights.lights[lightIdx];
+        const vec3 lightCenter = L.posRange.xyz;
+        const float maxT = min(L.posRange.w, tcHQ()?30.0:24.0);
+        const bool isPointLike = (L.meta.z != 0u);
+        uint pRng = (lightIdx * 747796405u) ^ (binIdx * 2891336453u) ^ (cam.frameCount * 277803737u) ^ 0x9e3779b9u;
+
+        bool hitGlass = false;
+        if(tcHQ()) pRng=vliHash32(ivec3(floor(lightCenter))) ^ (binIdx*2891336453u);
+        for(int k=0;k<(tcHQ()?16:1);++k)
+        {
+            vec2 probe=vec2(rand01(pRng),rand01(pRng));
+            if(tcHQ()) probe=(vec2(k&3,k>>2)+probe)*0.25;
+            const vec3 pDir=sampleEqualAreaBinDir(binIdx,probe.x,probe.y);
+            vec3 pOrig = lightCenter;
+            uint rqFlags = gl_RayFlagsNoOpaqueEXT;
+            float skipT = tcSelfSkip(pDir,L.meta.z);
+            if(!isPointLike)
+            {
+                pOrig = sampleCubeLightOriginForDir(lightCenter, pDir, pRng, skipT);
+                rqFlags = gl_RayFlagsNoOpaqueEXT;
+            }
+            float minProbe=(tcHQ() && L.meta.z==1u)?max(0.01,skipT-0.003):0.01;
+            if(probeTranslucentHit(pOrig,pDir,rqFlags,minProbe,maxT,skipT,camPos,camForward,!tcHQ()))
+            {
+                hitGlass = true;
+                break;
+            }
+        }
+        if(hitGlass)
+        {
+            const int bx = int(binIdx & 7u);
+            const int by = int(binIdx >> 3u);
+            for(int dy = -1; dy <= 1; ++dy)
+            {
+                const int nby = clamp(by + dy, 0, 7);
+                for(int dx = -1; dx <= 1; ++dx)
+                {
+                    const int nbx = (bx + dx + 8) & 7;
+                    const uint nb = uint(nby) * 8u + uint(nbx);
+                    if(nb < 32u)
+                    {
+                        atomicOr(causticLights.lights[lightIdx].dirMask.x, 1u << nb);
+                    }
+                    else
+                    {
+                        atomicOr(causticLights.lights[lightIdx].dirMask.y, 1u << (nb - 32u));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // 模式 6：本地光源按有效立体角占比重建引导 CDF（1 个工作组 256 线程）
+    if(mode == 6u)
+    {
+        if((pc.hasNormalAtlas & 2u) == 0u || gl_WorkGroupID.x != 0u || gl_WorkGroupID.y != 0u)
+        {
+            return;
+        }
+        const uint cnt = min(causticLights.lightCount, tcLimit());
+        for(uint i = gl_LocalInvocationIndex; i < cnt; i += 256u)
+        {
+            const uvec2 dm = causticLights.lights[i].dirMask.xy;
+            const uint activeBins = uint(bitCount(dm.x) + bitCount(dm.y));
+            // Failed probes must not switch a light off. Keep a full-sphere
+            // proposal with a smaller budget for these lights.
+            if(tcHQ() && activeBins==0u)
+            {
+                causticLights.lights[i].dirMask.xy=uvec2(0xffffffffu);
+                causticLights.lights[i].meta.w=64u;
+                causticLights.lights[i].colorPower.w*=0.04;
+                continue;
+            }
+            causticLights.lights[i].meta.w = activeBins;
+            causticLights.lights[i].colorPower.w = (activeBins > 0u)
+                ? (causticLights.lights[i].colorPower.w * (float(activeBins) * (1.0 / 64.0)))
+                : 0.0;
+        }
+        memoryBarrierBuffer();
+        barrier();
+        if(gl_LocalInvocationIndex == 0u)
+        {
+            float acc = 0.0;
+            for(uint i = 0u; i < cnt; ++i)
+            {
+                acc += causticLights.lights[i].colorPower.w;
+                causticLights.cdf[i] = acc;
+            }
+            const uint dispatchY = uint(pc.emitterExtent)/16384u;
+            const bool localHasPortal = (cnt > 0u && acc > 1.0e-6);
+            causticLights.indirectCmds[2] = localHasPortal
+                ? uvec4(64u, dispatchY, 1u, 0u)
+                : uvec4(0u, 0u, 0u, 0u);
+            const bool anyPortal = (causticLights.sunActiveCount > 0u) || localHasPortal;
+            const uvec4 stage0Full = uvec4((pc.fullW + 15u) / 16u, (pc.fullH + 15u) / 16u, 1u, 0u);
+            if(anyPortal)
+            {
+                causticLights.persistentState.x = 0u;
+                causticLights.indirectCmds[4] = stage0Full;
+            }
+            else if(causticLights.persistentState.x < 2u)
+            {
+                causticLights.persistentState.x += 1u;
+                causticLights.indirectCmds[4] = stage0Full;
+            }
+            else
+            {
+                causticLights.indirectCmds[4] = uvec4(0u, 0u, 0u, 0u);
+            }
+        }
+        return;
+    }
+
+    const uvec2 gid = gl_GlobalInvocationID.xy;
+    // Local lanes share a light CDF stratum only. Sun uses every launch.
+    uint bands=tcHQ() && mode==1u?3u:1u;
+    const uint totalPhotons = uint(max(pc.emitterExtent, 1.0))/bands;
+    const uint pIdx = (gid.y * 1024u + gid.x)/bands;
+    if(gid.x >= 1024u || pIdx >= totalPhotons)
+    {
+        return;
+    }
+
+    uint rng = pIdx * 747796405u ^ (cam.frameCount * 2891336453u) ^ (mode * 277803737u) ^ 0x9e3779b9u;
+    const uint frameTag = (cam.frameCount % 255u) + 1u;
+
+    // 模式 0：日光门户引导光追（0.533° 物理太阳圆锥 + 有效 0.75m x 0.75m 门户格均匀采样）
+    if(mode == 0u)
+    {
+        const vec3 sunL = getTimeDrivenSunDirection3D();
+        if(sunL.y <= 0.04)
+        {
+            return;
+        }
+        const uint activeCnt = min(causticLights.sunActiveCount, 4096u);
+        if(activeCnt == 0u)
+        {
+            return;
+        }
+        vec3 sunT, sunB;
+        buildOrthonormalBasis(sunL, sunT, sunB);
+
+        const uint cell = causticLights.sunActiveCells[pIdx % activeCnt];
+        const uint gx = cell & 63u;
+        const uint gy = cell >> 6u;
+        vec2 sunPair=tcHQ()?tcPair(pIdx/activeCnt,cell):vec2(rand01(rng),rand01(rng));
+        const float uW = (float(causticLights.sunOriginU + int(gx) - 32) + sunPair.x) * SUN_CELL_SIZE;
+        const float vW = (float(causticLights.sunOriginV + int(gy) - 32) + sunPair.y) * SUN_CELL_SIZE;
+        // Round robin gives some cells one more sample. Normalize per cell.
+        const uint samplesHere = 1u + (totalPhotons - 1u - (pIdx % activeCnt)) / activeCnt;
+        const float sampleArea = SUN_CELL_SIZE * SUN_CELL_SIZE / float(samplesHere);
+
+        // 0.533° 物理太阳圆盘均匀圆锥采样
+        const float cosTheta = mix(0.99998918, 1.0, rand01(rng));
+        const float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+        const float phi = 6.28318530718 * rand01(rng);
+        const vec3 raySunDir = normalize(
+            sunL * cosTheta + (sunT * cos(phi) + sunB * sin(phi)) * sinTheta);
+
+        const float nStart = dot(camPos + camForward * 10.0, sunL) + 48.0;
+        const vec3 photonOrigin = sunT * uW + sunB * vW + sunL * nStart;
+        const vec3 photonFlux = evalSunCausticRadiance(sunL) * sampleArea;
+
+        traceOpticalPhoton(
+            photonOrigin, -raySunDir, gl_RayFlagsNoneEXT, 0.05, 112.0, 0.0,
+            false, sqrt(sampleArea), vec3(0.0), photonFlux, 0u, 0u, 112.0, camPos, frameTag, rng);
+        return;
+    }
+
+    // 模式 1：全场景本地光源 64 桶方向门户引导重要性采样
+    if((pc.hasNormalAtlas & 2u) == 0u)
+    {
+        return;
+    }
+    const uint cnt = min(causticLights.lightCount, tcLimit());
+    if(cnt == 0u)
+    {
+        return;
+    }
+    const float totalW = causticLights.cdf[cnt - 1u];
+    if(totalW <= 1.0e-6)
+    {
+        return;
+    }
+
+    const float targetW = (float(pIdx) + rand01(rng)) * (totalW / float(totalPhotons));
+    uint lo = 0u;
+    uint hi = cnt - 1u;
+    for(int it = 0; it < 11; ++it)
+    {
+        if(lo >= hi)
+        {
+            break;
+        }
+        const uint mid = (lo + hi) >> 1u;
+        if(causticLights.cdf[mid] <= targetW)
+        {
+            lo = mid + 1u;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+
+    const CausticLocalLight L = causticLights.lights[lo];
+    const float pdfLight = L.colorPower.w / totalW;
+    const uint activeBins = L.meta.w;
+    if(pdfLight <= 1.0e-8 || activeBins == 0u)
+    {
+        return;
+    }
+
+    const vec3 lightCenter = L.posRange.xyz;
+    const float lightRange = L.posRange.w;
+    const uint typeCode = L.meta.x;
+    const uint emission = L.meta.y;
+    const bool isPointLike = (L.meta.z != 0u);
+
+    uint nth=tcHQ()?pIdx%activeBins:pcgNext(rng)%activeBins;
+    bool areaRGB=tcHQ() && !isPointLike;
+    uint lane=(gid.y*1024u+gid.x)%3u;
+    bool fullSphere=false;
+    if(tcHQ())
+    {
+        // Rotate entire bin cycles. A stride of three would lose bins for
+        // source lobes when the number of active bins is a multiple of three.
+        nth=(nth+lane*max(1u,activeBins/3u))%activeBins;
+        rng^=(lane+1u)*0x85ebca6bu;
+    }
+    uint binIdx=pickNthSetBit64(L.dirMask.x,L.dirMask.y,nth);
+    float solidAngleScale=float(activeBins)/64.0;
+    // Complement the mask with a uniform proposal. Evaluate the mixture
+    // PDF on the actual sampled direction, including overlapping bins.
+    if(tcHQ() && activeBins<64u)
+    {
+        // Keep inverse directional PDF <= 4 without clipping the estimator.
+        float uniformShare=max(0.25,0.5*float(activeBins)/64.0);
+        fullSphere=rand01(rng)<uniformShare;
+        if(fullSphere) binIdx=pcgNext(rng)&63u;
+        uint mask=binIdx<32u?L.dirMask.x:L.dirMask.y;
+        bool covered=(mask & (1u<<(binIdx&31u)))!=0u;
+        solidAngleScale=1.0/(uniformShare+(covered?(1.0-uniformShare)*64.0/float(activeBins):0.0));
+    }
+    vec2 pair=tcHQ()?tcPair(pIdx/activeBins,binIdx*747796405u ^ vliHash32(ivec3(floor(lightCenter)))) :
+        vec2(rand01(rng),rand01(rng));
+    vec3 faceXi=vec3(0);
+    if(tcHQ())
+    {
+        uint key=binIdx*747796405u ^ vliHash32(ivec3(floor(lightCenter))) ^
+                 ((lane+1u)*0x27d4eb2du) ^ (fullSphere?0x165667b1u:0u);
+        tcCubeSample(fullSphere?pIdx:pIdx/activeBins,key,pair,faceXi);
+        // Artistic optical source profile only: 1/3 full face, 2/3 central
+        // patch. Each lobe samples its own normalized spatial density.
+        if(lane!=0u) faceXi.yz=0.5+0.16*(faceXi.yz-0.5);
+    }
+    vec3 photonDir=sampleEqualAreaBinDir(binIdx,pair.x,pair.y);
+
+    vec3 photonOrigin;
+    uint rq1Flags;
+    float selfSkipMaxT;
+    vec3 photonFlux;
+
+    if(!isPointLike)
+    {
+        if(areaRGB) photonOrigin=tcCubeOrigin(lightCenter,photonDir,faceXi,selfSkipMaxT);
+        else photonOrigin = sampleCubeLightOriginForDir(lightCenter, photonDir, rng, selfSkipMaxT);
+        rq1Flags = gl_RayFlagsNoOpaqueEXT;
+        const float projArea = (abs(photonDir.x) + abs(photonDir.y) + abs(photonDir.z)) * (2.0 / 3.0);
+        photonFlux = (L.colorPower.rgb * (TC_CUBE_FLUX * solidAngleScale * projArea)) / (float(totalPhotons) * pdfLight);
+
+    }
+    else
+    {
+        photonOrigin = lightCenter;
+        rq1Flags = gl_RayFlagsNoOpaqueEXT;
+        selfSkipMaxT = tcSelfSkip(photonDir,L.meta.z);
+        photonFlux = (L.colorPower.rgb * (TC_POINT_FLUX * solidAngleScale)) / (float(totalPhotons) * pdfLight);
+    }
+
+    // One RGB ray per invocation. Its equivalent solid angle is 1/(N*p).
+    float spacing=0.0;
+    if(tcHQ())
+    {
+        photonFlux*=1.0/3.0;
+        spacing=sqrt(12.56637061436*solidAngleScale/(3.0*float(totalPhotons)*pdfLight));
+    }
+    traceOpticalPhoton(
+        photonOrigin, photonDir, rq1Flags, (tcHQ() && L.meta.z==1u)?max(0.01,selfSkipMaxT-0.003):0.01,
+        min(lightRange, tcHQ()?30.0:24.0), selfSkipMaxT,
+        true, spacing, lightCenter, photonFlux, typeCode, emission, lightRange, camPos, frameTag, rng);
+}

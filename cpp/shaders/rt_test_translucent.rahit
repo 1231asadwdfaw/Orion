@@ -77,6 +77,10 @@ const uint RT_PURPOSE_GLASS_VISIBILITY = 5u;
 #ifndef GI_CLEAR_GLASS_VISIBILITY_AS_AIR
 #define GI_CLEAR_GLASS_VISIBILITY_AS_AIR 1
 #endif
+#ifndef ORION_TRANSLUCENT_REFRACT_CAUSTICS
+// 2026-12-06 半透明体（清玻璃/染色玻璃/冰/史莱姆/蜂蜜）太阳光学折射焦散投影总闸
+#define ORION_TRANSLUCENT_REFRACT_CAUSTICS 1
+#endif
 // 2026-10-25 阶段 D：主射线透射段（单条射线 + any-hit 逐面累乘）。
 const uint RT_PURPOSE_PRIMARY_TRANSMISSION = 8u;
 
@@ -792,7 +796,10 @@ if(
 #if GI_CLEAR_GLASS_VISIBILITY_AS_AIR
     if(getRayPurpose(payload.state) == RT_PURPOSE_GLASS_VISIBILITY &&
        !isVoxyAnyHit &&
-       materialId >= 2.0 && materialId < 2.05)
+       materialId >= 2.0 && materialId < 2.05 &&
+       !(ORION_TRANSLUCENT_REFRACT_CAUSTICS != 0 &&
+         payload.pomSelfShadow > 1.5 &&
+         cam.waterWaveParams.w > 0.01))
     {
         const vec3 visVertexColorRgb =
             vec3(v0.r, v0.g, v0.b) * barycentrics.x +
@@ -1273,7 +1280,10 @@ if(
         // A/B：-DGI_CLEAR_GLASS_VISIBILITY_AS_AIR=0 逐位回到旧档。
         // =====================================================
         if(materialId < 2.05 &&
-            glassVertexFactorIsFaceShade(vertexColor.rgb))
+            glassVertexFactorIsFaceShade(vertexColor.rgb) &&
+            !(ORION_TRANSLUCENT_REFRACT_CAUSTICS != 0 &&
+              payload.pomSelfShadow > 1.5 &&
+              cam.waterWaveParams.w > 0.01))
         {
             ignoreIntersectionEXT;
             return;
@@ -1356,6 +1366,7 @@ if(
 
         vec3 surfaceTransmission =
             vec3(1.0);
+        float causticCosTheta = 1.0;
 
 
         if(isLightExitFace)
@@ -1395,6 +1406,7 @@ if(
                     0.0,
                     1.0
                 );
+            causticCosTheta = glassCosTheta;
 
             surfaceTransmission =
                 glassSheetTransmissionScalarF(
@@ -1460,8 +1472,26 @@ if(
         }
 
 
-        payload.albedoPacked = packAlbedoUnorm(unpackAlbedoUnorm(payload.albedoPacked) * (
-            surfaceTransmission));
+        const vec3 prevTrans = unpackAlbedoUnorm(payload.albedoPacked);
+        if(isLightExitFace &&
+           ORION_TRANSLUCENT_REFRACT_CAUSTICS != 0 &&
+           payload.pomSelfShadow > 1.5 &&
+           cam.waterWaveParams.w > 0.01)
+        {
+            const bool isClearGlassBody =
+                (materialId < 2.05) &&
+                glassVertexFactorIsFaceShade(vertexColor.rgb);
+            // 方案 A：清玻璃太阳阴影给 0.76 能量守恒直射线底影（约 24% 光能被前向光子泼溅弯折成亮丝焦散），
+            // 彩色玻璃/冰/史莱姆/蜂蜜保持各自物理着色底影，由前向光子泼溅 Pass A 叠加高对比度焦散亮斑。
+            const vec3 baseTrans = isClearGlassBody
+                ? vec3(0.76)
+                : surfaceTransmission;
+            payload.albedoPacked = packAlbedoUnorm(prevTrans * baseTrans);
+        }
+        else
+        {
+            payload.albedoPacked = packAlbedoUnorm(prevTrans * surfaceTransmission);
+        }
 
 
         // =====================================================

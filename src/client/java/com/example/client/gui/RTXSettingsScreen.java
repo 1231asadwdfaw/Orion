@@ -3,28 +3,38 @@ package com.example.client.gui;
 import com.example.vulkan.NativeVulkan;
 
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.gui.components.CycleButton;
 import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.AbstractWidget;
+import net.minecraft.client.gui.components.OptionsList;
+import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.narration.NarratableEntry;
 import net.minecraft.client.Options;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.OptionsSubScreen;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.layouts.LinearLayout;
+
 import net.minecraft.network.chat.Component;
 import com.example.client.config.RTXSettingsConfig;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.IntConsumer;
 import java.util.function.DoubleConsumer;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 
 public final class RTXSettingsScreen extends OptionsSubScreen {
 
         private static final Component TITLE = Component.literal("RTX 设置");
+        private final Screen parentScreen;
         private int pendingReflexMode;
 
         private int pendingRRMode;
         private int pendingCustomUpscalePercent;
+        // 2026-12-05：降噪器选择（0 = DLSS RR / 1 = NRD 实验 / 2 = 关闭未降噪）。
+        private int pendingDenoiserMode;
 
         private int pendingGiBounces;
         private int pendingAoNearSamples;
@@ -43,6 +53,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
         private float pendingPOMDepth;
         private boolean pendingPOMSharp;
+        private float pendingMaterialReflectCausticStrength;
 
         // 2026-11-02 屏幕空间降级链（单位：区块；0 = 关）
         private float pendingSsptRange;
@@ -116,6 +127,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private boolean pendingTrueSubsurfaceScattering;
         private float pendingLocalLightMaxDistance;
         private float pendingLocalLightIntensity;
+        private boolean pendingLocalLightShapeShadow;
         private float pendingDynamicLightIntensity;
         private boolean pendingBuiltinLodEnabled;
         private int pendingBuiltinLodDistanceChunks;
@@ -160,8 +172,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float pendingCloudCoverage;
         private float pendingCloudDensity;
         private float pendingCloudDetailStrength;
-        private float pendingCloudWindSpeed;
-        private float pendingCloudEvolution;
+
         private int pendingCloudQuality;
         private float pendingCloudSize;
         private float pendingCloudDistribution;
@@ -226,6 +237,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float pendingCloudGapWidth;
         private float pendingRainRippleSize;
         private float pendingRainRippleStrength;
+        private float pendingPuddleRippleStrength;
         private float pendingFogCurlStrength;
         private float pendingFogTintR;
         private float pendingFogTintG;
@@ -275,6 +287,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float waterFftSwellWeight;
         private float waterFftDetailWeight;
         private float waterFftWindSpeed;
+        private int waterFftWaveShape;
         // 2026-11-22 统一风场（「风场」折叠组，CameraUBO.windParams）
         private float windAngleDeg;
         private float windStrength;
@@ -304,6 +317,16 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float gamutCompress = 0.0f;
         private float postDitherScale = 1.0f;
 
+        // 2026-12-09 镜头与后处理效果（开关制）
+        private boolean camFxDofEnabled = false;
+        private boolean camFxMotionBlurEnabled = false;
+        private boolean camFxAberrationEnabled = true;
+        private boolean camFxHeatHazeEnabled = true;
+        private boolean camFxWetLensEnabled = true;
+        private boolean camFxLensFlareEnabled = true;
+        private boolean camFxLensDirtEnabled = true;
+        private boolean camFxFilmGrainEnabled = true;
+
         // 2026-11-30：后处理页上半部分（色调映射 / 快速调整 / 色彩管理 / 曝光补偿）
         // 改为「拖动即下发」——与「精细分级」同一条口径，tick() 里逐帧比对快照，
         // 变了才发；「应用」仍只负责把值写进存档。下面三个字段只是上一次已下发的快照，
@@ -312,6 +335,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float[] postLiveSentParams;
         private int postLiveSentCurve;
         private float postLiveSentCompensation;
+        private int postLiveSentCamFxMask = -1;
 
         private boolean pendingFogEnabled;
         private float pendingFogDensity;
@@ -383,6 +407,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
         private boolean pendingCloudFadeFollowsRrMode;
 
+        private boolean pendingCloudDensityRandomEnabled;
+        private float pendingCloudDensityRandomMin;
+
         private int pendingCloudResFloorPercent;
         private float pendingCloudFarBandSplitDistance;
         private float pendingCloudFogCoupling;
@@ -392,6 +419,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float pendingCloudAlpenglowContrast;
         private float pendingCloudDriftSpeedMul;
         private int pendingCloudMorphMode;
+        private int pendingUdsSkyCloudMode;
+        private int pendingUdwWeatherPreset;
+        private float pendingUdwTransitionSeconds;
         private float pendingCloudAnvilStrength;
         private float pendingCloudWaveDeckStrength;
         private float pendingCloudSh1Strength;
@@ -403,6 +433,12 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float pendingCirrusMorphMix;
         private int pendingCloudTemporalMode;
         private float pendingCloudClusterBreakup;
+        private float pendingCloudCurvature;
+        private float pendingCloudLayer2Coverage;
+        private float pendingCloudBacklitSilverLining;
+        private float pendingCloudLayer2Density;
+        private float pendingCloudLayer2StartH;
+        private float pendingCloudLayer2Scale;
         private float pendingCloudOnlineResidual;
         private float pendingCloudFarStepDensity;
         private float pendingCloudNeuralSrStrength;
@@ -425,47 +461,28 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private int pendingIndirectMode;
         private int pendingSparseRatePercent;
 
-        private final List<AbstractWidget> optionRow = new ArrayList<>();
-
-        // 2026-11-13 紧凑预览：把设置压到底部条带，腾出画面实时对比效果。
-        // 用静态字段保存，重开界面/换页都保持；不写进存档（纯查看偏好）。
-        private static boolean compactPreview;
-
-        // 2026-11-16 UI 审计：三处「默认收起」的静态状态（重开界面保持，不写存档）。
-        // showAdvancedGates —— 光追性能页末尾的实验闸（SHaRC/RTXDI/稀疏/调试图…）
-        // cloudHpExpanded —— 体积云页的 28 项 HP 全参数
-        // colorGradeExpanded—— 后处理页的 24 项精细分级
-        // 默认关：玩家第一眼看到的是能调出效果的项，不是 A/B 闸。
-        private static boolean showAdvancedGates;
-        private static boolean cloudHpExpanded;
-        private static boolean colorGradeExpanded;
-        // 2026-11-21 精简批（顾问 §4.1/§4.3）：六个合并页各自的「高级选项」折叠。
-        // 界面级状态，不写存档；默认收起。
-        private static boolean showUpscalerAdvanced;
-        private static boolean showSkyAdvanced;
-        private static boolean showWindAdvanced;
-        private static boolean showCloudAdvanced;
-        private static boolean showFogAdvanced;
-        private static boolean showWaterAdvanced;
-        private static boolean showPostAdvanced;
-
-        // 底部条带高度（像素）：约 4~5 行滑条，够调当前这一项。
-        private static final int COMPACT_STRIP_HEIGHT = 132;
+        private final java.util.Set<String> expandedGroups = new java.util.HashSet<>();
+        private String activeGroup = "";
+        private final java.util.Map<Integer, Double> pageScroll = new java.util.HashMap<>();
 
         private static final int PAGE_HUB = -1;
         private static final int PAGE_UPSCALER = 0;
-        private static final int PAGE_PERF = 1;
         private static final int PAGE_SKY = 2;
         private static final int PAGE_CLOUD = 3;
         private static final int PAGE_FOG = 4;
-        private static final int PAGE_RAIN = 5;
         private static final int PAGE_WATER = 6;
-        private static final int PAGE_MATERIAL = 7;
         private static final int PAGE_POST = 8;
-        // 9 曾用于「色彩分级」独立页；2026-11-16 并回后处理页，编号保留不复用。
-        // 2026-11-13 UI 审计：新增两页
-        private static final int PAGE_CELESTIAL = 10;
-        private static final int PAGE_CULL = 11;
+
+        // 2026-12-10 P1：原「收起/展开」组改为独立入口页。
+        private static final int PAGE_ADV_UPSCALER = 20;
+        private static final int PAGE_ADV_SKY = 21;
+
+        private static final int PAGE_ADV_CLOUD = 23;
+        private static final int PAGE_ADV_FOG = 24;
+        private static final int PAGE_ADV_WATER = 25;
+
+        private static final int PAGE_ADV_COLOR_GRADE = 27;
+        private static final int PAGE_ADV_GATES = 28;
 
         private int page = PAGE_HUB;
 
@@ -479,10 +496,13 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 options,
                                 TITLE);
 
+                this.parentScreen = lastScreen;
+
                 this.pendingReflexMode = RTXSettingsConfig.getReflexMode();
 
                 this.pendingRRMode = RTXSettingsConfig.getRRMode();
                 this.pendingCustomUpscalePercent = RTXSettingsConfig.getCustomUpscalePercent();
+                this.pendingDenoiserMode = RTXSettingsConfig.getDenoiserMode();
 
                 this.pendingGiBounces = RTXSettingsConfig.getPerformanceSettings().giBounces();
                 RTXSettingsConfig.PerformanceSettings performance = RTXSettingsConfig.getPerformanceSettings();
@@ -504,6 +524,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                 this.pendingPOMSharp = RTXSettingsConfig.isPOMSharp();
 
+                this.pendingMaterialReflectCausticStrength =
+                                RTXSettingsConfig.getMaterialReflectCausticStrength();
+
                 this.pendingSsptRange = RTXSettingsConfig.getSsptRange();
 
                 this.pendingSsrRange = RTXSettingsConfig.getSsrRange();
@@ -520,6 +543,10 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingLocalLightMaxDistance = RTXSettingsConfig.getLocalLightMaxDistance();
 
                 this.pendingLocalLightIntensity = RTXSettingsConfig.getLocalLightIntensity();
+
+                this.pendingLocalLightShapeShadow = NativeVulkan.isLoaded()
+                                ? NativeVulkan.getLocalLightShapeShadow()
+                                : RTXSettingsConfig.isLocalLightShapeShadowEnabled();
 
                 this.pendingDynamicLightIntensity = RTXSettingsConfig.getDynamicLightIntensity();
                 this.pendingBuiltinLodEnabled = RTXSettingsConfig.isBuiltinLodEnabled();
@@ -597,6 +624,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 final RTXSettingsConfig.RainRippleSettings ripple = RTXSettingsConfig.getRainRippleSettings();
                 this.pendingRainRippleSize = ripple.size();
                 this.pendingRainRippleStrength = ripple.strength();
+                this.pendingPuddleRippleStrength = ripple.puddleStrength();
                 final RTXSettingsConfig.FogOpticsSettings optics = RTXSettingsConfig.getFogOpticsSettings();
                 this.pendingFogCurlStrength = optics.curlStrength();
                 this.pendingFogTintR = optics.tintR();
@@ -690,6 +718,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingArmorMetal = RTXSettingsConfig.isEntityArmorMetalEnabled();
 
                 this.pendingCloudFadeFollowsRrMode = RTXSettingsConfig.isCloudFadeFollowsRrMode();
+                this.pendingCloudDensityRandomEnabled = RTXSettingsConfig.isCloudDensityRandomEnabled();
+                this.pendingCloudDensityRandomMin = RTXSettingsConfig.getCloudDensityRandomMin();
                 RTXSettingsConfig.PlaneCloudSettings planeCloud = RTXSettingsConfig.getPlaneCloudSettings();
                 this.pendingPlaneCloudEnabled = planeCloud.enabled();
                 this.pendingPlaneCloudHeightOffset = planeCloud.heightOffset();
@@ -710,6 +740,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingCloudAlpenglowContrast = RTXSettingsConfig.getCloudAlpenglowContrast();
                 this.pendingCloudDriftSpeedMul = RTXSettingsConfig.getCloudDriftSpeedMul();
                 this.pendingCloudMorphMode = RTXSettingsConfig.getCloudMorphMode();
+                this.pendingUdsSkyCloudMode = RTXSettingsConfig.getUdsSkyCloudMode();
+                this.pendingUdwWeatherPreset = RTXSettingsConfig.getUdwWeatherPreset();
+                this.pendingUdwTransitionSeconds = RTXSettingsConfig.getUdwTransitionSeconds();
                 this.pendingCloudAnvilStrength = RTXSettingsConfig.getCloudAnvilStrength();
                 this.pendingCloudWaveDeckStrength = RTXSettingsConfig.getCloudWaveDeckStrength();
                 this.pendingCloudSh1Strength = RTXSettingsConfig.getCloudSh1Strength();
@@ -721,6 +754,12 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingCirrusMorphMix = RTXSettingsConfig.getCirrusMorphMix();
                 this.pendingCloudTemporalMode = RTXSettingsConfig.getCloudTemporalMode();
                 this.pendingCloudClusterBreakup = RTXSettingsConfig.getCloudClusterBreakup();
+                this.pendingCloudCurvature = RTXSettingsConfig.getCloudCurvature();
+                this.pendingCloudLayer2Coverage = RTXSettingsConfig.getCloudLayer2Coverage();
+                this.pendingCloudBacklitSilverLining = RTXSettingsConfig.getCloudBacklitSilverLining();
+                this.pendingCloudLayer2Density = RTXSettingsConfig.getCloudLayer2Density();
+                this.pendingCloudLayer2StartH = RTXSettingsConfig.getCloudLayer2StartH();
+                this.pendingCloudLayer2Scale = RTXSettingsConfig.getCloudLayer2Scale();
                 this.pendingCloudOnlineResidual = RTXSettingsConfig.getCloudOnlineResidual();
                 this.pendingCloudFarStepDensity = RTXSettingsConfig.getCloudFarStepDensity();
                 this.pendingGiRoulette = RTXSettingsConfig.getGiRoulette();
@@ -733,20 +772,31 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         @Override
         protected void addOptions() {
 
-                this.optionRow.clear();
-
-                // 2026-11-13：每个页面（含主页）都先放一行「紧凑预览」开关。
-                // 先把 section 对齐当前页，否则 addOptionRow 会因为 section != page 直接丢弃。
+                this.activeGroup = "";
+                this.hdrStatusLine = null;
                 this.section = this.page;
-                this.addOptionRow(compactToggleButton());
-                this.flushOptionRow();
 
                 if (this.page == PAGE_HUB) {
                         this.section = PAGE_HUB;
                         this.addHubButtons();
+                        this.addFooterButtons();
                         return;
                 }
 
+                // Only instantiate widgets belonging to the current category.
+                int base = advancedPageBase(this.page);
+                switch (base < 0 ? this.page : base) {
+                        case PAGE_UPSCALER -> addPerformanceOptions();
+                        case PAGE_SKY -> addSkyOptions();
+                        case PAGE_CLOUD -> addCloudOptions();
+                        case PAGE_FOG -> addWeatherOptions();
+                        case PAGE_WATER -> addWaterOptions();
+                        case PAGE_POST -> addPostOptions();
+                }
+                this.addFooterButtons();
+        }
+
+        private void addPerformanceOptions() {
                 this.section = PAGE_UPSCALER;
 
                 final boolean reflexAvailable = NativeVulkan.isLoaded()
@@ -798,6 +848,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                 reflexButton.active = reflexAvailable;
 
+                this.group("帧生成与延迟");
                 this.addOptionRow(
                                 reflexButton);
 
@@ -872,10 +923,11 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                 // 2026-11-21 精简批（顾问 §4.1）：FG 帧同步 / 按刷新率限制 / 运动矢量
                 // 收进「高级选项」折叠；主界面保留帧生成倍增值 + 基础帧率上限。
-                this.addOptionRow(this.upscalerAdvancedToggle());
-                this.flushOptionRow();
+                this.addPageLink(PAGE_ADV_UPSCALER);
 
-                if (showUpscalerAdvanced) {
+                if (this.page == PAGE_ADV_UPSCALER) {
+                        this.section = this.page;
+                        this.group("帧同步与运动矢量");
                         CycleButton<Boolean> fgFrameSyncButton = CycleButton.builder(
                                         enabled -> Component.literal(
                                                         enabled ? "开" : "关"),
@@ -914,12 +966,11 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                         this.addOptionRow(
                                         motionVectorsButton);
-                        this.flushOptionRow();
+
+                        this.section = PAGE_UPSCALER;
                 }
 
                 // 「SL 调试 UI（dev 构建）」已移到「光追性能 → 高级 / 实验选项」折叠组。
-
-                this.flushOptionRow();
 
                 this.section = PAGE_UPSCALER;
 
@@ -968,9 +1019,30 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         }
                 };
 
+                this.group("");
                 this.addOptionRow(rrQualityButton);
                 this.addOptionRow(customUpscaleSlider);
-                this.flushOptionRow();
+
+                // 2026-12-05：降噪器选择。三档都不会退回原版光栅化：
+                //   DLSS RR = 现状；NRD = 实验（当前无全屏降噪输入，等价未降噪）；
+                //   关闭 = 原始 1-spp RT 输出直接上屏（无降噪、无超分）。
+                CycleButton<Integer> denoiserButton = CycleButton.builder(
+                                value -> Component.literal(
+                                                value == RTXSettingsConfig.DENOISER_MODE_DLSS_RR
+                                                                ? "DLSS RR"
+                                                                : (value == RTXSettingsConfig.DENOISER_MODE_NRD
+                                                                                ? "NRD（实验，暂等同未降噪）"
+                                                                                : "关闭（未降噪原始输出）")),
+                                this.pendingDenoiserMode)
+                                .withValues(
+                                                RTXSettingsConfig.DENOISER_MODE_DLSS_RR,
+                                                RTXSettingsConfig.DENOISER_MODE_NRD,
+                                                RTXSettingsConfig.DENOISER_MODE_OFF)
+                                .create(
+                                                Component.literal("降噪器"),
+                                                (button, mode) -> this.pendingDenoiserMode = mode);
+
+                this.addOptionRow(denoiserButton);
 
                 CycleButton<Integer> giBouncesButton = CycleButton.builder(
                                 value -> Component.literal(
@@ -984,7 +1056,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.addOptionRow(giBouncesButton);
 
                 // 2026-11-21 精简批：采样/间隔类性能项收进「高级选项」折叠。
-                if (showUpscalerAdvanced) {
+                if (this.page == PAGE_ADV_UPSCALER) {
+                        this.section = this.page;
+                        this.group("光追采样");
                         this.addOptionRow(performanceButton("体积光 ReSTIR", pendingVolumetricRestir,
                                         List.of(0, 1), value -> pendingVolumetricRestir = value));
                         this.addOptionRow(performanceButton("RTAO 近距采样", pendingAoNearSamples,
@@ -1005,7 +1079,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                         List.of(1, 2, 4, 8), value -> pendingDynamicRtasInterval = value));
                         this.addOptionRow(performanceButton("RT 粒子上限", pendingMaxRtParticles,
                                         List.of(0, 64, 128, 256), value -> pendingMaxRtParticles = value));
-                        this.flushOptionRow();
+
+                        this.section = PAGE_UPSCALER;
                 }
 
                 CycleButton<Float> rtSppButton = CycleButton.builder(
@@ -1019,6 +1094,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                                 Component.literal("每像素采样数 (spp)"),
                                                 (button, value) -> this.pendingRtSpp = value);
                 this.addOptionRow(rtSppButton);
+                this.group("远景 LOD");
                 this.addOptionRow(CycleButton.builder(
                                 enabled -> Component.literal(enabled ? "开" : "关"),
                                 this.pendingBuiltinLodEnabled)
@@ -1054,7 +1130,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 .withValues(0, 1, 2, 3)
                                 .create(Component.literal("远景神经光照 (在线)"),
                                                 (button, value) -> this.pendingBuiltinLodNeuralMode = value));
-                this.flushOptionRow();
 
                 // =====================================================
                 // 2026-11-16 UI 审计：A/B 闸与调试开关默认收起。
@@ -1063,11 +1138,10 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 // 既看不懂又容易被误触（关掉 GI 轮盘 = 退回全弹射）。
                 // 现在统一进这个折叠组，默认关；状态是界面级静态字段，不写存档。
                 // =====================================================
-                this.addOptionRow(advancedGatesToggle());
-                this.flushOptionRow();
+                this.addPageLink(PAGE_ADV_GATES);
 
-                if (showAdvancedGates) {
-                        this.addSectionHeader("实验 / 调试（改动会直接影响画面与性能）");
+                if (this.page == PAGE_ADV_GATES) {
+                        this.section = this.page;
 
                         CycleButton<Boolean> serButton = CycleButton.builder(
                                         enabled -> Component.literal(
@@ -1102,29 +1176,110 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                         value -> pendingSparseRatePercent = value));
                         this.addOptionRow(performanceButton("MV 调试图", pendingMotionDebugView,
                                         List.of(0, 1, 2), value -> pendingMotionDebugView = value));
-                        this.flushOptionRow();
+
+                        this.section = PAGE_UPSCALER;
                 }
 
+                this.section = PAGE_UPSCALER;
+
+                // 剔除与分辨率（2026-11-21 精简批：原「性能与剔除」页并入「性能与超分」高级折叠）
+                if (this.page == PAGE_ADV_UPSCALER) {
+                        this.section = this.page;
+                        this.group("剔除与远景");
+                        this.addOptionRow(cloudSliderWithZero("TLAS剔除距离", 0, 320, 32,
+                                        postTlasCullDistance, "%.0f 格", "自动",
+                                        value -> postTlasCullDistance = (int) (float) value));
+                        this.addOptionRow(cloudSliderWithZero("TLAS视锥剔除边距", 0, 96, 8,
+                                        postTlasFrustumCullMargin, "%.0f 格", "关",
+                                        value -> postTlasFrustumCullMargin = (int) (float) value));
+                        this.addOptionRow(cloudSliderWithZero("远云RR引导距离", 0, 20000, 250,
+                                        postRrFarCloudDistance, "%.0f 格", "关",
+                                        value -> postRrFarCloudDistance = (int) (float) value));
+                        // 「云分辨率下限」与体积云页的「云渲染清晰度」是同一个值，重复入口已移除。
+
+                        this.section = PAGE_UPSCALER;
+                }
+
+                this.section = PAGE_UPSCALER;
+                // 2026-11-02 屏幕空间降级链（走 G-buffer；两项默认都是 0 = 关）
+                // SSPT：射程 0..12 区块，屏幕空间路径追踪替换该半径内的间接光项
+                // SSR ：射程上限 0..64 区块，硬性下限 12 —— 只有"RT 镜面命中距离
+                // > 12 区块"的像素才允许被 SSR 接手（判据在 ss_hybrid.comp）
+                this.group("屏幕空间追踪");
+                this.addOptionRow(cloudSlider("SSPT 射程（0=关）", 0.0, 12.0, 1.0,
+                                this.pendingSsptRange, "%.0f 区块",
+                                value -> this.pendingSsptRange = (float) value));
+                this.addOptionRow(cloudSlider("SSR 射程（0=关，最低 12）", 0.0, 64.0, 1.0,
+                                this.pendingSsrRange, "%.0f 区块",
+                                value -> this.pendingSsrRange = (float) value));
+
+                // 2026-11-03：RT 光泽射线总开关。关 = 镜面只由 SSR（远场）/ SSPT（射程内）
+                // 提供，对应的 RT 反射射线整段不再发射（这是"仅 SSPT + RTAO"的入口）。
+                CycleButton<Boolean> rtGlossyButton = CycleButton.builder(
+                                enabled -> Component.literal(
+                                                enabled ? "开（RT 射线）" : "关（仅屏幕空间）"),
+                                this.pendingRtGlossy)
+                                .withValues(true, false)
+                                .create(
+                                                Component.literal("RT 光泽反射"),
+                                                (button, enabled) -> this.pendingRtGlossy = enabled);
+
+                this.addOptionRow(rtGlossyButton);
+
+                if (this.page == PAGE_ADV_UPSCALER) {
+                        this.section = this.page;
+                        this.group("采样与更新");
+                        CycleButton<Integer> giNearRateButton = CycleButton.builder(
+                                        level -> Component.literal(
+                                                        level == 0 ? "全速"
+                                                                        : (level == 1 ? "半速" : "四分之一")),
+                                        this.pendingGiNearRate)
+                                        .withValues(0, 1, 2)
+                                        .create(
+                                                        Component.literal("GI 近场采样"),
+                                                        (button, level) -> this.pendingGiNearRate = level);
+
+                        this.addOptionRow(
+                                        giNearRateButton);
+
+                        CycleButton<Boolean> glossyRoughLodButton = CycleButton.builder(
+                                        enabled -> Component.literal(
+                                                        enabled ? "按粗糙度降速" : "全速"),
+                                        this.pendingGlossyRoughLod)
+                                        .withValues(false, true)
+                                        .create(
+                                                        Component.literal("光泽采样"),
+                                                        (button, enabled) -> this.pendingGlossyRoughLod = enabled);
+
+                        this.addOptionRow(
+                                        glossyRoughLodButton);
+
+                        this.section = PAGE_UPSCALER;
+                }
+        }
+
+        private void addSkyOptions() {
                 this.section = PAGE_SKY;
 
                 this.addOptionRow(this.presetCycle("光照风格",
                                 new String[] { "写实 · 清澈", "暖调 · 轻霾", "高原 · 深蓝", "暗夜 · 星海" },
                                 this::applyLightStylePreset, this.lightStyleIndex));
-                this.flushOptionRow();
-                this.addOptionRow(cloudSlider("雾霾 / 气溶胶密度", 0.10, 4.00, 0.05,
+                this.group("大气散射");
+                this.addOptionRow(cloudSlider("雾霾密度", 0.10, 4.00, 0.05,
                                 pendingAtmoMieDensityScale, "%.2f",
                                 value -> pendingAtmoMieDensityScale = (float) value));
-                this.addOptionRow(cloudSlider("雾霾前向聚散 (Mie g)", 0.50, 0.92, 0.01,
+                this.addOptionRow(cloudSlider("雾霾前向聚散", 0.50, 0.92, 0.01,
                                 pendingAtmoMieAnisotropy, "%.2f", value -> pendingAtmoMieAnisotropy = (float) value));
                 this.addOptionRow(cloudSlider("臭氧吸收强度", 0.00, 2.50, 0.05,
                                 pendingAtmoOzoneScale, "%.2f", value -> pendingAtmoOzoneScale = (float) value));
                 this.addOptionRow(cloudSlider("空气透视距离倍率", 0.00, 3.00, 0.05,
                                 pendingAtmoAerialPerspectiveScale, "%.2f",
                                 value -> pendingAtmoAerialPerspectiveScale = (float) value));
-                this.addOptionRow(this.skyAdvancedToggle());
-                this.flushOptionRow();
+                this.addPageLink(PAGE_ADV_SKY);
 
-                if (showSkyAdvanced) {
+                if (this.page == PAGE_ADV_SKY) {
+                        this.section = this.page;
+                        this.group("大气与天气");
                         this.addOptionRow(cloudSlider("瑞利大气密度", 0.50, 2.00, 0.05,
                                         pendingAtmoRayleighScale, "%.2f",
                                         value -> pendingAtmoRayleighScale = (float) value));
@@ -1139,183 +1294,71 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                         value -> pendingRainSkyDimScale = (float) value));
                         this.addOptionRow(cloudSlider("地面遮挡衰减", 0.00, 1.00, 0.05,
                                         groundAerialOcclusion, "%.2f", value -> groundAerialOcclusion = (float) value));
+                        this.group("月光与极光");
                         this.addOptionRow(cloudSlider("新月月光", 0.0, 1.0, 0.05,
                                         pendingMoonLightFloor, "%.2f", value -> pendingMoonLightFloor = (float) value));
                         this.addOptionRow(cloudSlider("白天月亮亮度", 0.0, 1.0, 0.05,
                                         pendingMoonDaylightDim, "%.2f",
                                         value -> pendingMoonDaylightDim = (float) value));
-                        this.flushOptionRow();
+
+                        this.section = PAGE_SKY;
                 }
 
                 // 2026-11-22 统一风场（折叠组，默认收起）：一条风向喂云/雾/水波
                 // （批1），植物摇摆（批3）复用同一车道。出厂 30.5° = HP 云原方向，
                 // 出厂时云/雾逐位不变、水波从 45° 转到与云同向。
-                this.addOptionRow(this.windAdvancedToggle());
-                if (showWindAdvanced) {
-                        this.addOptionRow(cloudSlider("风向（0°=+X 顺时针）", 0.0, 360.0, 0.5,
-                                        windAngleDeg, "%.1f°", value -> windAngleDeg = (float) value));
-                        this.addOptionRow(cloudSlider("风强（植物摇摆倍率）", 0.0, 2.0, 0.05,
-                                        windStrength, "%.2f", value -> windStrength = (float) value));
-                        this.addOptionRow(cloudSlider("阵风强度（0 = 恒定风）", 0.0, 1.0, 0.05,
-                                        windGust, "%.2f", value -> windGust = (float) value));
-                        this.flushOptionRow();
+                this.group("风向与风力");
+
+                this.addOptionRow(cloudSlider("风向（从东顺时针）", 0.0, 360.0, 0.5,
+                                windAngleDeg, "%.1f°", value -> windAngleDeg = (float) value));
+                this.addOptionRow(cloudSlider("植物摇摆强度", 0.0, 2.0, 0.05,
+                                windStrength, "%.2f", value -> windStrength = (float) value));
+                this.addOptionRow(cloudSlider("阵风强度", 0.0, 1.0, 0.05,
+                                windGust, "%.2f", value -> windGust = (float) value));
+
+                this.section = PAGE_SKY;
+
+                this.group("");
+                this.addOptionRow(cloudSlider("太阳圆盘亮度", 0.0, 4.0, 0.05,
+                                pendingSunDiskLuminance, "%.2f", value -> pendingSunDiskLuminance = (float) value));
+                this.addOptionRow(cloudSlider("太阳角直径（度）", 0.20, 2.00, 0.01,
+                                pendingSunAngularDiameterDegrees, "%.2f",
+                                value -> pendingSunAngularDiameterDegrees = (float) value));
+                this.addOptionRow(cloudSlider("星空亮度", 0.0, 2.0, 0.05,
+                                pendingStarIntensity, "%.2f", value -> pendingStarIntensity = (float) value));
+                this.addOptionRow(cloudSlider("极光亮度", 0.0, 3.0, 0.05,
+                                pendingAuroraBrightness, "%.2f", value -> pendingAuroraBrightness = (float) value));
+
+                if (this.page == PAGE_ADV_SKY) {
+                        this.section = this.page;
+                        this.group("月光与极光");
+                        this.addOptionRow(cloudSlider("极光流动速度", 0.0, 4.0, 0.05,
+                                        pendingAuroraFlowSpeed, "%.2f",
+                                        value -> pendingAuroraFlowSpeed = (float) value));
+                        this.addOptionRow(cloudSlider("月光强度", 0.0, 3.0, 0.05,
+                                        moonStrength, "%.2f", value -> moonStrength = (float) value));
+                        this.addOptionRow(cloudSlider("月光相位", 0.0, 1.0, 0.05,
+                                        moonPhase, "%.2f", value -> moonPhase = (float) value));
+
+                        this.section = PAGE_SKY;
                 }
+        }
+
+        private void addCloudOptions() {
                 this.section = PAGE_CLOUD;
-
-                this.addSectionHeader("体积云（自训练神经多重散射）");
-
-                this.addOptionRow(this.presetCycle("云风格",
-                                new String[] { "神经云 · 史诗积云", "晴朗 · 轻积云", "阴沉 · 积雨层云", "日落 · 火烧云", "层积波浪 · 云街",
-                                                "高空荚状 · 奇观" },
-                                this::applyCloudStylePreset, this.cloudStyleIndex));
                 this.addOptionRow(CycleButton.builder(
-                                mode -> Component.literal(switch (mode) {
-                                        case 1 -> "积雨云砧 + 乳状底";
-                                        case 2 -> "波浪层积云 / 云街";
-                                        case 3 -> "高积云 / 荚状波云";
-                                        case 4 -> "四形态同天共存";
-                                        case 5 -> "双层火烧云 (薄高积+低积云)";
-                                        default -> "自然积云 (经典)";
-                                }),
-                                this.pendingCloudMorphMode)
-                                .withValues(0, 1, 2, 3, 4, 5)
-                                .create(Component.literal("云形态模式"),
-                                                (button, mode) -> this.pendingCloudMorphMode = mode));
-                this.addOptionRow(CycleButton.builder(
-                                enabled -> Component.literal(enabled ? "开" : "关"),
-                                this.pendingCloudEnabled)
-                                .withValues(false, true)
-                                .create(Component.literal("体积云"),
-                                                (button, enabled) -> this.pendingCloudEnabled = enabled));
-                this.addOptionRow(cloudSlider("云量（覆盖率）", 0.10, 0.90, 0.01,
-                                pendingCloudCoverage, "%.2f", value -> pendingCloudCoverage = (float) value));
-                this.addOptionRow(cloudSlider("天气尺度 / 云团间距", 0.10, 0.95, 0.05,
-                                pendingCloudWeatherScale, "%.2f", value -> pendingCloudWeatherScale = (float) value));
-                this.addOptionRow(cloudSlider("云团疏密 / 聚合度", 0.00, 1.50, 0.05,
-                                pendingCloudClusterBreakup, "%.2f",
-                                value -> pendingCloudClusterBreakup = (float) value));
-                this.addOptionRow(cloudSlider("云型倾向 (层云↔塔状积云)", 0.00, 1.00, 0.05,
-                                pendingCloudType, "%.2f", value -> pendingCloudType = (float) value));
-                this.addOptionRow(cloudSlider("云顶塔状 / 立体隆起", 0.40, 2.20, 0.05,
-                                shapeProfileCurve, "%.2f", value -> shapeProfileCurve = (float) value));
-                this.addOptionRow(cloudSlider("菜花鼓包立体度", 0.25, 2.00, 0.05,
-                                shapeDetailContrast, "%.2f", value -> shapeDetailContrast = (float) value));
-                this.addOptionRow(cloudSlider("细节纹理缩放 (粗大↔细腻)", 0.40, 2.50, 0.05,
-                                shapeDetailScale, "%.2f", value -> shapeDetailScale = (float) value));
-                this.addOptionRow(cloudSlider("边缘锐利度 (柔雾↔雕塑边)", 0.10, 2.00, 0.05,
-                                pendingCloudSharpness, "%.2f", value -> pendingCloudSharpness = (float) value));
-                this.addOptionRow(cloudSlider("云底起伏 / 底部雕蚀", 0.00, 1.50, 0.05,
-                                pendingCloudBaseErosion, "%.2f", value -> pendingCloudBaseErosion = (float) value));
-                this.addOptionRow(cloudSlider("云底平底过渡厚度", 0.04, 0.45, 0.02,
-                                shapeBottomSmoothHeight, "%.2f", value -> shapeBottomSmoothHeight = (float) value));
-                this.addOptionRow(cloudSlider("高空风切倾斜度", 0.00, 3.00, 0.05,
-                                shapeBottomSmoothPow, "%.2f", value -> shapeBottomSmoothPow = (float) value));
-                this.addOptionRow(cloudSlider("积雨云砧顶 / 乳状底", 0.0, 2.0, 0.05,
-                                pendingCloudAnvilStrength, "%.2f", value -> pendingCloudAnvilStrength = (float) value));
-                this.addOptionRow(cloudSlider("层积波浪 / 荚状带", 0.0, 2.0, 0.05,
-                                pendingCloudWaveDeckStrength, "%.2f",
-                                value -> pendingCloudWaveDeckStrength = (float) value));
-                this.addOptionRow(cloudSlider("地形抬升 / 山帽云强度", 0.0, 2.0, 0.05,
-                                pendingCloudOrographicStrength, "%.2f",
-                                value -> pendingCloudOrographicStrength = (float) value));
-                this.addOptionRow(cloudSlider("云底高度", 96.0, 4000.0, 16.0,
-                                pendingCloudBottom, "%.0f", value -> pendingCloudBottom = (float) value));
-                this.addOptionRow(cloudSlider("云层厚度", 256.0, 5000.0, 16.0,
-                                pendingCloudThickness, "%.0f", value -> pendingCloudThickness = (float) value));
-                this.addOptionRow(cloudSlider("云体密度", 0.25, 5.0, 0.05,
-                                pendingCloudDensity, "%.2f", value -> pendingCloudDensity = (float) value));
-                final float sizeRef = 0.55f;
-                final float sizeSlider = sizeRef / Math.max(pendingCloudSize, 0.05f);
-                this.addOptionRow(cloudSlider("云的大小", 0.20, 1.10, 0.05, sizeSlider, "%.2f 倍",
-                                value -> pendingCloudSize = sizeRef / (float) value));
-                this.addOptionRow(cloudSlider("云渲染清晰度 (RR 远带)", 0, 100, 5,
-                                pendingCloudResFloorPercent, "%.0f%% (0=自动50%%)",
-                                value -> pendingCloudResFloorPercent = (int) Math.round(value)));
-                this.addOptionRow(cloudSliderWithZero("体积云神经超分 (NCSR)", 0.0, 1.5, 0.05,
-                                pendingCloudNeuralSrStrength, "%.2f", "关 (双三次)",
-                                value -> pendingCloudNeuralSrStrength = (float) value));
-                this.addOptionRow(cloudSliderWithZero("远云脱离 RR 距离", 0, 20000, 250,
-                                pendingCloudFarBandSplitDistance, "%.0f 格", "全部进RR",
-                                value -> pendingCloudFarBandSplitDistance = (float) value));
-                this.addOptionRow(CycleButton.builder(
-                                mode -> Component.literal(switch (mode) {
-                                        case 0 -> "全像素 (原生)";
-                                        case 1 -> "1/2 棋盘 (均衡)";
-                                        default -> "1/4 四帧 (最快)";
-                                }),
-                                this.pendingCloudTemporalMode)
-                                .withValues(1, 2, 0)
-                                .create(Component.literal("云分帧重建"),
-                                                (button, mode) -> this.pendingCloudTemporalMode = mode));
-                this.addOptionRow(cloudSlider("大气透视融入", 0.0, 2.0, 0.05,
-                                pendingCloudAerialStrength, "%.2f",
-                                value -> pendingCloudAerialStrength = (float) value));
-                this.flushOptionRow();
-
-                this.addSectionHeader("体积云 · 天气与光影氛围");
-                this.addOptionRow(cloudSlider("天气系统联动", 0.0, 2.0, 0.05,
-                                pendingCloudWeatherCoupling, "%.2f",
-                                value -> pendingCloudWeatherCoupling = (float) value));
-                this.addOptionRow(cloudSlider("云底阴影 / 雷暴暗度", 0.0, 2.0, 0.05,
-                                pendingCloudStormDarkness, "%.2f",
-                                value -> pendingCloudStormDarkness = (float) value));
-                this.addOptionRow(new AbstractSliderButton(0, 0, 310, 20, Component.empty(),
-                                Math.min(Math.max(pendingCloudSilverSpread, 0.0f), 2.0f) / 2.0) {
-                        {
-                                this.updateMessage();
-                        }
-
-                        @Override
-                        protected void updateMessage() {
-                                double s = Math.round(this.value * 200.0) / 100.0;
-                                this.setMessage(Component.literal(String.format(
-                                                java.util.Locale.ROOT, "逆光银边（幅+宽联动）: %.2f", s)));
-                        }
-
-                        @Override
-                        protected void applyValue() {
-                                double s = Math.round(this.value * 200.0) / 100.0;
-                                this.value = s / 2.0;
-                                RTXSettingsScreen.this.pendingCloudSilverSpread = (float) s;
-                                RTXSettingsScreen.this.pendingCloudSilver = (float) Math.min(Math.max(0.5 * s, 0.0),
-                                                1.0);
-                                this.updateMessage();
-                        }
-                });
-                this.addOptionRow(cloudSlider("受光立体对比 (Powder)", 0.0, 1.5, 0.05,
-                                pendingCloudPowderEffect, "%.2f",
-                                value -> pendingCloudPowderEffect = (float) value));
-                this.addOptionRow(cloudSlider("晚霞暖色增强", 0.0, 2.0, 0.05,
-                                pendingCloudSunsetWarmth, "%.2f",
-                                value -> pendingCloudSunsetWarmth = (float) value));
-                this.addOptionRow(cloudSlider("云直射太阳光强度", 0.0, 3.0, 0.05,
-                                pendingCloudSunlightStrength, "%.2f",
-                                value -> pendingCloudSunlightStrength = (float) value));
-                this.addOptionRow(cloudSlider("云环境天光强度", 0.25, 2.0, 0.05,
-                                pendingPowderStrength, "%.2f",
-                                value -> pendingPowderStrength = (float) value));
-                this.addOptionRow(cloudSlider("夜间月光云亮度", 0.0, 3.0, 0.05,
-                                moonStrength, "%.2f",
-                                value -> moonStrength = (float) value));
-                this.addOptionRow(cloudSlider("高空火烧云顶底色差", 0.0, 2.0, 0.05,
-                                pendingCloudAlpenglowContrast, "%.2f",
-                                value -> pendingCloudAlpenglowContrast = (float) value));
-                this.addOptionRow(cloudSlider("云底雨幡强度", 0.0, 2.0, 0.05,
-                                pendingCloudVirgaStrength, "%.2f",
-                                value -> pendingCloudVirgaStrength = (float) value));
-                this.addOptionRow(cloudSlider("Mie 光学彩云 / 日华 / 宝光", 0.0, 2.0, 0.05,
-                                pendingCloudMieOpticsStrength, "%.2f",
-                                value -> pendingCloudMieOpticsStrength = (float) value));
-                this.addOptionRow(cloudSlider("高空云缝耶稣光 (千米级)", 0.0, 2.0, 0.05,
-                                pendingCloudCrepuscularStrength, "%.2f",
-                                value -> pendingCloudCrepuscularStrength = (float) value));
-                this.flushOptionRow();
-
-                this.addOptionRow(this.cloudAdvancedToggle());
-                this.flushOptionRow();
-
-                if (showCloudAdvanced) {
-                        this.addSectionHeader("高空卷云（Cirrus）");
+                                mode -> Component.literal(mode == 1 ? "虚幻动态天空" : "原版默认"),
+                                this.pendingUdsSkyCloudMode)
+                                .withValues(0, 1)
+                                .create(Component.literal("大气与云体系"),
+                                                (button, mode) -> {
+                                                        this.pendingUdsSkyCloudMode = mode;
+                                                        this.scheduleRebuild();
+                                                }));
+                this.addPageLink(PAGE_ADV_CLOUD);
+                if (this.page == PAGE_ADV_CLOUD) {
+                        this.section = this.page;
+                        this.group("高空卷云");
                         this.addOptionRow(this.presetCycle("卷云风格",
                                         new String[] { "带状 · 现役", "关", "薄纱 · 晴空", "密集 · 变天" },
                                         this::applyCirrusStylePreset, this.cirrusStyleIndex));
@@ -1325,64 +1368,493 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                         .withValues(false, true)
                                         .create(Component.literal("高空卷云"),
                                                         (button, enabled) -> this.pendingPlaneCloudEnabled = enabled));
-                        this.addOptionRow(cloudSlider("卷云覆盖率", 0.0, 1.0, 0.02,
+                        this.addOptionRow(cloudSlider("卷云覆盖率", 0.00, 0.95, 0.01,
                                         pendingPlaneCloudCoverage, "%.2f",
                                         value -> pendingPlaneCloudCoverage = (float) value));
-                        this.addOptionRow(cloudSlider("卷云亮度", 0.0, 3.0, 0.05,
+                        this.addOptionRow(cloudSlider("卷云亮度", 0.20, 2.00, 0.05,
                                         pendingPlaneCloudBrightness, "%.2f",
                                         value -> pendingPlaneCloudBrightness = (float) value));
-                        this.addOptionRow(cloudSlider("卷云冰晶日晕强度", 0.0, 2.0, 0.05,
+                        this.addOptionRow(cloudSlider("卷云冰晶日晕强度", 0.00, 1.50, 0.05,
                                         pendingCirrusHaloStrength, "%.2f",
                                         value -> pendingCirrusHaloStrength = (float) value));
-                        this.addOptionRow(cloudSlider("卷云密度", 0.10, 2.50, 0.05,
+                        this.addOptionRow(cloudSlider("卷云密度", 0.20, 2.00, 0.05,
                                         pendingPlaneCloudDensity, "%.2f",
                                         value -> pendingPlaneCloudDensity = (float) value));
-                        this.addOptionRow(cloudSlider("卷云高度偏移", 800.0, 8000.0, 200.0,
+                        this.addOptionRow(cloudSlider("卷云高度偏移", 1500.0, 7000.0, 250.0,
                                         pendingPlaneCloudHeightOffset, "%.0f 格",
                                         value -> pendingPlaneCloudHeightOffset = (float) value));
-                        this.addOptionRow(cloudSlider("卷云形态（丝状 ↔ 鱼鳞）", 0.0, 1.0, 0.05,
+                        this.addOptionRow(cloudSlider("卷云形态（丝状 ↔ 鱼鳞）", 0.00, 1.00, 0.05,
                                         pendingCirrusMorphMix, "%.2f",
                                         value -> pendingCirrusMorphMix = (float) value));
-                        this.addOptionRow(cloudSlider("卷云飘移风速", 0.0, 4.0, 0.05,
+                        this.addOptionRow(cloudSlider("卷云飘移风速", 0.00, 2.50, 0.05,
                                         pendingPlaneCloudSpeed, "%.2f",
                                         value -> pendingPlaneCloudSpeed = (float) value));
-                        this.flushOptionRow();
-
-                        this.addSectionHeader("体积云 · 细节与多散射");
-                        this.addOptionRow(cloudSlider("云缘细节侵蚀", 0.0, 2.0, 0.05,
-                                        pendingCloudErosionScale, "%.2f",
-                                        value -> pendingCloudErosionScale = (float) value));
-                        this.addOptionRow(cloudSlider("云缘卷曲 / 羽化", 0.0, 2.0, 0.05,
-                                        wispyStrength, "%.2f",
-                                        value -> wispyStrength = (float) value));
-                        this.addOptionRow(cloudSlider("对流沸腾与去重复强度", 0.0, 2.0, 0.05,
-                                        pendingCloudTurbulenceBoil, "%.2f",
-                                        value -> pendingCloudTurbulenceBoil = (float) value));
-                        this.addOptionRow(cloudSlider("3D 多重散射亮度", 0.0, 1.0, 0.02,
-                                        pendingCloudFarStepDensity, "%.2f",
-                                        value -> pendingCloudFarStepDensity = (float) value));
-                        this.addOptionRow(cloudSlider("SH1 方向多散射立体度", 0.0, 2.0, 0.05,
-                                        pendingCloudSh1Strength, "%.2f",
-                                        value -> pendingCloudSh1Strength = (float) value));
-                        this.addOptionRow(cloudSlider("在线神经自适应", 0.0, 1.0, 0.05,
-                                        pendingCloudOnlineResidual, "%.2f",
-                                        value -> pendingCloudOnlineResidual = (float) value));
-                        this.addOptionRow(cloudSlider("雷暴云内闪电", 0.0, 3.0, 0.05,
-                                        pendingCloudLightningStrength, "%.2f",
-                                        value -> pendingCloudLightningStrength = (float) value));
-                        this.addOptionRow(cloudSlider("云距上限", 4000.0, 60000.0, 1000.0,
-                                        pendingCloudViewDistance, "%.0f 格",
-                                        value -> pendingCloudViewDistance = (float) value));
-                        this.addOptionRow(cloudSlider("云飘移速度倍率", 0.0, 3.0, 0.05,
-                                        pendingCloudDriftSpeedMul, "%.2f",
-                                        value -> pendingCloudDriftSpeedMul = (float) value));
-                        this.addOptionRow(cloudSlider("云翻涌演化速度", 0.0, 3.0, 0.05,
-                                        pendingCloudConvectionSpeed, "%.2f",
-                                        value -> pendingCloudConvectionSpeed = (float) value));
-                        this.flushOptionRow();
+                        this.section = PAGE_CLOUD;
                 }
 
+                if (this.pendingUdsSkyCloudMode == 1) {
+
+                        this.addOptionRow(this.presetCycle("云天气预设",
+                                        new String[] { "经典积云 · 晴朗多云", "晴空疏云 · 清透", "史诗云海 · 高耸积云",
+                                                        "阴云密布 · 浓层云", "暴雨雷云 · 积雨云", "黄昏晚霞 · 火烧云" },
+                                        this::applyUdsCloudStylePreset, this.udsCloudStyleIndex));
+                        this.addOptionRow(CycleButton.builder(
+                                        enabled -> Component.literal(enabled ? "开" : "关"),
+                                        this.pendingCloudEnabled)
+                                        .withValues(false, true)
+                                        .create(Component.literal("体积云"),
+                                                        (button, enabled) -> this.pendingCloudEnabled = enabled));
+                        this.addOptionRow(cloudSlider("云量", 0.05, 0.85, 0.01,
+                                        pendingCloudCoverage, "%.2f", value -> pendingCloudCoverage = (float) value));
+                        this.addOptionRow(cloudSlider("云层密度", 0.10, 12.00, 0.05,
+                                        pendingCloudDensity, "%.2f", value -> pendingCloudDensity = (float) value));
+                        this.group("云层密度");
+                        this.addOptionRow(CycleButton.builder(
+                                        enabled -> Component.literal(enabled ? "开" : "关"),
+                                        this.pendingCloudDensityRandomEnabled)
+                                        .withValues(false, true)
+                                        .create(Component.literal("每朵云密度随机"),
+                                                        (button, enabled) -> {
+                                                                this.pendingCloudDensityRandomEnabled = enabled;
+                                                                this.scheduleRebuild();
+                                                        }));
+                        if (this.pendingCloudDensityRandomEnabled) {
+                                this.addOptionRow(cloudSlider("随机密度下限（上限 5.00）", 0.10, 5.00, 0.05,
+                                                pendingCloudDensityRandomMin, "%.2f",
+                                                value -> pendingCloudDensityRandomMin = (float) value));
+                        }
+                        final float sizeRef = 0.55f;
+                        final float sizeSlider = sizeRef / Math.max(pendingCloudSize, 0.05f);
+                        this.group("形态与细节");
+                        this.addOptionRow(cloudSlider("云团成型尺度", 0.45, 4.00, 0.05, sizeSlider, "%.2f 倍",
+                                        value -> pendingCloudSize = sizeRef / (float) value));
+                        this.addOptionRow(cloudSlider("宏观天气尺度", 0.25, 0.95, 0.05,
+                                        pendingCloudWeatherScale, "%.2f",
+                                        value -> pendingCloudWeatherScale = (float) value));
+                        this.addOptionRow(cloudSlider("天气大尺度对比", 0.00, 1.50, 0.05,
+                                        pendingCloudClusterBreakup, "%.2f",
+                                        value -> pendingCloudClusterBreakup = (float) value));
+                        this.addOptionRow(cloudSlider("三维侵蚀强度", 0.20, 1.50, 0.05,
+                                        pendingCloudErosionScale, "%.2f",
+                                        value -> pendingCloudErosionScale = (float) value));
+                        this.addOptionRow(cloudSlider("三维侵蚀锐度", 0.50, 2.00, 0.05,
+                                        shapeProfileCurve, "%.2f", value -> shapeProfileCurve = (float) value));
+                        this.addOptionRow(cloudSlider("三维胞体细节尺度", 0.55, 2.00, 0.05,
+                                        shapeDetailScale, "%.2f", value -> shapeDetailScale = (float) value));
+                        this.addOptionRow(cloudSlider("高频细节强度", 0.50, 1.75, 0.05,
+                                        shapeDetailContrast, "%.2f", value -> shapeDetailContrast = (float) value));
+                        this.addOptionRow(cloudSlider("消光边缘锐度", 0.40, 1.50, 0.05,
+                                        pendingCloudSharpness, "%.2f", value -> pendingCloudSharpness = (float) value));
+                        this.addOptionRow(cloudSlider("云底起伏高度", 0.00, 1.25, 0.05,
+                                        pendingCloudBaseErosion, "%.2f",
+                                        value -> pendingCloudBaseErosion = (float) value));
+                        this.addOptionRow(cloudSlider("厚云底压暗", 0.00, 1.50, 0.05,
+                                        pendingCloudAnvilStrength, "%.2f",
+                                        value -> pendingCloudAnvilStrength = (float) value));
+                        this.addOptionRow(cloudSlider("高空风切倾斜", 0.00, 1.80, 0.05,
+                                        shapeBottomSmoothPow, "%.2f", value -> shapeBottomSmoothPow = (float) value));
+                        this.group("高度与厚度");
+                        this.addOptionRow(cloudSlider("云底高度", 100.0, 8000.0, 50.0,
+                                        pendingCloudBottom, "%.0f", value -> pendingCloudBottom = (float) value));
+                        this.addOptionRow(cloudSlider("云层厚度", 300.0, 12000.0, 50.0,
+                                        pendingCloudThickness, "%.0f", value -> pendingCloudThickness = (float) value));
+                        this.addOptionRow(cloudSlider("云层球面曲率", 1.00, 10.00, 0.25,
+                                        pendingCloudCurvature, "%.2f 倍", value -> pendingCloudCurvature = (float) value));
+
+                        this.group("第二层云");
+                        this.addOptionRow(cloudSliderWithZero("二层云覆盖率", 0.00, 1.50, 0.05,
+                                        pendingCloudLayer2Coverage, "%.2f", "关闭 (单层)",
+                                        value -> pendingCloudLayer2Coverage = (float) value));
+                        this.addOptionRow(cloudSlider("二层云密度", 0.10, 2.00, 0.05,
+                                        pendingCloudLayer2Density, "%.2f 倍",
+                                        value -> pendingCloudLayer2Density = (float) value));
+                        this.addOptionRow(cloudSlider("二层云底高度比", 0.55, 0.85, 0.02,
+                                        pendingCloudLayer2StartH, "%.2f",
+                                        value -> pendingCloudLayer2StartH = (float) value));
+                        this.addOptionRow(cloudSlider("二层云尺度", 0.40, 2.50, 0.05,
+                                        pendingCloudLayer2Scale, "%.2f 倍",
+                                        value -> pendingCloudLayer2Scale = (float) value));
+
+                        this.group("散射与光照");
+                        this.addOptionRow(cloudSlider("多散射亮度贡献", 0.20, 1.50, 0.05,
+                                        pendingCloudFarStepDensity, "%.2f",
+                                        value -> pendingCloudFarStepDensity = (float) value));
+                        this.addOptionRow(cloudSlider("多散射内部遮蔽", 0.20, 1.50, 0.05,
+                                        pendingCloudWaveDeckStrength, "%.2f",
+                                        value -> pendingCloudWaveDeckStrength = (float) value));
+                        this.addOptionRow(cloudSlider("前向散射相函数", 0.05, 0.90, 0.05,
+                                        pendingCloudType, "%.2f", value -> pendingCloudType = (float) value));
+                        this.addOptionRow(new AbstractSliderButton(0, 0, 310, 20, Component.empty(),
+                                        Math.min(Math.max((pendingCloudPowderEffect - 0.20f) / 1.60f, 0.0f), 1.0f)) {
+                                {
+                                        this.updateMessage();
+                                }
+
+                                @Override
+                                protected void updateMessage() {
+                                        double g2 = Math.round((this.value * 1.60 - 0.80) * 20.0) / 20.0;
+                                        this.setMessage(Component.literal(String.format(
+                                                        java.util.Locale.ROOT, "后向散射相函数: %.2f", g2)));
+                                }
+
+                                @Override
+                                protected void applyValue() {
+                                        double g2 = Math.round((this.value * 1.60 - 0.80) * 20.0) / 20.0;
+                                        this.value = (g2 + 0.80) / 1.60;
+                                        RTXSettingsScreen.this.pendingCloudPowderEffect = (float) (g2 + 1.0);
+                                        this.updateMessage();
+                                }
+                        });
+                        this.addOptionRow(cloudSlider("前后相函数混合", 0.00, 1.00, 0.05,
+                                        pendingCloudSilver, "%.2f",
+                                        value -> pendingCloudSilver = (float) value));
+                        this.addOptionRow(cloudSlider("散射偏心率衰减", 0.05, 1.50, 0.05,
+                                        pendingCloudSilverSpread, "%.2f",
+                                        value -> pendingCloudSilverSpread = (float) value));
+                        this.addOptionRow(cloudSliderWithZero("逆光银边强度", 0.00, 2.00, 0.05,
+                                        pendingCloudBacklitSilverLining, "%.2f", "关",
+                                        value -> pendingCloudBacklitSilverLining = (float) value));
+                        this.addOptionRow(cloudSlider("云直射太阳光强度", 0.40, 1.80, 0.05,
+                                        pendingCloudSunlightStrength, "%.2f",
+                                        value -> pendingCloudSunlightStrength = (float) value));
+                        this.addOptionRow(cloudSlider("云环境天光强度", 0.40, 1.60, 0.05,
+                                        pendingPowderStrength, "%.2f",
+                                        value -> pendingPowderStrength = (float) value));
+                        this.group("天气联动");
+                        this.addOptionRow(cloudSlider("天气系统联动", 0.00, 1.50, 0.05,
+                                        pendingCloudWeatherCoupling, "%.2f",
+                                        value -> pendingCloudWeatherCoupling = (float) value));
+                        this.addOptionRow(cloudSlider("大气透视融入", 0.00, 1.50, 0.05,
+                                        pendingCloudAerialStrength, "%.2f",
+                                        value -> pendingCloudAerialStrength = (float) value));
+                        this.addOptionRow(cloudSlider("云隙光柱强度", 0.00, 1.50, 0.05,
+                                        pendingCloudCrepuscularStrength, "%.2f",
+                                        value -> pendingCloudCrepuscularStrength = (float) value));
+                        this.addOptionRow(cloudSlider("云底雨幡强度", 0.00, 1.50, 0.05,
+                                        pendingCloudVirgaStrength, "%.2f",
+                                        value -> pendingCloudVirgaStrength = (float) value));
+                        this.addOptionRow(cloudSlider("夜间月光云亮度", 0.00, 2.00, 0.05,
+                                        moonStrength, "%.2f",
+                                        value -> moonStrength = (float) value));
+
+                        this.group("性能与清晰度");
+                        this.addOptionRow(CycleButton.builder(
+                                        mode -> Component.literal(switch (mode) {
+                                                case 0 -> "全像素（原生）";
+                                                case 1 -> "二分之一棋盘（均衡）";
+                                                default -> "四分之一四帧（最快）";
+                                        }),
+                                        this.pendingCloudTemporalMode)
+                                        .withValues(1, 2, 0)
+                                        .create(Component.literal("云分帧重建"),
+                                                        (button, mode) -> this.pendingCloudTemporalMode = mode));
+                        this.addOptionRow(cloudSlider("云渲染清晰度（远景）", 0, 100, 5,
+                                        pendingCloudResFloorPercent, "%.0f%%（0=自动50%%）",
+                                        value -> pendingCloudResFloorPercent = (int) Math.round(value)));
+                        this.addOptionRow(cloudSliderWithZero("体积云神经超分", 0.00, 1.25, 0.05,
+                                        pendingCloudNeuralSrStrength, "%.2f", "关（双三次）",
+                                        value -> pendingCloudNeuralSrStrength = (float) value));
+                        this.addOptionRow(cloudSliderWithZero("远云脱离降噪距离", 0, 20000, 250,
+                                        pendingCloudFarBandSplitDistance, "%.0f 格", "全部进入降噪",
+                                        value -> pendingCloudFarBandSplitDistance = (float) value));
+
+                        if (this.page == PAGE_ADV_CLOUD) {
+                                this.section = this.page;
+
+                                this.group("动态与细节");
+                                this.addOptionRow(cloudSlider("高频扭曲扰动", 0.00, 1.50, 0.05,
+                                                pendingCloudTurbulenceBoil, "%.2f",
+                                                value -> pendingCloudTurbulenceBoil = (float) value));
+                                this.addOptionRow(cloudSlider("雷暴云内闪电", 0.00, 2.00, 0.05,
+                                                pendingCloudLightningStrength, "%.2f",
+                                                value -> pendingCloudLightningStrength = (float) value));
+                                this.addOptionRow(cloudSlider("云距上限", 12000.0, 60000.0, 2000.0,
+                                                pendingCloudViewDistance, "%.0f 格",
+                                                value -> pendingCloudViewDistance = (float) value));
+                                this.addOptionRow(cloudSlider("云飘移速度倍率", 0.00, 2.00, 0.05,
+                                                pendingCloudDriftSpeedMul, "%.2f",
+                                                value -> pendingCloudDriftSpeedMul = (float) value));
+                                this.addOptionRow(cloudSlider("云翻涌演化速度", 0.00, 2.00, 0.05,
+                                                pendingCloudConvectionSpeed, "%.2f",
+                                                value -> pendingCloudConvectionSpeed = (float) value));
+
+                                this.section = PAGE_CLOUD;
+                        }
+                } else {
+
+                        this.addOptionRow(this.presetCycle("云风格",
+                                        new String[] { "神经云 · 史诗积云", "晴朗 · 轻积云", "阴沉 · 积雨层云", "日落 · 火烧云", "层积波浪 · 云街",
+                                                        "高空荚状 · 奇观" },
+                                        this::applyCloudStylePreset, this.cloudStyleIndex));
+                        this.addOptionRow(CycleButton.builder(
+                                        mode -> Component.literal(switch (mode) {
+                                                case 1 -> "积雨云砧 + 乳状底";
+                                                case 2 -> "波浪层积云 / 云街";
+                                                case 3 -> "高积云 / 荚状波云";
+                                                case 4 -> "四形态同天共存";
+                                                case 5 -> "日落火烧云 (疏积云+高积)";
+                                                default -> "自然积云 (经典)";
+                                        }),
+                                        this.pendingCloudMorphMode)
+                                        .withValues(0, 1, 2, 3, 4, 5)
+                                        .create(Component.literal("云形态模式"),
+                                                        (button, mode) -> this.pendingCloudMorphMode = mode));
+                        this.addOptionRow(CycleButton.builder(
+                                        enabled -> Component.literal(enabled ? "开" : "关"),
+                                        this.pendingCloudEnabled)
+                                        .withValues(false, true)
+                                        .create(Component.literal("体积云"),
+                                                        (button, enabled) -> this.pendingCloudEnabled = enabled));
+                        this.addOptionRow(cloudSlider("云量", 0.15, 0.85, 0.01,
+                                        pendingCloudCoverage, "%.2f", value -> pendingCloudCoverage = (float) value));
+                        this.group("形态与细节");
+                        this.addOptionRow(cloudSlider("天气尺度 / 云团间距", 0.25, 0.95, 0.05,
+                                        pendingCloudWeatherScale, "%.2f", value -> pendingCloudWeatherScale = (float) value));
+                        this.addOptionRow(cloudSlider("云团疏密 / 聚合度", 0.00, 1.20, 0.05,
+                                        pendingCloudClusterBreakup, "%.2f",
+                                        value -> pendingCloudClusterBreakup = (float) value));
+                        this.addOptionRow(cloudSlider("云型倾向 (层云↔塔状积云)", 0.00, 1.00, 0.05,
+                                        pendingCloudType, "%.2f", value -> pendingCloudType = (float) value));
+                        this.addOptionRow(cloudSlider("云顶塔状 / 立体隆起", 0.55, 1.85, 0.05,
+                                        shapeProfileCurve, "%.2f", value -> shapeProfileCurve = (float) value));
+                        this.addOptionRow(cloudSlider("菜花鼓包立体度", 0.50, 1.75, 0.05,
+                                        shapeDetailContrast, "%.2f", value -> shapeDetailContrast = (float) value));
+                        this.addOptionRow(cloudSlider("细节纹理缩放 (粗大↔细腻)", 0.55, 2.00, 0.05,
+                                        shapeDetailScale, "%.2f", value -> shapeDetailScale = (float) value));
+                        this.addOptionRow(cloudSlider("边缘锐利度 (柔雾↔雕塑边)", 0.40, 1.50, 0.05,
+                                        pendingCloudSharpness, "%.2f", value -> pendingCloudSharpness = (float) value));
+                        this.addOptionRow(cloudSlider("云底起伏 / 底部雕蚀", 0.00, 1.25, 0.05,
+                                        pendingCloudBaseErosion, "%.2f", value -> pendingCloudBaseErosion = (float) value));
+                        this.addOptionRow(cloudSlider("云底平底过渡厚度", 0.14, 0.45, 0.01,
+                                        shapeBottomSmoothHeight, "%.2f", value -> shapeBottomSmoothHeight = (float) value));
+                        this.addOptionRow(cloudSlider("高空风切倾斜度", 0.00, 1.80, 0.05,
+                                        shapeBottomSmoothPow, "%.2f", value -> shapeBottomSmoothPow = (float) value));
+                        this.group("特殊云型");
+                        this.addOptionRow(cloudSlider("积雨云砧顶 / 乳状底", 0.00, 1.50, 0.05,
+                                        pendingCloudAnvilStrength, "%.2f", value -> pendingCloudAnvilStrength = (float) value));
+                        this.addOptionRow(cloudSlider("层积波浪 / 荚状带", 0.00, 1.50, 0.05,
+                                        pendingCloudWaveDeckStrength, "%.2f",
+                                        value -> pendingCloudWaveDeckStrength = (float) value));
+                        this.addOptionRow(cloudSlider("地形抬升 / 山帽云强度", 0.00, 1.50, 0.05,
+                                        pendingCloudOrographicStrength, "%.2f",
+                                        value -> pendingCloudOrographicStrength = (float) value));
+                        this.group("高度与厚度");
+                        this.addOptionRow(cloudSlider("云底高度", 400.0, 2800.0, 50.0,
+                                        pendingCloudBottom, "%.0f", value -> pendingCloudBottom = (float) value));
+                        this.addOptionRow(cloudSlider("云层厚度", 800.0, 3600.0, 50.0,
+                                        pendingCloudThickness, "%.0f", value -> pendingCloudThickness = (float) value));
+                        this.addOptionRow(cloudSlider("云层球面曲率", 1.00, 10.00, 0.25,
+                                        pendingCloudCurvature, "%.2f 倍", value -> pendingCloudCurvature = (float) value));
+                        this.group("云层密度");
+                        this.addOptionRow(cloudSlider("云体密度", 0.80, 3.50, 0.05,
+                                        pendingCloudDensity, "%.2f", value -> pendingCloudDensity = (float) value));
+                        this.addOptionRow(CycleButton.builder(
+                                        enabled -> Component.literal(enabled ? "开" : "关"),
+                                        this.pendingCloudDensityRandomEnabled)
+                                        .withValues(false, true)
+                                        .create(Component.literal("每朵云密度随机"),
+                                                        (button, enabled) -> {
+                                                                this.pendingCloudDensityRandomEnabled = enabled;
+                                                                this.scheduleRebuild();
+                                                        }));
+                        if (this.pendingCloudDensityRandomEnabled) {
+                                this.addOptionRow(cloudSlider("随机密度下限（上限 5.00）", 0.10, 5.00, 0.05,
+                                                pendingCloudDensityRandomMin, "%.2f",
+                                                value -> pendingCloudDensityRandomMin = (float) value));
+                        }
+                        final float sizeRef = 0.55f;
+                        final float sizeSlider = sizeRef / Math.max(pendingCloudSize, 0.05f);
+                        this.group("");
+                        this.addOptionRow(cloudSlider("云的大小", 0.45, 2.00, 0.05, sizeSlider, "%.2f 倍",
+                                        value -> pendingCloudSize = sizeRef / (float) value));
+                        this.group("性能与清晰度");
+                        this.addOptionRow(cloudSlider("云渲染清晰度 (RR 远带)", 0, 100, 5,
+                                        pendingCloudResFloorPercent, "%.0f%% (0=自动50%%)",
+                                        value -> pendingCloudResFloorPercent = (int) Math.round(value)));
+                        this.addOptionRow(cloudSliderWithZero("体积云神经超分 (NCSR)", 0.00, 1.25, 0.05,
+                                        pendingCloudNeuralSrStrength, "%.2f", "关 (双三次)",
+                                        value -> pendingCloudNeuralSrStrength = (float) value));
+                        this.addOptionRow(cloudSliderWithZero("远云脱离 RR 距离", 0, 20000, 250,
+                                        pendingCloudFarBandSplitDistance, "%.0f 格", "全部进RR",
+                                        value -> pendingCloudFarBandSplitDistance = (float) value));
+                        this.addOptionRow(CycleButton.builder(
+                                        mode -> Component.literal(switch (mode) {
+                                                case 0 -> "全像素 (原生)";
+                                                case 1 -> "1/2 棋盘 (均衡)";
+                                                default -> "1/4 四帧 (最快)";
+                                        }),
+                                        this.pendingCloudTemporalMode)
+                                        .withValues(1, 2, 0)
+                                        .create(Component.literal("云分帧重建"),
+                                                        (button, mode) -> this.pendingCloudTemporalMode = mode));
+                        this.addOptionRow(cloudSlider("大气透视融入", 0.00, 1.50, 0.05,
+                                        pendingCloudAerialStrength, "%.2f",
+                                        value -> pendingCloudAerialStrength = (float) value));
+
+                        this.group("天气联动");
+                        this.addOptionRow(cloudSlider("天气系统联动", 0.00, 1.50, 0.05,
+                                        pendingCloudWeatherCoupling, "%.2f",
+                                        value -> pendingCloudWeatherCoupling = (float) value));
+                        this.addOptionRow(cloudSlider("云底阴影 / 雷暴暗度", 0.00, 1.50, 0.05,
+                                        pendingCloudStormDarkness, "%.2f",
+                                        value -> pendingCloudStormDarkness = (float) value));
+                        this.addOptionRow(new AbstractSliderButton(0, 0, 310, 20, Component.empty(),
+                                        Math.min(Math.max(pendingCloudSilverSpread, 0.0f), 1.5f) / 1.5) {
+                                {
+                                        this.updateMessage();
+                                }
+
+                                @Override
+                                protected void updateMessage() {
+                                        double s = Math.round(this.value * 30.0) / 20.0;
+                                        this.setMessage(Component.literal(String.format(
+                                                        java.util.Locale.ROOT, "逆光银边（幅+宽联动）: %.2f", s)));
+                                }
+
+                                @Override
+                                protected void applyValue() {
+                                        double s = Math.round(this.value * 30.0) / 20.0;
+                                        this.value = s / 1.5;
+                                        RTXSettingsScreen.this.pendingCloudSilverSpread = (float) s;
+                                        RTXSettingsScreen.this.pendingCloudSilver = (float) Math.min(Math.max(0.5 * s, 0.0),
+                                                        1.0);
+                                        this.updateMessage();
+                                }
+                        });
+                        this.group("散射与光照");
+                        this.addOptionRow(cloudSliderWithZero("逆光银边强度", 0.00, 2.00, 0.05,
+                                        pendingCloudBacklitSilverLining, "%.2f", "关",
+                                        value -> pendingCloudBacklitSilverLining = (float) value));
+                        this.addOptionRow(cloudSlider("受光立体对比 (Powder)", 0.00, 1.20, 0.05,
+                                        pendingCloudPowderEffect, "%.2f",
+                                        value -> pendingCloudPowderEffect = (float) value));
+                        this.addOptionRow(cloudSlider("晚霞暖色增强", 0.00, 1.60, 0.05,
+                                        pendingCloudSunsetWarmth, "%.2f",
+                                        value -> pendingCloudSunsetWarmth = (float) value));
+                        this.addOptionRow(cloudSlider("云直射太阳光强度", 0.40, 1.80, 0.05,
+                                        pendingCloudSunlightStrength, "%.2f",
+                                        value -> pendingCloudSunlightStrength = (float) value));
+                        this.addOptionRow(cloudSlider("云环境天光强度", 0.40, 1.60, 0.05,
+                                        pendingPowderStrength, "%.2f",
+                                        value -> pendingPowderStrength = (float) value));
+                        this.addOptionRow(cloudSlider("夜间月光云亮度", 0.00, 2.00, 0.05,
+                                        moonStrength, "%.2f",
+                                        value -> moonStrength = (float) value));
+                        this.addOptionRow(cloudSlider("高空火烧云顶底色差", 0.00, 1.50, 0.05,
+                                        pendingCloudAlpenglowContrast, "%.2f",
+                                        value -> pendingCloudAlpenglowContrast = (float) value));
+                        this.addOptionRow(cloudSlider("云底雨幡强度", 0.00, 1.50, 0.05,
+                                        pendingCloudVirgaStrength, "%.2f",
+                                        value -> pendingCloudVirgaStrength = (float) value));
+                        this.addOptionRow(cloudSlider("Mie 光学彩云 / 日华 / 宝光", 0.00, 1.50, 0.05,
+                                        pendingCloudMieOpticsStrength, "%.2f",
+                                        value -> pendingCloudMieOpticsStrength = (float) value));
+                        this.addOptionRow(cloudSlider("高空云缝耶稣光 (千米级)", 0.00, 1.50, 0.05,
+                                        pendingCloudCrepuscularStrength, "%.2f",
+                                        value -> pendingCloudCrepuscularStrength = (float) value));
+
+                        if (this.page == PAGE_ADV_CLOUD) {
+                                this.section = this.page;
+
+                                this.group("动态与细节");
+                                this.addOptionRow(cloudSlider("云缘细节侵蚀", 0.20, 1.50, 0.05,
+                                                pendingCloudErosionScale, "%.2f",
+                                                value -> pendingCloudErosionScale = (float) value));
+                                this.addOptionRow(cloudSlider("云缘卷曲 / 羽化", 0.00, 1.50, 0.05,
+                                                wispyStrength, "%.2f",
+                                                value -> wispyStrength = (float) value));
+                                this.addOptionRow(cloudSlider("对流沸腾与去重复强度", 0.00, 1.50, 0.05,
+                                                pendingCloudTurbulenceBoil, "%.2f",
+                                                value -> pendingCloudTurbulenceBoil = (float) value));
+                                this.addOptionRow(cloudSlider("3D 多重散射亮度", 0.20, 1.50, 0.05,
+                                                pendingCloudFarStepDensity, "%.2f",
+                                                value -> pendingCloudFarStepDensity = (float) value));
+                                this.addOptionRow(cloudSlider("SH1 方向多散射立体度", 0.00, 1.50, 0.05,
+                                                pendingCloudSh1Strength, "%.2f",
+                                                value -> pendingCloudSh1Strength = (float) value));
+                                this.addOptionRow(cloudSlider("在线神经自适应", 0.00, 1.00, 0.05,
+                                                pendingCloudOnlineResidual, "%.2f",
+                                                value -> pendingCloudOnlineResidual = (float) value));
+                                this.addOptionRow(cloudSlider("雷暴云内闪电", 0.00, 2.00, 0.05,
+                                                pendingCloudLightningStrength, "%.2f",
+                                                value -> pendingCloudLightningStrength = (float) value));
+                                this.addOptionRow(cloudSlider("云距上限", 12000.0, 60000.0, 2000.0,
+                                                pendingCloudViewDistance, "%.0f 格",
+                                                value -> pendingCloudViewDistance = (float) value));
+                                this.addOptionRow(cloudSlider("云飘移速度倍率", 0.00, 2.00, 0.05,
+                                                pendingCloudDriftSpeedMul, "%.2f",
+                                                value -> pendingCloudDriftSpeedMul = (float) value));
+                                this.addOptionRow(cloudSlider("云翻涌演化速度", 0.00, 2.00, 0.05,
+                                                pendingCloudConvectionSpeed, "%.2f",
+                                                value -> pendingCloudConvectionSpeed = (float) value));
+
+                                this.section = PAGE_CLOUD;
+                        }
+                }
+
+                // 2026-11-11：云隙光（云缝里漏下来的太阳光柱）。三根滑条对应
+                // cloudParams4.y/.z/.w —— 强度=云层光学厚度倍率，缝宽=洞的大小。
+                // 2026-11-21 精简批：归入「体积云」页主界面（顾问 §4.1）。
+                this.section = PAGE_CLOUD;
+                this.group("云隙光");
+                this.addOptionRow(CycleButton.builder(
+                                enabled -> Component.literal(enabled ? "开" : "关"),
+                                this.pendingCloudGapEnabled)
+                                .withValues(false, true)
+                                .create(Component.literal("云隙光（云缝漏光）"),
+                                                (button, enabled) -> this.pendingCloudGapEnabled = enabled));
+                this.addOptionRow(cloudSlider("云隙光强度", 0.0, 4.0, 0.05,
+                                pendingCloudGapStrength, "%.2f",
+                                value -> pendingCloudGapStrength = (float) value));
+                this.addOptionRow(cloudSlider("云隙缝宽", 0.0, 1.0, 0.05,
+                                pendingCloudGapWidth, "%.2f",
+                                value -> pendingCloudGapWidth = (float) value));
+        }
+
+        private void addWeatherOptions() {
                 this.section = PAGE_FOG;
+
+                this.addOptionRow(CycleButton.builder(
+                                preset -> Component.literal(switch (preset) {
+                                        case 0 -> "跟随世界";
+                                        case 1 -> "晴空";
+                                        case 2 -> "少云";
+                                        case 3 -> "多云";
+                                        case 4 -> "阴天";
+                                        case 5 -> "大雾";
+                                        case 6 -> "小雨";
+                                        case 7 -> "中雨";
+                                        case 8 -> "雷暴雨";
+                                        case 9 -> "小雪";
+                                        case 10 -> "中雪";
+                                        case 11 -> "暴风雪";
+                                        case 12 -> "扬尘";
+                                        case 13 -> "沙尘暴";
+                                        default -> "跟随世界";
+                                }),
+                                this.pendingUdwWeatherPreset)
+                                .withValues(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+                                .create(Component.literal("动态天气预设"),
+                                                (button, preset) -> {
+                                                        this.pendingUdwWeatherPreset = preset;
+                                                        RTXSettingsConfig.setUdwWeatherPreset(preset);
+                                                        if (NativeVulkan.isLoaded()) {
+                                                                NativeVulkan.setUdwWeatherParams(
+                                                                                this.pendingUdwWeatherPreset,
+                                                                                this.pendingUdwTransitionSeconds);
+                                                        }
+                                                }));
+                this.addOptionRow(cloudSlider("天气过渡时长", 1.0, 60.0, 1.0,
+                                pendingUdwTransitionSeconds, "%.0f 秒",
+                                value -> {
+                                        this.pendingUdwTransitionSeconds = (float) value;
+                                        RTXSettingsConfig.setUdwTransitionSeconds(this.pendingUdwTransitionSeconds);
+                                        if (NativeVulkan.isLoaded()) {
+                                                NativeVulkan.setUdwWeatherParams(
+                                                                this.pendingUdwWeatherPreset,
+                                                                this.pendingUdwTransitionSeconds);
+                                        }
+                                }));
 
                 // 2026-11-21 精简批（顾问 §4.1 页 4「雾与天气」）：原「体积雾与体积光」
                 // +「降雨」两页合并；主界面留高频项，其余进「高级选项」折叠。
@@ -1433,8 +1905,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 this.updateMessage();
                         }
                 });
-                this.flushOptionRow();
 
+                this.group("雾与能见度");
                 this.addOptionRow(CycleButton.builder(
                                 enabled -> Component.literal(enabled ? "开" : "关"),
                                 this.pendingFogEnabled)
@@ -1447,12 +1919,13 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 .withValues(false, true)
                                 .create(Component.literal("体积光柱（介质散射）"),
                                                 (button, enabled) -> this.pendingGodRayEnabled = enabled));
-                this.addOptionRow(cloudSlider("雾密度基准 (VFOG_DENSITY_BASE)", 0.00, 100.00, 0.50,
+                this.addOptionRow(cloudSlider("雾密度基准", 0.00, 100.00, 0.50,
                                 pendingFogDensity, "%.2f", value -> pendingFogDensity = (float) value));
                 this.addOptionRow(cloudSlider("雾太阳前向散射", 0.00, 4.00, 0.05,
                                 pendingFogSunStrength, "%.2f", value -> pendingFogSunStrength = (float) value));
                 this.addOptionRow(cloudSlider("远景 LOD 雾能见度", 64, 1024, 32,
                                 pendingFogMaxDistance, "%.0f 格", value -> pendingFogMaxDistance = (float) value));
+                this.group("晨雾与雨雾");
                 this.addOptionRow(cloudSlider("晨雾增强（峰值倍率）", 1.0, 3.0, 0.05,
                                 pendingFogDawnBoost, "%.2f 倍", value -> pendingFogDawnBoost = (float) value));
                 this.addOptionRow(cloudSlider("体积光柱强度（介质）", 0.0, 3.0, 0.05,
@@ -1468,13 +1941,14 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.addOptionRow(cloudSlider("神经体积雾多散射", 0.0, 1.5, 0.05,
                                 pendingFogNeuralMsStrength, "%.2f",
                                 value -> pendingFogNeuralMsStrength = (float) value));
-                this.addOptionRow(this.fogAdvancedToggle());
-                this.flushOptionRow();
+                this.addPageLink(PAGE_ADV_FOG);
 
-                if (showFogAdvanced) {
-                        this.addOptionRow(cloudSlider("雾高度上界 (VFOG_HEIGHT)", -64, 320, 1,
+                if (this.page == PAGE_ADV_FOG) {
+                        this.section = this.page;
+                        this.group("雾层与散射");
+                        this.addOptionRow(cloudSlider("雾层上界", -64, 320, 1,
                                         pendingFogHeight, "%.0f 格", value -> pendingFogHeight = (float) value));
-                        this.addOptionRow(cloudSlider("雾高度下界 (VFOG_HEIGHT_2)", -64, 320, 1,
+                        this.addOptionRow(cloudSlider("雾层下界", -64, 320, 1,
                                         pendingFogScaleHeight, "%.0f 格",
                                         value -> pendingFogScaleHeight = (float) value));
                         this.addOptionRow(cloudSlider("环境散射强度", 0.00, 4.00, 0.05,
@@ -1490,44 +1964,30 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.addOptionRow(cloudSlider("团雾 / 雨雾卷曲涡流", 0.0, 2.0, 0.05,
                                         pendingFogCurlStrength, "%.2f",
                                         value -> pendingFogCurlStrength = (float) value));
-                        this.addOptionRow(cloudSlider("雾色偏 红", 0.5, 1.5, 0.05,
+                        this.group("雾色");
+                        this.addOptionRow(cloudSlider("雾色偏红", 0.5, 1.5, 0.05,
                                         pendingFogTintR, "%.2f",
                                         value -> pendingFogTintR = (float) value));
-                        this.addOptionRow(cloudSlider("雾色偏 绿", 0.5, 1.5, 0.05,
+                        this.addOptionRow(cloudSlider("雾色偏绿", 0.5, 1.5, 0.05,
                                         pendingFogTintG, "%.2f",
                                         value -> pendingFogTintG = (float) value));
-                        this.addOptionRow(cloudSlider("雾色偏 蓝（远雾偏蓝）", 0.5, 1.5, 0.05,
+                        this.addOptionRow(cloudSlider("雾色偏蓝", 0.5, 1.5, 0.05,
                                         pendingFogTintB, "%.2f",
                                         value -> pendingFogTintB = (float) value));
-                        this.flushOptionRow();
+
+                        this.section = PAGE_FOG;
                 }
 
-                // 2026-11-11：云隙光（云缝里漏下来的太阳光柱）。三根滑条对应
-                // cloudParams4.y/.z/.w —— 强度=云层光学厚度倍率，缝宽=洞的大小。
-                // 2026-11-21 精简批：归入「体积云」页主界面（顾问 §4.1）。
-                this.section = PAGE_CLOUD;
-                this.addOptionRow(CycleButton.builder(
-                                enabled -> Component.literal(enabled ? "开" : "关"),
-                                this.pendingCloudGapEnabled)
-                                .withValues(false, true)
-                                .create(Component.literal("云隙光（云缝漏光）"),
-                                                (button, enabled) -> this.pendingCloudGapEnabled = enabled));
-                this.addOptionRow(cloudSlider("云隙光强度", 0.0, 4.0, 0.05,
-                                pendingCloudGapStrength, "%.2f",
-                                value -> pendingCloudGapStrength = (float) value));
-                this.addOptionRow(cloudSlider("云隙缝宽", 0.0, 1.0, 0.05,
-                                pendingCloudGapWidth, "%.2f",
-                                value -> pendingCloudGapWidth = (float) value));
-                this.flushOptionRow();
                 this.section = PAGE_FOG;
 
-                // 2026-11-21 精简批（顾问 §4.1）：「降雨」整页并入「雾与天气」，
-                // 同用本页「高级选项」折叠（开关在本区块上方）。
-                this.section = PAGE_FOG;
-
-                // 2026-11-13 UI 审计：从"体积雾"页搬来（雨波纹属于降雨）
-                // 2026-11-11：雨波纹（水面 + 地面水洼共用同一个解析场）。
-                this.addOptionRow(cloudSlider("雨波纹明显度", 0.0, 3.0, 0.05,
+                this.group("雨痕与涟漪");
+                this.addOptionRow(cloudSlider("侧面雨痕强度", 0.0, 6.0, 0.05,
+                                pendingRainWallDripBump, "%.2f 倍",
+                                value -> pendingRainWallDripBump = (float) value));
+                this.addOptionRow(cloudSlider("地面水洼涟漪", 0.0, 6.0, 0.05,
+                                pendingPuddleRippleStrength, "%.2f 倍",
+                                value -> pendingPuddleRippleStrength = (float) value));
+                this.addOptionRow(cloudSlider("水面雨波强度", 0.0, 3.0, 0.05,
                                 pendingRainRippleStrength, "%.2f 倍",
                                 value -> pendingRainRippleStrength = (float) value));
 
@@ -1537,10 +1997,11 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 .withValues(false, true)
                                 .create(Component.literal("墙面雨痕"),
                                                 (button, enabled) -> this.pendingRainWallEnabled = enabled));
-                this.flushOptionRow();
 
-                if (showFogAdvanced) {
-                        this.addOptionRow(cloudSlider("雨波纹大小", 0.25, 4.0, 0.05,
+                if (this.page == PAGE_ADV_FOG) {
+                        this.section = this.page;
+                        this.group("雨丝与波纹");
+                        this.addOptionRow(cloudSlider("雨波纹尺寸", 0.25, 4.0, 0.05,
                                         pendingRainRippleSize, "%.2f 倍",
                                         value -> pendingRainRippleSize = (float) value));
                         this.addOptionRow(cloudSlider("雨线粗细", 1.0, 40.0, 0.1,
@@ -1557,6 +2018,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                         pendingRainBrightness, "%.2f 倍",
                                         value -> pendingRainBrightness = (float) value));
 
+                        this.group("降雪");
                         this.addOptionRow(cloudSlider("雪密度", 0.25, 4.0, 0.05,
                                         pendingSnowDensity, "%.2f 倍", value -> pendingSnowDensity = (float) value));
                         this.addOptionRow(cloudSlider("雪片大小", 0.25, 4.0, 0.05,
@@ -1571,6 +2033,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.addOptionRow(cloudSlider("雪摇摆幅度", 0.0, 1.0, 0.05,
                                         pendingSnowSway, "%.2f 格", value -> pendingSnowSway = (float) value));
 
+                        this.group("墙面雨痕");
                         this.addOptionRow(cloudSlider("墙面湿度", 0.0, 2.0, 0.05,
                                         pendingRainWallWetness, "%.2f 倍",
                                         value -> pendingRainWallWetness = (float) value));
@@ -1580,18 +2043,18 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.addOptionRow(cloudSlider("墙面水流速度", 0.1, 4.0, 0.05,
                                         pendingRainWallDripSpeed, "%.2f 倍",
                                         value -> pendingRainWallDripSpeed = (float) value));
-                        this.addOptionRow(cloudSlider("雨滴大小", 0.25, 4.0, 0.05,
+                        this.addOptionRow(cloudSlider("墙面水滴大小", 0.25, 4.0, 0.05,
                                         pendingRainWallDripSize, "%.2f 倍",
                                         value -> pendingRainWallDripSize = (float) value));
-                        this.addOptionRow(cloudSlider("墙面水滴凸起", 0.0, 2.0, 0.05,
-                                        pendingRainWallDripBump, "%.2f 倍",
-                                        value -> pendingRainWallDripBump = (float) value));
                         this.addOptionRow(cloudSlider("墙面雨范围（性能）", 16, 160, 8,
                                         pendingRainWallDistance, "%.0f 格",
                                         value -> pendingRainWallDistance = (float) value));
-                        this.flushOptionRow();
-                }
 
+                        this.section = PAGE_FOG;
+                }
+        }
+
+        private void addWaterOptions() {
                 this.section = PAGE_WATER;
 
                 // 2026-11-21 精简批（顾问 §4.1 页 5「水面与材质」）：原「水面」+
@@ -1599,7 +2062,29 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.addOptionRow(this.presetCycle("水面风格",
                                 new String[] { "现役 · 清澈长涌", "热带 · 浅滩", "深海 · 风暴", "静谧 · 湖面" },
                                 this::applyWaterStylePreset, this.waterStyleIndex));
-                this.flushOptionRow();
+                this.addOptionRow(CycleButton.<Integer>builder(
+                                shape -> Component.literal(switch (shape) {
+                                        case 0 -> "经典 · 原版";
+                                        case 1 -> "HPWater · 液态";
+                                        case 2 -> "物理 · 海谱";
+                                        case 3 -> "丝绸 · 流动";
+                                        default -> "HPWater · 液态";
+                                }),
+                                Math.max(0, Math.min(3, this.waterFftWaveShape)))
+                                .withValues(1, 2, 3, 0)
+                                .create(Component.literal("波面模式"),
+                                                (button, shape) -> {
+                                                        this.waterFftWaveShape = shape;
+                                                        RTXSettingsConfig.WaterFftSettings immediateFft = new RTXSettingsConfig.WaterFftSettings(
+                                                                        waterFftEnabled, waterFftAmplitude, waterFftChoppiness,
+                                                                        waterFftTilePeriod, waterFftDetail,
+                                                                        waterFftSwellWeight, waterFftDetailWeight, waterFftWindSpeed,
+                                                                        shape);
+                                                        if (!NativeVulkan.isLoaded() || NativeVulkan.setWaterFftParams(immediateFft.toParamArray())) {
+                                                                RTXSettingsConfig.setWaterFftSettings(immediateFft);
+                                                                RTXSettingsConfig.flush();
+                                                        }
+                                                }));
 
                 this.addOptionRow(cloudSlider("波浪强度", 0.0, 2.0, 0.05,
                                 pendingWaterStyleWaveScale, "%.2f 倍",
@@ -1609,15 +2094,24 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.addOptionRow(cloudSlider("水体浓度", 0.25, 4.0, 0.05,
                                 pendingWaterStyleDensityScale, "%.2f 倍",
                                 value -> pendingWaterStyleDensityScale = (float) value));
-                this.addOptionRow(cloudSlider("焦散亮度", 0.0, 4.0, 0.05,
-                                pendingWaterStyleCausticStrength, "%.2f",
-                                value -> pendingWaterStyleCausticStrength = (float) value));
+                // 2026-12-06 页面精简：「焦散亮度」「材质反射焦散」移入下方高级折叠的
+                // 「材质 · 视差 · 光照」组（低频项，主界面只留水色 / 浓度 / 波浪 / 交互波）。
                 this.addOptionRow(cloudSlider("交互波强度", 0.0, 2.0, 0.05,
                                 waterWaveStrength, "%.2f 倍", value -> waterWaveStrength = (float) value));
-                this.addOptionRow(this.waterAdvancedToggle());
-                this.flushOptionRow();
+                this.addPageLink(PAGE_ADV_WATER);
+                this.addOptionRow(CycleButton.<Integer>builder(
+                                mode -> Component.literal(mode == 2 ? "硬核模式" : (mode == 1 ? "标准" : "关")),
+                                this.pendingMaterialReflectCausticStrength >= 1.5f ? 2
+                                                : (this.pendingMaterialReflectCausticStrength > 0.01f ? 1 : 0))
+                                .withValues(0, 1, 2)
+                                .create(
+                                                Component.literal("折射焦散"),
+                                                (button, mode) -> this.pendingMaterialReflectCausticStrength =
+                                                                (mode == 2) ? 2.0f : ((mode == 1) ? 1.0f : 0.0f)));
 
-                if (showWaterAdvanced) {
+                if (this.page == PAGE_ADV_WATER) {
+                        this.section = this.page;
+
                         // 2026-11-20 审计 ⑤：删除四个**死控件**（波速 / 大涌起伏 / 细波纹理 /
                         // 碎浪颗粒）。它们写 waterStyleParams1 的 x/y/z/w，全仓读取点只剩
                         // rt_test_translucent.rchit:280（waterStyleParams1.x）与
@@ -1628,6 +2122,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         // 一个都不读。这三档起伏现在由「涌浪权重 / 短波权重」两级 cascade 接管。
                         // 波速同理：真实时间推进读的是 cam.waterFftParams.w（speedMul），不是这里。
                         // 存档字段保留（不改保存格式），只是不再暴露入口。
+                        this.group("透光与焦散");
                         this.addOptionRow(cloudSlider("波峰透光强度", 0, 2, 0.05,
                                         wpCrestBacklit, "%.2f", value -> wpCrestBacklit = (float) value));
                         this.addOptionRow(cloudSlider("焦散色散", 0, 1, 0.01,
@@ -1635,6 +2130,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.addOptionRow(cloudSlider("焦散水深弥散", 0, 1, 0.01,
                                         wpCausticDepthDiffusion, "%.2f",
                                         value -> wpCausticDepthDiffusion = (float) value));
+                        this.group("交互波");
                         this.addOptionRow(CycleButton.builder(
                                         enabled -> Component.literal(enabled ? "开" : "关"), wpPhysicalPhase)
                                         .withValues(false, true).create(Component.literal("水下物理相位"),
@@ -1666,12 +2162,16 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         // 2026-11-21 顾问轮1：雨滴涟漪独立滑条已删——细雨环层与 sim 大滴
                         // 统一走降雨页「雨波纹明显度」/「雨波纹大小」（RainRippleSettings）。
                         // waterSimRainRippleScale 字段与 JSON 键保留（存档兼容，只读往返）。
+                        this.group("次表面散射");
                         this.addOptionRow(cloudSlider("薄层SSS强度", 0.0, 2.0, 0.05,
                                         waterSssStrength, "%.2f 倍", value -> waterSssStrength = (float) value));
                         this.addOptionRow(cloudSlider("SSS非线性光程", 0.0, 1.0, 0.05,
                                         waterSssNonlinear, "%.2f", value -> waterSssNonlinear = (float) value));
-                        this.addOptionRow(cloudSlider("SSS能量补偿", 0.0, 4.0, 0.1,
-                                        waterSssBoost, "%.2f", value -> waterSssBoost = (float) value));
+                        // 2026-12-06 页面精简：删除「SSS能量补偿」。它与「薄层SSS强度」在
+                        // rgen_water_caustics.glsl 里乘进**同一个返回值**
+                        //（kSssBoost * strength * kSssStrength * 1.4）⇒ 两个滑条只调一个量。
+                        // 应用时把存档里的 boost 并进 strength（见 applyPending 里的合并），
+                        // boost 恒发 1.0；存档字段保留，旧档观感不变。
                         this.addOptionRow(cloudSlider("SSS相位g", 0.0, 0.95, 0.05,
                                         waterSssPhaseG, "%.2f", value -> waterSssPhaseG = (float) value));
 
@@ -1680,8 +2180,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         // g_waterWaveLengthScale / Direction / CrestSharpness / WarpStrength，
                         // 全仓**没有任何读取点** —— 旧波浪系统已被 FBM 波场取代，接线无从可接。
                         // 存档字段保留（不改保存格式），只是不再暴露入口。
-                        this.flushOptionRow();
 
+                        this.group("海浪与风场");
                         this.addOptionRow(cloudSlider("最长波长", 2.0, 8.0, 0.1,
                                         waterWaveAflScale, "%.1f 格", value -> waterWaveAflScale = (float) value));
                         // 2026-11-13 审计 ③：这个滑条原标"波数 1..12 根"，但着色器
@@ -1690,7 +2190,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         // 改成与真实语义一致：0..1.5 的阻尼，默认 1.5（等价于旧的 12）。
                         this.addOptionRow(cloudSlider("波形阻尼", 0.0, 1.5, 0.05,
                                         waterWaveAflLayers, "%.2f", value -> waterWaveAflLayers = (float) value));
-                        this.flushOptionRow();
 
                         this.addOptionRow(CycleButton.builder(
                                         enabled -> Component.literal(enabled ? "开" : "关"),
@@ -1717,326 +2216,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                         waterFftSwellWeight, "%.2f 倍", value -> waterFftSwellWeight = (float) value));
                         this.addOptionRow(cloudSlider("短波权重", 0.02, 3.0, 0.01,
                                         waterFftDetailWeight, "%.2f 倍", value -> waterFftDetailWeight = (float) value));
-                        this.flushOptionRow();
+
+                        this.section = PAGE_WATER;
                 }
-
-                // =====================================================
-                // 2026-11-13 UI 审计：新增两页，把散落的/错页的控件归位。
-                // 只搬"明确错页"的项，不动其它布局。
-                // =====================================================
-                this.section = PAGE_SKY;
-
-                this.addOptionRow(cloudSlider("太阳圆盘亮度", 0.0, 4.0, 0.05,
-                                pendingSunDiskLuminance, "%.2f", value -> pendingSunDiskLuminance = (float) value));
-                this.addOptionRow(cloudSlider("太阳角直径（度）", 0.20, 2.00, 0.01,
-                                pendingSunAngularDiameterDegrees, "%.2f",
-                                value -> pendingSunAngularDiameterDegrees = (float) value));
-                this.addOptionRow(cloudSlider("星空亮度", 0.0, 2.0, 0.05,
-                                pendingStarIntensity, "%.2f", value -> pendingStarIntensity = (float) value));
-                this.addOptionRow(cloudSlider("极光亮度", 0.0, 3.0, 0.05,
-                                pendingAuroraBrightness, "%.2f", value -> pendingAuroraBrightness = (float) value));
-
-                if (showSkyAdvanced) {
-                        this.addOptionRow(cloudSlider("极光流动速度", 0.0, 4.0, 0.05,
-                                        pendingAuroraFlowSpeed, "%.2f",
-                                        value -> pendingAuroraFlowSpeed = (float) value));
-                        this.addOptionRow(cloudSlider("月光强度", 0.0, 3.0, 0.05,
-                                        moonStrength, "%.2f", value -> moonStrength = (float) value));
-                        this.addOptionRow(cloudSlider("月光相位", 0.0, 1.0, 0.05,
-                                        moonPhase, "%.2f", value -> moonPhase = (float) value));
-                        this.flushOptionRow();
-                }
-                this.flushOptionRow();
-
-                this.section = PAGE_UPSCALER;
-
-                // 剔除与分辨率（2026-11-21 精简批：原「性能与剔除」页并入「性能与超分」高级折叠）
-                if (showUpscalerAdvanced) {
-                        this.addOptionRow(cloudSliderWithZero("TLAS剔除距离", 0, 320, 32,
-                                        postTlasCullDistance, "%.0f 格", "自动",
-                                        value -> postTlasCullDistance = (int) (float) value));
-                        this.addOptionRow(cloudSliderWithZero("TLAS视锥剔除边距", 0, 96, 8,
-                                        postTlasFrustumCullMargin, "%.0f 格", "关",
-                                        value -> postTlasFrustumCullMargin = (int) (float) value));
-                        this.addOptionRow(cloudSliderWithZero("远云RR引导距离", 0, 20000, 250,
-                                        postRrFarCloudDistance, "%.0f 格", "关",
-                                        value -> postRrFarCloudDistance = (int) (float) value));
-                        // 「云分辨率下限」与体积云页的「云渲染清晰度」是同一个值，重复入口已移除。
-                        this.flushOptionRow();
-                }
-
-                this.section = PAGE_POST;
-
-                // =====================================================
-                // 2026-11-16 UI 审计：曝光链归位。
-                //
-                // HDR / 自动曝光 / 曝光补偿 / 自动曝光强度 原来散在两处：前三项在
-                // 「材质与画面」页末尾，强度在后处理页中段。它们和色调映射是同一条
-                // 显示链（rr_display_post.comp：AeState.exposureEV 施加 EV，然后乘
-                // 通道增益，1108 起才做 gamma 与分级），所以按**渲染顺序**排在一起：
-                //
-                // 曝光 → 色调映射 → 快速调整（分级之前）→ 泛光 → 精细分级（折叠）
-                //
-                // 只搬控件与标题；参数车道、存档字段、JNI 调用全部不改名。
-                // =====================================================
-                this.addSectionHeader("色彩诊断（临时对照，不写存档）");
-                CycleButton<Integer> colorDiagnosticButton = CycleButton.builder(
-                                mode -> Component.literal(switch (mode) {
-                                        case 1 -> "原设置测量";
-                                        case 2 -> "中性对照";
-                                        default -> "关闭（原设置）";
-                                }), NativeVulkan.getColorDiagnosticMode())
-                                .withValues(0, 1, 2)
-                                .create(Component.literal("色彩诊断"), (button, mode) -> {
-                                        final int previous = NativeVulkan.getColorDiagnosticMode();
-                                        if (!NativeVulkan.setColorDiagnosticMode(mode)) {
-                                                button.setValue(previous);
-                                        }
-                                });
-                colorDiagnosticButton.active = NativeVulkan.isLoaded();
-                this.addOptionRow(colorDiagnosticButton);
-                this.flushOptionRow();
-                if (this.section == this.page) {
-                        Button colorDiagnosticInfo = Button.builder(
-                                        Component.literal("中性旁路调色；保留 AE、映射、天空"), button -> {
-                                        })
-                                        .width(310).build();
-                        colorDiagnosticInfo.active = false;
-                        this.list.addBig(colorDiagnosticInfo);
-                }
-
-                this.addSectionHeader("曝光（色调映射之前）");
-
-                CycleButton<Boolean> hdrButton = CycleButton.builder(
-                                enabled -> Component.literal(enabled ? "开" : "关"),
-                                this.pendingHDR)
-                                .withValues(false, true)
-                                .create(Component.literal("HDR"),
-                                                (button, enabled) -> this.pendingHDR = enabled);
-
-                this.addOptionRow(hdrButton);
-
-                CycleButton<Boolean> autoExposureButton = CycleButton.builder(
-                                enabled -> Component.literal(enabled ? "开" : "关"),
-                                this.pendingAutoExposureEnabled)
-                                .withValues(false, true)
-                                .create(Component.literal("自动曝光"),
-                                                (button, enabled) -> this.pendingAutoExposureEnabled = enabled);
-
-                this.addOptionRow(autoExposureButton);
-                this.flushOptionRow();
-
-                // 2026-11-28 步骤0（HDR 可观测性）：HDR 状态行 —— 实时显示当前到底
-                // 输出 PQ 还是回退 SDR（及原因）。全宽单行，放在 [HDR, 自动曝光] 下方，
-                // 不参与左右配对；文本在 tick() 里逐帧刷新。
-                if (this.section == this.page) {
-                        this.hdrStatusLine = Button.builder(Component.literal(""), button -> {
-                        })
-                                        .bounds(0, 0, 310, 20)
-                                        .build();
-                        this.hdrStatusLine.active = false;
-                        this.refreshHDRStatusLine();
-                        this.list.addBig(this.hdrStatusLine);
-                }
-
-                AbstractSliderButton exposureCompSlider = new AbstractSliderButton(
-                                0,
-                                0,
-                                310,
-                                20,
-                                Component.empty(),
-                                (this.pendingAutoExposureCompensation + 2.0) / 4.0) {
-
-                        {
-                                this.updateMessage();
-                        }
-
-                        private double snappedEV() {
-                                return Math.round(
-                                                (this.value * 4.0 - 2.0) *
-                                                                10.0)
-                                                / 10.0;
-                        }
-
-                        @Override
-                        protected void updateMessage() {
-                                double ev = this.snappedEV();
-
-                                this.setMessage(
-                                                Component.literal(
-                                                                String.format(
-                                                                                java.util.Locale.ROOT,
-                                                                                "曝光补偿: %+.1f EV",
-                                                                                ev)));
-                        }
-
-                        @Override
-                        protected void applyValue() {
-                                double ev = this.snappedEV();
-
-                                this.value = (ev + 2.0) / 4.0;
-
-                                RTXSettingsScreen.this.pendingAutoExposureCompensation = (float) ev;
-
-                                this.updateMessage();
-                        }
-                };
-
-                this.addOptionRow(exposureCompSlider);
-                this.flushOptionRow();
-
-                this.addSectionHeader("色调映射与快速调整（在精细分级之前）");
-
-                this.addOptionRow(CycleButton.builder(
-                                mode -> postTonemapLabel(mode), this.postTonemapMode)
-                                .withValues(0, 1, 2, 3, 4, 5, 6)
-                                .create(Component.literal("色彩映射"),
-                                                (button, value) -> this.postTonemapMode = value));
-                // 2026-11-29 重写：显示变换顺序 = 曝光 → 白平衡 → 色调映射 → 分级空间
-                // （对比度 / 饱和度 / 精细分级）→ 输出编码（SDR gamma / HDR PQ）。
-                // 下面滑条按这个顺序排列；锐化对最终输出编码值做，SDR / HDR 同一口径。
-                this.addOptionRow(cloudSlider("对比度（显示域 S 曲线）", 0.5, 2.0, 0.05,
-                                postContrast, "%.2f 倍", value -> postContrast = (float) value));
-                this.addOptionRow(CycleButton.builder(
-                                mode -> Component.literal(mode == 1 ? "保高光 S 曲线" : "旧版线性（兼容）"),
-                                this.postContrastCurve)
-                                .withValues(1, 0)
-                                .create(Component.literal("对比度算法"),
-                                                (button, value) -> this.postContrastCurve = value));
-                this.addOptionRow(cloudSlider("饱和度（分级空间）", 0.0, 2.0, 0.05,
-                                postSaturation, "%.2f 倍", value -> postSaturation = (float) value));
-                this.addOptionRow(cloudSlider("Gamma（分级空间 / SDR 输出）", 1.8, 2.6, 0.02,
-                                postGamma, "%.2f", value -> postGamma = (float) value));
-                this.addOptionRow(cloudSlider("自适应锐化 (RCAS)", 0.0, 1.0, 0.05,
-                                postSharpenStrength, "%.2f (0=关)", value -> postSharpenStrength = (float) value));
-
-                // 2026-11-21 精简批：自动曝光幅度 / 通道增益 / 泛光收进「高级选项」折叠。
-                this.addOptionRow(this.postAdvancedToggle());
-                this.flushOptionRow();
-
-                if (showPostAdvanced) {
-                        // 自动曝光幅度：0 = AE 不动（只剩手动 EV），1 = 完全按测光结果曝光。
-                        // 直接缩放 AE 施加的 EV（rr_ae_adapt.comp 闭环内），不再有"域换算"。
-                        this.addOptionRow(cloudSlider("自动曝光幅度", 0.0, 1.0, 0.05,
-                                        postExposureStrength, "%.2f", value -> postExposureStrength = (float) value));
-                        this.addOptionRow(cloudSlider("通道增益 R", 0.25, 2.5, 0.01,
-                                        postGainR, "%.2f", value -> postGainR = (float) value));
-                        this.addOptionRow(cloudSlider("通道增益 G", 0.25, 2.5, 0.01,
-                                        postGainG, "%.2f", value -> postGainG = (float) value));
-                        this.addOptionRow(cloudSlider("通道增益 B", 0.25, 2.5, 0.01,
-                                        postGainB, "%.2f", value -> postGainB = (float) value));
-                        this.addOptionRow(cloudSlider("泛光强度", 0.0, 2.0, 0.05,
-                                        postBloomStrength, "%.2f (0=关)", value -> postBloomStrength = (float) value));
-                        this.flushOptionRow();
-                }
-
-                this.flushOptionRow();
-
-                // =====================================================
-                // 2026-11-29 色彩管理组
-                //
-                // 与「精细分级」分工明确：这一组是**色彩管理**（输入白 → 显示白的适配、
-                // 显示域的边界），不是艺术调色。
-                // · 色温/色调 —— 线性域白平衡（Bradford CAT），6500 K + 0 = 单位阵零影响；
-                // · HDR 参考白 / 峰值 —— 原来写死在着色器里的编译期常量，现在可调；
-                // · 色域压缩 —— 只动越出显示立方体的像素，域内逐位不变；
-                // · 输出抖动 —— 消色带的三角抖动倍率（0 关 / 1 现状 / 2 加倍）。
-                // =====================================================
-                this.addSectionHeader("色彩管理（输入白 / 显示域）");
-
-                this.addOptionRow(cloudSlider("白平衡 色温", 2000, 15000, 50,
-                                colorManageKelvin, "%.0f K", value -> colorManageKelvin = (float) value));
-                this.addOptionRow(cloudSlider("白平衡 色调", -1.0, 1.0, 0.01,
-                                colorManageTint, "%+.2f (+绿/−洋红)", value -> colorManageTint = (float) value));
-                this.addOptionRow(cloudSlider("HDR 参考白 (纸白)", 80, 500, 1,
-                                hdrReferenceWhiteNits, "%.0f nit", value -> hdrReferenceWhiteNits = (float) value));
-                this.addOptionRow(cloudSlider("HDR 峰值亮度", 400, 4000, 50,
-                                hdrPeakNits, "%.0f nit", value -> hdrPeakNits = (float) value));
-                this.addOptionRow(cloudSlider("色域压缩（出域柔化）", 0.0, 1.0, 0.05,
-                                gamutCompress, "%.2f (0=关)", value -> gamutCompress = (float) value));
-                this.addOptionRow(cloudSlider("输出抖动", 0.0, 2.0, 0.05,
-                                postDitherScale, "%.2f (1=现状)", value -> postDitherScale = (float) value));
-                this.flushOptionRow();
-
-                // =====================================================
-                // 2026-11-16 UI 审计：色彩分级从独立页并回后处理页。
-                //
-                // 两条调色链本来就在同一个着色器里串联（rr_display_post.comp：通道
-                // 增益 → 1108 gamma → 1110 饱和度 → 1132 起 CDL/分离色调/暗角），
-                // 拆成两页只会让人以为它们是替代关系。现在同页、按渲染顺序、24 项
-                // 默认折叠。
-                //
-                // 注意：这里**没有删**「通道增益 / 对比度 / 饱和度」。它们与 CDL 的
-                // Gain / 对比 / 自然饱和度分别位于「色调映射前」和「gamma 后」，
-                // 不是同一个算子的两份入口；删掉会给已有存档留下改不到的隐藏值。
-                // =====================================================
-                this.section = PAGE_POST;
-                this.addSectionHeader("精细分级（在快速调整之后）");
-                this.addOptionRow(colorGradeToggleButton());
-                this.flushOptionRow();
-
-                if (colorGradeExpanded) {
-                        this.addSectionHeader("预设（只改分级；色彩映射请在上面选，推荐 AgX）");
-                        this.addOptionRow(Button.builder(
-                                        Component.literal("预设：冰岛 · 冷寂"),
-                                        button -> this.applyColorGradePreset(PRESET_ICELAND))
-                                        .width(150).build());
-                        this.addOptionRow(Button.builder(
-                                        Component.literal("预设：格陵兰 · 极夜"),
-                                        button -> this.applyColorGradePreset(PRESET_GREENLAND))
-                                        .width(150).build());
-                        this.addOptionRow(Button.builder(
-                                        Component.literal("预设：晨雾 · 苍灰"),
-                                        button -> this.applyColorGradePreset(PRESET_MIST))
-                                        .width(150).build());
-                        this.addOptionRow(Button.builder(
-                                        Component.literal("预设：复位（中性）"),
-                                        button -> this.applyColorGradePreset(PRESET_NEUTRAL))
-                                        .width(150).build());
-                        this.flushOptionRow();
-
-                        float[] cgValues = RTXSettingsConfig.getColorGradeSettings().toParamArray();
-                        for (int cgIndex = 0; cgIndex < RTXSettingsConfig.COLOR_GRADE_LABELS.length; ++cgIndex) {
-                                if (cgIndex == 0) {
-                                        this.addSectionHeader("① 曝光与黑白场");
-                                }
-                                if (cgIndex == 5) {
-                                        this.addSectionHeader("② 逐通道 Lift / Gamma / Gain（ASC-CDL）");
-                                }
-                                if (cgIndex == 14) {
-                                        this.addSectionHeader("③ 分离色调（暗部 / 亮部各推一个色相）");
-                                }
-                                if (cgIndex == 18) {
-                                        this.addSectionHeader("④ 氛围（饱和度 / 褪色 / 暗角 / 色相）");
-                                }
-
-                                final int cgSlot = cgIndex;
-                                final float[] cgRange = RTXSettingsConfig.COLOR_GRADE_RANGES[cgSlot];
-                                final String cgFormat = cgRange[2] >= 1.0f ? "%.0f"
-                                                : (cgRange[2] >= 0.01f ? "%.2f" : "%.3f");
-                                this.addOptionRow(cloudSlider(RTXSettingsConfig.COLOR_GRADE_LABELS[cgSlot],
-                                                cgRange[0], cgRange[1], cgRange[2], cgValues[cgSlot], cgFormat,
-                                                value -> {
-                                                        float[] next = RTXSettingsConfig.getColorGradeSettings()
-                                                                        .toParamArray();
-                                                        next[cgSlot] = (float) value;
-                                                        RTXSettingsConfig.ColorGradeSettings updated = new RTXSettingsConfig.ColorGradeSettings(
-                                                                        next);
-                                                        if (!NativeVulkan.isLoaded()
-                                                                        || NativeVulkan.setColorGradeParams(
-                                                                                        updated.toParamArray())) {
-                                                                RTXSettingsConfig.setColorGradeSettings(updated);
-                                                        }
-                                                }));
-                        }
-                        this.flushOptionRow();
-                }
-
-                this.section = PAGE_WATER;
-
-                // 2026-11-21 精简批（顾问 §4.1）：原「材质与画面」页并入「水面与材质」。
-                // 「大气透视」两行归入天空页；SSPT/SSR/RT 光泽/GI 近场/光泽采样归入
-                // 性能与超分页；盔甲/镜面弹射/POM 采样/树叶 SSS/动态光收进本页高级折叠。
 
                 this.section = PAGE_WATER;
 
@@ -2127,64 +2309,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         }
                 };
 
-                this.addOptionRow(
-                                pomDepthSlider);
-
-                // 2026-11-21 精简批：SSPT / SSR / RT 光泽归入「性能与超分」页主界面；
-                // GI 近场 / 光泽采样随该页高级折叠。
-                this.section = PAGE_UPSCALER;
-                // 2026-11-02 屏幕空间降级链（走 G-buffer；两项默认都是 0 = 关）
-                // SSPT：射程 0..12 区块，屏幕空间路径追踪替换该半径内的间接光项
-                // SSR ：射程上限 0..64 区块，硬性下限 12 —— 只有"RT 镜面命中距离
-                // > 12 区块"的像素才允许被 SSR 接手（判据在 ss_hybrid.comp）
-                this.addOptionRow(cloudSlider("SSPT 射程（0=关）", 0.0, 12.0, 1.0,
-                                this.pendingSsptRange, "%.0f 区块",
-                                value -> this.pendingSsptRange = (float) value));
-                this.addOptionRow(cloudSlider("SSR 射程（0=关，最低 12）", 0.0, 64.0, 1.0,
-                                this.pendingSsrRange, "%.0f 区块",
-                                value -> this.pendingSsrRange = (float) value));
-
-                // 2026-11-03：RT 光泽射线总开关。关 = 镜面只由 SSR（远场）/ SSPT（射程内）
-                // 提供，对应的 RT 反射射线整段不再发射（这是"仅 SSPT + RTAO"的入口）。
-                CycleButton<Boolean> rtGlossyButton = CycleButton.builder(
-                                enabled -> Component.literal(
-                                                enabled ? "开（RT 射线）" : "关（仅屏幕空间）"),
-                                this.pendingRtGlossy)
-                                .withValues(true, false)
-                                .create(
-                                                Component.literal("RT 光泽反射"),
-                                                (button, enabled) -> this.pendingRtGlossy = enabled);
-
-                this.addOptionRow(rtGlossyButton);
-
-                if (showUpscalerAdvanced) {
-                        CycleButton<Integer> giNearRateButton = CycleButton.builder(
-                                        level -> Component.literal(
-                                                        level == 0 ? "全速"
-                                                                        : (level == 1 ? "半速" : "四分之一")),
-                                        this.pendingGiNearRate)
-                                        .withValues(0, 1, 2)
-                                        .create(
-                                                        Component.literal("GI 近场采样"),
-                                                        (button, level) -> this.pendingGiNearRate = level);
-
-                        this.addOptionRow(
-                                        giNearRateButton);
-
-                        CycleButton<Boolean> glossyRoughLodButton = CycleButton.builder(
-                                        enabled -> Component.literal(
-                                                        enabled ? "按粗糙度降速" : "全速"),
-                                        this.pendingGlossyRoughLod)
-                                        .withValues(false, true)
-                                        .create(
-                                                        Component.literal("光泽采样"),
-                                                        (button, enabled) -> this.pendingGlossyRoughLod = enabled);
-
-                        this.addOptionRow(
-                                        glossyRoughLodButton);
-                        this.flushOptionRow();
-                }
-
                 this.section = PAGE_WATER;
 
                 // 2026-11-21 精简批：「树叶次表面散射」收进本页高级折叠（在下方）。
@@ -2234,8 +2358,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         }
                 };
 
-                this.addOptionRow(
-                                localLightDistanceSlider);
+                // 2026-12-06 页面精简：本地光距离系数移入底部高级折叠。
 
                 AbstractSliderButton localLightIntensitySlider = new AbstractSliderButton(
                                 0,
@@ -2278,14 +2401,26 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         }
                 };
 
-                this.addOptionRow(
-                                localLightIntensitySlider);
+                if (this.page == PAGE_ADV_WATER) {
+                        this.section = this.page;
 
-                // 2026-11-21 精简批：材质细项收进「高级选项」折叠。
-                this.addOptionRow(this.waterAdvancedToggle());
-                this.flushOptionRow();
+                        this.group("透光与焦散");
+                        this.addOptionRow(cloudSlider("焦散亮度", 0.0, 4.0, 0.05,
+                                        pendingWaterStyleCausticStrength, "%.2f",
+                                        value -> pendingWaterStyleCausticStrength = (float) value));
+                        this.group("材质与反射");
+                        this.addOptionRow(pomDepthSlider);
+                        this.group("局部光源");
+                        this.addOptionRow(localLightDistanceSlider);
+                        this.addOptionRow(localLightIntensitySlider);
+                        this.addOptionRow(CycleButton.builder(
+                                        enabled -> Component.literal(enabled ? "开" : "关"),
+                                        this.pendingLocalLightShapeShadow)
+                                        .withValues(false, true)
+                                        .create(
+                                                        Component.literal("光源外形投影"),
+                                                        (button, enabled) -> this.pendingLocalLightShapeShadow = enabled));
 
-                if (showWaterAdvanced) {
                         CycleButton<Boolean> armorMetalButton = CycleButton.builder(
                                         enabled -> Component.literal(
                                                         enabled ? "开" : "关"),
@@ -2295,6 +2430,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                                         Component.literal("盔甲金属反射"),
                                                         (button, enabled) -> this.pendingArmorMetal = enabled);
 
+                        this.group("材质与反射");
                         this.addOptionRow(
                                         armorMetalButton);
 
@@ -2327,10 +2463,13 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                         this.addOptionRow(
                                         subsurfaceButton);
-                        this.flushOptionRow();
+
+                        this.section = PAGE_WATER;
                 }
 
-                if (showWaterAdvanced) {
+                if (this.page == PAGE_ADV_WATER) {
+                        this.section = this.page;
+                        this.group("局部光源");
                         final AbstractSliderButton dynamicLightIntensitySlider = new AbstractSliderButton(
                                         0,
                                         0,
@@ -2376,13 +2515,288 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                         this.addOptionRow(
                                         dynamicLightIntensitySlider);
-                        this.flushOptionRow();
+
+                        this.section = PAGE_WATER;
+                }
+        }
+
+        private void addPostOptions() {
+                this.section = PAGE_POST;
+
+                // =====================================================
+                // 2026-11-16 UI 审计：曝光链归位。
+                //
+                // HDR / 自动曝光 / 曝光补偿 / 自动曝光强度 原来散在两处：前三项在
+                // 「材质与画面」页末尾，强度在后处理页中段。它们和色调映射是同一条
+                // 显示链（rr_display_post.comp：AeState.exposureEV 施加 EV，然后乘
+                // 通道增益，1108 起才做 gamma 与分级），所以按**渲染顺序**排在一起：
+                //
+                // 曝光 → 色调映射 → 快速调整（分级之前）→ 泛光 → 精细分级（折叠）
+                //
+                // 只搬控件与标题；参数车道、存档字段、JNI 调用全部不改名。
+                // =====================================================
+
+                this.group("色彩诊断（临时）");
+                CycleButton<Integer> colorDiagnosticButton = CycleButton.builder(
+                                mode -> Component.literal(switch (mode) {
+                                        case 1 -> "原设置测量";
+                                        case 2 -> "中性对照";
+                                        default -> "关闭（原设置）";
+                                }), NativeVulkan.getColorDiagnosticMode())
+                                .withValues(0, 1, 2)
+                                .create(Component.literal("色彩诊断"), (button, mode) -> {
+                                        final int previous = NativeVulkan.getColorDiagnosticMode();
+                                        if (!NativeVulkan.setColorDiagnosticMode(mode)) {
+                                                button.setValue(previous);
+                                        }
+                                });
+                colorDiagnosticButton.active = NativeVulkan.isLoaded();
+                this.addOptionRow(colorDiagnosticButton);
+                if (this.section == this.page) {
+                        Button colorDiagnosticInfo = Button.builder(
+                                        Component.literal("中性旁路调色；保留 AE、映射、天空"), button -> {
+                                        })
+                                        .width(Math.max(80, this.sidebarPanelWidth() - 16)).build();
+                        colorDiagnosticInfo.active = false;
+                        this.addOptionRow(colorDiagnosticInfo);
                 }
 
-                // 2026-11-16 UI 审计：HDR / 自动曝光 / 曝光补偿 已搬到「后处理」页的
-                // 「曝光（色调映射之前）」组（PAGE_POST 段），按渲染顺序排在色调映射
-                // 之前。这里不再重复出现，参数车道与存档字段不变。
-                this.flushOptionRow();
+                this.group("");
+                CycleButton<Boolean> hdrButton = CycleButton.builder(
+                                enabled -> Component.literal(enabled ? "开" : "关"),
+                                this.pendingHDR)
+                                .withValues(false, true)
+                                .create(Component.literal("HDR"),
+                                                (button, enabled) -> this.pendingHDR = enabled);
+
+                this.addOptionRow(hdrButton);
+
+                CycleButton<Boolean> autoExposureButton = CycleButton.builder(
+                                enabled -> Component.literal(enabled ? "开" : "关"),
+                                this.pendingAutoExposureEnabled)
+                                .withValues(false, true)
+                                .create(Component.literal("自动曝光"),
+                                                (button, enabled) -> this.pendingAutoExposureEnabled = enabled);
+
+                this.addOptionRow(autoExposureButton);
+
+                // 2026-11-28 步骤0（HDR 可观测性）：HDR 状态行 —— 实时显示当前到底
+                // 输出 PQ 还是回退 SDR（及原因）。全宽单行，放在 [HDR, 自动曝光] 下方，
+                // 不参与左右配对；文本在 tick() 里逐帧刷新。
+                if (this.section == this.page) {
+                        this.hdrStatusLine = Button.builder(Component.literal(""), button -> {
+                        })
+                                        .bounds(0, 0, Math.max(80, this.sidebarPanelWidth() - 16), 20)
+                                        .build();
+                        this.hdrStatusLine.active = false;
+                        this.refreshHDRStatusLine();
+                        this.addOptionRow(this.hdrStatusLine);
+                }
+
+                AbstractSliderButton exposureCompSlider = new AbstractSliderButton(
+                                0,
+                                0,
+                                310,
+                                20,
+                                Component.empty(),
+                                (this.pendingAutoExposureCompensation + 2.0) / 4.0) {
+
+                        {
+                                this.updateMessage();
+                        }
+
+                        private double snappedEV() {
+                                return Math.round(
+                                                (this.value * 4.0 - 2.0) *
+                                                                10.0)
+                                                / 10.0;
+                        }
+
+                        @Override
+                        protected void updateMessage() {
+                                double ev = this.snappedEV();
+
+                                this.setMessage(
+                                                Component.literal(
+                                                                String.format(
+                                                                                java.util.Locale.ROOT,
+                                                                                "曝光补偿: %+.1f EV",
+                                                                                ev)));
+                        }
+
+                        @Override
+                        protected void applyValue() {
+                                double ev = this.snappedEV();
+
+                                this.value = (ev + 2.0) / 4.0;
+
+                                RTXSettingsScreen.this.pendingAutoExposureCompensation = (float) ev;
+
+                                this.updateMessage();
+                        }
+                };
+
+                this.addOptionRow(exposureCompSlider);
+
+                this.addOptionRow(CycleButton.builder(
+                                mode -> postTonemapLabel(mode), this.postTonemapMode)
+                                .withValues(0, 1, 2, 3, 4, 5, 6)
+                                .create(Component.literal("色彩映射"),
+                                                (button, value) -> this.postTonemapMode = value));
+                // 2026-11-29 重写：显示变换顺序 = 曝光 → 白平衡 → 色调映射 → 分级空间
+                // （对比度 / 饱和度 / 精细分级）→ 输出编码（SDR gamma / HDR PQ）。
+                // 下面滑条按这个顺序排列；锐化对最终输出编码值做，SDR / HDR 同一口径。
+                this.group("对比度与锐化");
+                this.addOptionRow(cloudSlider("对比度", 0.5, 2.0, 0.05,
+                                postContrast, "%.2f 倍", value -> postContrast = (float) value));
+                this.addOptionRow(CycleButton.builder(
+                                mode -> Component.literal(mode == 1 ? "保高光 S 曲线" : "旧版线性（兼容）"),
+                                this.postContrastCurve)
+                                .withValues(1, 0)
+                                .create(Component.literal("对比度算法"),
+                                                (button, value) -> this.postContrastCurve = value));
+                this.addOptionRow(cloudSlider("饱和度", 0.0, 2.0, 0.05,
+                                postSaturation, "%.2f 倍", value -> postSaturation = (float) value));
+                this.addOptionRow(cloudSlider("Gamma", 1.8, 2.6, 0.02,
+                                postGamma, "%.2f", value -> postGamma = (float) value));
+                this.addOptionRow(cloudSlider("自适应锐化 (RCAS)", 0.0, 1.0, 0.05,
+                                postSharpenStrength, "%.2f (0=关)", value -> postSharpenStrength = (float) value));
+
+                this.group("曝光、增益与泛光");
+
+                // 自动曝光幅度：0 = AE 不动（只剩手动 EV），1 = 完全按测光结果曝光。
+                // 直接缩放 AE 施加的 EV（rr_ae_adapt.comp 闭环内），不再有"域换算"。
+                this.addOptionRow(cloudSlider("自动曝光幅度", 0.0, 1.0, 0.05,
+                                postExposureStrength, "%.2f", value -> postExposureStrength = (float) value));
+                this.addOptionRow(cloudSlider("通道增益 R", 0.25, 2.5, 0.01,
+                                postGainR, "%.2f", value -> postGainR = (float) value));
+                this.addOptionRow(cloudSlider("通道增益 G", 0.25, 2.5, 0.01,
+                                postGainG, "%.2f", value -> postGainG = (float) value));
+                this.addOptionRow(cloudSlider("通道增益 B", 0.25, 2.5, 0.01,
+                                postGainB, "%.2f", value -> postGainB = (float) value));
+                this.addOptionRow(cloudSlider("泛光强度", 0.0, 2.0, 0.05,
+                                postBloomStrength, "%.2f (0=关)", value -> postBloomStrength = (float) value));
+
+                // =====================================================
+                // 2026-11-29 色彩管理组
+                //
+                // 与「精细分级」分工明确：这一组是**色彩管理**（输入白 → 显示白的适配、
+                // 显示域的边界），不是艺术调色。
+                // · 色温/色调 —— 线性域白平衡（Bradford CAT），6500 K + 0 = 单位阵零影响；
+                // · HDR 参考白 / 峰值 —— 原来写死在着色器里的编译期常量，现在可调；
+                // · 色域压缩 —— 只动越出显示立方体的像素，域内逐位不变；
+                // · 输出抖动 —— 消色带的三角抖动倍率（0 关 / 1 现状 / 2 加倍）。
+                // =====================================================
+
+                this.group("白平衡与显示");
+                this.addOptionRow(cloudSlider("白平衡 色温", 2000, 15000, 50,
+                                colorManageKelvin, "%.0f K", value -> colorManageKelvin = (float) value));
+                this.addOptionRow(cloudSlider("白平衡 色调", -1.0, 1.0, 0.01,
+                                colorManageTint, "%+.2f (+绿/−洋红)", value -> colorManageTint = (float) value));
+                this.addOptionRow(cloudSlider("HDR 参考白 (纸白)", 80, 500, 1,
+                                hdrReferenceWhiteNits, "%.0f nit", value -> hdrReferenceWhiteNits = (float) value));
+                this.addOptionRow(cloudSlider("HDR 峰值亮度", 400, 4000, 50,
+                                hdrPeakNits, "%.0f nit", value -> hdrPeakNits = (float) value));
+                this.addOptionRow(cloudSlider("色域压缩（出域柔化）", 0.0, 1.0, 0.05,
+                                gamutCompress, "%.2f (0=关)", value -> gamutCompress = (float) value));
+                this.addOptionRow(cloudSlider("输出抖动", 0.0, 2.0, 0.05,
+                                postDitherScale, "%.2f (1=现状)", value -> postDitherScale = (float) value));
+
+                // =====================================================
+                // 2026-12-09 镜头效果组（开关制：rr_camera_fx.comp + 胶片颗粒）
+                // =====================================================
+
+                this.group("镜头效果");
+                this.addOptionRow(this.camFxToggleButton("景深（自动对焦）", this.camFxDofEnabled,
+                                value -> this.camFxDofEnabled = value));
+                this.addOptionRow(this.camFxToggleButton("运动模糊", this.camFxMotionBlurEnabled,
+                                value -> this.camFxMotionBlurEnabled = value));
+                this.addOptionRow(this.camFxToggleButton("边缘色差", this.camFxAberrationEnabled,
+                                value -> this.camFxAberrationEnabled = value));
+                this.addOptionRow(this.camFxToggleButton("热浪抖动", this.camFxHeatHazeEnabled,
+                                value -> this.camFxHeatHazeEnabled = value));
+                this.addOptionRow(this.camFxToggleButton("镜头雨滴", this.camFxWetLensEnabled,
+                                value -> this.camFxWetLensEnabled = value));
+                this.addOptionRow(this.camFxToggleButton("镜头光晕", this.camFxLensFlareEnabled,
+                                value -> this.camFxLensFlareEnabled = value));
+                this.addOptionRow(this.camFxToggleButton("镜头污渍", this.camFxLensDirtEnabled,
+                                value -> this.camFxLensDirtEnabled = value));
+                this.addOptionRow(this.camFxToggleButton("胶片颗粒", this.camFxFilmGrainEnabled,
+                                value -> this.camFxFilmGrainEnabled = value));
+
+                // =====================================================
+                // 2026-11-16 UI 审计：色彩分级从独立页并回后处理页。
+                //
+                // 两条调色链本来就在同一个着色器里串联（rr_display_post.comp：通道
+                // 增益 → 1108 gamma → 1110 饱和度 → 1132 起 CDL/分离色调/暗角），
+                // 拆成两页只会让人以为它们是替代关系。现在同页、按渲染顺序、24 项
+                // 默认折叠。
+                //
+                // 注意：这里**没有删**「通道增益 / 对比度 / 饱和度」。它们与 CDL 的
+                // Gain / 对比 / 自然饱和度分别位于「色调映射前」和「gamma 后」，
+                // 不是同一个算子的两份入口；删掉会给已有存档留下改不到的隐藏值。
+                // =====================================================
+                this.section = PAGE_POST;
+
+                this.addPageLink(PAGE_ADV_COLOR_GRADE);
+
+                if (this.page == PAGE_ADV_COLOR_GRADE) {
+                        this.section = this.page;
+
+                        this.addOptionRow(Button.builder(
+                                        Component.literal("预设：冰岛 · 冷寂"),
+                                        button -> this.applyColorGradePreset(PRESET_ICELAND))
+                                        .width(150).build());
+                        this.addOptionRow(Button.builder(
+                                        Component.literal("预设：格陵兰 · 极夜"),
+                                        button -> this.applyColorGradePreset(PRESET_GREENLAND))
+                                        .width(150).build());
+                        this.addOptionRow(Button.builder(
+                                        Component.literal("预设：晨雾 · 苍灰"),
+                                        button -> this.applyColorGradePreset(PRESET_MIST))
+                                        .width(150).build());
+                        this.addOptionRow(Button.builder(
+                                        Component.literal("预设：复位（中性）"),
+                                        button -> this.applyColorGradePreset(PRESET_NEUTRAL))
+                                        .width(150).build());
+
+                        float[] cgValues = RTXSettingsConfig.getColorGradeSettings().toParamArray();
+                        for (int cgIndex = 0; cgIndex < RTXSettingsConfig.COLOR_GRADE_LABELS.length; ++cgIndex) {
+                                if (cgIndex == 0) {
+                                        this.group("曝光与黑白场");
+                                }
+                                if (cgIndex == 5) {
+                                        this.group("通道调色");
+                                }
+                                if (cgIndex == 14) {
+                                        this.group("分离色调");
+                                }
+                                if (cgIndex == 18) {
+                                        this.group("饱和度与暗角");
+                                }
+
+                                final int cgSlot = cgIndex;
+                                final float[] cgRange = RTXSettingsConfig.COLOR_GRADE_RANGES[cgSlot];
+                                final String cgFormat = cgRange[2] >= 1.0f ? "%.0f"
+                                                : (cgRange[2] >= 0.01f ? "%.2f" : "%.3f");
+                                this.addOptionRow(cloudSlider(RTXSettingsConfig.COLOR_GRADE_LABELS[cgSlot],
+                                                cgRange[0], cgRange[1], cgRange[2], cgValues[cgSlot], cgFormat,
+                                                value -> {
+                                                        float[] next = RTXSettingsConfig.getColorGradeSettings()
+                                                                        .toParamArray();
+                                                        next[cgSlot] = (float) value;
+                                                        RTXSettingsConfig.ColorGradeSettings updated = new RTXSettingsConfig.ColorGradeSettings(
+                                                                        next);
+                                                        if (!NativeVulkan.isLoaded()
+                                                                        || NativeVulkan.setColorGradeParams(
+                                                                                        updated.toParamArray())) {
+                                                                RTXSettingsConfig.setColorGradeSettings(updated);
+                                                        }
+                                                }));
+                        }
+
+                        this.section = PAGE_POST;
+                }
         }
 
         // 2026-11-07：applyPendingSettings 里每个 record 的紧凑构造器都会做范围校验，
@@ -2391,14 +2805,18 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         // （RTAO 关档 =5 就是这么暴露的）。这里兜一层：至少把异常打到 stderr 里，
         // 而不是静默中断。
         private void applyPendingSettingsSafe() {
+                this.applyPendingSettingsSafe(true);
+        }
+
+        private void applyPendingSettingsSafe(boolean flushToDisk) {
                 try {
-                        this.applyPendingSettings();
+                        this.applyPendingSettings(flushToDisk);
                 } catch (RuntimeException ex) {
                         System.err.println("[RTX CONFIG] apply aborted: " + ex);
                 }
         }
 
-        private void applyPendingSettings() {
+        private void applyPendingSettings(boolean flushToDisk) {
 
                 boolean allApplied = true;
 
@@ -2495,6 +2913,17 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                         this.pendingCustomUpscalePercent);
                 } else {
                         this.pendingCustomUpscalePercent = NativeVulkan.getCustomUpscalePercent();
+                        allApplied = false;
+                }
+
+                // 2026-12-05：降噪器选择。native 不可用时只落配置（下次启动生效）。
+                if (!NativeVulkan.isLoaded() ||
+                                NativeVulkan.setDenoiserMode(
+                                                this.pendingDenoiserMode)) {
+                        RTXSettingsConfig.setDenoiserMode(
+                                        this.pendingDenoiserMode);
+                } else {
+                        this.pendingDenoiserMode = NativeVulkan.getDenoiserMode();
                         allApplied = false;
                 }
 
@@ -2647,7 +3076,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 RTXSettingsConfig.WaterFftSettings updatedWaterFft = new RTXSettingsConfig.WaterFftSettings(
                                 waterFftEnabled, waterFftAmplitude, waterFftChoppiness,
                                 waterFftTilePeriod, waterFftDetail,
-                                waterFftSwellWeight, waterFftDetailWeight, waterFftWindSpeed);
+                                waterFftSwellWeight, waterFftDetailWeight, waterFftWindSpeed,
+                                waterFftWaveShape);
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setWaterFftParams(updatedWaterFft.toParamArray())) {
                         RTXSettingsConfig.setWaterFftSettings(updatedWaterFft);
                 } else {
@@ -2685,6 +3115,27 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         RTXSettingsConfig.setHdrPeakNits(this.hdrPeakNits);
                         RTXSettingsConfig.setGamutCompress(this.gamutCompress);
                         RTXSettingsConfig.setPostDitherScale(this.postDitherScale);
+                        final float f0 = this.camFxDofEnabled ? 1.0f : 0.0f;
+                        final float f1 = this.camFxMotionBlurEnabled ? 1.0f : 0.0f;
+                        final float f2 = this.camFxAberrationEnabled ? 1.0f : 0.0f;
+                        final float f3 = this.camFxHeatHazeEnabled ? 1.0f : 0.0f;
+                        final float f4 = this.camFxWetLensEnabled ? 1.0f : 0.0f;
+                        final float f5 = this.camFxLensFlareEnabled ? 1.0f : 0.0f;
+                        final float f6 = this.camFxLensDirtEnabled ? 1.0f : 0.0f;
+                        final float f7 = this.camFxFilmGrainEnabled ? 1.0f : 0.0f;
+                        if (!NativeVulkan.isLoaded() || NativeVulkan.setCameraFxParams(
+                                        f0, f1, f2, f3, f4, f5, f6, f7)) {
+                                RTXSettingsConfig.setCamFxValue(0, f0);
+                                RTXSettingsConfig.setCamFxValue(1, f1);
+                                RTXSettingsConfig.setCamFxValue(2, f2);
+                                RTXSettingsConfig.setCamFxValue(3, f3);
+                                RTXSettingsConfig.setCamFxValue(4, f4);
+                                RTXSettingsConfig.setCamFxValue(5, f5);
+                                RTXSettingsConfig.setCamFxValue(6, f6);
+                                RTXSettingsConfig.setCamFxValue(7, f7);
+                        } else {
+                                allApplied = false;
+                        }
                 } else {
                         allApplied = false;
                 }
@@ -2784,6 +3235,22 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.pendingCloudMorphMode = NativeVulkan.getCloudMorphMode();
                         allApplied = false;
                 }
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setUdsSkyCloudMode(
+                                this.pendingUdsSkyCloudMode)) {
+                        RTXSettingsConfig.setUdsSkyCloudMode(
+                                        this.pendingUdsSkyCloudMode);
+                } else {
+                        this.pendingUdsSkyCloudMode = NativeVulkan.getUdsSkyCloudMode();
+                        allApplied = false;
+                }
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setUdwWeatherParams(
+                                this.pendingUdwWeatherPreset,
+                                this.pendingUdwTransitionSeconds)) {
+                        RTXSettingsConfig.setUdwWeatherPreset(this.pendingUdwWeatherPreset);
+                        RTXSettingsConfig.setUdwTransitionSeconds(this.pendingUdwTransitionSeconds);
+                } else {
+                        allApplied = false;
+                }
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudAnvilStrength(
                                 this.pendingCloudAnvilStrength)) {
                         RTXSettingsConfig.setCloudAnvilStrength(
@@ -2869,6 +3336,26 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         RTXSettingsConfig.setCloudClusterBreakup(
                                         this.pendingCloudClusterBreakup);
                 }
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudCurvature(
+                                this.pendingCloudCurvature)) {
+                        RTXSettingsConfig.setCloudCurvature(
+                                        this.pendingCloudCurvature);
+                }
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudLayer2Params(
+                                this.pendingCloudLayer2Coverage,
+                                this.pendingCloudLayer2Density,
+                                this.pendingCloudLayer2StartH,
+                                this.pendingCloudLayer2Scale)) {
+                        RTXSettingsConfig.setCloudLayer2Coverage(this.pendingCloudLayer2Coverage);
+                        RTXSettingsConfig.setCloudLayer2Density(this.pendingCloudLayer2Density);
+                        RTXSettingsConfig.setCloudLayer2StartH(this.pendingCloudLayer2StartH);
+                        RTXSettingsConfig.setCloudLayer2Scale(this.pendingCloudLayer2Scale);
+                }
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudBacklitSilverLining(
+                                this.pendingCloudBacklitSilverLining)) {
+                        RTXSettingsConfig.setCloudBacklitSilverLining(
+                                        this.pendingCloudBacklitSilverLining);
+                }
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudOnlineResidual(
                                 this.pendingCloudOnlineResidual)) {
                         RTXSettingsConfig.setCloudOnlineResidual(
@@ -2938,8 +3425,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 this.pendingCloudCoverage,
                                 this.pendingCloudDensity,
                                 this.pendingCloudDetailStrength,
-                                this.pendingCloudWindSpeed,
-                                this.pendingCloudEvolution,
+
                                 this.pendingCloudQuality,
                                 this.pendingCloudSize,
                                 this.pendingCloudDistribution,
@@ -2952,6 +3438,18 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                         this.pendingCloudFadeFollowsRrMode);
                 } else {
                         this.pendingCloudFadeFollowsRrMode = RTXSettingsConfig.isCloudFadeFollowsRrMode();
+                        allApplied = false;
+                }
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudDensityRandom(
+                                this.pendingCloudDensityRandomEnabled,
+                                this.pendingCloudDensityRandomMin)) {
+                        RTXSettingsConfig.setCloudDensityRandomEnabled(
+                                        this.pendingCloudDensityRandomEnabled);
+                        RTXSettingsConfig.setCloudDensityRandomMin(
+                                        this.pendingCloudDensityRandomMin);
+                } else {
+                        this.pendingCloudDensityRandomEnabled = RTXSettingsConfig.isCloudDensityRandomEnabled();
+                        this.pendingCloudDensityRandomMin = RTXSettingsConfig.getCloudDensityRandomMin();
                         allApplied = false;
                 }
                 RTXSettingsConfig.CloudMsSettings updatedCloudMs = new RTXSettingsConfig.CloudMsSettings(
@@ -3060,8 +3558,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 updatedClouds.coverage(),
                                 updatedClouds.density(),
                                 updatedClouds.detailStrength(),
-                                updatedClouds.windSpeed(),
-                                updatedClouds.evolution(),
+
                                 updatedClouds.quality(),
                                 updatedClouds.size(),
                                 updatedClouds.distribution(),
@@ -3127,7 +3624,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                 RTXSettingsConfig.RainRippleSettings updatedRipple = new RTXSettingsConfig.RainRippleSettings(
                                 this.pendingRainRippleSize,
-                                this.pendingRainRippleStrength);
+                                this.pendingRainRippleStrength,
+                                this.pendingPuddleRippleStrength);
                 if (!NativeVulkan.isLoaded() ||
                                 NativeVulkan.setRainRippleParams(updatedRipple.toParamArray())) {
                         RTXSettingsConfig.setRainRippleSettings(updatedRipple);
@@ -3438,6 +3936,18 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         allApplied = false;
                 }
 
+                if (!NativeVulkan.isLoaded() ||
+                                NativeVulkan.setMaterialReflectCausticStrength(
+                                                this.pendingMaterialReflectCausticStrength)) {
+                        RTXSettingsConfig.setMaterialReflectCausticStrength(
+                                        this.pendingMaterialReflectCausticStrength);
+                } else {
+                        this.pendingMaterialReflectCausticStrength =
+                                        NativeVulkan.getMaterialReflectCausticStrength();
+
+                        allApplied = false;
+                }
+
                 // 2026-11-07：原写法是 `if(!set(...)) { 把 pending 回滚成 native 旧值 }`，
                 // native 未就绪时 set 必然失败 ⇒ 这一项永远不生效。改成"只在 native
                 // 就绪且真的失败时才回滚"，成功则写进存档（此前它根本没有存档字段）。
@@ -3517,6 +4027,16 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         allApplied = false;
                 }
 
+                if (!NativeVulkan.isLoaded() ||
+                                NativeVulkan.setLocalLightShapeShadow(
+                                                this.pendingLocalLightShapeShadow)) {
+                        RTXSettingsConfig.setLocalLightShapeShadowEnabled(
+                                        this.pendingLocalLightShapeShadow);
+                } else {
+                        this.pendingLocalLightShapeShadow = NativeVulkan.getLocalLightShapeShadow();
+                        allApplied = false;
+                }
+
                 try {
                         RTXSettingsConfig.setDynamicLightIntensity(
                                         this.pendingDynamicLightIntensity);
@@ -3558,18 +4078,27 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 RTXSettingsConfig.setAutoExposureCompensation(
                                 this.pendingAutoExposureCompensation);
 
+                final boolean lodChanged =
+                                RTXSettingsConfig.isBuiltinLodEnabled() != this.pendingBuiltinLodEnabled
+                                                || RTXSettingsConfig.getBuiltinLodDistanceChunks() != this.pendingBuiltinLodDistanceChunks
+                                                || RTXSettingsConfig.getBuiltinLodQuality() != this.pendingBuiltinLodQuality
+                                                || RTXSettingsConfig.getBuiltinLodNeuralMode() != this.pendingBuiltinLodNeuralMode;
                 RTXSettingsConfig.setBuiltinLodEnabled(this.pendingBuiltinLodEnabled);
                 RTXSettingsConfig.setBuiltinLodDistanceChunks(this.pendingBuiltinLodDistanceChunks);
                 RTXSettingsConfig.setBuiltinLodQuality(this.pendingBuiltinLodQuality);
                 RTXSettingsConfig.setBuiltinLodNeuralMode(this.pendingBuiltinLodNeuralMode);
-                com.example.client.lod.OrionLodManager.onSettingsChanged();
+                if (lodChanged) {
+                        com.example.client.lod.OrionLodManager.onSettingsChanged();
+                }
 
-                System.out.println(
-                                allApplied
-                                                ? "[RTX SETTINGS] Confirmed"
-                                                : "[RTX SETTINGS] Confirmed with native failure");
+                if (flushToDisk) {
+                        System.out.println(
+                                        allApplied
+                                                        ? "[RTX SETTINGS] Confirmed"
+                                                        : "[RTX SETTINGS] Confirmed with native failure");
 
-                RTXSettingsConfig.flush();
+                        RTXSettingsConfig.flush();
+                }
         }
 
         private static double customUpscaleToSlider(int percent) {
@@ -3626,8 +4155,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingCloudCoverage = clouds.coverage();
                 this.pendingCloudDensity = clouds.density();
                 this.pendingCloudDetailStrength = clouds.detailStrength();
-                this.pendingCloudWindSpeed = clouds.windSpeed();
-                this.pendingCloudEvolution = clouds.evolution();
+
                 this.pendingCloudQuality = clouds.quality();
                 this.pendingCloudSize = clouds.size();
                 this.pendingCloudDistribution = clouds.distribution();
@@ -3772,6 +4300,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.waterFftSwellWeight = fft.swellWeight();
                 this.waterFftDetailWeight = fft.detailWeight();
                 this.waterFftWindSpeed = fft.windSpeed();
+                this.waterFftWaveShape = fft.waveShape();
         }
 
         // 2026-11-22 统一风场：读配置进界面字段（「风场」折叠组）。
@@ -3820,6 +4349,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         // =====================================================================
 
         private int cloudStyleIndex;
+        private int udsCloudStyleIndex;
         private int fogStyleIndex;
         private int weatherMoodIndex;
         private int waterStyleIndex;
@@ -4097,13 +4627,12 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 RTXSettingsConfig.CloudSettings old = RTXSettingsConfig.getCloudSettings();
                 RTXSettingsConfig.CloudSettings clouds = new RTXSettingsConfig.CloudSettings(
                                 old.enabled(), bottom, thickness, coverage, density,
-                                old.detailStrength(), old.windSpeed(), old.evolution(), old.quality(),
+                                old.detailStrength(), old.quality(),
                                 size, old.distribution(), old.baseFeather(), old.sunlightStrength());
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudSettings(
                                 clouds.enabled(), clouds.bottom(), clouds.thickness(), clouds.coverage(),
-                                clouds.density(), clouds.detailStrength(), clouds.windSpeed(),
-                                clouds.evolution(), clouds.quality(), clouds.size(), clouds.distribution(),
-                                clouds.baseFeather(), clouds.sunlightStrength())) {
+                                clouds.density(), clouds.detailStrength(), clouds.quality(), clouds.size(),
+                                clouds.distribution(), clouds.baseFeather(), clouds.sunlightStrength())) {
                         RTXSettingsConfig.setCloudSettings(clouds);
                 }
 
@@ -4141,9 +4670,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         RTXSettingsConfig.setCloudGapSettings(gap);
                 }
 
-                RTXSettingsConfig.setCloudSilver(Math.min(Math.max(0.5f * silver, 0.0f), 1.0f));
+                RTXSettingsConfig.setCloudSilver(0.60f);
                 if (NativeVulkan.isLoaded()) {
-                        NativeVulkan.setCloudSilver(Math.min(Math.max(0.5f * silver, 0.0f), 1.0f));
+                        NativeVulkan.setCloudSilver(0.60f);
                 }
                 RTXSettingsConfig.CloudLight2Settings oldLight2 = RTXSettingsConfig.getCloudLight2Settings();
                 RTXSettingsConfig.setCloudWeatherScale(weatherScale);
@@ -4185,7 +4714,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingCloudPowderEffect = powder;
                 this.pendingCloudBaseErosion = baseErosion;
                 this.pendingCloudGapStrength = gap.strength();
-                this.pendingCloudSilver = Math.min(Math.max(0.5f * silver, 0.0f), 1.0f);
+                this.pendingCloudSilver = 0.60f;
                 this.pendingCloudSilverSpread = silver;
                 RTXSettingsConfig.setCloudMorphMode(morphMode);
                 if (NativeVulkan.isLoaded())
@@ -4200,6 +4729,297 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingCloudAnvilStrength = anvilStrength;
                 this.pendingCloudWaveDeckStrength = waveDeckStrength;
                 this.cloudStyleIndex = i;
+                RTXSettingsConfig.flush();
+                this.scheduleRebuild();
+        }
+
+        // —— UE5 UDS 云天气预设 ——
+
+        private void applyUdsCloudStylePreset(int i) {
+                final float coverage;
+                final float density;
+                final float bottom;
+                final float thickness;
+                final float size;
+                final float weatherScale;
+                final float clusterBreakup;
+                final float erosionScale;
+                final float profileCurve;
+                final float detailScale;
+                final float detailContrast;
+                final float sharpness;
+                final float baseErosion;
+                final float anvilStrength;
+                final float wispy;
+                final float msStrength;
+                final float waveDeckStrength;
+                final float cloudType;
+                final float powder;
+                final float silver;
+                final float sunsetWarmth;
+                final float stormDarkness;
+                final float aerial;
+                final float gapStrength;
+                switch (i) {
+                        case 1 -> {
+                                coverage = 0.28f;
+                                density = 1.35f;
+                                bottom = 1650f;
+                                thickness = 1550f;
+                                size = 0.60f;
+                                weatherScale = 0.75f;
+                                clusterBreakup = 0.95f;
+                                erosionScale = 1.15f;
+                                profileCurve = 1.10f;
+                                detailScale = 1.05f;
+                                detailContrast = 0.95f;
+                                sharpness = 0.80f;
+                                baseErosion = 0.85f;
+                                anvilStrength = 0.35f;
+                                wispy = 0.85f;
+                                msStrength = 1.00f;
+                                waveDeckStrength = 0.45f;
+                                cloudType = 0.60f;
+                                powder = 0.65f;
+                                silver = 0.90f;
+                                sunsetWarmth = 0.35f;
+                                stormDarkness = 0.55f;
+                                aerial = 0.90f;
+                                gapStrength = 1.60f;
+                        }
+                        case 2 -> {
+                                coverage = 0.62f;
+                                density = 2.25f;
+                                bottom = 1200f;
+                                thickness = 2800f;
+                                size = 0.50f;
+                                weatherScale = 0.55f;
+                                clusterBreakup = 0.95f;
+                                erosionScale = 1.05f;
+                                profileCurve = 0.90f;
+                                detailScale = 1.10f;
+                                detailContrast = 1.25f;
+                                sharpness = 0.85f;
+                                baseErosion = 0.80f;
+                                anvilStrength = 1.05f;
+                                wispy = 0.55f;
+                                msStrength = 1.05f;
+                                waveDeckStrength = 0.60f;
+                                cloudType = 0.70f;
+                                powder = 0.95f;
+                                silver = 1.15f;
+                                sunsetWarmth = 0.65f;
+                                stormDarkness = 1.00f;
+                                aerial = 1.05f;
+                                gapStrength = 2.80f;
+                        }
+                        case 3 -> {
+                                coverage = 0.82f;
+                                density = 2.10f;
+                                bottom = 1100f;
+                                thickness = 2200f;
+                                size = 0.48f;
+                                weatherScale = 0.40f;
+                                clusterBreakup = 0.35f;
+                                erosionScale = 0.75f;
+                                profileCurve = 1.20f;
+                                detailScale = 0.90f;
+                                detailContrast = 0.85f;
+                                sharpness = 0.60f;
+                                baseErosion = 0.55f;
+                                anvilStrength = 1.15f;
+                                wispy = 0.45f;
+                                msStrength = 0.85f;
+                                waveDeckStrength = 0.75f;
+                                cloudType = 0.45f;
+                                powder = 0.65f;
+                                silver = 0.45f;
+                                sunsetWarmth = 0.25f;
+                                stormDarkness = 1.25f;
+                                aerial = 1.15f;
+                                gapStrength = 1.00f;
+                        }
+                        case 4 -> {
+                                coverage = 0.85f;
+                                density = 2.85f;
+                                bottom = 950f;
+                                thickness = 3100f;
+                                size = 0.46f;
+                                weatherScale = 0.35f;
+                                clusterBreakup = 0.45f;
+                                erosionScale = 0.85f;
+                                profileCurve = 0.95f;
+                                detailScale = 1.00f;
+                                detailContrast = 1.15f;
+                                sharpness = 0.75f;
+                                baseErosion = 0.95f;
+                                anvilStrength = 1.45f;
+                                wispy = 0.30f;
+                                msStrength = 0.75f;
+                                waveDeckStrength = 0.95f;
+                                cloudType = 0.50f;
+                                powder = 1.05f;
+                                silver = 0.55f;
+                                sunsetWarmth = 0.20f;
+                                stormDarkness = 1.50f;
+                                aerial = 1.20f;
+                                gapStrength = 0.80f;
+                        }
+                        case 5 -> {
+                                coverage = 0.54f;
+                                density = 1.75f;
+                                bottom = 1450f;
+                                thickness = 2300f;
+                                size = 0.55f;
+                                weatherScale = 0.60f;
+                                clusterBreakup = 0.90f;
+                                erosionScale = 1.10f;
+                                profileCurve = 1.05f;
+                                detailScale = 1.10f;
+                                detailContrast = 1.15f;
+                                sharpness = 0.80f;
+                                baseErosion = 0.75f;
+                                anvilStrength = 0.85f;
+                                wispy = 1.05f;
+                                msStrength = 1.00f;
+                                waveDeckStrength = 0.50f;
+                                cloudType = 0.80f;
+                                powder = 0.85f;
+                                silver = 1.40f;
+                                sunsetWarmth = 1.55f;
+                                stormDarkness = 0.95f;
+                                aerial = 1.20f;
+                                gapStrength = 3.00f;
+                        }
+                        default -> {
+                                coverage = 0.52f;
+                                density = 1.80f;
+                                bottom = 1300f;
+                                thickness = 2100f;
+                                size = 0.55f;
+                                weatherScale = 0.60f;
+                                clusterBreakup = 0.75f;
+                                erosionScale = 1.00f;
+                                profileCurve = 1.00f;
+                                detailScale = 1.00f;
+                                detailContrast = 1.00f;
+                                sharpness = 0.75f;
+                                baseErosion = 0.70f;
+                                anvilStrength = 0.75f;
+                                wispy = 0.65f;
+                                msStrength = 0.95f;
+                                waveDeckStrength = 0.55f;
+                                cloudType = 0.65f;
+                                powder = 0.75f;
+                                silver = 0.95f;
+                                sunsetWarmth = 0.55f;
+                                stormDarkness = 0.80f;
+                                aerial = 1.00f;
+                                gapStrength = 2.40f;
+                        }
+                }
+
+                RTXSettingsConfig.CloudSettings old = RTXSettingsConfig.getCloudSettings();
+                RTXSettingsConfig.CloudSettings clouds = new RTXSettingsConfig.CloudSettings(
+                                old.enabled(), bottom, thickness, coverage, density,
+                                old.detailStrength(), old.quality(),
+                                size, old.distribution(), old.baseFeather(), old.sunlightStrength());
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudSettings(
+                                clouds.enabled(), clouds.bottom(), clouds.thickness(), clouds.coverage(),
+                                clouds.density(), clouds.detailStrength(), clouds.quality(), clouds.size(),
+                                clouds.distribution(), clouds.baseFeather(), clouds.sunlightStrength())) {
+                        RTXSettingsConfig.setCloudSettings(clouds);
+                }
+
+                RTXSettingsConfig.setCloudType(cloudType);
+                if (NativeVulkan.isLoaded())
+                        NativeVulkan.setCloudType(cloudType);
+                RTXSettingsConfig.setCloudErosionScale(erosionScale);
+                if (NativeVulkan.isLoaded())
+                        NativeVulkan.setCloudErosionScale(erosionScale);
+                RTXSettingsConfig.setCloudFarStepDensity(msStrength);
+                if (NativeVulkan.isLoaded())
+                        NativeVulkan.setCloudFarStepDensity(msStrength);
+
+                RTXSettingsConfig.CloudWeatherStyleSettings oldWeather = RTXSettingsConfig
+                                .getCloudWeatherStyleSettings();
+                RTXSettingsConfig.CloudWeatherStyleSettings weather = new RTXSettingsConfig.CloudWeatherStyleSettings(
+                                stormDarkness, oldWeather.lightningStrength(),
+                                sunsetWarmth, oldWeather.weatherCoupling());
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudSkyHueParams(weather.toParamArray())) {
+                        RTXSettingsConfig.setCloudWeatherStyleSettings(weather);
+                }
+
+                RTXSettingsConfig.CloudAerialSettings oldAerial = RTXSettingsConfig.getCloudAerialSettings();
+                RTXSettingsConfig.CloudAerialSettings aerialSettings = new RTXSettingsConfig.CloudAerialSettings(
+                                aerial, oldAerial.groundAerialStrength(),
+                                oldAerial.groundAerialOcclusion());
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudAerialParams(aerialSettings.toParamArray())) {
+                        RTXSettingsConfig.setCloudAerialSettings(aerialSettings);
+                }
+
+                RTXSettingsConfig.CloudGapSettings oldGap = RTXSettingsConfig.getCloudGapSettings();
+                RTXSettingsConfig.CloudGapSettings gap = new RTXSettingsConfig.CloudGapSettings(
+                                oldGap.enabled(), gapStrength, oldGap.width());
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudGapParams(gap.toParamArray())) {
+                        RTXSettingsConfig.setCloudGapSettings(gap);
+                }
+
+                RTXSettingsConfig.setCloudSilver(0.60f);
+                if (NativeVulkan.isLoaded()) {
+                        NativeVulkan.setCloudSilver(0.60f);
+                }
+                RTXSettingsConfig.setCloudWeatherScale(weatherScale);
+                if (NativeVulkan.isLoaded())
+                        NativeVulkan.setCloudWeatherScale(weatherScale);
+                RTXSettingsConfig.setCloudClusterBreakup(clusterBreakup);
+                if (NativeVulkan.isLoaded())
+                        NativeVulkan.setCloudClusterBreakup(clusterBreakup);
+                RTXSettingsConfig.CloudShape2Settings shape2 = new RTXSettingsConfig.CloudShape2Settings(
+                                detailScale, detailContrast, profileCurve);
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudShape2Params(shape2.toParamArray())) {
+                        RTXSettingsConfig.setCloudShape2Settings(shape2);
+                }
+                RTXSettingsConfig.CloudDetailSettings oldDetail = RTXSettingsConfig.getCloudDetailSettings();
+                RTXSettingsConfig.CloudDetailSettings detail = new RTXSettingsConfig.CloudDetailSettings(
+                                wispy, oldDetail.wispyEdgeWidth(), oldDetail.wispyReach(), oldDetail.wispyTopHeight());
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudDetailParams(detail.toParamArray())) {
+                        RTXSettingsConfig.setCloudDetailSettings(detail);
+                }
+                RTXSettingsConfig.CloudLight2Settings light2 = new RTXSettingsConfig.CloudLight2Settings(
+                                powder, silver, sharpness, baseErosion);
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudLight2Params(light2.toParamArray())) {
+                        RTXSettingsConfig.setCloudLight2Settings(light2);
+                }
+
+                this.loadCloudSettings(RTXSettingsConfig.getCloudSettings());
+                this.loadCloudWeatherStyleSettings(RTXSettingsConfig.getCloudWeatherStyleSettings());
+                this.loadCloudAerialSettings(RTXSettingsConfig.getCloudAerialSettings());
+                this.loadCloudLight2Settings(RTXSettingsConfig.getCloudLight2Settings());
+                this.pendingCloudType = cloudType;
+                this.pendingCloudErosionScale = erosionScale;
+                this.pendingCloudFarStepDensity = msStrength;
+                this.pendingCloudWeatherScale = weatherScale;
+                this.pendingCloudClusterBreakup = clusterBreakup;
+                this.shapeDetailScale = detailScale;
+                this.shapeDetailContrast = detailContrast;
+                this.shapeProfileCurve = profileCurve;
+                this.pendingCloudSharpness = sharpness;
+                this.wispyStrength = wispy;
+                this.pendingCloudPowderEffect = powder;
+                this.pendingCloudBaseErosion = baseErosion;
+                this.pendingCloudGapStrength = gap.strength();
+                this.pendingCloudSilver = 0.60f;
+                this.pendingCloudSilverSpread = silver;
+                RTXSettingsConfig.setCloudAnvilStrength(anvilStrength);
+                if (NativeVulkan.isLoaded())
+                        NativeVulkan.setCloudAnvilStrength(anvilStrength);
+                RTXSettingsConfig.setCloudWaveDeckStrength(waveDeckStrength);
+                if (NativeVulkan.isLoaded())
+                        NativeVulkan.setCloudWaveDeckStrength(waveDeckStrength);
+                this.pendingCloudAnvilStrength = anvilStrength;
+                this.pendingCloudWaveDeckStrength = waveDeckStrength;
+                this.udsCloudStyleIndex = i;
                 RTXSettingsConfig.flush();
                 this.scheduleRebuild();
         }
@@ -4504,7 +5324,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 sssBoost = 1.20f;
                                 fftAmplitude = 0.25f;
                                 fftChoppiness = 0.60f;
-                                fftDetail = 0.00f;
+                                fftDetail = 0.45f;
                                 fftSwellWeight = 0.40f;
                                 fftDetailWeight = 0.90f;
                                 fftWindSpeed = 1.40f;
@@ -4521,9 +5341,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 sssBoost = 2.00f;
                                 fftAmplitude = 0.85f;
                                 fftChoppiness = 1.60f;
-                                fftDetail = 0.00f;
+                                fftDetail = 0.80f;
                                 fftSwellWeight = 1.00f;
-                                fftDetailWeight = 3.00f;
+                                fftDetailWeight = 1.00f;
                                 fftWindSpeed = 3.50f;
                         }
                 }
@@ -4565,7 +5385,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 RTXSettingsConfig.WaterFftSettings oldFft = RTXSettingsConfig.getWaterFftSettings();
                 RTXSettingsConfig.WaterFftSettings fft = new RTXSettingsConfig.WaterFftSettings(
                                 oldFft.enabled(), fftAmplitude, fftChoppiness, oldFft.tilePeriod(),
-                                fftDetail, fftSwellWeight, fftDetailWeight, fftWindSpeed);
+                                fftDetail, fftSwellWeight, fftDetailWeight, fftWindSpeed,
+                                oldFft.waveShape());
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setWaterFftParams(fft.toParamArray())) {
                         RTXSettingsConfig.setWaterFftSettings(fft);
                 }
@@ -4843,6 +5664,14 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.hdrPeakNits = RTXSettingsConfig.getHdrPeakNits();
                 this.gamutCompress = RTXSettingsConfig.getGamutCompress();
                 this.postDitherScale = RTXSettingsConfig.getPostDitherScale();
+                this.camFxDofEnabled = RTXSettingsConfig.getCamFxDof() > 0.5f;
+                this.camFxMotionBlurEnabled = RTXSettingsConfig.getCamFxMotionBlur() > 0.5f;
+                this.camFxAberrationEnabled = RTXSettingsConfig.getCamFxAberration() > 0.5f;
+                this.camFxHeatHazeEnabled = RTXSettingsConfig.getCamFxHeatHaze() > 0.5f;
+                this.camFxWetLensEnabled = RTXSettingsConfig.getCamFxWetLens() > 0.5f;
+                this.camFxLensFlareEnabled = RTXSettingsConfig.getCamFxLensFlare() > 0.5f;
+                this.camFxLensDirtEnabled = RTXSettingsConfig.getCamFxLensDirt() > 0.5f;
+                this.camFxFilmGrainEnabled = RTXSettingsConfig.getCamFxFilmGrain() > 0.5f;
         }
 
         private void loadWaterWaveShapeSettings(RTXSettingsConfig.WaterWaveShapeSettings shape) {
@@ -4865,34 +5694,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         }
 
         /**
-         * 「紧凑预览」开关。开启后：世界继续模拟（isPauseScreen=false）+ 设置列表
-         * 压到屏幕底部条带 + 不再绘制原版全屏背景 ⇒ 调滑条时能直接看到画面变化，
-         * 类似多数游戏的画面设置界面。
-         */
-        /**
-         * 折叠开关的通用实现：翻转静态标志、改按钮文案、整页重建。
-         * 三处折叠（实验闸 / 云 HP / 精细分级）共用，避免三份同样的样板。
-         *
-         * 这些标志是**界面级**静态字段（和 compactPreview 一样），不进存档：
-         * 它们只决定"这一屏显示哪些行"，不改变任何渲染参数。
-         */
-        private AbstractWidget foldToggleButton(
-                        String title,
-                        boolean expanded,
-                        Runnable flip) {
-                final String state = expanded ? "已展开（按此收起）" : "已收起（按此展开）";
 
-                return Button.builder(
-                                Component.literal(title + "：" + state),
-                                button -> {
-                                        flip.run();
-                                        this.scheduleRebuild();
-                                })
-                                .bounds(0, 0, 310, 20)
-                                .build();
-        }
-
-        /**
          * 重新构建整页 —— 必须走 {@link #rebuildPage()}，不能裸调
          * {@code rebuildWidgets()}，而且必须延到下一 tick。
          *
@@ -4919,6 +5721,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
          * </p>
          */
         private void scheduleRebuild() {
+                if (this.list != null) this.pageScroll.put(this.page, this.list.scrollAmount());
                 if (this.minecraft != null) {
                         this.minecraft.execute(this::rebuildPage);
                 } else {
@@ -4926,121 +5729,174 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 }
         }
 
-        private AbstractWidget advancedGatesToggle() {
-                return foldToggleButton("高级 / 实验选项", showAdvancedGates,
-                                () -> showAdvancedGates = !showAdvancedGates);
+        private static final int SIDEBAR_PADDING_LEFT = 6;
+        private static final int SIDEBAR_PADDING_RIGHT = 10; // 含 6px 滚动条 + 间距
+
+        /** Keep short labels readable at larger GUI scales. */
+        private int sidebarPanelWidth() {
+                return Math.min(this.width, Math.clamp(Math.round(this.width * 0.20f), 174, 280));
         }
 
-        private AbstractWidget cloudHpToggleButton() {
-                return foldToggleButton("HP 全参数", cloudHpExpanded,
-                                () -> cloudHpExpanded = !cloudHpExpanded);
+        /** 左侧面板内单列控件宽度（扣掉左右内边距与滚动条占位）。 */
+        private int sidebarWidgetWidth() {
+                return Math.max(72, this.sidebarPanelWidth() - SIDEBAR_PADDING_LEFT - SIDEBAR_PADDING_RIGHT);
         }
 
-        private AbstractWidget colorGradeToggleButton() {
-                return foldToggleButton("精细分级参数（24 项 + 预设）", colorGradeExpanded,
-                                () -> colorGradeExpanded = !colorGradeExpanded);
-        }
+        /** 左侧 侧边栏专用 OptionsList：整行命中区、子控件坐标与滚动条均收敛在面板内部。 */
+        private final class SidebarOptionsList extends OptionsList {
+                /**
+                 * 绕开原版 OptionsList.Entry.extractContent 的屏幕居中硬编码（screen.width / 2 - 155），
+                 * 将每个单列控件固定在左侧 面板内并随窗口尺寸同步宽度。
+                 * 作为 OptionsList 子类成员，合法继承 protected 的 OptionsList.AbstractEntry。
+                 */
+                private final class SidebarWidgetEntry extends OptionsList.AbstractEntry {
+                        private final AbstractWidget widget;
 
-        // 2026-11-21 精简批：六个合并页的「高级选项」折叠按钮。
-        private AbstractWidget upscalerAdvancedToggle() {
-                return foldToggleButton("高级选项（性能采样 / 剔除 / FG 细项）", showUpscalerAdvanced,
-                                () -> showUpscalerAdvanced = !showUpscalerAdvanced);
-        }
+                        private SidebarWidgetEntry(AbstractWidget widget) {
+                                this.widget = widget;
+                                this.syncBounds();
+                        }
 
-        private AbstractWidget skyAdvancedToggle() {
-                return foldToggleButton("高级选项（月光 / 天气压暗 / 日冕 / 云内月光）", showSkyAdvanced,
-                                () -> showSkyAdvanced = !showSkyAdvanced);
-        }
+                        void syncBounds() {
+                                this.widget.setWidth(RTXSettingsScreen.this.sidebarWidgetWidth());
+                                this.widget.setPosition(SIDEBAR_PADDING_LEFT, this.getContentY());
+                        }
 
-        // 2026-11-22 统一风场折叠组（风向 / 风强 / 阵风 → 云雾水波植物）
-        private AbstractWidget windAdvancedToggle() {
-                return foldToggleButton("风场（风向 / 风强 / 阵风 → 云雾水波）", showWindAdvanced,
-                                () -> showWindAdvanced = !showWindAdvanced);
-        }
+                        @Override
+                        public void extractContent(
+                                        GuiGraphicsExtractor guiGraphics,
+                                        int mouseX,
+                                        int mouseY,
+                                        boolean hovered,
+                                        float partialTick) {
+                                this.syncBounds();
+                                this.widget.extractRenderState(guiGraphics, mouseX, mouseY, partialTick);
+                        }
 
-        private AbstractWidget cloudAdvancedToggle() {
-                return foldToggleButton("专家与高空卷云", showCloudAdvanced,
-                                () -> showCloudAdvanced = !showCloudAdvanced);
-        }
+                        @Override
+                        public List<? extends GuiEventListener> children() {
+                                return List.of(this.widget);
+                        }
 
-        private AbstractWidget fogAdvancedToggle() {
-                return foldToggleButton("高级选项（雾高度 / 平流雾 / 雾色 / 雨线 / 雪 / 墙面）", showFogAdvanced,
-                                () -> showFogAdvanced = !showFogAdvanced);
-        }
+                        @Override
+                        public List<? extends NarratableEntry> narratables() {
+                                return List.of(this.widget);
+                        }
+                }
 
-        private AbstractWidget waterAdvancedToggle() {
-                return foldToggleButton("高级选项（FFT / 交互波 / SSS / 材质细项）", showWaterAdvanced,
-                                () -> showWaterAdvanced = !showWaterAdvanced);
-        }
+                private SidebarOptionsList() {
+                        super(
+                                        RTXSettingsScreen.this.minecraft,
+                                        RTXSettingsScreen.this.sidebarPanelWidth(),
+                                        RTXSettingsScreen.this);
+                }
 
-        private AbstractWidget postAdvancedToggle() {
-                return foldToggleButton("高级选项（曝光强度 / 通道增益 / 泛光）", showPostAdvanced,
-                                () -> showPostAdvanced = !showPostAdvanced);
-        }
+                private final List<AbstractWidget> common = new ArrayList<>();
+                private final java.util.Map<String, List<AbstractWidget>> groups = new java.util.LinkedHashMap<>();
+                private final List<AbstractWidget> links = new ArrayList<>();
+                private boolean refreshRequested;
 
-        private AbstractWidget compactToggleButton() {
-                return Button.builder(
-                                Component.literal(compactPreview ? "紧凑预览：开（按此关闭）" : "紧凑预览：关（按此开启）"),
-                                button -> {
-                                        compactPreview = !compactPreview;
-                                        button.setMessage(Component.literal(
-                                                        compactPreview ? "紧凑预览：开（按此关闭）" : "紧凑预览：关（按此开启）"));
-                                        this.scheduleRebuild();
-                                })
-                                .bounds(0, 0, 150, 20)
-                                .build();
+                private void populate() {
+                        double scroll = this.scrollAmount();
+                        this.setFocused(null);
+                        this.clearEntries();
+                        if (page == PAGE_HUB) {
+                                Button title = Button.builder(TITLE, b -> {}).build();
+                                title.active = false;
+                                addSidebarWidget(title);
+                        } else {
+                                addSidebarWidget(Button.builder(Component.literal("‹  " + pageName(page)),
+                                                b -> openPage(parentPage())).build());
+                        }
+                        common.forEach(this::addSidebarWidget);
+                        groups.forEach((name, controls) -> {
+                                String key = page + "/" + name;
+                                boolean open = expandedGroups.contains(key);
+                                String label = (open ? "−  " : "+  ") + name + "  (" + controls.size() + ")";
+                                addSidebarWidget(Button.builder(Component.literal(label), b -> {
+                                        if (!expandedGroups.add(key)) expandedGroups.remove(key);
+                                        // Wait for input dispatch to finish before changing the list.
+                                        refreshRequested = true;
+                                }).build());
+                                if (open) controls.forEach(this::addSidebarWidget);
+                        });
+                        links.forEach(this::addSidebarWidget);
+                        this.setScrollAmount(scroll);
+                        this.syncSidebarWidgets();
+                        refreshRequested = false;
+                }
+
+                void addSidebarWidget(AbstractWidget widget) {
+                        this.addEntry(new SidebarWidgetEntry(widget));
+                }
+
+                void syncSidebarWidgets() {
+                        for (OptionsList.AbstractEntry entry : this.children()) {
+                                if (entry instanceof SidebarWidgetEntry sidebarEntry) {
+                                        sidebarEntry.syncBounds();
+                                }
+                        }
+                }
+
+                @Override
+                public int getRowWidth() {
+                        return RTXSettingsScreen.this.sidebarPanelWidth();
+                }
+
+                @Override
+                protected int scrollBarX() {
+                        return this.getRight() - this.scrollbarWidth() - 2;
+                }
         }
 
         /**
-         * 把设置列表压到底部条带。
-         *
-         * 用反射而不是直接调用：本机没有 fabric-loom 的 mapped jar 可以核对
-         * {@code AbstractSelectionList} 在这个版本里的方法名/签名。反射在方法缺失时
-         * 只会静默失败（界面退回整屏列表），不会让编译或运行崩掉。
+         * P0：把设置列表固定为左侧、纵向长列表，并同步刷新所有子控件位置与宽度。
          */
-        private void applyCompactListBounds() {
+        private void applySidebarBounds() {
                 if (this.list == null) {
                         return;
                 }
 
-                if (!compactPreview) {
-                        return;
-                }
+                final int panelWidth = this.sidebarPanelWidth();
+                final int top = 8;
+                final int listHeight = Math.max(80, this.height - top - 8);
 
-                final int bottom = this.height - 28;
-                final int stripHeight = Math.max(60, Math.min(COMPACT_STRIP_HEIGHT, this.height - 80));
-                final int top = bottom - stripHeight;
-
-                try {
-                        // 本版本签名（26.3 客户端 jar 反编译核对）：
-                        // updateSizeAndPosition(int width, int height, int y)
-                        // -> updateSizeAndPosition(width, height, 0, y)
-                        // -> setSize(width, height); setPosition(0, y)
-                        // 旧代码找的是 4 参重载并传 (width, stripHeight, top, bottom)，
-                        // 但 4 参是 (width, height, x, y)，于是列表被摆到
-                        // (x=top, y=bottom) —— 偏到右下角且压到屏幕外。改为 3 参：
-                        // 高度 = 条带高度，y = 条带顶部。
-                        this.list.getClass()
-                                        .getMethod("updateSizeAndPosition", int.class, int.class, int.class)
-                                        .invoke(this.list, this.width, stripHeight, top);
-                        return;
-                } catch (Throwable ignored) {
-                        // 继续尝试下一种签名
+                this.list.updateSizeAndPosition(panelWidth, listHeight, 0, top);
+                if (this.list instanceof SidebarOptionsList sidebarList) {
+                        sidebarList.syncSidebarWidgets();
                 }
+        }
 
-                try {
-                        this.list.getClass()
-                                        .getMethod("repositionEntries")
-                                        .invoke(this.list);
-                } catch (Throwable ignored) {
-                        // 该版本没有可用接口 ⇒ 保持原布局（不影响其它功能）
-                }
+        /**
+         * P0：使用 SidebarOptionsList，彻底替代原版居中 310px 布局，
+         * 让控件、命中框与滚动条全部跟随左侧 面板。
+         */
+        @Override
+        protected void addContents() {
+                this.list = new SidebarOptionsList();
+                this.layout.addToContents(this.list);
+                this.addOptions();
+        }
+
+        @Override
+        protected void addTitle() {
+                // P0：标题统一放进左侧列表顶部，避免在右侧 预览区中央出现全屏标题。
         }
 
         @Override
         protected void init() {
                 super.init();
-                applyCompactListBounds();
+                applySidebarBounds();
+        }
+
+        /**
+         * P0：OptionsSubScreen.repositionElements() 会把 list 重新拉回整屏宽度，
+         * 所以每次布局后再压回左侧 面板。
+         */
+        @Override
+        protected void repositionElements() {
+                super.repositionElements();
+                this.applySidebarBounds();
         }
 
         /** 每帧刷新 HDR 状态行（读 C++ 原子位，零成本）。 */
@@ -5057,17 +5913,17 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 if (status < 0) {
                         text = "HDR 状态: 原生未加载";
                 } else if ((status & 32) != 0) {
-                        text = "HDR 状态: 正在输出 PQ（HDR10；中间调与 SDR 一致，高光延伸）";
+                        text = "HDR10 输出中（PQ）";
                 } else if ((status & 16) == 0) {
-                        text = "HDR 状态: SDR（开关尚未保存生效）";
+                        text = "SDR（HDR 尚未生效）";
                 } else if ((status & 8) == 0) {
-                        text = "HDR 状态: 回退 SDR（surface 不支持 HDR10）";
+                        text = "SDR（不支持 HDR10）";
                 } else if ((status & 1) == 0) {
-                        text = "HDR 状态: 回退 SDR（系统 HDR 状态查询失败，未门控）";
+                        text = "SDR（无法读取系统 HDR）";
                 } else if ((status & 2) == 0) {
                         text = "HDR 状态: 回退 SDR（显示器不支持 HDR）";
                 } else if ((status & 4) == 0) {
-                        text = "HDR 状态: 回退 SDR（Windows「使用 HDR」未开）";
+                        text = "SDR（系统 HDR 未开启）";
                 } else {
                         text = "HDR 状态: SDR（未知原因）";
                 }
@@ -5099,7 +5955,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
          *
          * <p>
          * 原来这些滑条只改字段，必须点「应用」才下发；同一页的「精细分级」却是拖动即生效，
-         * 于是上半页看起来像坏的（尤其紧凑预览模式下世界可见、不暂停）。这里每帧比对一次
+         * 于是上半页看起来像坏的（尤其右侧画面直通、世界不暂停时）。这里每帧比对一次
          * 字段快照，只有真的变了才调 native，开销是 16 次 float 比较。
          *
          * <p>
@@ -5143,74 +5999,173 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.postLiveSentCompensation = this.pendingAutoExposureCompensation;
                 }
 
+                this.syncCameraFxLive();
                 this.postLivePrimed = true;
         }
+
+        private CycleButton<Boolean> camFxToggleButton(
+                        String label,
+                        boolean current,
+                        java.util.function.Consumer<Boolean> setter) {
+                return CycleButton.builder(
+                                enabled -> Component.literal(enabled ? "开" : "关"),
+                                current)
+                                .withValues(false, true)
+                                .create(Component.literal(label), (button, enabled) -> {
+                                        setter.accept(enabled);
+                                        this.syncCameraFxLive();
+                                });
+        }
+
+        private int buildCamFxMask() {
+                int mask = 0;
+                if (this.camFxDofEnabled) mask |= 1;
+                if (this.camFxMotionBlurEnabled) mask |= 2;
+                if (this.camFxAberrationEnabled) mask |= 4;
+                if (this.camFxHeatHazeEnabled) mask |= 8;
+                if (this.camFxWetLensEnabled) mask |= 16;
+                if (this.camFxLensFlareEnabled) mask |= 32;
+                if (this.camFxLensDirtEnabled) mask |= 64;
+                if (this.camFxFilmGrainEnabled) mask |= 128;
+                return mask;
+        }
+
+        private void syncCameraFxLive() {
+                if (!NativeVulkan.isLoaded()) {
+                        return;
+                }
+                final int mask = this.buildCamFxMask();
+                if (!this.postLivePrimed || mask != this.postLiveSentCamFxMask) {
+                        NativeVulkan.setCameraFxParams(
+                                        this.camFxDofEnabled ? 1.0f : 0.0f,
+                                        this.camFxMotionBlurEnabled ? 1.0f : 0.0f,
+                                        this.camFxAberrationEnabled ? 1.0f : 0.0f,
+                                        this.camFxHeatHazeEnabled ? 1.0f : 0.0f,
+                                        this.camFxWetLensEnabled ? 1.0f : 0.0f,
+                                        this.camFxLensFlareEnabled ? 1.0f : 0.0f,
+                                        this.camFxLensDirtEnabled ? 1.0f : 0.0f,
+                                        this.camFxFilmGrainEnabled ? 1.0f : 0.0f);
+                        this.postLiveSentCamFxMask = mask;
+                }
+        }
+
+        private long lastLiveApplyMillis;
+        private long lastLiveFlushMillis;
+        private long lastLiveInteractionMillis;
+        private boolean liveDirty;
+
+        private static final long LIVE_APPLY_INTERVAL_MS = 90L;
+        private static final long LIVE_FLUSH_INTERVAL_MS = 700L;
+        private static final long LIVE_IDLE_MS = 1200L;
 
         @Override
         public void tick() {
                 super.tick();
+                if (this.list instanceof SidebarOptionsList sidebar && sidebar.refreshRequested) {
+                        sidebar.populate();
+                }
                 this.refreshHDRStatusLine();
                 this.syncPostDisplayLive();
+                this.tickLiveApply();
         }
 
-        /**
-         * 2026-11-13：紧凑预览时**不暂停世界**，这样滑条的效果能立刻看到。
-         * 普通整屏模式下保持原版行为（暂停）。
-         */
-        @Override
-        public boolean isPauseScreen() {
-                return !compactPreview;
-        }
-
-        /**
-         * 紧凑模式下不画原版的整屏背景（模糊/泥土纹理），只给底部条带铺一层
-         * 半透明底，其余整幅画面留给世界 —— 否则"腾出画面看效果"就无从谈起。
-         * 普通模式原样交给 super。
-         */
-        @Override
-        public void extractBackground(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY, float partialTick) {
-                if (!compactPreview) {
-                        super.extractBackground(guiGraphics, mouseX, mouseY, partialTick);
+        /** P0：拖拽/点击后的去抖即时应用；空闲 1.2s 后停止轮询。 */
+        private void tickLiveApply() {
+                final long now = System.currentTimeMillis();
+                if (!this.liveDirty) {
                         return;
                 }
+                if (now - this.lastLiveInteractionMillis > LIVE_IDLE_MS) {
+                        // 松手/最后一次改动后补一次最终应用，再停止轮询。
+                        if (now - this.lastLiveApplyMillis >= LIVE_APPLY_INTERVAL_MS) {
+                                this.lastLiveApplyMillis = now;
+                                this.applyPendingSettingsSafe(false);
+                                RTXSettingsConfig.flush();
+                        }
+                        this.liveDirty = false;
+                        return;
+                }
+                if (now - this.lastLiveApplyMillis < LIVE_APPLY_INTERVAL_MS) {
+                        return;
+                }
+                this.lastLiveApplyMillis = now;
+                this.applyPendingSettingsSafe(false);
+                if (now - this.lastLiveFlushMillis >= LIVE_FLUSH_INTERVAL_MS) {
+                        RTXSettingsConfig.flush();
+                        this.lastLiveFlushMillis = now;
+                }
+        }
 
-                final int bottom = this.height - 28;
-                final int stripHeight = Math.max(60, Math.min(COMPACT_STRIP_HEIGHT, this.height - 80));
-                final int top = Math.max(0, bottom - stripHeight);
+        private void markLiveInteraction() {
+                this.liveDirty = true;
+                this.lastLiveInteractionMillis = System.currentTimeMillis();
+        }
 
-                guiGraphics.fill(0, top - 6, this.width, this.height, 0x99000000);
+        @Override
+        public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+                final boolean handled = super.mouseClicked(event, doubleClick);
+                this.markLiveInteraction();
+                return handled;
+        }
+
+        @Override
+        public boolean mouseReleased(MouseButtonEvent event) {
+                final boolean handled = super.mouseReleased(event);
+                this.markLiveInteraction();
+                return handled;
+        }
+
+        @Override
+        public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+                final boolean handled = super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+                this.markLiveInteraction();
+                return handled;
+        }
+
+        @Override
+        public boolean keyPressed(KeyEvent event) {
+                final boolean handled = super.keyPressed(event);
+                this.markLiveInteraction();
+                return handled;
+        }
+
+        @Override
+        public void onClose() {
+                this.applyPendingSettingsSafe();
+                RTXSettingsConfig.flush();
+                super.onClose();
+        }
+
+        /** P0：右侧 画面保持直通，不暂停世界。 */
+        @Override
+        public boolean isPauseScreen() {
+                return false;
+        }
+
+        /** P0：只给左侧 设置面板画半透明底，右侧完全透出游戏画面。 */
+        @Override
+        public void extractBackground(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY, float partialTick) {
+                final int panelWidth = this.sidebarPanelWidth();
+                guiGraphics.fill(0, 0, panelWidth, this.height, 0xCC000000);
+                guiGraphics.fill(panelWidth, 0, panelWidth + 1, this.height, 0x66FFFFFF);
+        }
+
+        private void group(String name) {
+                if (this.section == this.page) this.activeGroup = name;
         }
 
         private void addOptionRow(AbstractWidget widget) {
-                if (this.section != this.page) {
-                        return;
-                }
-                widget.setWidth(150);
-                this.optionRow.add(widget);
-                if (this.optionRow.size() == 2) {
-                        this.list.addSmall(this.optionRow.get(0), this.optionRow.get(1));
-                        this.optionRow.clear();
-                }
+                if (this.section != this.page) return;
+                SidebarOptionsList sidebar = (SidebarOptionsList) this.list;
+                if (this.activeGroup.isEmpty()) sidebar.common.add(widget);
+                else sidebar.groups.computeIfAbsent(this.activeGroup, key -> new ArrayList<>()).add(widget);
         }
 
-        private void flushOptionRow() {
-                if (!this.optionRow.isEmpty()) {
-                        this.list.addBig(this.optionRow.get(0));
-                        this.optionRow.clear();
-                }
-        }
-
-        private void addSectionHeader(String title) {
-                if (this.section != this.page) {
-                        return;
-                }
-                this.flushOptionRow();
-                Button header = Button.builder(Component.literal(title), button -> {
-                })
-                                .bounds(0, 0, 310, 20)
-                                .build();
-                header.active = false;
-                this.list.addBig(header);
+        private void addPageLink(int target) {
+                if (this.section != this.page) return;
+                SidebarOptionsList sidebar = (SidebarOptionsList) this.list;
+                sidebar.links.add(Button.builder(Component.literal(pageName(target) + "  ›"),
+                                b -> openPage(target)).build());
         }
 
         private AbstractSliderButton cloudSlider(
@@ -5242,13 +6197,15 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 310,
                                 20,
                                 Component.empty(),
-                                (current - minimum) / (maximum - minimum)) {
+                                Math.clamp((current - minimum) / (maximum - minimum), 0.0, 1.0)) {
                         {
                                 this.updateMessage();
                         }
 
                         private double snapped() {
-                                return Math.round((minimum + this.value * (maximum - minimum)) / increment) * increment;
+                                return Math.clamp(
+                                                Math.round((minimum + this.value * (maximum - minimum)) / increment) * increment,
+                                                minimum, maximum);
                         }
 
                         @Override
@@ -5273,154 +6230,387 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 };
         }
 
+        private void addFooterButtons() {
+                SidebarOptionsList sidebar = (SidebarOptionsList) this.list;
+                if (this.page == PAGE_HUB) {
+                        sidebar.links.add(Button.builder(Component.literal("全部恢复默认"),
+                                        b -> resetAllRtxToDefaults()).build());
+                        sidebar.links.add(Button.builder(Component.literal("完成"), b -> onClose()).build());
+                } else {
+                        sidebar.links.add(Button.builder(Component.literal("恢复本页默认"),
+                                        b -> resetCurrentPageToDefaults()).build());
+                        sidebar.links.add(Button.builder(Component.literal("返回上一级"),
+                                        b -> openPage(parentPage())).build());
+                }
+                sidebar.populate();
+        }
+
+        /** P0：界面底部不再使用原版整屏 footer。 */
         @Override
         protected void addFooter() {
-
-                LinearLayout footer = LinearLayout.horizontal()
-                                .spacing(
-                                                8);
-
-                if (this.page == PAGE_HUB) {
-                        footer.addChild(
-                                        Button.builder(
-                                                        Component.literal(
-                                                                        "确认"),
-                                                        button -> this.applyPendingSettingsSafe())
-                                                        .width(
-                                                                        150)
-                                                        .build());
-
-                        footer.addChild(
-                                        Button.builder(
-                                                        Component.literal(
-                                                                        "返回"),
-                                                        button -> this.onClose())
-                                                        .width(
-                                                                        150)
-                                                        .build());
-                } else {
-                        footer.addChild(
-                                        Button.builder(
-                                                        Component.literal(
-                                                                        "应用"),
-                                                        button -> this.applyPendingSettingsSafe())
-                                                        .width(
-                                                                        150)
-                                                        .build());
-
-                        footer.addChild(
-                                        Button.builder(
-                                                        Component.literal(
-                                                                        "返回"),
-                                                        button -> this.openPage(this.parentPage()))
-                                                        .width(
-                                                                        150)
-                                                        .build());
-                }
-
-                this.layout.addToFooter(
-                                footer);
         }
 
         private int parentPage() {
-                // 2026-11-16：色彩分级已并回后处理页，所有子页的返回目标都是主页。
-                return PAGE_HUB;
+                // P1：高级页返回其原页面；普通子页返回总页。
+                final int base = advancedPageBase(this.page);
+                return base >= 0 ? base : PAGE_HUB;
         }
 
         private void openPage(int target) {
+                this.applyPendingSettingsSafe();
+                RTXSettingsConfig.flush();
+                this.pageScroll.put(this.page, this.list.scrollAmount());
                 this.page = target;
-                this.scheduleRebuild();
+                this.minecraft.execute(this::rebuildPage);
         }
 
         private void rebuildPage() {
+                double scroll = this.pageScroll.getOrDefault(this.page, 0.0);
                 this.layout.removeChildren();
                 this.rebuildWidgets();
-        }
-
-        private void addHubButtons() {
-                // 2026-11-15：主页最上面放「性能模式」一键开关。
-                this.addOptionRow(this.performanceModeButton());
-                // 2026-11-21 精简批（顾问 §4.1）：11 页合并为 6 页。
-                // 性能与超分 ← 超分与帧生成 + 光追性能 + 性能与剔除
-                // 天空与天体 ← 天空与大气 + 天体与夜光
-                // 体积云 ← 不变（云隙光从雾页归位到此）
-                // 雾与天气 ← 体积雾与体积光 + 降雨
-                // 水面与材质 ← 水面 + 材质与画面
-                // 后处理 ← 不变
-                this.addOptionRow(this.hubButton("性能与超分", PAGE_UPSCALER));
-                this.addOptionRow(this.hubButton("天空与天体", PAGE_SKY));
-                this.addOptionRow(this.hubButton("体积云", PAGE_CLOUD));
-                this.addOptionRow(this.hubButton("雾与天气", PAGE_FOG));
-                this.addOptionRow(this.hubButton("水面与材质", PAGE_WATER));
-                this.addOptionRow(this.hubButton("后处理", PAGE_POST));
-                this.flushOptionRow();
-        }
-
-        private AbstractWidget hubButton(String label, int target) {
-                return Button.builder(
-                                Component.literal(label),
-                                button -> this.openPage(target)).width(150).build();
+                this.applySidebarBounds();
+                this.list.setScrollAmount(scroll);
+                if (this.list instanceof SidebarOptionsList sidebar) sidebar.syncSidebarWidgets();
         }
 
         /**
-         * 2026-11-15「性能模式」一键开关。
+         * P0：当前子页面恢复默认。
          *
-         * <p>
-         * 语义：主光追只到 6 区块以内，6~8 区块交给 SSPT，8 区块以外交给 SSR。
-         * 落地为四项联动：
-         * </p>
-         * <ul>
-         * <li>ssptRange = 8（SSPT 管到 8 区块）</li>
-         * <li>ssrRange = 48（SSR 射程上限）</li>
-         * <li>rtGlossyEnabled = false（RT 不再跑 GGX 反射射线）</li>
-         * <li>ssHybridFloor = 8（SSR 的区块下限从 12 降到 8）</li>
-         * </ul>
-         * 关闭时四项回默认（SSPT/SSR 关、RT 光泽射线开、下限 12）。
+         * <p>先让配置层回到内置默认，再构造一个“全默认屏幕”只拷回当前页的字段；
+         * 其他页的 pending 保持原值，随后 applyPendingSettings 会把它们写回配置，
+         * 因此最终只有当前页落到默认值。</p>
          */
-        private AbstractWidget performanceModeButton() {
-                return Button.builder(
-                                Component.literal(
-                                                RTXSettingsConfig.isPerformanceMode()
-                                                                ? "性能模式：开（按此关闭）"
-                                                                : "性能模式：关（按此开启）"),
-                                button -> {
-                                        final boolean next = !RTXSettingsConfig.isPerformanceMode();
+        private void resetCurrentPageToDefaults() {
+                final int targetPage = this.page;
+                if (targetPage == PAGE_ADV_COLOR_GRADE) {
+                        this.applyColorGradePreset(PRESET_NEUTRAL);
+                        RTXSettingsConfig.flush();
+                        return;
+                }
+                if (targetPage == PAGE_POST) {
+                        // 色彩分级是独立 record（不在 pending 字段里），后处理页重置时一并回中性。
+                        this.applyColorGradePreset(PRESET_NEUTRAL);
+                }
+                // Color grading is edited directly, outside the pending fields.
+                var grade = RTXSettingsConfig.getColorGradeSettings();
+                if (!RTXSettingsConfig.resetAllToDefaults()) {
+                        System.err.println("[RTX CONFIG] 恢复本页默认失败：配置层未重置");
+                        return;
+                }
+                final RTXSettingsScreen defaults = new RTXSettingsScreen(this.parentScreen, this.options);
+                this.copyPageDefaults(defaults, targetPage);
+                if (targetPage != PAGE_POST) RTXSettingsConfig.setColorGradeSettings(grade);
+                this.applyPendingSettingsSafe();
+                RTXSettingsConfig.flush();
+                this.liveDirty = false;
+                this.scheduleRebuild();
+        }
 
-                                        RTXSettingsConfig.setPerformanceMode(next);
+        /** P0：全部 RTX 设置恢复出厂默认，回到总页。 */
+        private void resetAllRtxToDefaults() {
+                if (!RTXSettingsConfig.resetAllToDefaults()) {
+                        System.err.println("[RTX CONFIG] 全部恢复默认失败：配置层未重置");
+                        return;
+                }
+                final RTXSettingsScreen fresh = new RTXSettingsScreen(this.parentScreen, this.options);
+                fresh.page = PAGE_HUB;
+                fresh.section = PAGE_HUB;
+                fresh.applyPendingSettingsSafe();
+                RTXSettingsConfig.flush();
+                this.minecraft.gui.setScreen(fresh);
+        }
 
-                                        if (NativeVulkan.isLoaded()) {
-                                                final boolean ok = NativeVulkan.setSSPTRange(
-                                                                RTXSettingsConfig.getSsptRange())
-                                                                && NativeVulkan.setSSRRange(
-                                                                                RTXSettingsConfig.getSsrRange())
-                                                                && NativeVulkan.setRTGlossyEnabled(
-                                                                                RTXSettingsConfig.isRTGlossyEnabled())
-                                                                && NativeVulkan.setSsHybridFloor(
-                                                                                next
-                                                                                                ? RTXSettingsConfig.PERF_MODE_SSR_FLOOR_CHUNKS
-                                                                                                : 12.0f)
-                                                                && NativeVulkan.setPerformanceMode(next);
-
-                                                if (!ok) {
-                                                        System.err.println(
-                                                                        "[RTX] performance mode: native apply failed");
+        private void copyPageDefaults(RTXSettingsScreen defaults, int targetPage) {
+                for (Field field : RTXSettingsScreen.class.getDeclaredFields()) {
+                        final int modifiers = field.getModifiers();
+                        final String name = field.getName();
+                        if (!isSettingField(name) || !belongsToPage(name, targetPage)) {
+                                continue;
+                        }
+                        // pendingUeCloud 是 final 数组，不能整体替换，按内容拷贝。
+                        if (name.equals("pendingUeCloud")) {
+                                if (targetPage == PAGE_CLOUD) {
+                                        try {
+                                                field.setAccessible(true);
+                                                final float[] source = (float[]) field.get(defaults);
+                                                final float[] target = (float[]) field.get(this);
+                                                if (source != null && target != null) {
+                                                        System.arraycopy(
+                                                                        source, 0, target, 0,
+                                                                        Math.min(source.length, target.length));
                                                 }
+                                        } catch (Throwable ignored) {
                                         }
+                                }
+                                continue;
+                        }
+                        if (Modifier.isStatic(modifiers) || Modifier.isFinal(modifiers) || field.isSynthetic()) {
+                                continue;
+                        }
+                        try {
+                                field.setAccessible(true);
+                                field.set(this, field.get(defaults));
+                        } catch (Throwable ignored) {
+                                // 单个字段拷贝失败不影响其它项
+                        }
+                }
+        }
 
-                                        // 2026-11-21 持久化修复：这个一键开关直接改配置，
-                                        // 此前不 flush ⇒ 本次会话有效、重启回旧档（除非之后
-                                        // 在设置页点过「确认」把 dirty 一起 flush）。补落盘。
-                                        RTXSettingsConfig.flush();
+        private static boolean isSettingField(String name) {
+                if (name.equals("postLivePrimed") || name.startsWith("postLiveSent")) {
+                        return false;
+                }
+                if (name.endsWith("Index") || name.endsWith("Expanded")) {
+                        return false;
+                }
+                return name.startsWith("pending")
+                                || name.startsWith("post")
+                                || name.startsWith("colorManage")
+                                || name.startsWith("camFx")
+                                || name.startsWith("ms")
+                                || name.startsWith("phi")
+                                || name.startsWith("shape")
+                                || name.startsWith("amb")
+                                || name.startsWith("cloud")
+                                || name.startsWith("fogExtras")
+                                || name.startsWith("groundAerial")
+                                || name.startsWith("wp")
+                                || name.startsWith("water")
+                                || name.startsWith("wind")
+                                || name.equals("moonStrength")
+                                || name.equals("moonPhase")
+                                || name.startsWith("profile")
+                                || name.startsWith("wispy");
+        }
 
-                                        button.setMessage(Component.literal(
-                                                        RTXSettingsConfig.isPerformanceMode()
-                                                                        ? "性能模式：开（按此关闭）"
-                                                                        : "性能模式：关（按此开启）"));
+        private static boolean belongsToPage(String name, int page) {
+                switch (page) {
+                        case PAGE_UPSCALER:
+                                return name.startsWith("pendingReflex")
+                                                || name.startsWith("pendingRR")
+                                                || name.startsWith("pendingCustomUpscale")
+                                                || name.startsWith("pendingDenoiser")
+                                                || name.startsWith("pendingGi")
+                                                || name.startsWith("pendingAo")
+                                                || name.startsWith("pendingVolumetricRestir")
+                                                || name.startsWith("pendingSunShadow")
+                                                || name.startsWith("pendingLocalLightRis")
+                                                || name.startsWith("pendingLocalLightArea")
+                                                || name.startsWith("pendingWaterReflection")
+                                                || name.startsWith("pendingGlossy")
+                                                || name.startsWith("pendingDynamicRtas")
+                                                || name.startsWith("pendingMaxRtParticles")
+                                                || name.startsWith("pendingRtSpp")
+                                                || name.startsWith("pendingBuiltinLod")
+                                                || name.startsWith("pendingSspt")
+                                                || name.startsWith("pendingSsr")
+                                                || name.startsWith("pendingRtGlossy")
+                                                || name.startsWith("pendingGiNear")
+                                                || name.startsWith("pendingSLDev")
+                                                || name.startsWith("pendingMotion")
+                                                || name.startsWith("pendingSer")
+                                                || name.startsWith("pendingFG")
+                                                || name.equals("pendingDirectLightMode")
+                                                || name.equals("pendingIndirectMode")
+                                                || name.equals("pendingSparseRatePercent")
+                                                || name.equals("postTlasCullDistance")
+                                                || name.equals("postTlasFrustumCullMargin")
+                                                || name.equals("postRrFarCloudDistance");
+                        case PAGE_SKY:
+                                return (name.startsWith("pendingSun")
+                                                && !name.equals("pendingSunShadowSamples"))
+                                                || name.startsWith("pendingAtmo")
+                                                || name.startsWith("pendingStar")
+                                                || name.startsWith("pendingGalaxy")
+                                                || name.startsWith("pendingAurora")
+                                                || name.startsWith("pendingMoon")
+                                                || name.startsWith("pendingRainSkyDim")
+                                                || name.startsWith("wind")
+                                                || name.equals("moonStrength")
+                                                || name.equals("moonPhase");
+                        case PAGE_CLOUD:
+                                return name.startsWith("pendingCloud")
+                                                || name.startsWith("pendingPlaneCloud")
+                                                || name.startsWith("pendingCirrus")
+                                                || name.startsWith("pendingUds")
+                                                || name.startsWith("pendingPowder")
+                                                || name.equals("pendingUeCloud")
+                                                || name.startsWith("ms")
+                                                || name.startsWith("phi")
+                                                || name.startsWith("shape")
+                                                || name.startsWith("amb")
+                                                || name.startsWith("cloud")
+                                                || name.startsWith("groundAerial")
+                                                || name.startsWith("profile")
+                                                || name.startsWith("wispy");
+                        case PAGE_FOG:
+                                return (name.startsWith("pendingFog"))
+                                                || (name.startsWith("pendingRain")
+                                                                && !name.equals("pendingRainSkyDimScale"))
+                                                || name.startsWith("pendingSnow")
+                                                || name.startsWith("pendingRainWall")
+                                                || name.startsWith("pendingGodRay")
+                                                || name.startsWith("pendingUdw")
+                                                || name.equals("pendingPuddleRippleStrength")
+                                                || name.startsWith("fogExtras");
+                        case PAGE_WATER:
+                                return (name.startsWith("pendingWater")
+                                                                && !name.equals("pendingWaterReflectionInterval"))
+                                                || name.startsWith("pendingTrueSubsurface")
+                                                || (name.startsWith("pendingLocalLight")
+                                                                && !name.endsWith("RisCandidates")
+                                                                && !name.endsWith("AreaSamples"))
+                                                || name.startsWith("pendingDynamicLight")
+                                                || name.equals("pendingNoDirectLightAmbient")
+                                                || name.equals("postMirrorBounceCount")
+                                                || name.startsWith("pendingMaterial")
+                                                || name.startsWith("pendingPOM")
+                                                || name.equals("pendingArmorMetal")
+                                                || name.startsWith("wp")
+                                                || name.startsWith("water");
+                        case PAGE_POST:
+                                boolean postCull = name.equals("postTlasCullDistance")
+                                                || name.equals("postTlasFrustumCullMargin")
+                                                || name.equals("postRrFarCloudDistance");
+                                return ((name.startsWith("post") && !name.startsWith("postLive") && !postCull && !name.equals("postMirrorBounceCount")))
+                                                || name.startsWith("pendingHDR")
+                                                || name.startsWith("pendingAutoExposure")
+                                                || name.startsWith("camFx")
+                                                || name.startsWith("colorManage");
+                        case PAGE_ADV_UPSCALER:
+                                return name.startsWith("pendingFGFrameSync")
+                                                || name.startsWith("pendingFGRefreshCap")
+                                                || name.startsWith("pendingMotionVectors")
+                                                || name.startsWith("pendingAo")
+                                                || name.startsWith("pendingVolumetricRestir")
+                                                || name.startsWith("pendingSunShadow")
+                                                || name.startsWith("pendingLocalLightRis")
+                                                || name.startsWith("pendingLocalLightArea")
+                                                || name.startsWith("pendingWaterReflection")
+                                                || name.startsWith("pendingGlossy")
+                                                || name.startsWith("pendingDynamicRtas")
+                                                || name.startsWith("pendingMaxRtParticles")
 
-                                        this.scheduleRebuild();
-                                })
-                                .bounds(0, 0, 150, 20)
-                                .build();
+                                                || name.startsWith("pendingGiNearRate")
+                                                || name.equals("pendingGlossyRoughLod")
+                                                || name.equals("postTlasCullDistance")
+                                                || name.equals("postTlasFrustumCullMargin")
+                                                || name.equals("postRrFarCloudDistance");
+                        case PAGE_ADV_GATES:
+                                return name.equals("pendingSerEnabled")
+                                                || name.equals("pendingSLDevPlugins")
+                                                || name.equals("pendingGiRoulette")
+                                                || name.equals("pendingDirectLightMode")
+                                                || name.equals("pendingIndirectMode")
+                                                || name.equals("pendingSparseRatePercent")
+                                                || name.equals("pendingMotionDebugView");
+                        case PAGE_ADV_SKY:
+                                return name.equals("pendingAtmoRayleighScale")
+                                                || name.equals("pendingAtmoMultiScatterScale")
+                                                || name.equals("pendingAtmoNightAirglowScale")
+                                                || name.equals("pendingRainSkyDimScale")
+                                                || name.equals("groundAerialOcclusion")
+                                                || name.equals("pendingMoonLightFloor")
+                                                || name.equals("pendingMoonDaylightDim")
+                                                || name.equals("pendingAuroraFlowSpeed")
+                                                || name.equals("moonStrength")
+                                                || name.equals("moonPhase");
+                        case PAGE_ADV_CLOUD:
+                                return name.startsWith("pendingPlaneCloud")
+                                                || name.startsWith("pendingCirrus")
+                                                || name.equals("pendingCloudTurbulenceBoil")
+                                                || name.equals("pendingCloudLightningStrength")
+                                                || name.equals("pendingCloudViewDistance")
+                                                || name.equals("pendingCloudDriftSpeedMul")
+                                                || name.equals("pendingCloudConvectionSpeed");
+                        case PAGE_ADV_FOG:
+                                return name.equals("pendingFogHeight")
+                                                || name.equals("pendingFogScaleHeight")
+                                                || name.equals("pendingFogAmbientStrength")
+                                                || name.equals("pendingFogAnisotropy")
+                                                || name.equals("pendingFogStartDistance")
+                                                || name.equals("pendingFogCurlStrength")
+                                                || name.equals("pendingFogTintR")
+                                                || name.equals("pendingFogTintG")
+                                                || name.equals("pendingFogTintB")
+                                                || name.equals("pendingRainRippleSize")
+                                                || name.equals("pendingRainWidth")
+                                                || name.equals("pendingRainStreakLength")
+                                                || name.equals("pendingRainOpacity")
+                                                || name.equals("pendingRainDensityScale")
+                                                || name.equals("pendingRainBrightness")
+                                                || name.startsWith("pendingSnow")
+                                                || name.startsWith("pendingRainWall");
+                        case PAGE_ADV_WATER:
+                                return name.equals("pendingWaterStyleCausticStrength")
+                                                || name.startsWith("pendingDynamicLight")
+                                                || name.equals("pendingPOMDepth")
+                                                || name.equals("pendingPOMSharp")
+                                                || name.equals("pendingLocalLightMaxDistance")
+                                                || name.equals("pendingLocalLightIntensity")
+                                                || name.equals("pendingLocalLightShapeShadow")
+                                                || name.equals("pendingArmorMetal")
+                                                || name.equals("postMirrorBounceCount")
+                                                || name.equals("pendingTrueSubsurfaceScattering")
+                                                || name.startsWith("wp")
+                                                || name.startsWith("waterWave")
+                                                || name.startsWith("waterSim")
+                                                || name.startsWith("waterFft")
+                                                || name.startsWith("waterSss");
+
+                        default:
+                                return false;
+                }
+        }
+
+        private void addHubButtons() {
+                addPageLink(PAGE_UPSCALER);
+                addPageLink(PAGE_SKY);
+                addPageLink(PAGE_CLOUD);
+                addPageLink(PAGE_FOG);
+                addPageLink(PAGE_WATER);
+                addPageLink(PAGE_POST);
+        }
+
+        private static String pageName(int target) {
+                return switch (target) {
+                        case PAGE_UPSCALER -> "性能与超分";
+                        case PAGE_SKY -> "天空与天体";
+                        case PAGE_CLOUD -> "体积云";
+                        case PAGE_FOG -> "天气与雾";
+                        case PAGE_WATER -> "水面与材质";
+                        case PAGE_POST -> "后处理";
+                        case PAGE_ADV_UPSCALER -> "高级性能";
+                        case PAGE_ADV_GATES -> "实验与调试";
+                        case PAGE_ADV_SKY -> "大气与月光";
+                        case PAGE_ADV_CLOUD -> "卷云与动态";
+                        case PAGE_ADV_FOG -> "雾与雨雪细节";
+                        case PAGE_ADV_WATER -> "波浪、材质与照明";
+                        case PAGE_ADV_COLOR_GRADE -> "调色预设与分级";
+                        default -> "RTX 设置";
+                };
+        }
+
+        /** P1：独立高级页对应的原页面；非高级页返回 -1。 */
+        private static int advancedPageBase(int targetPage) {
+                switch (targetPage) {
+                        case PAGE_ADV_UPSCALER:
+                        case PAGE_ADV_GATES:
+                                return PAGE_UPSCALER;
+                        case PAGE_ADV_SKY:
+
+                                return PAGE_SKY;
+                        case PAGE_ADV_CLOUD:
+                                return PAGE_CLOUD;
+                        case PAGE_ADV_FOG:
+                                return PAGE_FOG;
+                        case PAGE_ADV_WATER:
+                                return PAGE_WATER;
+                        case PAGE_ADV_COLOR_GRADE:
+                                return PAGE_POST;
+                        default:
+                                return -1;
+                }
         }
 
 }

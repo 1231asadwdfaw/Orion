@@ -1,0 +1,106 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// ============================================================================
+// 2026-12-05 NRD 全屏降噪 · 合成（顾问回答：Gemini 4 Neon 2026-12-05，Q1-C）
+//
+// 把 NRD 的 diffuse / specular 两路输出分别重调回表面颜色，与残差相加后
+// 就地写回颜色图：
+//     out = residual.rgb
+//     if (T_surface > 0.5 && abs(viewZ) <= denoisingRange)
+//         out += T_surface * (diffOut * max(diffAlbedo, 0.04)
+//                           + specOut * max(specAlbedo, 0.04))
+//
+// 与 nrd_prepare.comp 的解调下限严格同源（max(albedo, 0.04)），否则能量不守恒。
+// denoiseValid = 0（NRD 本帧没能执行）时用**未降噪**的 IN_DIFF / IN_SPEC 重调，
+// 画面退回 1-spp 原始颜色，而不是黑屏。
+// ============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0, rgba16f) uniform image2D residualImage;
+layout(binding = 1, r32f) readonly uniform image2D nrdInViewZImage;
+layout(binding = 2, rgba16f) readonly uniform image2D nrdInDiffRadianceHitDistImage;
+layout(binding = 3, rgba16f) readonly uniform image2D nrdOutDiffRadianceHitDistImage;
+layout(binding = 4, rgba16f) readonly uniform image2D nrdInSpecRadianceHitDistImage;
+layout(binding = 5, rgba16f) readonly uniform image2D nrdOutSpecRadianceHitDistImage;
+layout(binding = 6, rgba16f) readonly uniform image2D diffuseAlbedoImage;
+layout(binding = 7, rgba16f) readonly uniform image2D specularAlbedoImage;
+
+layout(push_constant) uniform NrdCompositePush
+{
+    float denoisingRange;
+    float denoiseValid;
+    float reserved0;
+    float reserved1;
+} pc;
+
+// NRD 4.18 NRD.hlsli::_NRD_YCoCgToLinear。
+vec3 nrdYCoCgToLinear(vec3 color)
+{
+    float t = color.x - color.z;
+
+    vec3 r;
+    r.y = color.x + color.z;
+    r.x = t + color.y;
+    r.z = t - color.y;
+
+    return max(r, vec3(0.0));
+}
+
+vec3 nrdSanitize(vec3 v)
+{
+    if(any(isnan(v)) || any(isinf(v)))
+    {
+        return vec3(0.0);
+    }
+    return max(v, vec3(0.0));
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 extent = imageSize(residualImage);
+    if(any(greaterThanEqual(pixel, extent)))
+    {
+        return;
+    }
+
+    vec4 residual = imageLoad(residualImage, pixel);
+    vec3 outColor = nrdSanitize(residual.rgb);
+
+    float viewZ = imageLoad(nrdInViewZImage, pixel).r;
+    bool finiteViewZ = !isnan(viewZ) && !isinf(viewZ);
+
+    if(residual.a > 0.5 && finiteViewZ && abs(viewZ) <= pc.denoisingRange)
+    {
+        vec4 nrdDiffData = pc.denoiseValid > 0.5
+            ? imageLoad(nrdOutDiffRadianceHitDistImage, pixel)
+            : imageLoad(nrdInDiffRadianceHitDistImage, pixel);
+        vec4 nrdSpecData = pc.denoiseValid > 0.5
+            ? imageLoad(nrdOutSpecRadianceHitDistImage, pixel)
+            : imageLoad(nrdInSpecRadianceHitDistImage, pixel);
+
+        vec3 diffOut = nrdYCoCgToLinear(nrdDiffData.xyz);
+        vec3 specOut = nrdYCoCgToLinear(nrdSpecData.xyz);
+
+        if(any(isnan(diffOut)) || any(isinf(diffOut)))
+        {
+            diffOut = nrdYCoCgToLinear(imageLoad(nrdInDiffRadianceHitDistImage, pixel).xyz);
+        }
+        if(any(isnan(specOut)) || any(isinf(specOut)))
+        {
+            specOut = nrdYCoCgToLinear(imageLoad(nrdInSpecRadianceHitDistImage, pixel).xyz);
+        }
+
+        const vec3 kMinAlbedo = vec3(0.04);
+        vec3 diffAlbedo = max(nrdSanitize(imageLoad(diffuseAlbedoImage, pixel).rgb), kMinAlbedo);
+        vec3 specAlbedo = max(nrdSanitize(imageLoad(specularAlbedoImage, pixel).rgb), kMinAlbedo);
+
+        outColor += residual.a * (
+            diffOut * diffAlbedo +
+            specOut * specAlbedo);
+    }
+
+    imageStore(residualImage, pixel, vec4(max(outColor, vec3(0.0)), 1.0));
+}

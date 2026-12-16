@@ -13,6 +13,8 @@ const int WATER_FFT_MODE_SPECTRUM = 0;
 const int WATER_FFT_MODE_BUTTERFLY = 1;
 const int WATER_FFT_MODE_BITREVERSE_Y = 2;
 const int WATER_FFT_MODE_FINALIZE = 3;
+const int WATER_FFT_MODE_CLASSIC_ENH_SLOPE = 10;
+const int WATER_FFT_MODE_CLASSIC_ENH_JAC = 11;
 
 layout(push_constant) uniform WaterFftPush
 {
@@ -37,6 +39,8 @@ layout(push_constant) uniform WaterFftPush
     // 长度 <0.5（旧 DLL 没填）⇒ waterFftPhillips 回落出厂 (0.7071,0.7071)。
     float windDirX;
     float windDirY;
+    int waveShape;
+    int reserved0;
 } fftPush;
 // 8 位位反转（LOG2_N 固定为 8；N 改动时这里要同步）
 uint waterFftBitReverse(uint value)
@@ -159,6 +163,206 @@ vec2 waterFftEvolvedSpectrum(vec2 gridIndex)
 
     return waterFftComplexMul(positive, forwardPhase) +
            waterFftComplexMul(negativeConjugate, backwardPhase);
+}
+
+vec2 waterFftWindDir()
+{
+    vec2 wind = vec2(fftPush.windDirX, fftPush.windDirY);
+    if(dot(wind, wind) < 0.25)
+    {
+        return vec2(0.70710678, 0.70710678);
+    }
+    return normalize(wind);
+}
+
+// ===========================================================================
+// WaveShape 1: HPWater Liquid-Glass Smooth Waves (32m base / 16m detail, zero grit)
+// WaveShape 2: JONSWAP + TMA Physical Ocean/Lake Spectrum (32m base / 16m detail)
+// ===========================================================================
+vec2 waterFftHpLiquidH0(vec2 gridIndex, float tilePeriod, bool isDetail, vec2 gauss)
+{
+    const float mR = length(gridIndex);
+    if(mR < 1.0e-4)
+    {
+        return vec2(0.0);
+    }
+
+    const float rain = clamp(fftPush.rainStrength, 0.0, 1.0);
+    const float lambda = tilePeriod / mR;
+    const float kPhys = (2.0 * WATER_FFT_PI) / max(lambda, 1.0e-4);
+
+    // Smooth log-normal liquid-glass bands:
+    // Base (32m): rounded rolling swells ~5.5m, clean cutoff below 1.8m.
+    // Detail (16m): glossy liquid cells ~1.65m (ideal honeycomb caustic lenses!),
+    //               strict cutoff below 0.82m -> zero sandpaper/plastic-wrap grit.
+    float band;
+    float cut;
+    float gain;
+    if(!isDetail)
+    {
+        const float u = log(max(lambda, 1.0e-4) / 4.8) / 0.56;
+        band = exp(-u * u);
+        cut = exp(-pow(1.6 / max(lambda, 1.0e-4), 4.0));
+        // 标定：经 amp(0.65..1.0) * totalGain(0.62) * styleScale(0.8..1.0) 后可见法线 RMS ~11°..18°
+        gain = 0.0110 * (1.0 + 1.4 * rain);
+    }
+    else
+    {
+        const float u = log(max(lambda, 1.0e-4) / 1.40) / 0.50;
+        band = exp(-u * u);
+        cut = exp(-pow(0.58 / max(lambda, 1.0e-4), 4.0));
+        gain = 0.0042 * (1.0 + 1.5 * rain);
+    }
+
+    const vec2 wind = waterFftWindDir();
+    const float cosT = dot(gridIndex / mR, wind);
+    const float align2 = cosT * cosT;
+    // Soft wind stretch + natural cross-wave curvature for crisp rounded cells
+    const float dirSpread = (0.42 + 0.58 * align2) * ((cosT >= 0.0) ? 1.18 : 0.55);
+    const float dk = (2.0 * WATER_FFT_PI) / max(tilePeriod, 1.0e-3);
+    const float spectrum = (band * cut * dirSpread / max(kPhys * kPhys, 1.0e-4)) * (dk * dk) * gain;
+    return inversesqrt(2.0) * gauss * sqrt(max(spectrum, 0.0));
+}
+
+vec2 waterFftJonswapTmaH0(vec2 gridIndex, float tilePeriod, bool isDetail, vec2 gauss)
+{
+    const float mR = length(gridIndex);
+    if(mR < 1.0e-4)
+    {
+        return vec2(0.0);
+    }
+
+    const float g = 9.80665;
+    const float rain = clamp(fftPush.rainStrength, 0.0, 1.0);
+    const float lambda = tilePeriod / mR;
+    const float kPhys = (2.0 * WATER_FFT_PI) / max(lambda, 1.0e-4);
+
+    // Finite-depth (h = 12m) TMA gravity-capillary dispersion
+    const float h = 12.0;
+    const float kh = min(kPhys * h, 20.0);
+    const float th = tanh(kh);
+    const float cap = 0.000074 * (kPhys * kPhys) / g;
+    const float omega = sqrt(g * kPhys * th * (1.0 + cap));
+
+    // Peak wavelength ~6.4m on 32m tile (scales with rain)
+    const float lamP = 6.4 * (1.0 + 0.18 * rain);
+    const float kp = (2.0 * WATER_FFT_PI) / lamP;
+    const float omegaP = sqrt(g * kp * tanh(min(kp * h, 20.0)));
+
+    // JONSWAP peak enhancement (gamma = 3.3)
+    const float sigma = (omega <= omegaP) ? 0.07 : 0.09;
+    const float dOm = (omega - omegaP) / max(sigma * omegaP, 1.0e-4);
+    const float peakExp = exp(-0.5 * dOm * dOm);
+    const float gamma = 3.3;
+    const float alpha = 0.0081 * (1.0 + 1.8 * rain);
+    const float ratio = omegaP / max(omega, 1.0e-4);
+    const float ratio2 = ratio * ratio;
+    const float om2 = omega * omega;
+    float sOmega = (alpha * g * g / max(om2 * om2 * omega, 1.0e-6)) *
+        exp(-1.25 * ratio2 * ratio2) * pow(gamma, peakExp);
+
+    // TMA Kitaigorodskii shallow-water factor
+    const float wh = omega * sqrt(h / g);
+    float phi = 1.0;
+    if(wh <= 1.0)
+    {
+        phi = 0.5 * wh * wh;
+    }
+    else if(wh < 2.0)
+    {
+        const float t = 2.0 - wh;
+        phi = 1.0 - 0.5 * t * t;
+    }
+    sOmega *= phi;
+
+    // Discrete 2D k-space Jacobian: S(k) = S(omega) * (domega/dk) / k * dk^2
+    const float dk = (2.0 * WATER_FFT_PI) / max(tilePeriod, 1.0e-3);
+    const float dwdK = 0.5 * omega / max(kPhys, 1.0e-4);
+
+    // Hasselmann-Mitsuyasu directional spreading + cross-swell
+    const vec2 wind = waterFftWindDir();
+    const float cosT = dot(gridIndex / mR, wind);
+    const float cosHalf = sqrt(max(0.5 * (1.0 + cosT), 0.0));
+    const float highFrac = clamp((2.2 - lambda) / 1.6, 0.0, 1.0);
+    const float sExp = mix(4.2, 1.4, highFrac);
+    const float crossBase = max(1.0 - cosHalf * cosHalf, 0.0);
+    const float dirSpread = pow(max(cosHalf, 1.0e-4), 2.0 * sExp) * 1.45 +
+        0.16 * (crossBase * crossBase);
+
+    const float minLambda = isDetail ? 0.55 : 1.20;
+    const float microDamp = exp(-pow(minLambda / max(lambda, 1.0e-4), 3.2));
+    const float rFrac = mR / (float(WATER_FFT_N) * 0.5);
+    const float nyqRoll = exp(-pow(rFrac / 0.68, 4.0));
+    const float cal = isDetail ? 12.0 : 6.2;
+
+    const float spectrum = sOmega * (dwdK / max(kPhys, 1.0e-4)) * (dk * dk) *
+        dirSpread * microDamp * nyqRoll * cal;
+    return inversesqrt(2.0) * gauss * sqrt(max(spectrum, 0.0));
+}
+
+vec2 waterFftClassicEnhancedEvolvedH(vec2 gridIndex)
+{
+    if(length(gridIndex) < fftPush.minWaveRadius)
+    {
+        return vec2(0.0);
+    }
+
+    const bool isDetail = (fftPush.minWaveRadius > 0.5);
+    const float tilePeriod = max(fftPush.texelWorldSize * float(WATER_FFT_N), 1.0e-3);
+    const vec2 gauss = waterFftGaussianPair(gridIndex);
+
+    const float kPhys = length(gridIndex) * ((2.0 * WATER_FFT_PI) / tilePeriod);
+    const float th = tanh(min(kPhys * 12.0, 20.0));
+    const float cap = 0.000074 * (kPhys * kPhys) / 9.80665;
+    float omega = sqrt(9.80665 * kPhys * th * (1.0 + cap));
+
+    vec2 pos;
+    vec2 neg;
+    if(fftPush.waveShape == 2)
+    {
+        pos = waterFftJonswapTmaH0(gridIndex, tilePeriod, isDetail, gauss);
+        neg = waterFftJonswapTmaH0(-gridIndex, tilePeriod, isDetail, gauss);
+    }
+    else
+    {
+        omega *= 0.78;
+        pos = waterFftHpLiquidH0(gridIndex, tilePeriod, isDetail, gauss);
+        neg = waterFftHpLiquidH0(-gridIndex, tilePeriod, isDetail, gauss);
+    }
+
+    const float phase = omega * fftPush.timeSeconds;
+    const float c = cos(phase);
+    const float s = sin(phase);
+    return waterFftComplexMul(pos, vec2(c, -s)) +
+           waterFftComplexMul(vec2(neg.x, -neg.y), vec2(c, s));
+}
+
+vec2 waterFftClassicEnhancedPackedSpectrum(vec2 gridIndex, bool jacobianPass)
+{
+    const float tilePeriod = max(fftPush.texelWorldSize * float(WATER_FFT_N), 1.0e-3);
+    const vec2 kPhys = gridIndex * ((2.0 * WATER_FFT_PI) / tilePeriod);
+    const float k = length(kPhys);
+    if(k < 1.0e-6)
+    {
+        return vec2(0.0);
+    }
+
+    const vec2 h = waterFftClassicEnhancedEvolvedH(gridIndex);
+    if(!jacobianPass)
+    {
+        // Pack exact slopes: Sx + i * Sz
+        return vec2(
+            -kPhys.x * h.y - kPhys.y * h.x,
+             kPhys.x * h.x - kPhys.y * h.y
+        );
+    }
+    // Pack horizontal Jacobian: Jxx + i * Jzz where Jxx = -(kx^2 / k)*h, Jzz = -(kz^2 / k)*h
+    const float cxx = -(kPhys.x * kPhys.x) / k;
+    const float czz = -(kPhys.y * kPhys.y) / k;
+    return vec2(
+        cxx * h.x - czz * h.y,
+        cxx * h.y + czz * h.x
+    );
 }
 
 #endif

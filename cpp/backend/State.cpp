@@ -192,6 +192,7 @@ float g_waterNearbySurfaceY = 0.0f;
 // 2026-11-22 (Batch 2): Active SECTION_AS_CLASS_WATER instance count from TLAS assembly.
 std::atomic<uint32_t> g_tlasWaterSectionCount{0u};
 std::atomic<bool> g_tlasWaterSectionCountValid{false};
+std::atomic<uint32_t> g_sharcUrgentResolveFrames{16u};
 bool g_waterSimOriginValid = false;
 float g_waterSimOriginX = 0.0f;
 float g_waterSimOriginZ = 0.0f;
@@ -360,8 +361,8 @@ VkDescriptorSetLayout g_volumetricLightSetLayout = VK_NULL_HANDLE;
 VkDescriptorSet g_volumetricLightSet = VK_NULL_HANDLE;
 VkPipelineLayout g_volumetricLightPipelineLayout = VK_NULL_HANDLE;
 VkPipeline g_volumetricLightPipeline = VK_NULL_HANDLE;
-std::atomic<uint32_t> g_volRestirEnabled{0u};
-std::atomic<uint32_t> g_volRestirGuiOverride{0xFFFFFFFFu};
+std::atomic<uint32_t> g_volRestirEnabled{1u};
+std::atomic<uint32_t> g_volRestirGuiOverride{1u};
 std::atomic<uint32_t> g_cameraInWater{0u};
 VkImage g_volRadianceImage[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
 VkDeviceMemory g_volRadianceMemory[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
@@ -504,17 +505,12 @@ VkImageView g_rrGuideRelaxCachedSpecularMotion = VK_NULL_HANDLE;
 VkBuffer g_rrGuideRelaxCachedCamera = VK_NULL_HANDLE;
 uint32_t g_rrGuideViewGeneration = 0u;
 uint32_t g_rrGuideRelaxCachedGeneration = 0u;
-std::atomic<float> g_rrFarCloudDistance{4000.0f};
-std::atomic<float> g_cloudFrameDeltaSec{0.0167f};
-std::atomic<float> g_cloudCurDlssJitterX{0.0f};
-std::atomic<float> g_cloudCurDlssJitterY{0.0f};
-std::atomic<bool> g_cloudMsCacheReady{false};
-std::atomic<bool> g_cloudMsCacheNeedsFullRebuild{true};
+std::atomic<float> g_rrFarCloudDistance{0.0f};
 std::atomic<bool> g_godRayEnabled{true};
-std::atomic<int> g_godRaySteps{20};
-std::atomic<int> g_godRayOcclusionSamples{3};
-std::atomic<float> g_godRayIntensity{1.0f};
-std::atomic<float> g_godRayHistoryWeight{0.92f};
+std::atomic<int> g_godRaySteps{16};
+std::atomic<int> g_godRayOcclusionSamples{4};
+std::atomic<float> g_godRayIntensity{1.75f};
+std::atomic<float> g_godRayHistoryWeight{0.0f};
 VkImage g_skyScatteringImage = VK_NULL_HANDLE;
 VkDeviceMemory g_skyScatteringMemory = VK_NULL_HANDLE;
 VkImageView g_skyScatteringView = VK_NULL_HANDLE;
@@ -562,6 +558,7 @@ std::atomic_bool g_serEnabled{true};
 
 std::unordered_map<uint64_t, RTSectionAS>
     g_sectionBLAS;
+std::atomic<uint64_t> g_sectionBlasTopologyVersion{1u};
 std::unordered_set<uint64_t> g_nonResidentSections;
 uint64_t g_vramEvictedSections = 0u;
 uint64_t g_vramRehydratedSections = 0u;
@@ -714,6 +711,35 @@ bool g_nrdSettingsLogged = false;
 bool g_nrdDisocclusionLogged = false;
 float g_nrdSmoothedFrameTimeMs = 1000.0f / 60.0f;
 
+// 2026-12-05 Q1-C：REBLUR_DIFFUSE_SPECULAR 专属资源与全屏 pass。
+VkImage g_nrdInSpecRadianceHitDistImage = VK_NULL_HANDLE;
+VkDeviceMemory g_nrdInSpecRadianceHitDistMemory = VK_NULL_HANDLE;
+VkImageView g_nrdInSpecRadianceHitDistView = VK_NULL_HANDLE;
+VkImageLayout g_nrdInSpecRadianceHitDistLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+VkImage g_nrdOutSpecRadianceHitDistImage = VK_NULL_HANDLE;
+VkDeviceMemory g_nrdOutSpecRadianceHitDistMemory = VK_NULL_HANDLE;
+VkImageView g_nrdOutSpecRadianceHitDistView = VK_NULL_HANDLE;
+VkImageLayout g_nrdOutSpecRadianceHitDistLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+VkImage g_nrdDiffuseColorImage = VK_NULL_HANDLE;
+VkDeviceMemory g_nrdDiffuseColorMemory = VK_NULL_HANDLE;
+VkImageView g_nrdDiffuseColorView = VK_NULL_HANDLE;
+VkImageLayout g_nrdDiffuseColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+VkImage g_nrdSpecularColorImage = VK_NULL_HANDLE;
+VkDeviceMemory g_nrdSpecularColorMemory = VK_NULL_HANDLE;
+VkImageView g_nrdSpecularColorView = VK_NULL_HANDLE;
+VkImageLayout g_nrdSpecularColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+VkDescriptorSetLayout g_nrdPrepareSetLayout = VK_NULL_HANDLE;
+VkDescriptorPool g_nrdPreparePool = VK_NULL_HANDLE;
+VkDescriptorSet g_nrdPrepareSet = VK_NULL_HANDLE;
+VkPipelineLayout g_nrdPreparePipelineLayout = VK_NULL_HANDLE;
+VkPipeline g_nrdPreparePipeline = VK_NULL_HANDLE;
+VkDescriptorSetLayout g_nrdFullCompositeSetLayout = VK_NULL_HANDLE;
+VkDescriptorPool g_nrdFullCompositePool = VK_NULL_HANDLE;
+VkDescriptorSet g_nrdFullCompositeSet = VK_NULL_HANDLE;
+VkPipelineLayout g_nrdFullCompositePipelineLayout = VK_NULL_HANDLE;
+VkPipeline g_nrdFullCompositePipeline = VK_NULL_HANDLE;
+bool g_nrdFullscreenReady = false;
+
 
 VkDescriptorPool
     g_displayPostDescriptorPool =
@@ -774,7 +800,7 @@ bool g_hdrPresentationWasActive = false;
 
 
 std::atomic_bool g_aeEnabled{true};
-std::atomic<float> g_aeCompensationEV{0.0f};
+std::atomic<float> g_aeCompensationEV{0.5f};
 // 2026-11-23: extend AE lower clamp from -4.0 to -5.5 EV so bright sunlit snow
 // (avgLogLuma ~ +2.25, raw targetEV ~ -4.72) stops pegging the -4.0 floor.
 // Rollback: set kAE_EXTENDED_MIN_EV = false.
@@ -790,7 +816,11 @@ float g_aeMinEV = kAE_EXTENDED_MIN_EV ? -5.5f : -4.0f;
 // 补偿归零后实测白天 targetEV ≈ -0.2 EV，根本碰不到天花板；而 1.0 的上限
 // 让洞穴/夜间最多只能提亮 1 EV（还要被 exposureStrength 再砍一半），所以放开。
 // 回退：改回 1.0f。
-float g_aeMaxEV = 3.0f;
+// 2026-12-11：3.0 -> 2.0。实机日志（rt_debug.log 17:21）夜间/暗部 avgLogLuma=-5.5~-7.9 时
+// 叠加 UDS maxEV=4.2/3.2 曾把 exposureEV 顶到 +3.55 EV（×11.7 倍），黑夜与暗部明显发白过亮；
+// 白天室外 targetEV≈-0.2 碰不到 maxEV，收紧到 2.0 保留室内暗角适度提亮，夜晚由 Frame.cpp 再平滑压低。
+// 回退：改回 3.0f。
+float g_aeMaxEV = 2.0f;
 float g_aeAdaptUpRate = 1.1f;
 float g_aeAdaptDownRate = 2.0f;
 float g_aeTrimLow = aeEnvFloat("ORION_AE_TRIM_LOW", 0.15f);
@@ -1067,6 +1097,8 @@ VkBuffer g_aeHistogramBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_aeHistogramMemory = VK_NULL_HANDLE;
 VkBuffer g_aeStateBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_aeStateMemory = VK_NULL_HANDLE;
+VkBuffer g_aeNeuralWeightsBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_aeNeuralWeightsMemory = VK_NULL_HANDLE;
 float* g_aeStateCpu = nullptr;
 VkDescriptorSetLayout g_aeHistogramSetLayout = VK_NULL_HANDLE;
 VkDescriptorPool g_aeHistogramPool = VK_NULL_HANDLE;
@@ -1235,11 +1267,11 @@ VkImageView g_glassAlphaBlendBoundDepth = VK_NULL_HANDLE;
 VkImageView g_glassAlphaBlendBoundNormal = VK_NULL_HANDLE;
 VkImageView g_glassAlphaBlendBoundAlbedo = VK_NULL_HANDLE;
 VkImageView g_glassAlphaBlendBoundShY = VK_NULL_HANDLE;
-std::atomic<int> g_giNearRateOverride{-1};
-std::atomic<int> g_glossyRoughLodOverride{-1};
-std::atomic<int> g_directLightModeOverride{-1};
+std::atomic<int> g_giNearRateOverride{2};
+std::atomic<int> g_glossyRoughLodOverride{1};
+std::atomic<int> g_directLightModeOverride{0};
 std::atomic<int> g_indirectModeOverride{1};
-std::atomic<int> g_sparseRatePercentOverride{-1};
+std::atomic<int> g_sparseRatePercentOverride{30};
 std::atomic<int> g_rtxdiReuseInactiveOverride{-1};
 
 
@@ -1396,7 +1428,7 @@ bool g_fgSnapshotsReleased = false;
 bool g_dlssGFeatureInitialized = false;
 sl::Result g_dlssGLoadResult = sl::Result::eErrorFeatureNotSupported;
 bool g_fgFrameSyncEnabled = true;
-std::atomic<int> g_fgMultiplierRequested{2};
+std::atomic<int> g_fgMultiplierRequested{0};
 std::atomic<uint32_t> g_fgGeneratedMaxSeen{1};
 int g_fgBaseFrameLimitRequest = -1;
 std::atomic<uint32_t> g_fgBaseFrameLimitHz{0};
@@ -1452,18 +1484,18 @@ PFN_slDLSSGSetOptions
     g_slDLSSGSetOptions = nullptr;
 PFN_slDLSSGGetState
     g_slDLSSGGetState = nullptr;
-std::atomic<int> g_rrMode{1};
+std::atomic<int> g_rrMode{4};
 std::atomic<int> g_upscalerMode{0};
 std::atomic<int> g_srMode{2};
 std::atomic<int> g_customUpscalePercent{0};
 std::atomic<float>
-    g_noDirectLightAmbient{0.10f};
+    g_noDirectLightAmbient{0.0032f};
 std::atomic<float>
-    g_pomDepth{0.10f};
+    g_pomDepth{0.03f};
 std::atomic<float>
-    g_pomSharp{0.0f};
+    g_pomSharp{1.0f};
 std::atomic<float>
-    g_sssMode{0.0f};
+    g_sssMode{1.0f};
 
 // =====================================================
 // 【2026-11-02】屏幕空间降级链（SSR + SSPT）
@@ -1509,22 +1541,23 @@ VkDeviceMemory g_ssHzbMemory = VK_NULL_HANDLE;
 uint32_t g_ssHzbLevelCount = 0u;
 VkPipeline g_ssHzbPipeline = VK_NULL_HANDLE;
 std::atomic<float> g_ueCloudParams[UE_CLOUD_PARAM_COUNT] = {
-    {3.0f}, {0.5f}, {0.5f}, {1.0f}, {0.15f}, {1.0f}, {0.35f}, {1.0f}
+    {3.0f}, {1.0f}, {0.55f}, {1.0f}, {0.15f}, {1.0f}, {0.35f}, {1.0f}
 };
 
 // 2026-10-31：语义从"最远距离（格）"改成"整体距离系数"（1.0 = 标准）。
 // 每个光源方块的基础传播距离在 local_light_profile.glsl 的档案表里，
 // 这里只做整体缩放，乘积在着色器里封顶 30 格。
 std::atomic<float>
-    g_localLightMaxDistance{1.0f};
+    g_localLightMaxDistance{2.0f};
 std::atomic<float>
-    g_localLightIntensity{1.0f};
-std::atomic<bool> g_cloudEnabled{true};
-std::atomic<float> g_cloudBottom{1300.0f};
-std::atomic<float> g_cloudThickness{2100.0f};
-std::atomic<float> g_cloudCoverage{0.48f};
-std::atomic<float> g_cloudDensity{2.40f};
-std::atomic<float> g_cloudDetailStrength{0.14f};
+    g_localLightIntensity{1.1f};
+std::atomic<bool> g_localLightShapeShadow{true};
+std::atomic<bool> g_cloudEnabled{false};
+std::atomic<float> g_cloudBottom{1696.0f};
+std::atomic<float> g_cloudThickness{2304.0f};
+std::atomic<float> g_cloudCoverage{0.55f};
+std::atomic<float> g_cloudDensity{1.8000001f};
+std::atomic<float> g_cloudDetailStrength{0.099999994f};
 // 2026-11-15「性能模式」：SSR 区块下限（0 ⇒ 着色器回落到 12）。
 std::atomic<float> g_ssrFloorChunks{12.0f};
 
@@ -1533,112 +1566,98 @@ std::atomic<float> g_perfRtBandChunks{6.0f};
 std::atomic<float> g_perfBounceBandChunks{4.0f};
 std::atomic<uint32_t> g_performanceMode{0u};
 
-std::atomic<uint32_t> g_cloudQuality{1u};
-std::atomic<float> g_cloudSize{1.0f};
-std::atomic<float> g_cloudDistribution{0.50f};
-std::atomic<float> g_cloudBaseFeather{0.10f};
-std::atomic<float> g_cloudSunlightStrength{1.0f};
-std::atomic<float> g_cloudPhiIntensity{1.5f};
-std::atomic<float> g_cloudPhiDepthPow{1.0f};
-std::atomic<float> g_cloudPhiDepthBias{0.0f};
-std::atomic<float> g_cloudMsTailStrength{0.5f};
-std::atomic<float> g_cloudSunReddening{0.0f};
-std::atomic<float> g_cloudAdaptiveLightRange{2000.0f};
-std::atomic<float> g_cloudFarFadeDistance{80000.0f};
+std::atomic<uint32_t> g_cloudQuality{2u};
+std::atomic<float> g_cloudSize{0.15f};
+std::atomic<float> g_cloudDistribution{1.0f};
+std::atomic<float> g_cloudBaseFeather{0.32999998f};
+std::atomic<float> g_cloudSunlightStrength{1.3f};
+std::atomic<float> g_cloudPhiIntensity{3.4f};
+std::atomic<float> g_cloudPhiDepthPow{2.0f};
+std::atomic<float> g_cloudPhiDepthBias{0.5f};
+std::atomic<float> g_cloudMsTailStrength{1.0f};
+std::atomic<float> g_cloudSunReddening{48.0f};
+std::atomic<float> g_cloudAdaptiveLightRange{12000.0f};
+std::atomic<float> g_cloudFarFadeDistance{134000.0f};
 std::atomic<float> g_planeCloudEnabled{0.0f};
-std::atomic<float> g_planeCloudHeightOffset{6000.0f};
-std::atomic<float> g_planeCloudScale{1.0f};
-std::atomic<float> g_planeCloudSpeed{1.0f};
-std::atomic<float> g_planeCloudDensity{4.0f};
-std::atomic<float> g_planeCloudCoverage{0.45f};
+std::atomic<float> g_planeCloudHeightOffset{6800.0f};
+std::atomic<float> g_planeCloudScale{1.68f};
+std::atomic<float> g_planeCloudSpeed{0.8f};
+std::atomic<float> g_planeCloudDensity{1.3000001f};
+std::atomic<float> g_planeCloudCoverage{0.48f};
 std::atomic<float> g_planeCloudOctaves{5.0f};
-std::atomic<float> g_planeCloudFadeDistance{100000.0f};
-std::atomic<float> g_planeCloudBrightness{1.0f};
-std::atomic<uint32_t> g_cloudResFloorPercent{50u};
-std::atomic<float> g_cloudNeuralSrStrength{1.0f};
-std::atomic<float> g_cloudFarBandSplitDistance{4500.0f};
-std::atomic<float> g_cloudFogCoupling{1.0f};
-std::atomic<float> g_fogNeuralMsStrength{1.0f};
-std::atomic<float> g_cirrusHaloStrength{1.0f};
-std::atomic<float> g_cloudVirgaStrength{1.0f};
-std::atomic<float> g_cloudAlpenglowContrast{1.0f};
-std::atomic<float> g_cloudDriftSpeedMul{1.0f};
-std::atomic<float> g_cloudConvectionSpeed{1.0f};
-std::atomic<float> g_cirrusMorphMix{0.35f};
-std::atomic<int> g_cloudMorphMode{0};
-std::atomic<float> g_cloudAnvilStrength{0.75f};
-std::atomic<float> g_cloudWaveDeckStrength{0.55f};
-std::atomic<float> g_cloudSh1Strength{1.00f};
-std::atomic<float> g_cloudMieOpticsStrength{1.00f};
-std::atomic<float> g_cloudCrepuscularStrength{0.85f};
-std::atomic<float> g_cloudOrographicStrength{0.0f};
-std::atomic<float> g_cloudTurbulenceBoil{1.00f};
-std::atomic<uint32_t> g_cloudTemporalMode{1u};
-std::atomic<float> g_cloudFarStepDensity{0.45f};
-std::atomic<bool> g_cloudFadeFollowsRrMode{true};
+std::atomic<float> g_planeCloudFadeDistance{85000.0f};
+std::atomic<float> g_planeCloudBrightness{2.0f};
+std::atomic<uint32_t> g_cloudResFloorPercent{100u};
+std::atomic<uint32_t> g_cloudTemporalMode{2u};
+std::atomic<float> g_cloudFarStepDensity{1.0f};
+std::atomic<bool> g_cloudFadeFollowsRrMode{false};
+// 2026-12-10 每朵云密度随机：开关 + 随机下限（滑条值，上限固定 5.0）。
+// 关闭时着色器走原 sigmaT 路径，逐位旧行为。
+std::atomic<bool> g_cloudDensityRandomEnabled{true};
+std::atomic<float> g_cloudDensityRandomMin{0.1f};
 std::atomic<float> g_cloudTwoTierStep{1.0f};
 std::atomic<float> g_cloudMeanDepthReproject{1.0f};
-std::atomic<float> g_cloudTopStretch{0.0f};
-std::atomic<float> g_cloudDetileStrength{10.0f};
-std::atomic<float> g_cloudType{0.8f};
-std::atomic<float> g_cloudErosionScale{1.0f};
-std::atomic<float> g_hpDetailStrengthCu{0.55f};
-std::atomic<float> g_hpDetailStrengthTcu{0.70f};
-std::atomic<float> g_hpDetailStrengthCb{0.85f};
-std::atomic<float> g_hpBottomSmoothHeight{0.08f};
-std::atomic<float> g_hpWispyEdgeWidth{0.40f};
-std::atomic<float> g_hpWispyReach{0.15f};
-std::atomic<float> g_hpWispyTopHeight{0.75f};
-std::atomic<float> g_hpWispyTopHardness{2.0f};
-std::atomic<float> g_hpWispyWeight{0.45f};
-std::atomic<float> g_hpBillowyWeight{0.45f};
-std::atomic<float> g_hpLoCoverTopMax{2.2f};
-std::atomic<float> g_hpLoCoverTopStr{1.0f};
-std::atomic<float> g_hpCovMapScale{1.0f};
-std::atomic<float> g_hpScWorleyStrength{0.25f};
-std::atomic<float> g_hpScHeightScale{0.35f};
-std::atomic<float> g_hpScCellThickStr{0.6f};
-std::atomic<float> g_hpForwardEcc{0.85f};
-std::atomic<float> g_hpBackwardEcc{0.30f};
-std::atomic<float> g_hpPhiFwdIntensity{0.6f};
-std::atomic<float> g_hpPhiFwdDepthPow{1.0f};
-std::atomic<float> g_hpPhiFwdDepthBias{0.0f};
-std::atomic<float> g_hpPhiFwdCompress{1.0f};
-std::atomic<float> g_hpScatterOdScale{0.10f};
-std::atomic<float> g_hpScatterCurvePow{1.0f};
-std::atomic<float> g_hpMsEccentricity{0.5f};
-std::atomic<float> g_hpAoUpwardScale{1.0f};
-std::atomic<float> g_hpFadeStart{0.30f};
+std::atomic<float> g_cloudTopStretch{6.0f};
+std::atomic<float> g_cloudDetileStrength{4.4f};
+std::atomic<float> g_cloudType{0.05f};
+std::atomic<float> g_cloudErosionScale{1.5f};
+std::atomic<float> g_hpDetailStrengthCu{0.0f};
+std::atomic<float> g_hpDetailStrengthTcu{0.24000001f};
+std::atomic<float> g_hpDetailStrengthCb{1.5f};
+std::atomic<float> g_hpBottomSmoothHeight{0.015000001f};
+std::atomic<float> g_hpWispyEdgeWidth{0.01f};
+std::atomic<float> g_hpWispyReach{0.0f};
+std::atomic<float> g_hpWispyTopHeight{0.83f};
+std::atomic<float> g_hpWispyTopHardness{0.9f};
+std::atomic<float> g_hpWispyWeight{2.0f};
+std::atomic<float> g_hpBillowyWeight{1.78f};
+std::atomic<float> g_hpLoCoverTopMax{3.0f};
+std::atomic<float> g_hpLoCoverTopStr{0.0f};
+std::atomic<float> g_hpCovMapScale{3.0f};
+std::atomic<float> g_hpScWorleyStrength{1.0f};
+std::atomic<float> g_hpScHeightScale{1.0f};
+std::atomic<float> g_hpScCellThickStr{1.0f};
+std::atomic<float> g_hpForwardEcc{1.0f};
+std::atomic<float> g_hpBackwardEcc{0.0f};
+std::atomic<float> g_hpPhiFwdIntensity{0.0f};
+std::atomic<float> g_hpPhiFwdDepthPow{1.03f};
+std::atomic<float> g_hpPhiFwdDepthBias{-0.01f};
+std::atomic<float> g_hpPhiFwdCompress{0.2f};
+std::atomic<float> g_hpScatterOdScale{0.19f};
+std::atomic<float> g_hpScatterCurvePow{1.75f};
+std::atomic<float> g_hpMsEccentricity{0.88f};
+std::atomic<float> g_hpAoUpwardScale{0.0f};
+std::atomic<float> g_hpFadeStart{0.089999996f};
 std::atomic<float> g_hpPowderIntensity{1.0f};
-std::atomic<float> g_cloudWeatherScale{0.75f};
-std::atomic<float> g_cloudSilver{0.08f};
-std::atomic<float> g_cloudViewDistance{25000.0f};
-std::atomic<float> g_cloudPhiBoundaryConfidence{1.0f};
-std::atomic<float> g_cloudPhiMsBuildScale{1.0f};
-std::atomic<float> g_cloudPhiCompress{1.5f};
-std::atomic<float> g_cloudPhiConeRatio{2.0f};
-std::atomic<float> g_cloudBottomSmoothHeight{0.22f};
-std::atomic<float> g_cloudBottomSmoothPow{1.0f};
-std::atomic<float> g_cloudTwoTierThreshold{0.004f};
+std::atomic<float> g_cloudWeatherScale{0.25f};
+std::atomic<float> g_cloudSilver{1.0f};
+std::atomic<float> g_cloudViewDistance{60000.0f};
+std::atomic<float> g_cloudPhiBoundaryConfidence{0.45000002f};
+std::atomic<float> g_cloudPhiMsBuildScale{4.1f};
+std::atomic<float> g_cloudPhiCompress{6.0f};
+std::atomic<float> g_cloudPhiConeRatio{-1.0f};
+std::atomic<float> g_cloudBottomSmoothHeight{0.45999998f};
+std::atomic<float> g_cloudBottomSmoothPow{1.8000001f};
+std::atomic<float> g_cloudTwoTierThreshold{0.05f};
 // 2026-11-13 审计 ⑤：光步侵蚀细节（cloudShapeParams.w）。原来 JNI 丢掉第 4 分量、
 // Settings 恒写 0，而 volumetric_clouds_v5.comp:325 在读 ⇒ 滑条死档。
-std::atomic<float> g_cloudLightStepErosion{1.0f};
-std::atomic<float> g_cloudMoonStrength{1.0f};
+std::atomic<float> g_cloudLightStepErosion{0.0f};
+std::atomic<float> g_cloudMoonStrength{0.5f};
 std::atomic<float> g_cloudMoonPhase{1.0f};
-std::atomic<float> g_cloudDetailScale{1.0f};
+std::atomic<float> g_cloudDetailScale{0.55f};
 std::atomic<float> g_cloudDetailContrast{1.0f};
-std::atomic<float> g_cloudProfileCurve{1.0f};
-std::atomic<float> g_cloudAmbientTopMul{1.0f};
-std::atomic<float> g_cloudAmbientBottomMul{1.0f};
-std::atomic<float> g_cloudAmbientSunSide{0.35f};
+std::atomic<float> g_cloudProfileCurve{2.0f};
+std::atomic<float> g_cloudAmbientTopMul{2.1000001f};
+std::atomic<float> g_cloudAmbientBottomMul{0.0f};
+std::atomic<float> g_cloudAmbientSunSide{0.0f};
 std::atomic<float> g_cloudAmbientHueFollow{1.0f};
 std::atomic<float> g_cloudGroundAlbedo{0.20f};
-std::atomic<float> g_cloudGroundBounce{1.0f};
-std::atomic<float> g_cloudSunlightResidual{0.0f};
-std::atomic<float> g_cloudPhaseFloor{0.0f};
-std::atomic<float> g_cloudScatterTint{0.35f};
-std::atomic<float> g_cloudMsOctaves{2.0f};
-std::atomic<float> g_cloudMsAttenuation{0.5f};
+std::atomic<float> g_cloudGroundBounce{0.4f};
+std::atomic<float> g_cloudSunlightResidual{0.25f};
+std::atomic<float> g_cloudPhaseFloor{1.0f};
+std::atomic<float> g_cloudScatterTint{1.0f};
+std::atomic<float> g_cloudMsOctaves{3.0f};
+std::atomic<float> g_cloudMsAttenuation{1.0f};
 std::atomic<float> g_cloudMsEccentricity{0.5f};
 std::atomic<float> g_fogGroundAnchorStrength{1.0f};
 std::atomic<float> g_fogSkyAmbientStrength{1.0f};
@@ -1647,43 +1666,41 @@ std::atomic<bool> g_cloudFogLightDescriptorsReady{false};
 VkDescriptorSet g_cloudFogLightSetBound = VK_NULL_HANDLE;
 VkBuffer g_cloudFogLightListBound = VK_NULL_HANDLE;
 VkBuffer g_cloudFogLightGridBound = VK_NULL_HANDLE;
-std::atomic<float> g_cloudTemporalDamp{0.0f};
-std::atomic<float> g_groundAerialStrength{0.0f};
-std::atomic<float> g_groundAerialOcclusion{0.0f};
-std::atomic<float> g_cloudAerialStrength{0.85f};
-std::atomic<float> g_cloudStormDarkness{0.85f};
-std::atomic<float> g_cloudLightningStrength{1.20f};
-std::atomic<float> g_cloudSunsetWarmth{1.00f};
-std::atomic<float> g_cloudWeatherCoupling{1.00f};
-std::atomic<float> g_cloudPowderEffect{0.65f};
-std::atomic<float> g_cloudSilverSpread{0.85f};
-std::atomic<float> g_cloudSharpness{0.75f};
-std::atomic<float> g_cloudBaseErosion{0.85f};
-std::atomic<float> g_cloudProfileType{0.25f};
-std::atomic<float> g_cloudProfileTypeSpread{0.0f};
-std::atomic<float> g_cloudWispyStrength{0.25f};
-std::atomic<float> g_cloudWispyEdgeWidth{0.0f};
-std::atomic<float> g_cloudWispyReach{0.0f};
-std::atomic<float> g_cloudWispyTopHeight{0.0f};
-std::atomic<float> g_waterCrestBacklit{1.0f};
-std::atomic<float> g_waterCausticDispersion{0.4f};
+std::atomic<float> g_cloudTemporalDamp{1.0f};
+std::atomic<float> g_groundAerialStrength{2.0f};
+std::atomic<float> g_groundAerialOcclusion{0.7f};
+std::atomic<float> g_cloudAerialStrength{1.0f};
+std::atomic<float> g_cloudStormDarkness{0.75f};
+std::atomic<float> g_cloudLightningStrength{1.5500001f};
+std::atomic<float> g_cloudSunsetWarmth{0.55f};
+std::atomic<float> g_cloudWeatherCoupling{0.8f};
+std::atomic<float> g_cloudPowderEffect{1.8000001f};
+std::atomic<float> g_cloudSilverSpread{1.5f};
+std::atomic<float> g_cloudSharpness{0.45000002f};
+std::atomic<float> g_cloudBaseErosion{1.25f};
+std::atomic<float> g_cloudProfileType{0.5f};
+std::atomic<float> g_cloudProfileTypeSpread{1.0f};
+std::atomic<float> g_cloudWispyStrength{0.65000004f};
+std::atomic<float> g_cloudWispyEdgeWidth{1.0f};
+std::atomic<float> g_cloudWispyReach{1.0f};
+std::atomic<float> g_cloudWispyTopHeight{1.0f};
+std::atomic<float> g_waterCrestBacklit{2.0f};
+std::atomic<float> g_waterCausticDispersion{1.0f};
 std::atomic<float> g_waterCausticDepthDiffusion{0.5f};
-std::atomic<float> g_waterPhysicalPhase{0.0f};
-std::atomic<float> g_sunDiskLuminance{1.20f};
+std::atomic<float> g_waterPhysicalPhase{1.0f};
+std::atomic<float> g_sunDiskLuminance{1.15f};
 std::atomic<float> g_sunHaloStrength{0.18f};
-std::atomic<float> g_sunAngularDiameterDegrees{0.53f};
+std::atomic<float> g_sunAngularDiameterDegrees{1.75f};
 // 2026-11-30：太阳光晕（米氏前向瓣）的角半径，度。车道 = CameraUBO.skyModelParams.x
 // （原 g_skyModel 的旧车道已退役：B2b 之后 Hillaire 是唯一模型，没有 shader 读它）。
 std::atomic<float> g_sunAureoleWidthDegrees{6.0f};
 
-std::atomic<float> g_starIntensity{1.0f};
+std::atomic<float> g_starIntensity{2.0f};
 std::atomic<float> g_sunTintStrength{0.6f};
 std::atomic<bool> g_skyScatterEnabled{true};
 std::atomic<float> g_skyScatterIntensity{1.0f};
 std::atomic<float> g_ozoneStrength{1.0f};
 std::atomic<float> g_cloudPowderStrength{1.0f};
-std::atomic<float> g_cloudClusterBreakup{0.75f};
-std::atomic<float> g_cloudOnlineResidual{0.75f};
 
 // 2026-11-01 天空散射模型（0 = Bruneton 预计算 LUT，1 = Hillaire 结构）
 // + A 档辐亮度标定倍率。车道 = CameraUBO.skyModelParams.x / .y，
@@ -1692,71 +1709,96 @@ std::atomic<int> g_skyModel{0};
 std::atomic<float> g_skyModelScale{1.0f};
 // 2026-12-01 Hillaire 2020 大气物理参数（JniSettings::setPhysicalAtmosphereSettings
 // 与 Settings::populateAtmoParams 的共享原子量；出厂值 = RTXSettingsConfig 默认）。
-std::atomic<float> g_atmoRayleighScale{1.0f};
-std::atomic<float> g_atmoMieDensityScale{1.0f};
-std::atomic<float> g_atmoMieAnisotropy{0.80f};
-std::atomic<float> g_atmoOzoneScale{1.0f};
-std::atomic<float> g_atmoMultiScatterScale{1.0f};
-std::atomic<float> g_atmoAerialPerspectiveScale{1.0f};
+std::atomic<float> g_atmoRayleighScale{2.0f};
+std::atomic<float> g_atmoMieDensityScale{2.3f};
+std::atomic<float> g_atmoMieAnisotropy{0.68f};
+std::atomic<float> g_atmoOzoneScale{0.85f};
+std::atomic<float> g_atmoMultiScatterScale{2.0f};
+std::atomic<float> g_atmoAerialPerspectiveScale{0.95f};
 std::atomic<float> g_atmoNightAirglowScale{1.0f};
 // 2026-11-01 追加两个大气可调项（车道 = CameraUBO.skyModelParams.z / .w）：
 //   g_skyNightAmbient = 夜间天空底光倍率（0 = 关，1 = 出厂）
 //   g_skyRainDim      = 雨天/雷暴天空压暗倍率（0 = 不压暗，1 = 出厂，>1 更狠）
 std::atomic<float> g_skyNightAmbient{1.0f};
-std::atomic<float> g_skyRainDim{1.0f};
+std::atomic<float> g_skyRainDim{1.65f};
 // 2026-11-16 月光两旋钮（车道 = CameraUBO.moonParams.x / .y）：
 //   g_moonLightFloor  = 月光能量地板（新月夜 = 满月的这一比例；0 = 纯物理）
 //   g_moonDaylightDim = 白天月亮亮度（占夜间基准的比例；1 = 不压暗）
 // 出厂 0.35 / 0.85：月牙夜能看清路，白天也看得见月亮（旧档是 0 / 0.60）。
-std::atomic<float> g_moonLightFloor{0.35f};
-std::atomic<float> g_moonDaylightDim{0.85f};
+std::atomic<float> g_moonLightFloor{1.0f};
+std::atomic<float> g_moonDaylightDim{0.8f};
 std::atomic<float> g_auroraStrength{0.0f};
-std::atomic<float> g_auroraBrightness{1.0f};
-std::atomic<float> g_auroraFlowSpeed{1.0f};
-std::atomic<float> g_galaxyScale{0.85f};
-std::atomic<float> g_galaxyTiltDegrees{30.0f};
-std::atomic<float> g_galaxyAzimuthDegrees{-45.0f};
-std::atomic<float> g_galaxyMix{0.5f};
+std::atomic<float> g_auroraBrightness{0.5f};
+std::atomic<float> g_auroraFlowSpeed{4.0f};
+std::atomic<float> g_biomeColdFactor{0.0f};
+std::atomic<int> g_viewFxFogMode{0};
+std::atomic<float> g_viewFxFogStart{0.0f};
+std::atomic<float> g_viewFxFogEnd{1.0f};
+std::atomic<float> g_viewFxFogR{0.0f};
+std::atomic<float> g_viewFxFogG{0.0f};
+std::atomic<float> g_viewFxFogB{0.0f};
+std::atomic<float> g_viewFxFogA{1.0f};
+std::atomic<float> g_viewFxNightVision{0.0f};
+std::atomic<float> g_viewFxDarkness{0.0f};
+std::atomic<float> g_viewFxBossDarkening{0.0f};
+std::atomic<float> g_camFxDofStrength{0.0f};
+std::atomic<float> g_camFxMotionBlur{0.0f};
+std::atomic<float> g_camFxAberration{0.0f};
+std::atomic<float> g_camFxHeatHaze{0.0f};
+std::atomic<float> g_camFxWetLens{1.0f};
+std::atomic<float> g_camFxLensFlare{1.0f};
+std::atomic<float> g_camFxLensDirt{0.0f};
+std::atomic<float> g_camFxFilmGrain{0.0f};
+std::atomic<float> g_camFxFocusDistance{0.0f};
+std::atomic<float> g_camFxHeatFactor{0.0f};
+std::atomic<float> g_camFxWetFactor{0.0f};
+VkImage g_cameraFxImage = VK_NULL_HANDLE;
+VkDeviceMemory g_cameraFxMemory = VK_NULL_HANDLE;
+VkImageView g_cameraFxView = VK_NULL_HANDLE;
+std::atomic<float> g_galaxyScale{0.2f};
+std::atomic<float> g_galaxyTiltDegrees{15.0f};
+std::atomic<float> g_galaxyAzimuthDegrees{120.0f};
+std::atomic<float> g_galaxyMix{1.0f};
 std::atomic<float> g_cloudSunForwardScattering{1.0f};
-std::atomic<float> g_fogBaseDensity{1.0f};
-std::atomic<float> g_fogHeightBlock{65.0f};
-std::atomic<float> g_fogScaleHeight{50.0f};
-std::atomic<float> g_fogAnisotropyG{0.65f};
-std::atomic<float> g_fogSunStrength{1.0f};
-std::atomic<float> g_fogAmbientStrength{1.0f};
-std::atomic<float> g_fogMaxDistance{672.0f};
+std::atomic<float> g_fogBaseDensity{3.0f};
+std::atomic<float> g_fogHeightBlock{-64.0f};
+std::atomic<float> g_fogScaleHeight{-64.0f};
+std::atomic<float> g_fogAnisotropyG{0.5f};
+std::atomic<float> g_fogSunStrength{1.85f};
+std::atomic<float> g_fogAmbientStrength{2.05f};
+std::atomic<float> g_fogMaxDistance{64.0f};
 std::atomic<float> g_fogStartDistance{0.0f};
 std::atomic<uint32_t> g_fogSunSteps{4u};
 std::atomic<bool> g_fogEnabled{true};
-std::atomic<float> g_fogAmount{0.88f};
-std::atomic<float> g_fogCenterHeight{80.0f};
-std::atomic<float> g_fogThickness{128.0f};
+std::atomic<float> g_fogAmount{1.85f};
+std::atomic<float> g_fogCenterHeight{-64.0f};
+std::atomic<float> g_fogThickness{-64.0f};
 std::atomic<float> g_fogScale{1200.0f};
 std::atomic<float> g_fogSpeed{1.0f};
 std::atomic<uint32_t> g_fogDetailLayers{2u};
-std::atomic<float> g_fogViewDistance{256.0f};
+std::atomic<float> g_fogViewDistance{64.0f};
 std::atomic<uint32_t> g_fogSteps{16u};
 std::atomic<float> g_fogExtinction{0.020f};
-std::atomic<float> g_fogRainBoost{2.0f};
+std::atomic<float> g_fogRainBoost{4.5f};
 // 2026-11-16：1.8 -> 1.75（与前一轮硬编码档对齐；现在接进 UI 车道
 // CameraUBO.fogMoodParams.y，此前这个 atomic 全工程零读者）。
-std::atomic<float> g_fogDawnBoost{1.75f};
+std::atomic<float> g_fogDawnBoost{2.35f};
 // 2026-11-16 雾形态强度（车道 = CameraUBO.fogMoodParams.x）：
 //   0 = 主体积雾回到"纯解析指数"的均匀灰膜（改动前观感）
 //   1 = 出厂：120 格尺度的大团块厚薄不均
-std::atomic<float> g_fogShapeStrength{1.0f};
-std::atomic<bool> g_fogGroundMistEnabled{true};
+std::atomic<float> g_fogShapeStrength{0.8f};
+std::atomic<bool> g_fogGroundMistEnabled{false};
 std::atomic<float> g_fogGroundMistHeight{1.0f};
-std::atomic<float> g_fogGroundMistExtinction{0.15f};
-std::atomic<float> g_fogGroundMistDistance{48.0f};
+std::atomic<float> g_fogGroundMistExtinction{0.45000002f};
+std::atomic<float> g_fogGroundMistDistance{50.0f};
 // 2026-11-10：平流雾滚动速度（格/秒）。0 由 shader 视为"用默认 1.35"。
-std::atomic<float> g_fogGroundMistSpeed{1.35f};
+std::atomic<float> g_fogGroundMistSpeed{0.5f};
 
 // 2026-11-13：湿度时间包络（约 3 秒时间常数），避免雨停瞬间雾顶/平流雾跳变。
 std::atomic<float> g_fogWetnessEnvelope{0.0f};
 
 // 2026-11-13：雾光学（fogOpticsParams）：x=平流雾涡流强度，yzw=波长透射权重。
-std::atomic<float> g_fogCurlStrength{1.0f};
+std::atomic<float> g_fogCurlStrength{0.7f};
 std::atomic<float> g_fogTintR{1.0f};
 std::atomic<float> g_fogTintG{1.0f};
 std::atomic<float> g_fogTintB{1.0f};
@@ -1766,72 +1808,74 @@ std::atomic<float> g_fogTintB{1.0f};
 // 2026-11-11：雨波纹（水面 + 地面水洼共用同一个解析场）。
 // 打包进 godRayParams2.w（唯一空闲车道，见 populateGroundMistParams）。
 std::atomic<float> g_rainRippleSize{1.0f};
-std::atomic<float> g_rainRippleStrength{1.0f};
+std::atomic<float> g_rainRippleStrength{2.15f};
+std::atomic<float> g_puddleRippleStrength{6.0f};
 
 // 2026-11-11：云隙光（crepuscular rays）。落在 cloudParams4.y/.z/.w 三条空车道。
 std::atomic<bool> g_cloudGapEnabled{true};
-std::atomic<float> g_cloudGapStrength{1.0f};   // 云层光学厚度倍率
-std::atomic<float> g_cloudGapWidth{0.5f};      // 缝宽偏置（越大洞越大）
+std::atomic<float> g_cloudGapStrength{2.0f};   // 云层光学厚度倍率
+std::atomic<float> g_cloudGapWidth{0.1f};      // 缝宽偏置（越大洞越大）
 // 2026-10-31：g_fogWisp* 四项随"雨天地面雾浪"整链删除（用户实测无效果）。
 float g_cloudWorldAnchorX = 0.0f;
 float g_cloudWorldAnchorZ = 0.0f;
 float g_cloudWorldAnchorDimension = 0.0f;
 bool g_cloudWorldAnchorValid = false;
 std::atomic<bool> g_rainWallEnabled{true};
-std::atomic<float> g_rainWallWetness{1.0f};
-std::atomic<float> g_rainWallDripDensity{0.38f};
+std::atomic<float> g_rainWallWetness{1.5f};
+std::atomic<float> g_rainWallDripDensity{0.77f};
 std::atomic<float> g_rainWallDripSpeed{1.0f};
-std::atomic<float> g_rainWallDripSize{1.0f};
-std::atomic<float> g_rainWallDripBump{1.0f};
-std::atomic<float> g_rainWallDistance{64.0f};
-std::atomic<float> g_waterStyleWaveScale{1.0f};
-std::atomic<float> g_waterStyleTintMix{1.0f};
-std::atomic<float> g_waterStyleDensityScale{1.0f};
-std::atomic<float> g_waterStyleCausticStrength{2.0f};
-std::atomic<float> g_waterStyleWaveSpeed{1.0f};
-std::atomic<float> g_waterStyleSwellScale{1.0f};
-std::atomic<float> g_waterStyleMidScale{1.0f};
-std::atomic<float> g_waterStyleFineScale{1.0f};
-std::atomic<float> g_waterWaveCalibration{1.0f};
-std::atomic<float> g_waterWaveStrength{1.0f};
-std::atomic<float> g_waterWaveBlend{1.0f};
+std::atomic<float> g_rainWallDripSize{0.45000002f};
+std::atomic<float> g_rainWallDripBump{5.4f};
+std::atomic<float> g_rainWallDistance{32.0f};
+std::atomic<float> g_waterStyleWaveScale{0.8f};
+std::atomic<float> g_waterStyleTintMix{0.63f};
+std::atomic<float> g_waterStyleDensityScale{2.1000001f};
+std::atomic<float> g_waterStyleCausticStrength{1.15f};
+std::atomic<float> g_waterStyleWaveSpeed{1.5f};
+std::atomic<float> g_waterStyleSwellScale{0.95f};
+std::atomic<float> g_waterStyleMidScale{0.75f};
+std::atomic<float> g_waterStyleFineScale{0.65000004f};
+std::atomic<float> g_waterWaveCalibration{0.05f};
+std::atomic<float> g_waterWaveStrength{1.5f};
+std::atomic<float> g_waterWaveBlend{0.0f};
 std::atomic<float> g_waterReflectCausticStrength{4.0f};
-std::atomic<float> g_waterSimSpongeWidth{0.10f};
-std::atomic<float> g_waterSimGaussianSource{1.0f};
+std::atomic<float> g_materialReflectCausticStrength{2.0f};
+std::atomic<float> g_waterSimSpongeWidth{0.0f};
+std::atomic<float> g_waterSimGaussianSource{0.0f};
 std::atomic<float> g_waterSimDampingScale{1.0f};
 std::atomic<float> g_waterSimPropagationSpeed{1.0f};
-std::atomic<float> g_waterSssNonlinear{0.5f};
+std::atomic<float> g_waterSssNonlinear{1.0f};
 std::atomic<float> g_waterSssBoost{2.0f};
-std::atomic<float> g_waterSssPhaseG{0.8f};
+std::atomic<float> g_waterSssPhaseG{0.79999995f};
 std::atomic<float> g_waterSssStrength{1.0f};
-std::atomic<float> g_waterWaveLengthScale{1.0f};
-std::atomic<float> g_waterWaveDirection{0.0f};
-std::atomic<float> g_waterWaveCrestSharpness{1.0f};
-std::atomic<float> g_waterWaveWarpStrength{1.0f};
-std::atomic<float> g_waterWaveFbmWavelength{3.5f};
+std::atomic<float> g_waterWaveLengthScale{3.0f};
+std::atomic<float> g_waterWaveDirection{280.0f};
+std::atomic<float> g_waterWaveCrestSharpness{2.0f};
+std::atomic<float> g_waterWaveWarpStrength{2.0f};
+std::atomic<float> g_waterWaveFbmWavelength{5.7000003f};
 std::atomic<float> g_waterWaveFbmWarp{0.90f};
-std::atomic<float> g_waterWaveFbmOctaves{12.0f};
+std::atomic<float> g_waterWaveFbmOctaves{1.5f};
 std::atomic<float> g_waterWaveFbmWaves{8.0f};
-std::atomic<uint32_t> g_perfAoNearSamples{2u};
-std::atomic<uint32_t> g_perfAoMidSamples{1u};
-std::atomic<uint32_t> g_perfGiBounces{1u};
-std::atomic<uint32_t> g_perfSunShadowSamples{2u};
+std::atomic<uint32_t> g_perfAoNearSamples{5u};
+std::atomic<uint32_t> g_perfAoMidSamples{0u};
+std::atomic<uint32_t> g_perfGiBounces{8u};
+std::atomic<uint32_t> g_perfSunShadowSamples{1u};
 std::atomic<uint32_t> g_perfLocalLightRisCandidates{16u};
-std::atomic<uint32_t> g_perfLocalLightAreaSamples{2u};
+std::atomic<uint32_t> g_perfLocalLightAreaSamples{1u};
 std::atomic<uint32_t> g_perfWaterReflectionInterval{1u};
-std::atomic<uint32_t> g_perfGlossyFullDistance{64u};
-std::atomic<uint64_t> g_perfDynamicRtasInterval{2u};
+std::atomic<uint32_t> g_perfGlossyFullDistance{16u};
+std::atomic<uint64_t> g_perfDynamicRtasInterval{8u};
 std::atomic<float> g_perfRtSpp{1.0f};
 
 
 std::atomic<uint32_t> g_giRoulette{1u};
 std::atomic<uint32_t> g_motionDebugView{0u};
 std::atomic<uint32_t> g_motionVectorsEnabled{1u};
-std::atomic<uint32_t> g_sunMarchFarDistance{32u};
+std::atomic<uint32_t> g_sunMarchFarDistance{128u};
 bool g_reflexSupported = false;
 bool g_pclSupported = false;
 bool g_reflexLowLatencyAvailable = false;
-int g_reflexMode = 1;
+int g_reflexMode = 2;
 std::mutex g_reflexMutex;
 
 
@@ -1978,31 +2022,31 @@ VkFence g_textureUploadFence = VK_NULL_HANDLE;
 bool g_textureUploadFencePending = false;
 std::vector<PbrSpriteRect> g_pbrSpriteRects;
 bool g_pbrBc7AllowForNextUpload = true;
-std::atomic<int>   g_postTonemapMode{0};
-std::atomic<float> g_postExposureStrength{0.6f};
-std::atomic<float> g_postContrast{1.35f};
+std::atomic<int>   g_postTonemapMode{6};
+std::atomic<float> g_postExposureStrength{0.5f};
+std::atomic<float> g_postContrast{1.2f};
 std::atomic<int>   g_postContrastCurve{1};
-std::atomic<float> g_postSaturation{1.08f};
+std::atomic<float> g_postSaturation{1.0f};
 std::atomic<float> g_postGamma{2.2f};
 std::atomic<float> g_postGainR{1.0f};
 std::atomic<float> g_postGainG{1.0f};
 std::atomic<float> g_postGainB{1.0f};
-std::atomic<int>   g_mirrorBounceCount{1};
+std::atomic<int>   g_mirrorBounceCount{2};
 std::atomic<int>   g_tlasCullDistance{0};
-std::atomic<int>   g_tlasFrustumCullMargin{0};
+std::atomic<int>   g_tlasFrustumCullMargin{64};
 float              g_lastTlasCullForward[3]{0.0f, 0.0f, -1.0f};
 float              g_lastTlasCullPos[3]{0.0f, 0.0f, 0.0f};
 bool               g_lastTlasCullValid = false;
-std::atomic<float> g_postBloomStrength{0.0f};
-std::atomic<float> g_postSharpenStrength{0.20f};
+std::atomic<float> g_postBloomStrength{0.3f};
+std::atomic<float> g_postSharpenStrength{0.1f};
 // 2026-11-29 色彩管理：出厂值全部是"零影响"（6500 K / tint 0 = 单位阵；
 // 203 / 1000 nits 与改造前的编译期常量逐位一致；色域压缩 0 = 关；抖动 1 = 现状）。
-std::atomic<float> g_colorManageKelvin{6500.0f};
-std::atomic<float> g_colorManageTint{0.0f};
-std::atomic<float> g_hdrReferenceWhiteNits{203.0f};
+std::atomic<float> g_colorManageKelvin{9000.0f};
+std::atomic<float> g_colorManageTint{-0.07f};
+std::atomic<float> g_hdrReferenceWhiteNits{302.0f};
 std::atomic<float> g_hdrPeakNits{1000.0f};
 std::atomic<float> g_gamutCompress{0.0f};
-std::atomic<float> g_postDitherScale{1.0f};
+std::atomic<float> g_postDitherScale{1.05f};
 VkBuffer g_postDisplayUboBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_postDisplayUboMemory = VK_NULL_HANDLE;
 PostDisplayUbo* g_postDisplayUboMapped = nullptr;
@@ -2010,7 +2054,7 @@ std::atomic<int> g_colorDiagnosticMode{0};
 std::atomic<int> g_atlasColorVkFormat{VK_FORMAT_UNDEFINED};
 std::atomic<float> g_cgExposureEV{0.00f};
 std::atomic<float> g_cgBlackPoint{0.00f};
-std::atomic<float> g_cgWhitePoint{1.00f};
+std::atomic<float> g_cgWhitePoint{0.96f};
 std::atomic<float> g_cgContrast{1.00f};
 std::atomic<float> g_cgPivot{0.18f};
 std::atomic<float> g_cgLiftR{0.00f};
@@ -2024,9 +2068,9 @@ std::atomic<float> g_cgGainG{1.00f};
 std::atomic<float> g_cgGainB{1.00f};
 std::atomic<float> g_cgShadowHue{200.00f};
 std::atomic<float> g_cgShadowStrength{0.00f};
-std::atomic<float> g_cgHighlightHue{45.00f};
+std::atomic<float> g_cgHighlightHue{35.00f};
 std::atomic<float> g_cgHighlightStrength{0.00f};
-std::atomic<float> g_cgVibrance{0.00f};
+std::atomic<float> g_cgVibrance{0.14f};
 std::atomic<float> g_cgFade{0.00f};
 std::atomic<float> g_cgVignette{0.00f};
 std::atomic<float> g_cgVignetteRadius{0.60f};
@@ -2281,7 +2325,12 @@ VkPipeline g_vptLightGridPipeline = VK_NULL_HANDLE;
 VkPipelineLayout g_vptLightGridPipelineLayout = VK_NULL_HANDLE;
 VkPipeline g_vptRestirSpatialPipeline = VK_NULL_HANDLE;
 VkPipelineLayout g_vptRestirSpatialPipelineLayout = VK_NULL_HANDLE;
+VkPipeline g_vptRestirInactiveCarryPipeline = VK_NULL_HANDLE;
+VkPipelineLayout g_vptRestirInactiveCarryPipelineLayout = VK_NULL_HANDLE;
 bool g_vptRestirSpatialActiveFrame = false;
+bool g_sceneSkipLodThisFrame = false;
+bool g_sceneSkipCloudScreenThisFrame = false;
+bool g_sceneSkipCloudPrepassThisFrame = false;
 std::mutex g_vliMutex;
 std::unordered_map<uint64_t, VLISectionCpuPage> g_vliSections;
 std::unordered_map<uint64_t, std::vector<uint64_t>> g_vliChunkSectionIndex;
@@ -2526,6 +2575,11 @@ uint32_t g_k2DirectWidth = 0u;
 uint32_t g_k2DirectHeight = 0u;
 VkBuffer g_k1LandingBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_k1LandingMemory = VK_NULL_HANDLE;
+VkBuffer g_glassHandoffBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_glassHandoffMemory = VK_NULL_HANDLE;
+uint32_t g_glassHandoffWidth = 0u;
+uint32_t g_glassHandoffHeight = 0u;
+uint32_t g_glassHandoffSlots = 0u;
 // P2 跨腿材质复用中转 buffer（binding 94）；复用开关关闭时保持空。
 VkBuffer g_matReuseBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_matReuseMemory = VK_NULL_HANDLE;
@@ -2742,12 +2796,12 @@ bool g_waterFftLastUpdateValid = false;
 float g_waterFftTimeSeconds = 0.0f;
 std::atomic<bool> g_waterFftAvailable{false};
 bool g_waterFftUpdatedThisFrame = false;
-std::atomic<float> g_waterFftWindSpeed{3.5f};  // 2026-11-20「风速」出厂值：3.5 ⇒ 时间标量 0.5×
+std::atomic<float> g_waterFftWindSpeed{2.0f};  // 2026-11-20「风速」出厂值：3.5 ⇒ 时间标量 0.5×
 std::atomic<float> g_waterFftWindDirection{45.0f};
-std::atomic<float> g_waterFftTilePeriod{128.0f};
-std::atomic<float> g_waterFftAmplitude{1.0f};
-std::atomic<float> g_waterFftChoppiness{1.0f};
-std::atomic<float> g_waterFftDetail{1.0f};
+std::atomic<float> g_waterFftTilePeriod{36.0f};
+std::atomic<float> g_waterFftAmplitude{0.5f};
+std::atomic<float> g_waterFftChoppiness{3.0f};
+std::atomic<float> g_waterFftDetail{0.3f};
 std::atomic<float> g_waterFftRateHz{30.0f};
 std::atomic<float> g_waterFftSwellGain{1.0f};
 // 2026-11-20 波面 cascade 配平（GUI「涌浪权重 / 短波权重」）：
@@ -2755,8 +2809,10 @@ std::atomic<float> g_waterFftSwellGain{1.0f};
 //                         已无消费者）
 //   waterFftDetailWeight→ CameraUBO.waterFftParams2.x（原 windDirection 车道，
 //                         只有已停用的解析波路径读它）
-std::atomic<float> g_waterFftSwellWeight{0.45f};
-std::atomic<float> g_waterFftDetailWeight{0.90f};
+std::atomic<float> g_waterFftSwellWeight{2.0f};
+std::atomic<float> g_waterFftDetailWeight{3.0f};
+std::atomic<int> g_waterFftWaveShape{0};
+std::atomic<bool> g_waterFftForceUpdate{false};
 std::atomic<float> g_waterWeatherRain{0.0f};
 
 // 2026-11-21 统一风场（GUI「风向 / 风强 / 阵风」）→ CameraUBO.windParams +
@@ -2788,6 +2844,18 @@ VkImageView g_waterCausticAccumView = VK_NULL_HANDLE;
 VkSampler g_waterCausticAccumSampler = VK_NULL_HANDLE;
 VkDescriptorSet g_waterCausticResolveDescriptorSet = VK_NULL_HANDLE;
 VkPipeline g_waterCausticResolvePipeline = VK_NULL_HANDLE;
+std::atomic<bool> g_waterVolumeLutAvailable{false};
+VkImage g_waterVolumeLutImage = VK_NULL_HANDLE;
+VkDeviceMemory g_waterVolumeLutMemory = VK_NULL_HANDLE;
+VkImageView g_waterVolumeLutView = VK_NULL_HANDLE;
+VkSampler g_waterVolumeLutSampler = VK_NULL_HANDLE;
+VkBuffer g_waterVolumeLutWeightsBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_waterVolumeLutWeightsMemory = VK_NULL_HANDLE;
+VkDescriptorSetLayout g_waterVolumeLutSetLayout = VK_NULL_HANDLE;
+VkDescriptorPool g_waterVolumeLutDescriptorPool = VK_NULL_HANDLE;
+VkDescriptorSet g_waterVolumeLutDescriptorSet = VK_NULL_HANDLE;
+VkPipelineLayout g_waterVolumeLutPipelineLayout = VK_NULL_HANDLE;
+VkPipeline g_waterVolumeLutPipeline = VK_NULL_HANDLE;
 int64_t g_leakProbeInsideBytes = 0;
 int64_t g_leakProbeOutsideBytes = 0;
 uint64_t g_leakProbeEnterBytes = 0u;
@@ -2847,3 +2915,42 @@ bool g_sunShadowNearPublishedReady = false;
 uint32_t g_geometryPreLoopLockSkips = 0u;
 double g_geometryMaxPreLoopLockWaitMs = 0.0;
 double g_geometryMaxCountersLogMs = 0.0;
+// ============================================================================
+// 2026-12-05：补齐缺失的设置原子变量定义（当前 State.cpp 快照里只剩 extern，
+// 导致 rtx_backend 链接失败）。默认值逐字取自 backup_20261205_pre_denoiser_mode。
+// ============================================================================
+std::atomic<float> g_cloudFrameDeltaSec{0.0167f};
+std::atomic<float> g_cloudCurDlssJitterX{0.0f};
+std::atomic<float> g_cloudCurDlssJitterY{0.0f};
+std::atomic<bool> g_cloudMsCacheReady{false};
+std::atomic<bool> g_cloudMsCacheNeedsFullRebuild{true};
+std::atomic<float> g_cloudNeuralSrStrength{1.25f};
+std::atomic<float> g_cloudFarBandSplitDistance{0.0f};
+std::atomic<float> g_cloudFogCoupling{2.0f};
+std::atomic<float> g_fogNeuralMsStrength{1.5f};
+std::atomic<float> g_cirrusHaloStrength{0.9f};
+std::atomic<float> g_cloudVirgaStrength{2.0f};
+std::atomic<float> g_cloudAlpenglowContrast{1.5f};
+std::atomic<float> g_cloudDriftSpeedMul{2.0f};
+std::atomic<float> g_cloudConvectionSpeed{1.6f};
+std::atomic<float> g_cirrusMorphMix{1.0f};
+std::atomic<int> g_cloudMorphMode{0};
+std::atomic<int> g_udsSkyCloudMode{1};
+std::atomic<int> g_udwWeatherPreset{0};
+std::atomic<float> g_udwTransitionSeconds{8.0f};
+std::atomic<float> g_cloudAnvilStrength{1.5f};
+std::atomic<float> g_cloudWaveDeckStrength{1.5f};
+std::atomic<float> g_cloudSh1Strength{2.0f};
+std::atomic<float> g_cloudMieOpticsStrength{2.0f};
+std::atomic<float> g_cloudCrepuscularStrength{1.0f};
+std::atomic<float> g_cloudOrographicStrength{1.05f};
+std::atomic<float> g_cloudTurbulenceBoil{1.5f};
+std::atomic<float> g_cloudClusterBreakup{1.5f};
+std::atomic<float> g_cloudCurvature{10.0f};
+std::atomic<float> g_cloudLayer2Coverage{0.0f};
+std::atomic<float> g_cloudLayer2Density{0.45f};
+std::atomic<float> g_cloudLayer2StartH{0.85f};
+std::atomic<float> g_cloudLayer2Scale{1.05f};
+std::atomic<float> g_cloudBacklitSilverLining{2.0f};
+std::atomic<float> g_cloudOnlineResidual{1.0f};
+std::atomic<int> g_denoiserMode{0};

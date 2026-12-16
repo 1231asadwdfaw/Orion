@@ -44,7 +44,7 @@ layout(r32ui, set = 0, binding = 1) uniform uimage2DArray causticAccum;
 layout(push_constant) uniform WaterCausticMapPush
 {
     vec4 sunDirection;   // xyz = 指向太阳（单位向量，y > 0）；w 保留
-    vec4 params;         // x = tile 周期（格）；y = 折射参考深度；z = 反射参考高度；w 保留
+    vec4 params;         // x = tile 周期（格）；y = 折射参考深度；z = 反射参考高度；w = HPWater 焦散模式(>=0.5)
 } pc;
 
 // 与 VulkanCore / OrionInternal.h 的 WATER_CAUSTIC_MAP_RESOLUTION 逐字对应。
@@ -57,29 +57,45 @@ const float DETAIL_TILE = 32.0f;
 // 它的波长细到 0.32 格，而本图一个桶 = 0.125 格 —— 原样参与会在桶一级
 // 欠采样，泼溅出来是"每桶一跳"的颗粒。0.35 + LOD 1.5 让它在焦散里只做
 // 低频调制（表面法线仍然吃全量细节，见 water_wave_field.glsl）。
+// 2026-12-06 水体焦散清晰网格升级：
+// 提高中高频短波曲率权重（0.35->0.72）并降低细节采样 LOD（1.5->0.4），
+// 让产生清脆蜂窝焦散网格的 0.5~3 格短波完整参与聚焦，配合下方 2x2 亚像素
+// 双线性定点泼溅消除离散颗粒，不再依赖 5x5 大糊核。
 #ifndef WATER_CAUSTIC_SPLAT_DETAIL_WEIGHT
-#define WATER_CAUSTIC_SPLAT_DETAIL_WEIGHT 35   // 百分之一：35 = 0.35
+#define WATER_CAUSTIC_SPLAT_DETAIL_WEIGHT 72   // 百分之一：72 = 0.72
 #endif
 #ifndef WATER_CAUSTIC_SPLAT_DETAIL_LOD
-#define WATER_CAUSTIC_SPLAT_DETAIL_LOD 15      // 百分之一：15 = 1.5
+#define WATER_CAUSTIC_SPLAT_DETAIL_LOD 4       // 十分之一：4 = 0.4
 #endif
 
 const float kDetailWeight = float(WATER_CAUSTIC_SPLAT_DETAIL_WEIGHT) / 100.0;
-const float kDetailLod = float(WATER_CAUSTIC_SPLAT_DETAIL_LOD) / 100.0;
+const float kDetailLod = float(WATER_CAUSTIC_SPLAT_DETAIL_LOD) / 10.0;
 
 // 折射/反射光线"能送光到接收面"的最小竖直分量。0.05 ⇒ 最远 20 格。
 #ifndef WATER_CAUSTIC_MIN_VERTICAL
 #define WATER_CAUSTIC_MIN_VERTICAL 0.050f
 #endif
 
-// 与旧 vert 的两段斜率叠加同一口径（base = .rg，detail = .ba，detail 以
-// DETAIL_TILE 为周期重采一次）。
+// 与可见水波（water_wave_field.glsl）同口径的 2 级级联斜率：
+// - HPWater 模式（pc.params.w > 0.5）：新波面 tilePeriod=32m 配合 16m 短波形成精确 2:1 无缝周期，
+//   以可见波权重比例 (0.45 / 0.90) * 0.85 在 refDepth=2.35m 精准落在液态清晰焦散甜区。
+// - 经典模式（pc.params.w <= 0.5）：保持原有 DETAIL_TILE=32m 与 kDetailWeight/kDetailLod。
 vec2 slopeAt(vec2 uv)
 {
     const vec2 baseSlope = textureLod(waterFftSlope, uv, 0.0).rg;
+    const float activeDetailTile = (pc.params.x >= 24.0) ? 16.0 : DETAIL_TILE;
+    if(pc.params.w > 0.5)
+    {
+        const vec2 detailSlope = textureLod(
+            waterFftSlope,
+            uv * (pc.params.x / activeDetailTile),
+            0.0
+        ).ba;
+        return (baseSlope * 0.45 + detailSlope * 0.90) * 0.85;
+    }
     const vec2 detailSlope = textureLod(
         waterFftSlope,
-        uv * (pc.params.x / DETAIL_TILE),
+        uv * (pc.params.x / activeDetailTile),
         kDetailLod
     ).ba;
     return baseSlope + detailSlope * kDetailWeight;
@@ -153,10 +169,28 @@ void main()
         return;
     }
 
-    // 回卷到 tile：平水时 q == p，桶号与源格一一对应 ⇒ 每桶恰好 1 个光子。
+    // 2026-12-06 亚像素 2x2 双线性定点泼溅（总权重 16 = 1.0 光子）：
+    // 消除硬截断单桶的离散跳变颗粒，让 resolve 阶段可以用紧致 3x3 锐利核
+    // 替代原来的 5x5 宽糊核，亮丝宽度从 0.625 格收窄约 4 倍，呈现刀锋般网格。
     vec2 wrapped = receiverXZ / tilePeriod;
     wrapped -= floor(wrapped);
-    const ivec2 bin = ivec2(wrapped * CAUSTIC_RESOLUTION_F);
+    const vec2 posF = wrapped * CAUSTIC_RESOLUTION_F - vec2(0.5);
+    const ivec2 baseBin = ivec2(floor(posF));
+    const vec2 frac = clamp(posF - vec2(baseBin), vec2(0.0), vec2(1.0));
 
-    imageAtomicAdd(causticAccum, ivec3(bin, layer), 1u);
+    const uint w00 = uint(round((1.0 - frac.x) * (1.0 - frac.y) * 16.0));
+    const uint w10 = uint(round(frac.x * (1.0 - frac.y) * 16.0));
+    const uint w01 = uint(round((1.0 - frac.x) * frac.y * 16.0));
+    const uint w11 = max(16u, w00 + w10 + w01) - (w00 + w10 + w01);
+
+    const int resMask = int(CAUSTIC_RESOLUTION - 1u);
+    const int bx0 = baseBin.x & resMask;
+    const int by0 = baseBin.y & resMask;
+    const int bx1 = (baseBin.x + 1) & resMask;
+    const int by1 = (baseBin.y + 1) & resMask;
+
+    if(w00 > 0u) imageAtomicAdd(causticAccum, ivec3(bx0, by0, layer), w00);
+    if(w10 > 0u) imageAtomicAdd(causticAccum, ivec3(bx1, by0, layer), w10);
+    if(w01 > 0u) imageAtomicAdd(causticAccum, ivec3(bx0, by1, layer), w01);
+    if(w11 > 0u) imageAtomicAdd(causticAccum, ivec3(bx1, by1, layer), w11);
 }

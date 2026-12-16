@@ -40,6 +40,27 @@ layout(std430, binding = 88) buffer PTLandingSSBO
     PTLandingRecord ptLandingRecords[];
 };
 
+#if defined(ORION_K1_PRIMARY) || defined(ORION_K2_TRANSPORT)
+struct GlassHandoffRecord
+{
+    // a: xyz = refracted ray origin, w = uintBitsToFloat(flags)
+    //    flags bit 0 = reflDominates (entryFresnel >= 0.5)
+    vec4 a;
+    // b: xyz = refracted ray direction (unit), w = totalOpticalDist (camera -> glass -> endpoint)
+    vec4 b;
+    // c: xyz = glass surfaceReflection (reflectionRadiance * slabReflection + sunSpecularGlint),
+    //    w = rrGlassPaneFresnel
+    vec4 c;
+    // d: xyz = glass throughput ((1-F)*tint), w = rrGlassReflectionHitDistance
+    vec4 d;
+};
+
+layout(std430, binding = 110) buffer GlassHandoffSSBO
+{
+    GlassHandoffRecord glassHandoffRecords[];
+};
+#endif
+
 // 槽位数与主变体的 SAMPLES_PER_FRAME 同一公式（宿主 clamp(g_perfRtSpp,0.5,4)），
 // 双方各自从 cam UBO 现算 ⇒ 不需要在 buffer 里传，spp 滑块变化也不需要回写。
 uint ptLandingSlotCount()
@@ -88,12 +109,75 @@ void ptLandingStore(uint index, vec2 dbgMotion)
     ptLandingRecords[index] = r;
 }
 
+#if defined(ORION_K1_PRIMARY) || defined(ORION_K2_TRANSPORT)
+void ptLandingStoreGlassHandoff(
+    uint index,
+    vec2 dbgMotion,
+    vec3 handoffOrigin,
+    vec3 handoffDir,
+    float totalOpticalDist,
+    vec3 glassReflection,
+    float paneFresnel,
+    vec3 glassThroughput,
+    float reflHitDist,
+    uint handoffFlags
+)
+{
+    PTLandingRecord r;
+    // a.x = 2.0 distinguishes glass-handed-off endpoints from direct K1-Primary hits (1.0),
+    // pending/sky glass (0.25), and sky misses (0.0). Non-glass pixels never read binding 110.
+    r.a = vec4(2.0, payload.hitDistance, payload.normal.z, payload.roughness);
+    r.b = uvec4(
+        floatBitsToUint(payload.normal.x),
+        floatBitsToUint(payload.normal.y),
+        packHalf2x16(clamp(dbgMotion, vec2(-65000.0), vec2(65000.0))),
+        payload.state
+    );
+    r.c = uvec4(0u);
+    r.d = vec4(0.0);
+    ptLandingRecords[index] = r;
+
+    GlassHandoffRecord gh;
+    gh.a = vec4(handoffOrigin, uintBitsToFloat(handoffFlags));
+    gh.b = vec4(handoffDir, totalOpticalDist);
+    gh.c = vec4(glassReflection, paneFresnel);
+    gh.d = vec4(glassThroughput, reflHitDist);
+    glassHandoffRecords[index] = gh;
+}
+
+bool ptLandingLoadWithGlassFlag(uint index, out vec2 dbgMotion, out bool isGlassHandoff)
+{
+    const vec4 ra = ptLandingRecords[index].a;
+    if(ra.x <= 0.5)
+    {
+        isGlassHandoff = false;
+        return false;
+    }
+    isGlassHandoff = (ra.x > 1.5);
+    const uvec4 rb = ptLandingRecords[index].b;
+    payload.hitDistance = ra.y;
+    payload.normal = vec3(
+        uintBitsToFloat(rb.x),
+        uintBitsToFloat(rb.y),
+        ra.z
+    );
+    payload.roughness = ra.w;
+    payload.state = rb.w;
+    dbgMotion = unpackHalf2x16(rb.z);
+    return true;
+}
+#endif
+
 // K2 载入身份并重建 payload（只到身份五元组；材质字段由随后的
 // resolveHitMaterial(origin, dir) 填写）。返回 false = 该像素不走 K2
 // （K1 已完整处理：miss/水/玻璃）。dbgMotion 带出主变体在 depth/MV 写入处
 // 留下的调试图值（A1 时域重投影会原样传给 resolve，调试视图也读它）。
 bool ptLandingLoad(uint index, out vec2 dbgMotion)
 {
+#if defined(ORION_K1_PRIMARY) || defined(ORION_K2_TRANSPORT)
+    bool unusedGlassHandoff;
+    return ptLandingLoadWithGlassFlag(index, dbgMotion, unusedGlassHandoff);
+#else
     const vec4 ra = ptLandingRecords[index].a;
     if(ra.x <= 0.5)
     {
@@ -111,6 +195,7 @@ bool ptLandingLoad(uint index, out vec2 dbgMotion)
     payload.state = rb.w;
     dbgMotion = unpackHalf2x16(rb.z);
     return true;
+#endif
 }
 
 // ============================================================================
@@ -219,6 +304,16 @@ vec3 ptOctDecode(vec2 e)
     return normalize(n);
 }
 
+// Four horizons in world face axes (+U,-U,+V,-V). Opaque surfaces
+// have only two rain states. Reuse their byte in binding 94, never the
+// trace payload. Code 0 preserves both legacy rain bytes (64 and 255).
+#define ORION_POM_HORIZONS 1
+vec4 pomWalls = vec4(0.0);
+bool pomUsesRainByte(uint state, float travel)
+{
+    return ((state >> RT_STATE_HIT_CLASS_SHIFT) & 3u) == RT_HIT_OPAQUE && travel > 0.0;
+}
+
 struct MatReuseRecord
 {
     // a: hitDistance(f32), state(u32), albedoPacked(u32), packHalf2x16(roughness, f0Metal)
@@ -253,10 +348,17 @@ void matReusePackRecord(out MatReuseRecord r, uint frameTag)
         : vec3(0.0, 1.0, 0.0);
     const vec3 safeEm = clamp(payload.emission, vec3(0.0), vec3(65000.0));
     const float safeParallax = clamp(payload.parallaxRayTravel, -65000.0, 65000.0);
+    float rainByte = payload.glassAlpha;
+    if(pomUsesRainByte(payload.state, safeParallax))
+    {
+        vec4 levels = round(clamp(pomWalls * 4.0, 0.0, 2.0));
+        float code = dot(levels, vec4(1,3,9,27));
+        rainByte = (rainByte < 0.5 ? 64.0 + code : 255.0 - code) / 255.0;
+    }
     const uint pomPacked = packUnorm4x8(vec4(
         clamp(payload.pomSelfShadow, 0.0, 1.0),
         clamp(payload.pomMicroOcclusion, 0.0, 1.0),
-        clamp(payload.glassAlpha, 0.0, 1.0),
+        clamp(rainByte, 0.0, 1.0),
         0.0));
 
     r.a = uvec4(
@@ -318,6 +420,15 @@ void matReuseApply(in MatReuseRecord r)
     payload.pomSelfShadow = pomU.x;
     payload.pomMicroOcclusion = pomU.y;
     payload.glassAlpha = pomU.z;
+    pomWalls = vec4(0.0);
+    if(pomUsesRainByte(payload.state, emBP.y))
+    {
+        uint raw = (r.b.w >> 16u) & 255u;
+        bool rain = raw < 160u;
+        uint code = rain ? raw - 64u : 255u - raw;
+        pomWalls = vec4((uvec4(code) / uvec4(1,3,9,27)) % 3u) * 0.25;
+        payload.glassAlpha = rain ? 0.25 : 1.0;
+    }
 }
 
 uint matReuseFieldDiffMask(in MatReuseRecord fresh, in MatReuseRecord cached)
@@ -367,3 +478,4 @@ void matReuseAssertCompare(in MatReuseRecord cached)
 }
 
 #endif // ORION_K2_TRANSPORT
+

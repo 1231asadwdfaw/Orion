@@ -1,0 +1,955 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+
+// ============================================================================
+// Hardcore Translucent Caustics Prep Shader (Mode 5 + Mode 2) — 2026-12-16
+//
+// Split out of translucent_caustic_neural_sms.comp to eliminate uber-shader
+// register pressure on both Wave 1 (Mode 5) and Wave 3 (Mode 0) and slash cold
+// pipeline compilation time. Shares identical descriptor layout (s_tcPipeLayout)
+// and CausticLightListSSBO layout with translucent_caustic_neural_sms.comp.
+//
+// Modes:
+//   Mode 5 (4x4 WGs): 64x64 deterministic sun glass portal discovery +
+//                     conservative 64x36 forward-projected screen tile masks.
+//   Mode 2 (1 WG):    Compact sun portal count + collect <= 128 exact
+//                     1-block-precision optical-lens AABBs (5x5x5 = max 125,
+//                     zero overflow!) + filter <= 64 local/dyn lights +
+//                     fill indirectCmds[2].
+// ============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#ifndef TC_PERF_HARDEN_OPT
+#define TC_PERF_HARDEN_OPT 1
+#endif
+#ifndef TC_ARCH_FORWARD_TILE_AABB_OPT
+#define TC_ARCH_FORWARD_TILE_AABB_OPT 1
+#endif
+// 2026-12-16 Batch 4 Wave-1 Lossless Opt (100% bit-exact):
+// 1) Read-before-atomicOr on tileMaskX/Z/XZ/Ice (eliminates ~98% L2 atomic contention).
+// 2) Exact forward-projection camera-distance gate (68m = 42m farBypass + 24m ray + 2m radius;
+//    92m = 68m + 24m sub-probe) while keeping sunCellMask/sunCoarseMask 100% unchanged.
+// 3) Zero-overflow 128-slot exact glass AABB table (5x5x5 = 125 <= 128).
+#ifndef TC_PREP_WAVE1_LOSSLESS_OPT
+#define TC_PREP_WAVE1_LOSSLESS_OPT 1
+#endif
+
+#if TC_ARCH_FORWARD_TILE_AABB_OPT
+shared vec4 s_glassMin[128];
+shared vec4 s_glassMax[128];
+#endif
+
+layout(binding = 0, set = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(binding = 1, set = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(std430, binding = 2, set = 0) readonly buffer SectionVertexAddressBuffer
+{
+    uvec4 vertexAddresses[];
+} sectionVertexAddressBuffer;
+
+layout(std430, binding = 8, set = 0) readonly buffer PageTable
+{
+    uint words[];
+} vliPageTableBuffer;
+
+layout(std430, binding = 10, set = 0) readonly buffer VPTEmitterIndexPagesBuffer
+{
+    uint words[];
+} vptEmitterIndexPagesBuffer;
+
+struct CausticLocalLight
+{
+    vec4 posRange;
+    vec4 colorPower;
+    uvec4 meta;
+    uvec4 dirMask;
+};
+
+#if TC_PERF_HARDEN_OPT
+const uint TC_WORLD_CULL_MASK = 0x40u;
+const uint TC_RQ_GUARD_MAX = 32u;
+#else
+const uint TC_WORLD_CULL_MASK = 0xcfu;
+#endif
+
+// Exact layout match with translucent_caustic_neural_sms.comp (zero SSBO size change)
+layout(std430, binding = 11, set = 0) coherent buffer CausticLightListSSBO
+{
+    uint lightCount;
+    uint sunActiveCount;
+    int sunOriginU;
+    int sunOriginV;
+    uint sunCoarseMask[8];
+    uint sunHasIceFlag;
+    uint tileMaskX[72];
+    uint tileMaskZ[72];
+    uint tileMaskXZ[72];
+    uint tileMaskIce[72];
+    uint tileProjOverflow;
+    uint glassBoxCount;    // exact world-space optical-lens AABB count <= 128
+    uint cdfPad[725];      // 8+1+288+2+725 = 1024 uints (exact header clear match)
+    uint sunCellMask[128];
+    vec4 glassBoxMin[128]; // reuses sunActiveCells[0..511]
+    vec4 glassBoxMax[128]; // reuses sunActiveCells[512..1023]
+    uint sunActiveCellsPad[3072];
+    CausticLocalLight lights[1024];
+    uvec4 indirectCmds[5];
+    uvec4 persistentState;
+} causticLights;
+
+struct TcDynamic
+{
+    vec4 posEmission;
+    uvec4 meta;
+};
+
+layout(std430, binding = 16, set = 0) readonly buffer TcDynamicLights
+{
+    uvec4 header;
+    TcDynamic lights[];
+} tcDynamic;
+
+layout(push_constant) uniform PushConstants
+{
+    uint fullW;
+    uint fullH;
+    uint halfW;
+    uint halfH;
+    uint matReuseSlots;
+    uint hasNormalAtlas;
+    float strength;
+    float emitterExtent;
+} pc;
+
+struct CausticVert48
+{
+    float x, y, z;
+    float u, v;
+    float r, g, b, a;
+    float materialId;
+    float pad1;
+    float pad2;
+};
+
+struct CausticVert32
+{
+    float x, y, z;
+    float u, v;
+    uint color;
+    float materialId;
+    float pad2;
+};
+
+layout(buffer_reference, scalar) readonly buffer CausticVertices48
+{
+    CausticVert48 v[];
+};
+
+layout(buffer_reference, scalar) readonly buffer CausticVertices32
+{
+    CausticVert32 v[];
+};
+
+#include "transparent_profile_common.glsl"
+#include "local_light_profile.glsl"
+
+const uint TC_SBT_ALPHA = 2u;
+const uint TC_SBT_WATER = 3u;
+const uint VLI_PAGE_TABLE_CAPACITY = 8192u;
+const uint VPT_EMITTER_HEADER_WORDS = 4u;
+const uint VLI_SOURCE_WORDS = 4096u;
+const uint VPT_EMITTER_PAGE_WORDS = VPT_EMITTER_HEADER_WORDS + VLI_SOURCE_WORDS;
+const float VPT_LOCAL_MAX_DISTANCE = 30.0;
+const uint TC_LOCAL_COLLECT_MAX = 64u;
+
+const float SOLAR_LATITUDE_35_SIN = 0.57357643635;
+const float SOLAR_LATITUDE_35_COS = 0.81915204429;
+const float SUN_CELL_SIZE = 1.5;
+const float ICE_IOR_G = 1.309;
+
+bool tcLens(uint group, float materialId)
+{
+    return group == TC_SBT_ALPHA && materialId >= 1.95 && materialId < 2.5;
+}
+
+uint vliHash32(ivec3 c)
+{
+    uint h = uint(c.x) * 0x8da6b343u;
+    h ^= uint(c.y) * 0xd8163841u;
+    h ^= uint(c.z) * 0xcb1ab31fu;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return h;
+}
+
+bool vliLookupSectionPage(ivec3 sectionCoord, out uint pageIndex)
+{
+    uint slot = vliHash32(sectionCoord) & (VLI_PAGE_TABLE_CAPACITY - 1u);
+    for(uint probe = 0u; probe < 64u; ++probe)
+    {
+        const uint base = slot * 4u;
+        const uint pagePlusOne = vliPageTableBuffer.words[base + 3u];
+        if(pagePlusOne == 0u)
+        {
+            pageIndex = 0u;
+            return false;
+        }
+        if(int(vliPageTableBuffer.words[base + 0u]) == sectionCoord.x &&
+           int(vliPageTableBuffer.words[base + 1u]) == sectionCoord.y &&
+           int(vliPageTableBuffer.words[base + 2u]) == sectionCoord.z)
+        {
+            pageIndex = pagePlusOne - 1u;
+            return true;
+        }
+        slot = (slot + 1u) & (VLI_PAGE_TABLE_CAPACITY - 1u);
+    }
+    pageIndex = 0u;
+    return false;
+}
+
+int vliFloorDiv(int value, int divisor)
+{
+    return value >= 0 ? value / divisor : -((-value + divisor - 1) / divisor);
+}
+
+void buildOrthonormalBasis(vec3 n, out vec3 t, out vec3 b)
+{
+    const vec3 up = (abs(n.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    t = normalize(cross(up, n));
+    b = cross(n, t);
+}
+
+float localLightIntensity()
+{
+    const float user = uintBitsToFloat(cam.historyPadding1) - 1.0;
+    return (user >= 0.0 && user <= 16.0) ? user : 1.0;
+}
+
+float vptLocalLightRangeScale()
+{
+    const float user = cam.rainWallParams1.w;
+    return (user >= 0.05 && user <= 8.0) ? user : 1.0;
+}
+
+float vptLocalLightRange(uint typeCode, float emissionLevel)
+{
+    const float base = localLightProfileBaseRange(typeCode, emissionLevel);
+    return clamp(base * vptLocalLightRangeScale(), 1.5, VPT_LOCAL_MAX_DISTANCE);
+}
+
+vec3 getTimeDrivenSunDirection3D()
+{
+    if(abs(cam.weatherParams.z - 3.0) < 0.25)
+    {
+        return vec3(0.0, 1.0, 0.0);
+    }
+    const float TWO_PI = 6.28318530718;
+    const float dayAngle = fract(cam.historyParams.w) * TWO_PI;
+    return normalize(vec3(
+        cos(dayAngle),
+        SOLAR_LATITUDE_35_COS * sin(dayAngle),
+        SOLAR_LATITUDE_35_SIN * sin(dayAngle)
+    ));
+}
+
+void causticLoadVertexPosMat(
+    uint64_t rawAddr,
+    uint stride,
+    uint index,
+    mat4x3 o2w,
+    out vec3 pos,
+    out float matId)
+{
+    if(stride == 32u)
+    {
+        const CausticVert32 pv = CausticVertices32(rawAddr).v[index];
+        pos = o2w * vec4(pv.x, pv.y, pv.z, 1.0);
+        matId = pv.materialId;
+    }
+    else
+    {
+        const CausticVert48 pv = CausticVertices48(rawAddr).v[index];
+        pos = o2w * vec4(pv.x, pv.y, pv.z, 1.0);
+        matId = pv.materialId;
+    }
+}
+
+bool loadRayQueryTrianglePosMat(
+    in rayQueryEXT rq,
+    out vec3 outPos,
+    out float outMatId)
+{
+    const float hitT = rayQueryGetIntersectionTEXT(rq, true);
+    const uint instanceIdx =
+        uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true)) +
+        uint(rayQueryGetIntersectionGeometryIndexEXT(rq, true));
+    const uvec4 sec = sectionVertexAddressBuffer.vertexAddresses[instanceIdx];
+    const uint64_t rawAddr = packUint2x32(sec.xy);
+    if(rawAddr == 0ul) return false;
+
+    const bool indexedQuads = (sec.w & 1u) != 0u;
+    const uint stride = sec.w & ~1u;
+    const uint primId = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    uint i0, i1, i2;
+    if(indexedQuads)
+    {
+        const uint qb = (primId >> 1u) * 4u;
+        i0 = qb;
+        if((primId & 1u) == 0u) { i1 = qb + 1u; i2 = qb + 2u; }
+        else                    { i1 = qb + 2u; i2 = qb + 3u; }
+    }
+    else
+    {
+        i0 = primId * 3u;
+        i1 = i0 + 1u;
+        i2 = i0 + 2u;
+    }
+
+    const mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+    vec3 p0, p1, p2;
+    float m0, m1, m2;
+    causticLoadVertexPosMat(rawAddr, stride, i0, o2w, p0, m0);
+    causticLoadVertexPosMat(rawAddr, stride, i1, o2w, p1, m1);
+    causticLoadVertexPosMat(rawAddr, stride, i2, o2w, p2, m2);
+
+    const vec3 rawCross = cross(p1 - p0, p2 - p0);
+    if(dot(rawCross, rawCross) <= 1.0e-12) return false;
+
+    const vec2 b2 = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    const vec3 bary = vec3(1.0 - b2.x - b2.y, b2.x, b2.y);
+    outPos = p0 * bary.x + p1 * bary.y + p2 * bary.z;
+    outMatId = m0 * bary.x + m1 * bary.y + m2 * bary.z;
+    return hitT > 0.0;
+}
+
+bool computeIcePrismReverseDirForIor(vec3 sunL, float iceIor, out vec3 outRevDir)
+{
+    const vec3 dSun = -sunL;
+    if(sunL.y < 0.56)
+    {
+        const vec3 dIn = refract(dSun, vec3(0.0, 1.0, 0.0), 1.0 / iceIor);
+        if(dot(dIn, dIn) > 1.0e-6)
+        {
+            const vec3 sideN = (abs(dIn.x) >= abs(dIn.z))
+                ? vec3(dIn.x < 0.0 ? 1.0 : -1.0, 0.0, 0.0)
+                : vec3(0.0, 0.0, dIn.z < 0.0 ? 1.0 : -1.0);
+            const vec3 dOut = refract(normalize(dIn), sideN, iceIor);
+            if(dot(dOut, dOut) > 1.0e-6)
+            {
+                outRevDir = -normalize(dOut);
+                return true;
+            }
+        }
+    }
+    else if(sunL.y > 0.80)
+    {
+        const vec3 sideInN = (abs(sunL.x) >= abs(sunL.z))
+            ? vec3(sunL.x >= 0.0 ? 1.0 : -1.0, 0.0, 0.0)
+            : vec3(0.0, 0.0, sunL.z >= 0.0 ? 1.0 : -1.0);
+        const vec3 dIn = refract(dSun, sideInN, 1.0 / iceIor);
+        if(dot(dIn, dIn) > 1.0e-6)
+        {
+            const vec3 dOut = refract(normalize(dIn), vec3(0.0, 1.0, 0.0), iceIor);
+            if(dot(dOut, dOut) > 1.0e-6)
+            {
+                outRevDir = -normalize(dOut);
+                return true;
+            }
+        }
+    }
+    outRevDir = vec3(0.0);
+    return false;
+}
+
+#if TC_ARCH_FORWARD_TILE_AABB_OPT
+float tcDistSqPointAABB(vec3 p, vec3 bMin, vec3 bMax)
+{
+    const vec3 d = max(max(bMin - p, vec3(0.0)), p - bMax);
+    return dot(d, d);
+}
+
+bool tcLightNearAnyGlass(vec3 lPos, float maxR, uint gCnt, bool overflow)
+{
+    if(overflow) return true;
+    if(gCnt == 0u) return false;
+    const float reach = min(maxR, 16.0) + 10.5;
+    const float reach2 = reach * reach;
+    for(uint g = 0u; g < gCnt; ++g)
+    {
+        if(tcDistSqPointAABB(lPos, s_glassMin[g].xyz, s_glassMax[g].xyz) <= reach2)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void tcStampWorldSphereTileMask(vec3 worldP, float radius, uint pathIdx)
+{
+    const vec3 camPos = cam.viewInverse[3].xyz;
+    const vec3 rel = worldP - camPos;
+    const float nearR = radius + 0.85;
+    if(dot(rel, rel) <= nearR * nearR)
+    {
+        const uint ovBit = 1u << pathIdx;
+#if TC_PREP_WAVE1_LOSSLESS_OPT
+        if((causticLights.tileProjOverflow & ovBit) == 0u)
+#endif
+        {
+            atomicOr(causticLights.tileProjOverflow, ovBit);
+        }
+        return;
+    }
+    const vec4 clip = cam.viewProj * vec4(worldP, 1.0);
+    if(clip.w <= 0.15)
+    {
+        if(clip.w > -radius - 0.5)
+        {
+            const uint ovBit = 1u << pathIdx;
+#if TC_PREP_WAVE1_LOSSLESS_OPT
+            if((causticLights.tileProjOverflow & ovBit) == 0u)
+#endif
+            {
+                atomicOr(causticLights.tileProjOverflow, ovBit);
+            }
+        }
+        return;
+    }
+    const float minW = max(clip.w - radius, 0.25);
+    const vec2 ndc = clip.xy / clip.w;
+    const vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    const float uvRadX = 0.5 * radius * abs(cam.projectionMatrix[0][0]) / minW;
+    const float uvRadY = 0.5 * radius * abs(cam.projectionMatrix[1][1]) / minW;
+    if(uv.x + uvRadX < 0.0 || uv.x - uvRadX > 1.0 ||
+       uv.y + uvRadY < 0.0 || uv.y - uvRadY > 1.0)
+    {
+        return;
+    }
+    const int tx0 = max(int(floor((uv.x - uvRadX) * 64.0)) - 1, 0);
+    const int tx1 = min(int(floor((uv.x + uvRadX) * 64.0)) + 1, 63);
+    const int ty0 = max(int(floor((uv.y - uvRadY) * 36.0)) - 1, 0);
+    const int ty1 = min(int(floor((uv.y + uvRadY) * 36.0)) + 1, 35);
+
+    uint loMask = 0u;
+    if(tx0 <= 31)
+    {
+        const uint a = uint(tx0);
+        const uint b = uint(min(tx1, 31));
+        const uint cnt = b - a + 1u;
+        loMask = ((cnt >= 32u) ? 0xFFFFFFFFu : ((1u << cnt) - 1u)) << a;
+    }
+    uint hiMask = 0u;
+    if(tx1 >= 32)
+    {
+        const uint a = uint(max(tx0, 32) - 32);
+        const uint b = uint(tx1 - 32);
+        const uint cnt = b - a + 1u;
+        hiMask = ((cnt >= 32u) ? 0xFFFFFFFFu : ((1u << cnt) - 1u)) << a;
+    }
+
+    for(int ty = ty0; ty <= ty1; ++ty)
+    {
+        const uint rowWord = uint(ty) * 2u;
+        if(pathIdx == 0u)
+        {
+#if TC_PREP_WAVE1_LOSSLESS_OPT
+            if(loMask != 0u && (causticLights.tileMaskX[rowWord] & loMask) != loMask)
+                atomicOr(causticLights.tileMaskX[rowWord], loMask);
+            if(hiMask != 0u && (causticLights.tileMaskX[rowWord + 1u] & hiMask) != hiMask)
+                atomicOr(causticLights.tileMaskX[rowWord + 1u], hiMask);
+#else
+            if(loMask != 0u) atomicOr(causticLights.tileMaskX[rowWord], loMask);
+            if(hiMask != 0u) atomicOr(causticLights.tileMaskX[rowWord + 1u], hiMask);
+#endif
+        }
+        else if(pathIdx == 1u)
+        {
+#if TC_PREP_WAVE1_LOSSLESS_OPT
+            if(loMask != 0u && (causticLights.tileMaskZ[rowWord] & loMask) != loMask)
+                atomicOr(causticLights.tileMaskZ[rowWord], loMask);
+            if(hiMask != 0u && (causticLights.tileMaskZ[rowWord + 1u] & hiMask) != hiMask)
+                atomicOr(causticLights.tileMaskZ[rowWord + 1u], hiMask);
+#else
+            if(loMask != 0u) atomicOr(causticLights.tileMaskZ[rowWord], loMask);
+            if(hiMask != 0u) atomicOr(causticLights.tileMaskZ[rowWord + 1u], hiMask);
+#endif
+        }
+        else if(pathIdx == 2u)
+        {
+#if TC_PREP_WAVE1_LOSSLESS_OPT
+            if(loMask != 0u && (causticLights.tileMaskXZ[rowWord] & loMask) != loMask)
+                atomicOr(causticLights.tileMaskXZ[rowWord], loMask);
+            if(hiMask != 0u && (causticLights.tileMaskXZ[rowWord + 1u] & hiMask) != hiMask)
+                atomicOr(causticLights.tileMaskXZ[rowWord + 1u], hiMask);
+#else
+            if(loMask != 0u) atomicOr(causticLights.tileMaskXZ[rowWord], loMask);
+            if(hiMask != 0u) atomicOr(causticLights.tileMaskXZ[rowWord + 1u], hiMask);
+#endif
+        }
+        else
+        {
+#if TC_PREP_WAVE1_LOSSLESS_OPT
+            if(loMask != 0u && (causticLights.tileMaskIce[rowWord] & loMask) != loMask)
+                atomicOr(causticLights.tileMaskIce[rowWord], loMask);
+            if(hiMask != 0u && (causticLights.tileMaskIce[rowWord + 1u] & hiMask) != hiMask)
+                atomicOr(causticLights.tileMaskIce[rowWord + 1u], hiMask);
+#else
+            if(loMask != 0u) atomicOr(causticLights.tileMaskIce[rowWord], loMask);
+            if(hiMask != 0u) atomicOr(causticLights.tileMaskIce[rowWord + 1u], hiMask);
+#endif
+        }
+    }
+}
+
+void tcForwardProjectSingleDir(
+    vec3 glassP, vec3 dFwd, float maxT, uint pathIdx,
+    out bool outHitSecondGlass, out vec3 outSecondGlassP)
+{
+    outHitSecondGlass = false;
+    outSecondGlassP = glassP;
+    float secondGlassT = 1.0e9;
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, TC_WORLD_CULL_MASK,
+                          glassP + dFwd * 0.02, 0.02, dFwd, maxT);
+    uint guard = 0u;
+    while(rayQueryProceedEXT(rq) && guard++ < TC_RQ_GUARD_MAX)
+    {
+        if(rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        const uint gr = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, false);
+        if(gr == TC_SBT_ALPHA)
+        {
+            const float ct = rayQueryGetIntersectionTEXT(rq, false);
+            if(ct > 0.35 && ct < secondGlassT)
+            {
+                secondGlassT = ct;
+                outHitSecondGlass = true;
+            }
+        }
+        else if(gr <= TC_SBT_WATER)
+        {
+            rayQueryConfirmIntersectionEXT(rq);
+        }
+    }
+    if(rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        const float landT = rayQueryGetIntersectionTEXT(rq, true);
+        if(outHitSecondGlass && secondGlassT < landT)
+        {
+            outSecondGlassP = glassP + dFwd * (0.02 + secondGlassT);
+        }
+        else
+        {
+            outHitSecondGlass = false;
+        }
+        tcStampWorldSphereTileMask(glassP + dFwd * (0.02 + landT), 1.90, pathIdx);
+    }
+    else
+    {
+        if(outHitSecondGlass)
+        {
+            outSecondGlassP = glassP + dFwd * (0.02 + secondGlassT);
+        }
+    }
+}
+
+void tcForwardProjectFromSunGlass(vec3 glassP, vec3 sunL, bool isIce)
+{
+    const bool doX = abs(sunL.x) > 0.05;
+    const bool doZ = abs(sunL.z) > 0.05;
+    const bool doXZ = abs(sunL.x) > 0.10 && abs(sunL.z) > 0.10;
+    const vec3 dFwdX  = vec3( sunL.x, -sunL.y, -sunL.z);
+    const vec3 dFwdZ  = vec3(-sunL.x, -sunL.y,  sunL.z);
+    const vec3 dFwdXZ = vec3( sunL.x, -sunL.y,  sunL.z);
+
+    bool g2X = false, g2Z = false, dummyG = false;
+    vec3 g2PosX = glassP, g2PosZ = glassP, dummyP = glassP;
+
+    if(doX)
+    {
+        tcStampWorldSphereTileMask(glassP, 1.65, 0u);
+        tcForwardProjectSingleDir(glassP, dFwdX, 24.0, 0u, g2X, g2PosX);
+    }
+    if(doZ)
+    {
+        tcStampWorldSphereTileMask(glassP, 1.65, 1u);
+        tcForwardProjectSingleDir(glassP, dFwdZ, 24.0, 1u, g2Z, g2PosZ);
+    }
+    if(doXZ)
+    {
+        tcStampWorldSphereTileMask(glassP, 1.65, 2u);
+        tcForwardProjectSingleDir(glassP, dFwdXZ, 24.0, 2u, dummyG, dummyP);
+        if(g2X) tcForwardProjectSingleDir(g2PosX, dFwdXZ, 24.0, 2u, dummyG, dummyP);
+        if(g2Z) tcForwardProjectSingleDir(g2PosZ, dFwdXZ, 24.0, 2u, dummyG, dummyP);
+    }
+    if(isIce)
+    {
+        tcStampWorldSphereTileMask(glassP, 1.65, 3u);
+        vec3 dIceG;
+        if(computeIcePrismReverseDirForIor(sunL, ICE_IOR_G, dIceG))
+        {
+            tcForwardProjectSingleDir(glassP, -dIceG, 24.0, 3u, dummyG, dummyP);
+        }
+    }
+}
+#endif
+
+void main()
+{
+    const uint mode = (pc.hasNormalAtlas >> 2u) & 7u;
+    const vec3 camPos = cam.viewInverse[3].xyz;
+    const vec3 camForward = -normalize(cam.viewInverse[2].xyz);
+    const vec3 sunL = getTimeDrivenSunDirection3D();
+    const bool sunActive = (sunL.y > 0.04 && abs(cam.weatherParams.z - 1.0) < 0.25);
+
+    // =========================================================================
+    // Mode 5: 64x64 Deterministic Sun Glass Portal Scan (4x4 WGs)
+    // =========================================================================
+    if(mode == 5u)
+    {
+        if(!sunActive) return;
+        const uint gx = gl_GlobalInvocationID.x;
+        const uint gy = gl_GlobalInvocationID.y;
+        if(gx >= 64u || gy >= 64u) return;
+
+        vec3 sunT, sunB;
+        buildOrthonormalBasis(sunL, sunT, sunB);
+        const vec3 anchor = floor(camPos / 4.0) * 4.0;
+        const ivec2 originUV = ivec2(
+            int(floor(dot(anchor, sunT) / SUN_CELL_SIZE)),
+            int(floor(dot(anchor, sunB) / SUN_CELL_SIZE)));
+        if(gx == 0u && gy == 0u)
+        {
+            causticLights.sunOriginU = originUV.x;
+            causticLights.sunOriginV = originUV.y;
+        }
+
+        const float baseU = float(originUV.x + int(gx) - 32) * SUN_CELL_SIZE;
+        const float baseV = float(originUV.y + int(gy) - 32) * SUN_CELL_SIZE;
+        const float nStart = dot(anchor, sunL) + 48.0;
+
+        bool hitGlass = false;
+        bool hitIce = false;
+        vec3 hitGlassPos = vec3(0.0);
+        for(int sy = 0; sy < 2 && !hitGlass; ++sy)
+        {
+            for(int sx = 0; sx < 2 && !hitGlass; ++sx)
+            {
+                const float u = baseU + (float(sx) + 0.5) * (SUN_CELL_SIZE * 0.5);
+                const float v = baseV + (float(sy) + 0.5) * (SUN_CELL_SIZE * 0.5);
+                const vec3 pOrig = sunT * u + sunB * v + sunL * nStart;
+                rayQueryEXT rq;
+                rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, TC_WORLD_CULL_MASK, pOrig, 0.05, -sunL, 112.0);
+#if TC_PERF_HARDEN_OPT
+                uint rqGuard = 0u;
+                while(rayQueryProceedEXT(rq) && rqGuard++ < TC_RQ_GUARD_MAX)
+#else
+                while(rayQueryProceedEXT(rq))
+#endif
+                {
+                    if(rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+                    const uint gr = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, false);
+                    if(gr <= TC_SBT_WATER) rayQueryConfirmIntersectionEXT(rq);
+                }
+                if(rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT &&
+                   rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true) == TC_SBT_ALPHA)
+                {
+                    vec3 hP;
+                    float hMatId;
+                    if(loadRayQueryTrianglePosMat(rq, hP, hMatId) &&
+                       tcLens(TC_SBT_ALPHA, hMatId))
+                    {
+                        hitGlass = true;
+                        hitGlassPos = hP;
+                        if(getTransparentProfileFromRawMaterialId(hMatId) == 2u)
+                        {
+                            hitIce = true;
+                        }
+                    }
+                }
+            }
+        }
+        if(hitGlass)
+        {
+            const uint bit = gy * 64u + gx;
+            atomicOr(causticLights.sunCellMask[bit >> 5u], 1u << (bit & 31u));
+#if TC_PERF_HARDEN_OPT
+            if(hitIce)
+            {
+                if(causticLights.sunHasIceFlag == 0u)
+                {
+                    atomicOr(causticLights.sunHasIceFlag, 1u);
+                }
+            }
+            const int cx0 = int(gx >> 2u);
+            const int cy0 = int(gy >> 2u);
+            for(int dy = -1; dy <= 1; ++dy)
+            {
+                const int cy = cy0 + dy;
+                if(cy < 0 || cy >= 16) continue;
+                for(int dx = -1; dx <= 1; ++dx)
+                {
+                    const int cx = cx0 + dx;
+                    if(cx < 0 || cx >= 16) continue;
+                    const uint cBit = uint(cy * 16 + cx);
+                    const uint cMask = 1u << (cBit & 31u);
+#if TC_PREP_WAVE1_LOSSLESS_OPT
+                    if((causticLights.sunCoarseMask[cBit >> 5u] & cMask) == 0u)
+#endif
+                    {
+                        atomicOr(causticLights.sunCoarseMask[cBit >> 5u], cMask);
+                    }
+                }
+            }
+#endif
+#if TC_ARCH_FORWARD_TILE_AABB_OPT
+            const vec3 toHit = hitGlassPos - camPos;
+            const float hitDistSq = dot(toHit, toHit);
+#if TC_PREP_WAVE1_LOSSLESS_OPT
+            // Exact upper bound: Mode 0 bypasses tileMasks at centerDist >= 42m, and
+            // forward projection reaches <= 24m + 1.9m = 25.9m (< 68m total).
+            if(hitDistSq <= 68.0 * 68.0)
+#endif
+            {
+                tcForwardProjectFromSunGlass(hitGlassPos, sunL, hitIce);
+            }
+#if TC_PREP_WAVE1_LOSSLESS_OPT
+            // Sub-probe can reach 24m closer toward camPos -> 68m + 24m = 92m exact upper bound.
+            if(hitDistSq <= 92.0 * 92.0)
+#endif
+            {
+                rayQueryEXT rqSub;
+                rayQueryInitializeEXT(rqSub, topLevelAS, gl_RayFlagsNoneEXT, TC_WORLD_CULL_MASK,
+                                      hitGlassPos - sunL * 0.55, 0.05, -sunL, 24.0);
+                uint subGuard = 0u;
+                while(rayQueryProceedEXT(rqSub) && subGuard++ < TC_RQ_GUARD_MAX)
+                {
+                    if(rayQueryGetIntersectionTypeEXT(rqSub, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+                    const uint gr = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rqSub, false);
+                    if(gr <= TC_SBT_WATER) rayQueryConfirmIntersectionEXT(rqSub);
+                }
+                if(rayQueryGetIntersectionTypeEXT(rqSub, true) != gl_RayQueryCommittedIntersectionNoneEXT &&
+                   rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rqSub, true) == TC_SBT_ALPHA)
+                {
+                    vec3 sP;
+                    float sMatId;
+                    if(loadRayQueryTrianglePosMat(rqSub, sP, sMatId) &&
+                       tcLens(TC_SBT_ALPHA, sMatId) &&
+                       distance(sP, hitGlassPos) > 1.2)
+                    {
+                        const bool subIce = (getTransparentProfileFromRawMaterialId(sMatId) == 2u);
+                        if(subIce && causticLights.sunHasIceFlag == 0u)
+                        {
+                            atomicOr(causticLights.sunHasIceFlag, 1u);
+                        }
+                        const vec3 toSub = sP - camPos;
+#if TC_PREP_WAVE1_LOSSLESS_OPT
+                        if(dot(toSub, toSub) <= 68.0 * 68.0)
+#endif
+                        {
+                            tcForwardProjectFromSunGlass(sP, sunL, subIce);
+                        }
+                    }
+                }
+            }
+#endif
+        }
+        return;
+    }
+
+    // =========================================================================
+    // Mode 2: 1-WG Compact Sun Portal Count + Collect <= 128 Exact Optical-Lens
+    //         AABBs + Filter/Collect <= 64 Local/Dyn Lights + Fill indirectCmds[2]
+    // =========================================================================
+    if(mode == 2u)
+    {
+        if(gl_WorkGroupID.x != 0u || gl_WorkGroupID.y != 0u) return;
+
+        for(uint i = gl_LocalInvocationIndex; i < 128u; i += 256u)
+        {
+            const uint m = causticLights.sunCellMask[i];
+            if(m != 0u)
+            {
+                atomicAdd(causticLights.sunActiveCount, uint(bitCount(m)));
+            }
+        }
+
+        const ivec3 camSec = ivec3(
+            vliFloorDiv(int(floor(camPos.x)), 16),
+            vliFloorDiv(int(floor(camPos.y)), 16),
+            vliFloorDiv(int(floor(camPos.z)), 16));
+        const int side = 5;
+
+#if TC_ARCH_FORWARD_TILE_AABB_OPT
+        if((pc.hasNormalAtlas & 2048u) != 0u)
+        {
+            for(uint sIdx = gl_LocalInvocationIndex; sIdx < 125u; sIdx += 256u)
+            {
+                const int dx = int(sIdx) % side - 2;
+                const int dz = (int(sIdx) / side) % side - 2;
+                const int dy = int(sIdx) / (side * side) - 2;
+                const ivec3 secCoord = camSec + ivec3(dx, dy, dz);
+                uint pageIndex = 0u;
+                if(!vliLookupSectionPage(secCoord, pageIndex)) continue;
+                const uint lensWord = vptEmitterIndexPagesBuffer.words[
+                    pageIndex * VPT_EMITTER_PAGE_WORDS + 3u];
+                if((lensWord & (1u << 25u)) == 0u)
+                {
+                    atomicOr(causticLights.tileProjOverflow, 16u);
+                }
+                else if((lensWord & (1u << 24u)) != 0u)
+                {
+                    const uint gIdx = atomicAdd(causticLights.glassBoxCount, 1u);
+                    if(gIdx < 128u)
+                    {
+                        const vec3 secBase = vec3(secCoord * 16);
+                        const vec3 bMin = secBase + vec3(
+                            float(lensWord & 15u),
+                            float((lensWord >> 4u) & 15u),
+                            float((lensWord >> 8u) & 15u));
+                        const vec3 bMax = secBase + vec3(
+                            float(((lensWord >> 12u) & 15u) + 1u),
+                            float(((lensWord >> 16u) & 15u) + 1u),
+                            float(((lensWord >> 20u) & 15u) + 1u));
+                        causticLights.glassBoxMin[gIdx] = vec4(bMin, 0.0);
+                        causticLights.glassBoxMax[gIdx] = vec4(bMax, 0.0);
+                        s_glassMin[gIdx] = vec4(bMin, 0.0);
+                        s_glassMax[gIdx] = vec4(bMax, 0.0);
+                    }
+                    else
+                    {
+                        atomicOr(causticLights.tileProjOverflow, 16u);
+                    }
+                }
+            }
+        }
+        else if(gl_LocalInvocationIndex == 0u)
+        {
+            atomicOr(causticLights.tileProjOverflow, 16u);
+        }
+        memoryBarrierBuffer();
+        barrier();
+        const uint gCnt = min(causticLights.glassBoxCount, 128u);
+        const bool gOverflow = (causticLights.tileProjOverflow & 16u) != 0u;
+        const bool anyLocalGlass = gOverflow || (gCnt > 0u);
+#else
+        const uint gCnt = 0u;
+        const bool gOverflow = true;
+        const bool anyLocalGlass = true;
+#endif
+
+        if((pc.hasNormalAtlas & 2u) != 0u && anyLocalGlass)
+        {
+            const float lIntensity = localLightIntensity();
+
+            if((pc.hasNormalAtlas & 256u) != 0u &&
+               gl_LocalInvocationIndex < min(tcDynamic.header.x, 32u))
+            {
+                const TcDynamic d = tcDynamic.lights[gl_LocalInvocationIndex];
+                const uint typeCode = d.meta.x;
+                const float level = clamp(d.posEmission.w, 0.0, 15.0);
+                const float user = uintBitsToFloat(tcDynamic.header.y) - 1.0;
+                const float intensity = (user >= 0.0 && user <= 16.0) ? user : 1.0;
+                const uint packedRgb = d.meta.y;
+                const vec3 color = (packedRgb != 0u)
+                    ? vec3((uvec3(packedRgb) >> uvec3(16u, 8u, 0u)) & 255u) * (1.0 / 255.0)
+                    : localLightProfileColor(typeCode);
+                const float dist = distance(camPos, d.posEmission.xyz);
+                const vec3 rgb = color * (lIntensity * intensity * localLightProfileBrightness(typeCode, level));
+                const float w = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                const float lRange = vptLocalLightRange(typeCode, level);
+                if(level > 0.0 && dist <= 32.0 && w > 1.0e-5
+#if TC_ARCH_FORWARD_TILE_AABB_OPT
+                   && tcLightNearAnyGlass(d.posEmission.xyz, lRange, gCnt, gOverflow)
+#endif
+                )
+                {
+                    const uint dst = atomicAdd(causticLights.lightCount, 1u);
+                    if(dst < TC_LOCAL_COLLECT_MAX)
+                    {
+                        causticLights.lights[dst].posRange = vec4(d.posEmission.xyz, lRange);
+                        causticLights.lights[dst].colorPower = vec4(rgb, w);
+                        causticLights.lights[dst].meta = uvec4(typeCode, uint(ceil(level)), 1u, 0u);
+                        causticLights.lights[dst].dirMask = uvec4(0u);
+                    }
+                }
+            }
+            memoryBarrierBuffer();
+            barrier();
+
+            const uint sections = ((pc.hasNormalAtlas & 1024u) != 0u) ? uint(side * side * side) : 0u;
+            for(uint sIdx = gl_LocalInvocationIndex; sIdx < sections; sIdx += 256u)
+            {
+                const int dx = int(sIdx) % side - 2;
+                const int dz = (int(sIdx) / side) % side - 2;
+                const int dy = int(sIdx) / (side * side) - 2;
+                uint pageIndex = 0u;
+                if(!vliLookupSectionPage(camSec + ivec3(dx, dy, dz), pageIndex)) continue;
+                const uint ec = min(
+                    vptEmitterIndexPagesBuffer.words[pageIndex * VPT_EMITTER_PAGE_WORDS],
+                    VLI_SOURCE_WORDS);
+                for(uint e = 0u; e < ec; ++e)
+                {
+                    if(causticLights.lightCount >= TC_LOCAL_COLLECT_MAX) break;
+                    const uint packedEmitter = vptEmitterIndexPagesBuffer.words[
+                        pageIndex * VPT_EMITTER_PAGE_WORDS + VPT_EMITTER_HEADER_WORDS + e];
+                    const uint emission = (packedEmitter >> 12u) & 15u;
+                    const uint typeCode = (packedEmitter >> 16u) & 31u;
+                    if(emission == 0u) continue;
+                    const ivec3 emitterBlock = (camSec + ivec3(dx, dy, dz)) * 16 + ivec3(
+                        int(packedEmitter & 15u),
+                        int((packedEmitter >> 4u) & 15u),
+                        int((packedEmitter >> 8u) & 15u));
+                    const vec3 lPos = vec3(emitterBlock) + vec3(0.5);
+                    const vec3 toL = lPos - camPos;
+                    const float dist = length(toL);
+                    if(dist > 32.0) continue;
+                    if(dist > 14.0 && dot(toL / max(dist, 1.0e-4), camForward) <= -0.15) continue;
+                    const float lRange = vptLocalLightRange(typeCode, float(emission));
+#if TC_ARCH_FORWARD_TILE_AABB_OPT
+                    if(!tcLightNearAnyGlass(lPos, lRange, gCnt, gOverflow)) continue;
+#endif
+                    const vec3 lCol = localLightProfileColor(typeCode);
+                    const float bright = localLightProfileBrightness(typeCode, float(emission)) * lIntensity;
+                    const float luma = max(dot(lCol, vec3(0.2126, 0.7152, 0.0722)) * bright, 0.0);
+                    if(luma <= 1.0e-4) continue;
+                    const uint dst = atomicAdd(causticLights.lightCount, 1u);
+                    if(dst < TC_LOCAL_COLLECT_MAX)
+                    {
+                        causticLights.lights[dst].posRange = vec4(lPos, lRange);
+                        causticLights.lights[dst].colorPower = vec4(lCol * bright, luma);
+                        causticLights.lights[dst].meta = uvec4(typeCode, emission, localLightProfilePointLike(typeCode) ? 1u : 0u, 0u);
+                        causticLights.lights[dst].dirMask = uvec4(0u);
+                    }
+                }
+            }
+        }
+        memoryBarrierBuffer();
+        barrier();
+        if(gl_LocalInvocationIndex == 0u)
+        {
+            const uint sunCnt = min(causticLights.sunActiveCount, 4096u);
+            const uint locCnt = min(causticLights.lightCount, TC_LOCAL_COLLECT_MAX);
+            causticLights.sunActiveCount = sunCnt;
+            causticLights.lightCount = locCnt;
+            causticLights.glassBoxCount = min(causticLights.glassBoxCount, 128u);
+            const bool anyWork = (sunCnt > 0u) || (locCnt > 0u);
+            causticLights.indirectCmds[2] = anyWork
+                ? uvec4((pc.fullW + 15u) / 16u, (pc.fullH + 15u) / 16u, 1u, 0u)
+                : uvec4(0u, 0u, 0u, 0u);
+        }
+        return;
+    }
+}

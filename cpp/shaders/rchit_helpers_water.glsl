@@ -11,89 +11,15 @@ struct WaterWaveSurface {
 
 // Integer-free value hash.  Unlike sin-based shader hashes this is cheap on
 // the closest-hit path and remains deterministic for DLSS/RR reprojection.
-float rainRippleHash(vec2 p)
-{
-    p = fract(p * vec2(0.1031, 0.11369));
-    p += dot(p, p.yx + 19.19);
-    return fract((p.x + p.y) * p.x);
-}
-
-// One short-lived impact is assigned to each cell.  Testing the surrounding
-// 3x3 cells makes rings continuous at cell boundaries.  This is evaluated
-// only for the first visible water interface: no new texture, compute pass,
-// particle, BLAS instance, or hardware ray is needed.
+#include "rain_impacts.glsl"
 vec2 rainImpactRippleGradient(vec2 worldXZ, float cameraDistance)
 {
-    float rain = abs(cam.weatherParams.z - 1.0) < 0.25
-        ? clamp(cam.weatherParams.x, 0.0, 1.0)
-        : 0.0;
-    if(rain <= 0.01 || getRayPurpose(payload.state) != RT_PURPOSE_PRIMARY_SKY)
-    {
-        return vec2(0.0);
-    }
-
-    float nearFade = 1.0 - smoothstep(28.0, 72.0, cameraDistance);
-    if(nearFade <= 0.0)
-    {
-        return vec2(0.0);
-    }
-
-    // Keep every rain-impact dimension 40% smaller than the prior dense
-    // field; the 3x3 analytic neighbourhood and ray budget are unchanged.
-    // 2026-11-11：UI 旋钮。godRayParams2.w 是唯一空闲车道，两个值打包：
-    //   w = size + strength * 8   （size 0.25~4，strength 0~3）
-    //   w <= 0 ⇒ 旧 UBO/未设置 ⇒ size=1, strength=1（行为与原档一致）
-    // 大小同时缩放格子与扩张速度、并按反比收频率 ⇒ 波的"个数"不变、整体放大。
-    const float packedRipple = cam.godRayParams2.w;
-    float rippleSize = 1.0;
-    float rippleStrength = 1.0;
-    if(packedRipple > 0.0)
-    {
-        rippleStrength = clamp(floor(packedRipple / 8.0 + 1.0e-4), 0.0, 3.0);
-        const float rawSize = packedRipple - rippleStrength * 8.0;
-        rippleSize = clamp(rawSize <= 0.0 ? 1.0 : rawSize, 0.25, 4.0);
-    }
-    const float CELL_SIZE = 0.432 * rippleSize;
-    const float RING_SPEED = 0.336 * rippleSize;
-    const float RING_FREQUENCY = 66.66667 / rippleSize;
-    // CameraUBO.padding is the native steady-clock bit pattern.  Keep rain
-    // impacts independent of render FPS and Minecraft day-time progression.
-    float time = uintBitsToFloat(cam.padding);
-    vec2 baseCell = floor(worldXZ / CELL_SIZE);
-    vec2 gradient = vec2(0.0);
-
-    for(int y = -1; y <= 1; ++y)
-    {
-        for(int x = -1; x <= 1; ++x)
-        {
-            vec2 cell = baseCell + vec2(float(x), float(y));
-            float seedX = rainRippleHash(cell + vec2(17.0, 43.0));
-            float seedZ = rainRippleHash(cell + vec2(71.0, 29.0));
-            float age = fract(time * mix(0.42, 1.08, rain) +
-                rainRippleHash(cell + vec2(113.0, 7.0)));
-            vec2 impact = (cell + vec2(seedX, seedZ)) * CELL_SIZE;
-            vec2 delta = worldXZ - impact;
-            float distanceToImpact = length(delta);
-            float radius = age * RING_SPEED;
-            // 2026-11-21 顾问轮1：环包络 0.204 → 0.30（λ9.4cm 的环在 20cm 包络里
-            // 只有 1~2 个波峰，3 圈更接近真实雨滴涟漪观感）。
-            float envelope = (1.0 - smoothstep(0.52, 1.0, age)) *
-                (1.0 - smoothstep(0.16, 0.30, distanceToImpact));
-            if(envelope <= 0.0 || distanceToImpact <= 1.0e-4)
-            {
-                continue;
-            }
-
-            float slope = cos((distanceToImpact - radius) * RING_FREQUENCY);
-            gradient += normalize(delta) * slope * envelope;
-        }
-    }
-
-    // 2026-11-21 顾问轮1：0.060 → 0.170。旧值是"地面水洼已确认可见"的口径，
-    // 在 FFT 涌浪斜率（0.5~1+）面前弱 5~10 倍 ⇒ 水面上几乎不可见（用户实测
-    // "下雨时几乎没用雨滴涟漪"）。明显度滑条（降雨页·雨波纹明显度 0~3）
-    // 继续作为乘钮。
-    return gradient * (0.170 * rain * nearFade * rippleStrength);
+    if(getRayPurpose(payload.state) != RT_PURPOSE_PRIMARY_SKY ||
+       abs(cam.weatherParams.z-1.0) >= 0.25 || cam.weatherParams.x <= 0.01 ||
+       cameraDistance >= 52.0) return vec2(0.0);
+    return rainWavePacket(worldXZ,clamp(cam.weatherParams.x,0.0,1.0),
+        cam.godRayParams2.w,uintBitsToFloat(cam.padding))
+        * (0.21 * (1.0-smoothstep(15.0,52.0,cameraDistance)));
 }
 
 WaterWaveSurface evaluateWaterWaveSurface(vec2 worldXZ, float waterY)
@@ -115,7 +41,39 @@ WaterWaveSurface evaluateWaterWaveSurface(vec2 worldXZ, float waterY)
     float projScale = float(gl_LaunchSizeEXT.y)
         / (2.0 * max(tan(cam.cameraParams.z * 0.5), 0.05));
     float waveLod = waterFftSlopeLodFromProj(surfacePos, materialHitT, projScale);
-    vec2 naturalSlope = waterNaturalWaveGradient(worldXZ, cameraDistance, horizonFade, waveLod);
+    vec2 waveXZ = worldXZ;
+#ifndef WATER_NEAR_HEIGHT_PARALLAX
+#define WATER_NEAR_HEIGHT_PARALLAX 1
+#endif
+#if WATER_NEAR_HEIGHT_PARALLAX
+    // Optical relief only. Leave the planar boundary, ray origins and
+    // anchored interaction/rain UVs intact. Sample full-resolution height for the two near-field steps.
+    float down = -materialRayDirection.y;
+    if(cam.waterFftParams.y > 0.0 && cam.waterFftParams2.z > 0.0 &&
+       down > 0.10 && materialHitT < 18.0 && waveLod < 0.75 &&
+       getRayPurpose(payload.state) == RT_PURPOSE_PRIMARY_SKY)
+    {
+        float visibility = smoothstep(0.10, 0.28, down)
+            * (1.0 - smoothstep(9.0, 18.0, materialHitT))
+            * (1.0 - smoothstep(-0.5, 0.75, waveLod))
+            * smoothstep(0.08, 0.38, materialHitT * down);
+        float invTile = 1.0 / max(cam.waterFftParams.x, 1e-3);
+        float timeSec = uintBitsToFloat(cam.padding) * clamp(cam.waterFftParams.w, 0.0, 4.0);
+        vec2 uv = fract(worldXZ / max(cam.waterFftParams.x, 1e-3)
+                      - windDirXZ() * 0.0629 * timeSec);
+        vec2 alongRay = -materialRayDirection.xz *
+            (visibility * WATER_FFT_TOTAL_GAIN * cam.waterFftParams2.z * horizonFade / down);
+        // Predict from the plane, then damp the correction to avoid folds
+        // on steep crests. Smoothly bound each step to 0.16 blocks.
+        vec2 first = alongRay * textureLod(waterFftSlope, vec3(uv, 1.0), 0.0).r;
+        first *= inversesqrt(1.0 + dot(first, first) * 39.0625);
+        vec2 second = alongRay * textureLod(waterFftSlope,
+            vec3(uv + first * invTile, 1.0), 0.0).r;
+        second *= inversesqrt(1.0 + dot(second, second) * 39.0625);
+        waveXZ += mix(first, second, 0.5);
+    }
+#endif
+    vec2 naturalSlope = waterNaturalWaveGradient(waveXZ, cameraDistance, horizonFade, waveLod);
 
     // Persistent Eclipse-style interaction field.  The physical water plane
     // is unchanged; only its optical normal receives the stored height slope.
@@ -146,6 +104,30 @@ WaterWaveSurface evaluateWaterWaveSurface(vec2 worldXZ, float waterY)
     WaterWaveSurface result;
     result.normal = normalize(vec3(-gradient.x, 1.0, -gradient.y));
     return result;
+}
+
+#ifndef WATER_NORMAL_GRAZING_CLAMP
+#define WATER_NORMAL_GRAZING_CLAMP 1
+#endif
+
+// 2026-12-06：防止掠射背坡水面法线被通用的 `fixedNormal = -fixedNormal` 倒翻指向地底。
+// 几何面朝向由 geoNormal 与 rayDir 唯一确定；波浪法线保持在几何正面同半球，
+// 若相对视线背倾（dot(n, -rayDir) < kMinNoV），平滑扶向几何正面而非取反。
+vec3 clampWaterWaveNormalForRay(vec3 waveNormal, vec3 geoNormal, vec3 rayDir)
+{
+    const vec3 geoFaceN = (dot(geoNormal, rayDir) > 0.0) ? -geoNormal : geoNormal;
+    vec3 n = (dot(waveNormal, geoFaceN) < 0.0) ? -waveNormal : waveNormal;
+#if WATER_NORMAL_GRAZING_CLAMP
+    const float ndotv = dot(n, -rayDir);
+    const float kMinNoV = 0.025;
+    if(ndotv < kMinNoV)
+    {
+        const float gdotv = max(dot(geoFaceN, -rayDir), kMinNoV);
+        const float tBend = clamp((kMinNoV - ndotv) / max(gdotv - ndotv, 1.0e-4), 0.0, 1.0);
+        n = normalize(mix(n, geoFaceN, tBend));
+    }
+#endif
+    return n;
 }
 
 // 2026-10-06 近水掉帧降本：CLASSIFY 射线专用的降本波面。classify 只消费界面

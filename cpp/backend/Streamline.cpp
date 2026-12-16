@@ -3223,7 +3223,11 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_slQueuePresent(
         g_isInWorld &&
         !g_fgFullscreenMenuOpen.load() &&
         !fgShapeChangeHold &&
-        fgMultiplierRequested >= 2;
+        fgMultiplierRequested >= 2 &&
+        // 2026-12-05：帧生成吃的是 DLSS-RR 的输出（ScalingOutputColor）。
+        // 降噪器选 NRD / 关闭时本帧没有 RR 输出，强行开 FG 只会拿到陈旧/无效
+        // 的颜色图，所以这三档一律把 FG 压成关（切回 RR 档后自动恢复）。
+        g_denoiserMode.load() == DENOISER_MODE_DLSS_RR;
 
     // =====================================================
     // 2026-11-28 诊断（只读，不改变行为）：帧生成倍率变更为什么没有下发。
@@ -6553,15 +6557,53 @@ void GetDLSSFrameJitter(
     const bool noJitter = runtimeNoJitter;
 #endif
 
-    if(noJitter)
+    if(noJitter || g_denoiserMode.load(std::memory_order_relaxed) == DENOISER_MODE_OFF)
     {
         outX = 0.0f;
         outY = 0.0f;
         return;
     }
 
-    constexpr uint32_t PHASE_COUNT =
-        32u;
+    // 2026-12-11 RR 画质包: 按当前超分倍率动态计算 Halton 相位周期（NVIDIA DLSS-RR
+    // 官方推荐 N = ceil(8 * scale^2)）：
+    //   1.0x(DLAA)->16, 1.5x(Quality)->18, 1.72x(Balanced)->24,
+    //   2.0x(Perf)->32, 3.0x(Ultra Perf)->72。
+    // 全管线 C++ / GLSL 均经 CameraUBO.cloudLightParams.xy 消费此单一真源。
+    float scale = 1.0f;
+    if(g_dlssOutputWidth > 0u && g_rtOutputWidth > 0u &&
+       g_dlssOutputHeight > 0u && g_rtOutputHeight > 0u)
+    {
+        const float sx = static_cast<float>(g_dlssOutputWidth) /
+            static_cast<float>(g_rtOutputWidth);
+        const float sy = static_cast<float>(g_dlssOutputHeight) /
+            static_cast<float>(g_rtOutputHeight);
+        scale = std::max(1.0f, std::max(sx, sy));
+    }
+    else
+    {
+        const int customPct = g_customUpscalePercent.load(std::memory_order_relaxed);
+        if(customPct >= 33 && customPct <= 100)
+        {
+            scale = 100.0f / static_cast<float>(customPct);
+        }
+        else
+        {
+            const int mode = (g_upscalerMode.load(std::memory_order_relaxed) == 1)
+                ? g_srMode.load(std::memory_order_relaxed)
+                : g_rrMode.load(std::memory_order_relaxed);
+            scale = (mode == 4) ? 3.0f
+                  : (mode == 0) ? 2.0f
+                  : (mode == 1) ? 1.724f
+                  : (mode == 2) ? 1.5f
+                                : 1.0f;
+        }
+    }
+
+    const uint32_t PHASE_COUNT = std::clamp(
+        static_cast<uint32_t>(std::ceil(8.0f * scale * scale)),
+        16u,
+        128u
+    );
 
     const uint32_t sequenceIndex =
         (frameIndex % PHASE_COUNT) +

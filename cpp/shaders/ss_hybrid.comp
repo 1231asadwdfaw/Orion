@@ -127,12 +127,21 @@ vec2 ssBlueNoiseR2(uint index)
     return fract(vec2(float(index) / g, float(index) / (g * g)));
 }
 
+#ifndef BLUENOISE_64_CYCLE_DECORR
+#define BLUENOISE_64_CYCLE_DECORR 1
+#endif
 float ssBlueNoiseSample(uvec2 pixelIdx, uint temporalIdx, uint seedIndex)
 {
     const uvec2 seedOffset =
         uvec2(ssBlueNoiseR2(seedIndex) * vec2(128.0));
+#if BLUENOISE_64_CYCLE_DECORR
+    const uint cycle = temporalIdx >> 6u;
+    const uint x = (pixelIdx.x + seedOffset.x + cycle * 47u) & 127u;
+    const uint y = (pixelIdx.y + seedOffset.y + cycle * 79u) & 127u;
+#else
     const uint x = (pixelIdx.x + seedOffset.x) & 127u;
     const uint y = (pixelIdx.y + seedOffset.y) & 127u;
+#endif
     const uint layer = temporalIdx & 63u;
     const uint byteIndex = 16384u * layer + 128u * y + x;
     const uint word = blueNoise.words[byteIndex >> 2u];

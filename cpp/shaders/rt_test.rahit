@@ -84,6 +84,10 @@ const uint RT_PURPOSE_GLASS_VISIBILITY = 5u;
 #ifndef GI_CLEAR_GLASS_VISIBILITY_AS_AIR
 #define GI_CLEAR_GLASS_VISIBILITY_AS_AIR 1
 #endif
+#ifndef ORION_TRANSLUCENT_REFRACT_CAUSTICS
+// 2026-12-06 半透明体（清玻璃/染色玻璃/冰/史莱姆/蜂蜜）太阳光学折射焦散投影总闸
+#define ORION_TRANSLUCENT_REFRACT_CAUSTICS 1
+#endif
 const uint RT_PURPOSE_PRIMARY_SKY       = 7u;
 // 2026-10-25 阶段 D：主射线透射段（单条射线 + any-hit 逐面累乘）。
 const uint RT_PURPOSE_PRIMARY_TRANSMISSION = 8u;
@@ -293,6 +297,7 @@ layout(binding = 2, set = 0) uniform CameraProperties {
 #include "wind_common.glsl"
 
 layout(binding = 3, set = 0) uniform sampler2D blockAtlas;
+layout(binding = 4, set = 0) uniform sampler2D normalAtlas;
 // 2026-10-06：实体纹理槽 16 → 32（与 rt_test.rchit / VulkanCore 的
 // ENTITY_RT_TEXTURE_SLOT_COUNT 必须一致）。any-hit 的 alpha 测试也要能看到
 // 全部槽，否则新槽位上的实体几何会被当成"全不透明"。
@@ -819,7 +824,10 @@ void main() {
        !isVoxyAnyHit &&
        entityTextureSlot == 0u &&
        particleTextureSlot == 0u &&
-       materialId >= 2.0 && materialId < 2.05)
+       materialId >= 2.0 && materialId < 2.05 &&
+       !(ORION_TRANSLUCENT_REFRACT_CAUSTICS != 0 &&
+         payload.pomSelfShadow > 1.5 &&
+         cam.waterWaveParams.w > 0.01))
     {
         const vec3 visVertexColorRgb =
             vec3(v0.r, v0.g, v0.b) * barycentrics.x +
@@ -953,8 +961,9 @@ void main() {
         // instead of turning every surviving texel into an opaque card.
         uint coverageSeed =
             gl_LaunchIDEXT.x * 0x9E3779B9u ^
-            gl_LaunchIDEXT.y * 0x85EBCA6Bu ^
-            uint(gl_PrimitiveID) * 0xC2B2AE35u;
+            gl_LaunchIDEXT.y * 0x85EBCA6Bu;
+        // Weather rebuilds reorder the quads. Keep coverage stable across
+        // those rebuilds so the temporal filter sees no new random pattern.
         coverageSeed ^= coverageSeed >> 16u;
         coverageSeed *= 0x7FEB352Du;
         coverageSeed ^= coverageSeed >> 15u;
@@ -1285,7 +1294,10 @@ if(
         // A/B：-DGI_CLEAR_GLASS_VISIBILITY_AS_AIR=0 逐位回到旧档。
         // =====================================================
         if(materialId < 2.05 &&
-            glassVertexFactorIsFaceShade(vertexColor.rgb))
+            glassVertexFactorIsFaceShade(vertexColor.rgb) &&
+            !(ORION_TRANSLUCENT_REFRACT_CAUSTICS != 0 &&
+              payload.pomSelfShadow > 1.5 &&
+              cam.waterWaveParams.w > 0.01))
         {
             ignoreIntersectionEXT;
             return;
@@ -1462,8 +1474,23 @@ if(
             }
 #endif
 
-            payload.albedoPacked = packAlbedoUnorm(unpackAlbedoUnorm(payload.albedoPacked) * (
-                visSheetTransmission));
+            const vec3 prevTrans = unpackAlbedoUnorm(payload.albedoPacked);
+            if(ORION_TRANSLUCENT_REFRACT_CAUSTICS != 0 &&
+               payload.pomSelfShadow > 1.5 &&
+               cam.waterWaveParams.w > 0.01)
+            {
+                const bool isClearGlassBody =
+                    (materialId < 2.05) &&
+                    glassVertexFactorIsFaceShade(vertexColor.rgb);
+                const vec3 baseTrans = isClearGlassBody
+                    ? vec3(0.76)
+                    : visSheetTransmission;
+                payload.albedoPacked = packAlbedoUnorm(prevTrans * baseTrans);
+            }
+            else
+            {
+                payload.albedoPacked = packAlbedoUnorm(prevTrans * visSheetTransmission);
+            }
         }
 
 

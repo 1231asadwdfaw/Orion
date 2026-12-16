@@ -1,0 +1,2484 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+
+// ============================================================================
+// Hardcore Mode Translucent Caustics v2 — Pure Flat-Cube Enhanced (2026-12-14)
+//
+// 100% deterministic, 100% world-locked, zero wobble, zero flicker, funcArr=0.
+// Single full-screen pass writing directly into k2DirectImage (binding 7).
+//
+// Upgrades over Standard Mode:
+//   1) 12-hop deep glass <-> air <-> glass multi-branch traversal + 2-bounce
+//      L-corner external Fresnel mirror reflections (Mirror X / Z / XZ).
+//   2) True physical 3-wavelength R/G/B refractive dispersion (exact separate
+//      iorR / iorG / iorB Snell & TIR boundary traces on glass & Ice 90-deg
+//      prisms — razor-sharp crystal rainbow edges, zero screen-shift jitter).
+//   3) Full Local-Light Block Caustics (Glowstone / Sea Lantern / Torch / Lava
+//      / Held Dynamic Light): Top-2 lights x (Direct + Method-of-Images Mirror
+//      X/Z TIR + Outer Wall Mirror Reflection) solved via exact 2x2 LM Shooting
+//      SMS with finite-distance parallax Jacobian J = E^T (dd + (1/r) dp).
+//   4) Exact Direct +L TIR hollow shadow carving matching rt_test_translucent.rahit
+//      (deep blue-gray crystal shadows + crisp sunlit holes + cloud preservation).
+//
+// Modes:
+//   Mode 2 (1 WG):      Collect <= 64 nearby VLI local + dynamic lights.
+//   Mode 0 (full scr):  Pure-flat 12-hop spectral sun + top-2 local LM-SMS
+//                       directly updating k2DirectImage (binding 7).
+// ============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// 2026-12-16: Rolled back TC_LOCAL_TILE_GLASS_OPT to 0 (2x2 probe pre-screen caused
+// caustic edge flicker at 707x400 + Halton jitter when narrow glass caustics landed between
+// even-even probes). TC_PERF_HARDEN_OPT=1 remains active (lossless hardware cull + 16x16 sun mask).
+#ifndef TC_LOCAL_TILE_GLASS_OPT
+#define TC_LOCAL_TILE_GLASS_OPT 0
+#endif
+#ifndef TC_SUBTILE_LOSSLESS_OPT
+#define TC_SUBTILE_LOSSLESS_OPT 1
+#endif
+// 2026-12-16 Arch Opt (Pure Single-Frame, Zero Temporal, Zero 2x2 Flicker):
+// Mode 5 forward-projects sunlit glass hits onto 64x36 conservative screen tile masks;
+// Mode 2 collects exact 1-block-precision per-section optical-lens AABBs (VLI emitterWords[3])
+// and filters out local lights with no glass in reach; Mode 0 computes per-tile 3D AABB
+// to skip glass-free tiles & compact the 64-light list to only tile-reachable lights (0 = rollback).
+#ifndef TC_ARCH_FORWARD_TILE_AABB_OPT
+#define TC_ARCH_FORWARD_TILE_AABB_OPT 1
+#endif
+// 2026-12-16 Round 2 Exact Optics Opt (100% lossless, zero temporal):
+// 1) Parallel-slab / zero-TIR spectral short-circuit in traceSpectralEntry12Hop (Snell's law:
+//    parallel planes have zero angular dispersion; skip R & B trees unless TIR or 90-deg corner hit).
+// 2) Same-side mirror-plane check in findLocalMirrorImageSeed (light & receiver on opposite sides
+//    of a mirror plane cannot physically reflect into each other).
+#ifndef TC_EXACT_SPECTRAL_SHORTCIRCUIT_OPT
+#define TC_EXACT_SPECTRAL_SHORTCIRCUIT_OPT 1
+#endif
+// 2026-12-16 Batch 4 Exact Ray-vs-Glass-AABB Pre-Check (100% lossless, zero temporal):
+// Mode 5/2 moved to translucent_caustic_prep.comp; Mode 0 loads <=125 exact 1-block
+// optical-lens AABBs (zero overflow!) into shared memory, computes 128-bit per-tile
+// Minkowski-swept sun masks & local-glass mask in parallel, and rejects rays that miss
+// all glass AABBs via pure shared-memory slab tests BEFORE shooting rayQueryEXT.
+#ifndef TC_EXACT_RAY_AABB_PRECHECK_OPT
+#define TC_EXACT_RAY_AABB_PRECHECK_OPT 1
+#endif
+#if TC_SUBTILE_LOSSLESS_OPT || TC_ARCH_FORWARD_TILE_AABB_OPT
+shared vec4 s_locPosRange[64];
+shared float s_locPower[64];
+#endif
+#if TC_ARCH_FORWARD_TILE_AABB_OPT
+shared vec4 s_glassMin[128];
+shared vec4 s_glassMax[128];
+shared uint s_tileMinX;
+shared uint s_tileMinY;
+shared uint s_tileMinZ;
+shared uint s_tileMaxX;
+shared uint s_tileMaxY;
+shared uint s_tileMaxZ;
+shared uint s_tileHasNearPx;
+shared uint s_tileHasNearGlass;
+shared uint s_tileLightCount;
+shared uint s_tileLightIdx[64];
+#if TC_EXACT_RAY_AABB_PRECHECK_OPT
+shared uint s_allMinX;
+shared uint s_allMinY;
+shared uint s_allMinZ;
+shared uint s_allMaxX;
+shared uint s_allMaxY;
+shared uint s_allMaxZ;
+shared uint s_tileHasAnyPx;
+// 5 x 128-bit masks (4 uints each): 0..3=SunDirect, 4..7=SunX, 8..11=SunZ, 12..15=SunXZ, 16..19=Local
+shared uint s_tileMasks[20];
+vec3 g_covMin;
+vec3 g_covMax;
+bool g_glassOverflow;
+#endif
+#endif
+#if TC_LOCAL_TILE_GLASS_OPT
+#if TC_SUBTILE_LOSSLESS_OPT
+shared uint s_wgMaskX;
+shared uint s_wgMaskZ;
+shared uint s_wgMaskXZ;
+shared uint s_wgMaskIce;
+shared uint s_wgMaskLocal;
+
+uint tcSubtileHaloBits(uvec2 lid)
+{
+    const uint sx = lid.x >> 2u;
+    const uint sy = lid.y >> 2u;
+    const uint lx = lid.x & 3u;
+    const uint ly = lid.y & 3u;
+    uint xMask = 1u << sx;
+    if(lx == 0u && sx > 0u) xMask |= (1u << (sx - 1u));
+    if(lx == 2u && sx < 3u) xMask |= (1u << (sx + 1u));
+    uint bits = xMask << (sy * 4u);
+    if(ly == 0u && sy > 0u) bits |= (xMask << ((sy - 1u) * 4u));
+    if(ly == 2u && sy < 3u) bits |= (xMask << ((sy + 1u) * 4u));
+    return bits;
+}
+#else
+shared uint s_wgDeflectGlassHit;
+shared uint s_wgLocalGlassHit;
+#endif
+#endif
+
+layout(binding = 0, set = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(binding = 1, set = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(std430, binding = 2, set = 0) readonly buffer SectionVertexAddressBuffer
+{
+    uvec4 vertexAddresses[];
+} sectionVertexAddressBuffer;
+
+layout(binding = 3, set = 0) uniform sampler2D blockAtlas;
+
+struct MatReuseRec
+{
+    uvec4 a;
+    uvec4 b;
+};
+
+layout(std430, binding = 5, set = 0) readonly buffer MatReuseSSBO
+{
+    MatReuseRec matReuseRecords[];
+};
+
+layout(binding = 7, set = 0, rgba16f) uniform image2D k2DirectImage;
+
+layout(std430, binding = 8, set = 0) readonly buffer PageTable
+{
+    uint words[];
+} vliPageTableBuffer;
+
+layout(std430, binding = 10, set = 0) readonly buffer VPTEmitterIndexPagesBuffer
+{
+    uint words[];
+} vptEmitterIndexPagesBuffer;
+
+struct CausticLocalLight
+{
+    vec4 posRange;
+    vec4 colorPower;
+    uvec4 meta;
+    uvec4 dirMask;
+};
+
+// 2026-12-16 Single-Digit FPS Fix: Hardware entity cull (0x40), rqGuard<=32,
+// 16x16 dilated sun glass coarse mask + sunHasIceFlag + exact flat-cube LM-SMS caps.
+// Set 0 to roll back completely.
+#ifndef TC_PERF_HARDEN_OPT
+#define TC_PERF_HARDEN_OPT 1
+#endif
+
+#if TC_PERF_HARDEN_OPT
+const uint TC_WORLD_CULL_MASK = 0x40u; // Static world + glass + water only (hardware-culls Entity/Particle/Hand/LocalPlayer)
+const uint TC_RQ_GUARD_MAX = 32u;
+#else
+const uint TC_WORLD_CULL_MASK = 0xcfu;
+#endif
+
+layout(std430, binding = 11, set = 0) coherent buffer CausticLightListSSBO
+{
+    uint lightCount;
+    uint sunActiveCount;
+    int sunOriginU;
+    int sunOriginV;
+    uint sunCoarseMask[8]; // 16x16 dilated 3x3 coarse sun glass mask (reuses cdf[0..7], cleared by header fill)
+    uint sunHasIceFlag;    // 1 if any Mode-5 glass hit had profile==2 ice (reuses cdf[8])
+    uint tileMaskX[72];    // 64x36 conservative forward-projected screen tiles for Mirror-X sun (cdf[9..80])
+    uint tileMaskZ[72];    // 64x36 conservative forward-projected screen tiles for Mirror-Z sun (cdf[81..152])
+    uint tileMaskXZ[72];   // 64x36 conservative forward-projected screen tiles for Mirror-XZ sun (cdf[153..224])
+    uint tileMaskIce[72];  // 64x36 conservative forward-projected screen tiles for Ice prism sun (cdf[225..296])
+    uint tileProjOverflow; // bits 0..3 = X/Z/XZ/Ice near-camera fallback; bit 4 = glassBox overflow/legacy (cdf[297])
+    uint glassBoxCount;    // exact world-space optical-lens AABB count <= 128 (cdf[298])
+    uint cdfPad[725];      // 8+1+288+2+725 = 1024 uints (exact TC_LIGHT_LIST_HEADER_CLEAR_BYTES match)
+    uint sunCellMask[128];
+    vec4 glassBoxMin[128]; // reuses sunActiveCells[0..511] (unused in Pure-Flat Mode 0)
+    vec4 glassBoxMax[128]; // reuses sunActiveCells[512..1023]
+    uint sunActiveCellsPad[3072];
+    CausticLocalLight lights[1024];
+    uvec4 indirectCmds[5];
+    uvec4 persistentState;
+} causticLights;
+
+struct TcDynamic
+{
+    vec4 posEmission;
+    uvec4 meta;
+};
+
+layout(std430, binding = 16, set = 0) readonly buffer TcDynamicLights
+{
+    uvec4 header;
+    TcDynamic lights[];
+} tcDynamic;
+
+layout(push_constant) uniform PushConstants
+{
+    uint fullW;
+    uint fullH;
+    uint halfW;
+    uint halfH;
+    uint matReuseSlots;
+    uint hasNormalAtlas;
+    float strength;
+    float emitterExtent;
+} pc;
+
+struct CausticVert48
+{
+    float x, y, z;
+    float u, v;
+    float r, g, b, a;
+    float materialId;
+    float pad1;
+    float pad2;
+};
+
+struct CausticVert32
+{
+    float x, y, z;
+    float u, v;
+    uint color;
+    float materialId;
+    float pad2;
+};
+
+layout(buffer_reference, scalar) readonly buffer CausticVertices48
+{
+    CausticVert48 v[];
+};
+
+layout(buffer_reference, scalar) readonly buffer CausticVertices32
+{
+    CausticVert32 v[];
+};
+
+#include "glass_tint_common.glsl"
+#include "transparent_profile_common.glsl"
+#include "glass_dielectric_common.glsl"
+#include "local_light_profile.glsl"
+
+const uint TC_SBT_ALPHA = 2u;
+const uint TC_SBT_WATER = 3u;
+const uint VLI_PAGE_TABLE_CAPACITY = 8192u;
+const uint VPT_EMITTER_HEADER_WORDS = 4u;
+const uint VLI_SOURCE_WORDS = 4096u;
+const uint VPT_EMITTER_PAGE_WORDS = VPT_EMITTER_HEADER_WORDS + VLI_SOURCE_WORDS;
+const float VPT_LOCAL_MAX_DISTANCE = 30.0;
+const float VPT_LOCAL_FADE_START_FRACTION = 0.40;
+const uint TC_LOCAL_COLLECT_MAX = 64u;
+
+const float SOLAR_LATITUDE_35_SIN = 0.57357643635;
+const float SOLAR_LATITUDE_35_COS = 0.81915204429;
+const float TIME_DRIVEN_SUN_NOON_SCALE = 1.22077458876;
+const float SUN_CELL_SIZE = 1.5;
+
+// Physical lead-crystal / flint-glass dispersion offsets (R bends less, B bends more)
+const float GLASS_DISP_R = -0.026;
+const float GLASS_DISP_B =  0.030;
+const float ICE_IOR_R    =  1.296;
+const float ICE_IOR_G    =  1.309;
+const float ICE_IOR_B    =  1.324;
+
+bool tcLens(uint group, float materialId)
+{
+    return group == TC_SBT_ALPHA && materialId >= 1.95 && materialId < 2.5;
+}
+
+uint vliHash32(ivec3 c)
+{
+    uint h = uint(c.x) * 0x8da6b343u;
+    h ^= uint(c.y) * 0xd8163841u;
+    h ^= uint(c.z) * 0xcb1ab31fu;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return h;
+}
+
+bool vliLookupSectionPage(ivec3 sectionCoord, out uint pageIndex)
+{
+    uint slot = vliHash32(sectionCoord) & (VLI_PAGE_TABLE_CAPACITY - 1u);
+    for(uint probe = 0u; probe < 64u; ++probe)
+    {
+        const uint base = slot * 4u;
+        const uint pagePlusOne = vliPageTableBuffer.words[base + 3u];
+        if(pagePlusOne == 0u)
+        {
+            pageIndex = 0u;
+            return false;
+        }
+        if(int(vliPageTableBuffer.words[base + 0u]) == sectionCoord.x &&
+           int(vliPageTableBuffer.words[base + 1u]) == sectionCoord.y &&
+           int(vliPageTableBuffer.words[base + 2u]) == sectionCoord.z)
+        {
+            pageIndex = pagePlusOne - 1u;
+            return true;
+        }
+        slot = (slot + 1u) & (VLI_PAGE_TABLE_CAPACITY - 1u);
+    }
+    pageIndex = 0u;
+    return false;
+}
+
+int vliFloorDiv(int value, int divisor)
+{
+    return value >= 0 ? value / divisor : -((-value + divisor - 1) / divisor);
+}
+
+vec2 getDLSSFrameJitter(uint frameIndex)
+{
+    return (frameIndex == cam.frameCount) ? cam.cloudLightParams.xy : cam.historyParams.xy;
+}
+
+vec3 ptOctDecode(vec2 e)
+{
+    vec3 n = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if(n.z < 0.0)
+    {
+        vec2 sgn = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * sgn;
+    }
+    return normalize(n);
+}
+
+vec3 unpackAlbedo(uint p)
+{
+    return unpackUnorm4x8(p).rgb;
+}
+
+void buildOrthonormalBasis(vec3 n, out vec3 t, out vec3 b)
+{
+    const vec3 up = (abs(n.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    t = normalize(cross(up, n));
+    b = cross(n, t);
+}
+
+float exactDielectricFresnel(float cosI, float etaI, float etaT)
+{
+    cosI = clamp(cosI, 0.0, 1.0);
+    const float sinI2 = max(1.0 - cosI * cosI, 0.0);
+    const float eta = etaI / max(etaT, 1.0e-5);
+    const float sinT2 = eta * eta * sinI2;
+    if(sinT2 >= 1.0) return 1.0;
+    const float cosT = sqrt(max(1.0 - sinT2, 0.0));
+    const float rs = (etaI * cosI - etaT * cosT) / max(etaI * cosI + etaT * cosT, 1.0e-6);
+    const float rp = (etaT * cosI - etaI * cosT) / max(etaT * cosI + etaI * cosT, 1.0e-6);
+    return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
+}
+
+float getTransparentProfileTransmissionAnyHit(uint transparentProfile)
+{
+    if(transparentProfile == 1u) return 0.06;
+    if(transparentProfile == 2u) return 0.55;
+    if(transparentProfile == 3u) return 0.45;
+    if(transparentProfile == 4u) return 0.32;
+    return 1.0;
+}
+
+vec3 glassSheetTransmissionScalarF(vec3 transmissionColor, float cosTheta)
+{
+    const float x = 1.0 - clamp(cosTheta, 0.0, 1.0);
+    const float x2 = x * x;
+    const float fresnel = 0.04 + 0.96 * (x2 * x2) * x;
+    const float oneMinusF = 1.0 - fresnel;
+    const vec3 a = clamp(transmissionColor, vec3(0.0), vec3(1.0));
+    const vec3 denom = max(vec3(1.0) - (fresnel * fresnel) * (a * a), vec3(1.0e-6));
+    return (oneMinusF * oneMinusF) * a / denom;
+}
+
+float localLightIntensity()
+{
+    const float user = uintBitsToFloat(cam.historyPadding1) - 1.0;
+    return (user >= 0.0 && user <= 16.0) ? user : 1.0;
+}
+
+float vptLocalLightRangeScale()
+{
+    const float user = cam.rainWallParams1.w;
+    return (user >= 0.05 && user <= 8.0) ? user : 1.0;
+}
+
+float vptLocalLightRange(uint typeCode, float emissionLevel)
+{
+    const float base = localLightProfileBaseRange(typeCode, emissionLevel);
+    return clamp(base * vptLocalLightRangeScale(), 1.5, VPT_LOCAL_MAX_DISTANCE);
+}
+
+float vptLocalLightRangeFade(float distanceToLight, uint typeCode, float emissionLevel)
+{
+    const float range = vptLocalLightRange(typeCode, emissionLevel);
+    return 1.0 - smoothstep(
+        range * VPT_LOCAL_FADE_START_FRACTION,
+        range,
+        distanceToLight);
+}
+
+vec3 getTimeDrivenSunDirection3D()
+{
+    if(abs(cam.weatherParams.z - 3.0) < 0.25)
+    {
+        return vec3(0.0, 1.0, 0.0);
+    }
+    const float TWO_PI = 6.28318530718;
+    const float dayAngle = fract(cam.historyParams.w) * TWO_PI;
+    return normalize(vec3(
+        cos(dayAngle),
+        SOLAR_LATITUDE_35_COS * sin(dayAngle),
+        SOLAR_LATITUDE_35_SIN * sin(dayAngle)
+    ));
+}
+
+vec3 evalSunCausticRadiance(vec3 sunL)
+{
+    const float sunElev = clamp(sunL.y, 0.0, 1.0);
+    const vec3 sunWarm = mix(vec3(1.0, 0.56, 0.24), vec3(1.0, 0.98, 0.95), smoothstep(0.03, 0.38, sunElev));
+    const float weatherAtten = mix(1.0, 0.10, clamp(cam.weatherParams.x, 0.0, 1.0));
+    return sunWarm * (3.2 * TIME_DRIVEN_SUN_NOON_SCALE * sunElev * weatherAtten);
+}
+
+void causticLoadVertex(
+    uint64_t rawAddr,
+    uint stride,
+    uint index,
+    mat4x3 o2w,
+    out vec3 pos,
+    out vec2 uv,
+    out vec4 col,
+    out float matId)
+{
+    if(stride == 32u)
+    {
+        const CausticVert32 pv = CausticVertices32(rawAddr).v[index];
+        pos = o2w * vec4(pv.x, pv.y, pv.z, 1.0);
+        uv = vec2(pv.u, pv.v);
+        col = vec4(
+            float(pv.color & 0xFFu) / 255.0,
+            float((pv.color >> 8u) & 0xFFu) / 255.0,
+            float((pv.color >> 16u) & 0xFFu) / 255.0,
+            float((pv.color >> 24u) & 0xFFu) / 255.0
+        );
+        matId = pv.materialId;
+    }
+    else
+    {
+        const CausticVert48 pv = CausticVertices48(rawAddr).v[index];
+        pos = o2w * vec4(pv.x, pv.y, pv.z, 1.0);
+        uv = vec2(pv.u, pv.v);
+        col = vec4(pv.r, pv.g, pv.b, pv.a);
+        matId = pv.materialId;
+    }
+}
+
+bool loadRayQueryTriangleFast(
+    in rayQueryEXT rq,
+    vec3 rayDir,
+    out vec3 outPos,
+    out vec3 outGeoN,
+    out vec3 outOutN,
+    out bool outEntering,
+    out vec2 outUv,
+    out vec4 outInterpCol,
+    out float outMatId)
+{
+    const float hitT = rayQueryGetIntersectionTEXT(rq, true);
+    const uint instanceIdx =
+        uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true)) +
+        uint(rayQueryGetIntersectionGeometryIndexEXT(rq, true));
+    const uvec4 sec = sectionVertexAddressBuffer.vertexAddresses[instanceIdx];
+    const uint64_t rawAddr = packUint2x32(sec.xy);
+    if(rawAddr == 0ul) return false;
+
+    const bool indexedQuads = (sec.w & 1u) != 0u;
+    const uint stride = sec.w & ~1u;
+    const uint primId = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    uint i0, i1, i2;
+    if(indexedQuads)
+    {
+        const uint qb = (primId >> 1u) * 4u;
+        i0 = qb;
+        if((primId & 1u) == 0u) { i1 = qb + 1u; i2 = qb + 2u; }
+        else                    { i1 = qb + 2u; i2 = qb + 3u; }
+    }
+    else
+    {
+        i0 = primId * 3u;
+        i1 = i0 + 1u;
+        i2 = i0 + 2u;
+    }
+
+    const mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+    vec3 p0, p1, p2;
+    vec2 uv0, uv1, uv2;
+    vec4 c0, c1, c2;
+    float m0, m1, m2;
+    causticLoadVertex(rawAddr, stride, i0, o2w, p0, uv0, c0, m0);
+    causticLoadVertex(rawAddr, stride, i1, o2w, p1, uv1, c1, m1);
+    causticLoadVertex(rawAddr, stride, i2, o2w, p2, uv2, c2, m2);
+
+    const vec2 b2 = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    const vec3 bary = vec3(1.0 - b2.x - b2.y, b2.x, b2.y);
+
+    const vec3 rawCross = cross(p1 - p0, p2 - p0);
+    const float nLen2 = dot(rawCross, rawCross);
+    if(nLen2 <= 1.0e-12) return false;
+    outOutN = rawCross * inversesqrt(nLen2);
+    outEntering = (dot(outOutN, rayDir) < 0.0);
+    outGeoN = outEntering ? outOutN : -outOutN;
+
+    outPos = p0 * bary.x + p1 * bary.y + p2 * bary.z;
+    const vec2 rawUv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+    const vec2 smin = min(uv0, min(uv1, uv2));
+    const vec2 smax = max(uv0, max(uv1, uv2));
+    const vec2 rawSpan = max(smax - smin, vec2(0.0));
+    const vec2 texel = 1.0 / max(vec2(textureSize(blockAtlas, 0)), vec2(1.0));
+    const vec2 ctr = (smin + smax) * 0.5;
+    const vec2 inset = min(texel * 0.5, rawSpan * 0.499);
+    outUv = clamp(rawUv, min(smin + inset, ctr), max(smax - inset, ctr));
+
+    outInterpCol = c0 * bary.x + c1 * bary.y + c2 * bary.z;
+    outMatId = m0 * bary.x + m1 * bary.y + m2 * bary.z;
+    return hitT > 0.0;
+}
+
+vec3 tcTransmission(int profile, vec3 col, vec2 uv)
+{
+    if(profile == 0 && glassVertexFactorIsFaceShade(col))
+    {
+        return vec3(1.0);
+    }
+    const vec3 tex = textureLod(blockAtlas, uv, 0.0).rgb;
+    if(profile == 0)
+    {
+        return clamp(vptSaturateGlassTransmission(glassPaneTransmissionColor(tex, col)), vec3(0.04), vec3(1.0));
+    }
+    const float weight = (profile == 1) ? 0.14 : ((profile == 2) ? 0.72 : ((profile == 3) ? 0.58 : 0.46));
+    return weight * clamp(tex / max(max(tex.r, max(tex.g, tex.b)), 0.01), vec3(0.05), vec3(1.0));
+}
+
+// Reproduces K2-SUN's straight-line unrefracted rahit transmittance along +sunL
+vec3 traceStraightRahitTrans(vec3 startPos, vec3 sunL)
+{
+    vec3 pos = startPos;
+    vec3 trans = vec3(1.0);
+    uint faceOrd = 0u;
+
+    for(int step = 0; step < 10; ++step)
+    {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, TC_WORLD_CULL_MASK, pos, 0.002, sunL, 96.0);
+#if TC_PERF_HARDEN_OPT
+        uint rqGuard = 0u;
+        while(rayQueryProceedEXT(rq) && rqGuard++ < TC_RQ_GUARD_MAX)
+#else
+        while(rayQueryProceedEXT(rq))
+#endif
+        {
+            if(rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+            const uint gr = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, false);
+            if(gr <= TC_SBT_WATER) rayQueryConfirmIntersectionEXT(rq);
+        }
+        if(rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        {
+            return trans;
+        }
+        const uint gHit = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+        if(gHit != TC_SBT_ALPHA) return vec3(0.0);
+
+        vec3 hP, hN, hOutN;
+        vec2 hUv;
+        vec4 hCol;
+        float hMatId;
+        bool hEntering;
+        if(!loadRayQueryTriangleFast(rq, sunL, hP, hN, hOutN, hEntering, hUv, hCol, hMatId) ||
+           !tcLens(gHit, hMatId))
+        {
+            return vec3(0.0);
+        }
+
+        const bool isExitFace = (faceOrd & 1u) == 0u;
+        ++faceOrd;
+        if(isExitFace)
+        {
+            const bool isClearBody = (hMatId < 2.05) && glassVertexFactorIsFaceShade(hCol.rgb);
+            if(isClearBody)
+            {
+                if(cam.glassCausticParams.x > 0.5) trans *= vec3(0.76);
+            }
+            else
+            {
+                const vec3 texRgb = textureLod(blockAtlas, hUv, 0.0).rgb;
+                const vec3 tint = vptSaturateGlassTransmission(
+                    clamp(glassPaneTransmissionColor(texRgb, hCol.rgb), vec3(0.0), vec3(1.0)));
+                const float cosTheta = clamp(abs(dot(hN, sunL)), 0.0, 1.0);
+                const uint prof = getTransparentProfileFromRawMaterialId(hMatId);
+                trans *= glassSheetTransmissionScalarF(tint, cosTheta) *
+                         getTransparentProfileTransmissionAnyHit(prof);
+            }
+        }
+        if(max(trans.r, max(trans.g, trans.b)) < 0.01) return vec3(0.0);
+        pos = hP + sunL * 0.004;
+    }
+    return trans;
+}
+
+// ============================================================================
+// 12-Hop Deep Pure-Flat Glass-Tree Multi-Bounce Tracer (wavelength-specific)
+// Supports arbitrary glass <-> air <-> glass branch chains, internal TIR, and
+// optional secondary external reflection in air (for L-corner Mirror XZ).
+// ============================================================================
+vec3 traceGlassTree12Hop(
+    vec3 startPos,
+    vec3 startDir,
+    bool startInside,
+    float startIor,
+    bool startIsClear,
+    vec3 startTrans,
+    vec3 startThru,
+    float iorShift,
+    vec3 sunL,
+    float alignCosMin,
+    bool allowAirExtRefl,
+    int maxHops,
+    vec3 refEntryN,
+    out int outTirCount,
+    out bool outHadPrismDisp)
+{
+    vec3 currPos = startPos;
+    vec3 currDir = normalize(startDir);
+    bool insideGlass = startInside;
+    float currIor = startIor;
+    bool currIsClear = startIsClear;
+    vec3 currTrans = startTrans;
+    vec3 thru = startThru;
+    outTirCount = 0;
+    outHadPrismDisp = false;
+
+    for(int hop = 0; hop < maxHops; ++hop)
+    {
+        if(max(thru.r, max(thru.g, thru.b)) < 0.004)
+        {
+            return vec3(0.0);
+        }
+
+        const float maxT = insideGlass ? 18.0 : 96.0;
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, TC_WORLD_CULL_MASK, currPos, 0.002, currDir, maxT);
+#if TC_PERF_HARDEN_OPT
+        uint rqGuard = 0u;
+        while(rayQueryProceedEXT(rq) && rqGuard++ < TC_RQ_GUARD_MAX)
+#else
+        while(rayQueryProceedEXT(rq))
+#endif
+        {
+            if(rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+            const uint gr = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, false);
+            if(gr <= TC_SBT_WATER) rayQueryConfirmIntersectionEXT(rq);
+        }
+
+        if(rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        {
+            if(!insideGlass && dot(currDir, sunL) > alignCosMin)
+            {
+                return thru;
+            }
+            return vec3(0.0);
+        }
+
+        const uint gHit = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+        if(gHit != TC_SBT_ALPHA)
+        {
+            return vec3(0.0);
+        }
+
+        vec3 wP, wN, wOutN;
+        vec2 wUv;
+        vec4 wCol;
+        float wMatId;
+        bool wEntering;
+        if(!loadRayQueryTriangleFast(rq, currDir, wP, wN, wOutN, wEntering, wUv, wCol, wMatId) ||
+           !tcLens(gHit, wMatId))
+        {
+            return vec3(0.0);
+        }
+        if(dot(refEntryN, refEntryN) > 0.5 && abs(dot(wN, refEntryN)) < 0.90)
+        {
+            outHadPrismDisp = true;
+        }
+
+        const float segT = rayQueryGetIntersectionTEXT(rq, true);
+        const int wProfile = int(getTransparentProfileFromRawMaterialId(wMatId));
+        const float wIor = max(glassIorForProfile(wProfile) + iorShift, 1.03);
+        const bool wIsClear = (wProfile == 0 && glassVertexFactorIsFaceShade(wCol.rgb));
+
+        if(insideGlass)
+        {
+            if(wEntering && segT < 0.008)
+            {
+                currIor = wIor;
+                currIsClear = wIsClear;
+                currTrans = tcTransmission(wProfile, wCol.rgb, wUv);
+                currPos = wP - wN * 0.004;
+                continue;
+            }
+            if(!currIsClear && segT > 0.004)
+            {
+                thru *= pow(max(currTrans, vec3(0.04)), vec3(min(segT, 1.8)));
+            }
+            if(segT < 0.004)
+            {
+                currPos = wP - wN * 0.004;
+                continue;
+            }
+
+            const vec3 dExit = refract(currDir, wN, currIor);
+            if(dot(dExit, dExit) <= 1.0e-6)
+            {
+                currDir = normalize(reflect(currDir, wN));
+                currPos = wP + wN * 0.004;
+                ++outTirCount;
+                continue;
+            }
+
+            const float fOut = exactDielectricFresnel(abs(dot(currDir, wN)), currIor, 1.0);
+            thru *= (1.0 - fOut);
+            currDir = normalize(dExit);
+            currPos = wP - wN * 0.004;
+            insideGlass = false;
+            continue;
+        }
+        else
+        {
+            if(!wEntering)
+            {
+                const vec3 dExit = refract(currDir, wN, wIor);
+                if(dot(dExit, dExit) <= 1.0e-6)
+                {
+                    currDir = normalize(reflect(currDir, wN));
+                    currPos = wP + wN * 0.004;
+                    insideGlass = true;
+                    currIor = wIor;
+                    currIsClear = wIsClear;
+                    currTrans = tcTransmission(wProfile, wCol.rgb, wUv);
+                    ++outTirCount;
+                }
+                else
+                {
+                    const float fOut = exactDielectricFresnel(abs(dot(currDir, wN)), wIor, 1.0);
+                    thru *= (1.0 - fOut);
+                    currDir = normalize(dExit);
+                    currPos = wP - wN * 0.004;
+                }
+                continue;
+            }
+
+            // Secondary L-corner external reflection in air (for Mirror XZ double-bounce walls)
+            if(allowAirExtRefl)
+            {
+                const vec3 reflDir = normalize(reflect(currDir, wN));
+                if(dot(reflDir, sunL) > alignCosMin)
+                {
+                    const float fExt2 = exactDielectricFresnel(abs(dot(currDir, wN)), 1.0, wIor);
+                    thru *= fExt2;
+                    currDir = reflDir;
+                    currPos = wP + wN * 0.004;
+                    allowAirExtRefl = false;
+                    continue;
+                }
+            }
+
+            const float fIn = exactDielectricFresnel(abs(dot(currDir, wN)), 1.0, wIor);
+            const vec3 dIn = refract(currDir, wN, 1.0 / wIor);
+            if(dot(dIn, dIn) <= 1.0e-6) return vec3(0.0);
+            thru *= (1.0 - fIn);
+            currDir = normalize(dIn);
+            currPos = wP - wN * 0.004;
+            insideGlass = true;
+            currIor = wIor;
+            currIsClear = wIsClear;
+            currTrans = tcTransmission(wProfile, wCol.rgb, wUv);
+            continue;
+        }
+    }
+    return vec3(0.0);
+}
+
+// Traces exact 3-wavelength physical spectral transmittance (R, G, B) starting from
+// an already-located glass entry face — crisp pure crystal white inside faces,
+// genuine physical rainbow dispersion fringes along TIR/refraction boundaries!
+vec3 traceSpectralEntry12Hop(
+    vec3 entryP,
+    vec3 entryN,
+    vec3 dRev,
+    int profile,
+    bool isClear,
+    vec3 trans,
+    vec3 sunL,
+    float alignCosMin,
+    bool requireTir,
+    int maxHops,
+    bool spectralDisp)
+{
+    const float iorG = max(glassIorForProfile(profile), 1.05);
+    const float dispScale = (profile == 2) ? 0.55 : 1.0;
+    const float dR = GLASS_DISP_R * dispScale;
+    const float dB = GLASS_DISP_B * dispScale;
+
+    vec3 outRgb = vec3(0.0);
+
+    // G channel
+    bool needSpectralRB = spectralDisp;
+    {
+        const float fIn = exactDielectricFresnel(abs(dot(dRev, entryN)), 1.0, iorG);
+        const vec3 dIn = refract(dRev, entryN, 1.0 / iorG);
+        if(dot(dIn, dIn) > 1.0e-6)
+        {
+            int tir = 0;
+            bool hadPrismDisp = false;
+            const vec3 t = traceGlassTree12Hop(
+                entryP - entryN * 0.004, dIn, true, iorG, isClear, trans,
+                vec3(1.0 - fIn), 0.0, sunL, alignCosMin, false, maxHops, entryN, tir, hadPrismDisp);
+            if(!requireTir || tir >= 1)
+            {
+                if(!spectralDisp) return t;
+#if TC_EXACT_SPECTRAL_SHORTCIRCUIT_OPT
+                // Snell's Law on parallel planes: zero TIR & all glass faces parallel to entryN
+                // => R, G, B exit in the identical direction with zero angular dispersion.
+                if(tir == 0 && !hadPrismDisp) return t;
+#endif
+                outRgb.g = t.g;
+            }
+            else
+            {
+                if(!spectralDisp) return vec3(0.0);
+#if TC_EXACT_SPECTRAL_SHORTCIRCUIT_OPT
+                // G underwent zero TIR and zero 90-deg prism corner => R/B cannot magically TIR-reflect to sunL.
+                if(tir == 0 && !hadPrismDisp) return vec3(0.0);
+#endif
+            }
+        }
+        else if(!spectralDisp)
+        {
+            return vec3(0.0);
+        }
+    }
+    if(!needSpectralRB) return outRgb;
+    // R channel (lower IOR -> bends less)
+    {
+        const float iorR = max(iorG + dR, 1.03);
+        const float fIn = exactDielectricFresnel(abs(dot(dRev, entryN)), 1.0, iorR);
+        const vec3 dIn = refract(dRev, entryN, 1.0 / iorR);
+        if(dot(dIn, dIn) > 1.0e-6)
+        {
+            int tir = 0;
+            bool hadPrismDisp = false;
+            const vec3 t = traceGlassTree12Hop(
+                entryP - entryN * 0.004, dIn, true, iorR, isClear, trans,
+                vec3(1.0 - fIn), dR, sunL, alignCosMin, false, maxHops, entryN, tir, hadPrismDisp);
+            if(!requireTir || tir >= 1) outRgb.r = t.r;
+        }
+    }
+    // B channel (higher IOR -> bends more)
+    {
+        const float iorB = iorG + dB;
+        const float fIn = exactDielectricFresnel(abs(dot(dRev, entryN)), 1.0, iorB);
+        const vec3 dIn = refract(dRev, entryN, 1.0 / iorB);
+        if(dot(dIn, dIn) > 1.0e-6)
+        {
+            int tir = 0;
+            bool hadPrismDisp = false;
+            const vec3 t = traceGlassTree12Hop(
+                entryP - entryN * 0.004, dIn, true, iorB, isClear, trans,
+                vec3(1.0 - fIn), dB, sunL, alignCosMin, false, maxHops, entryN, tir, hadPrismDisp);
+            if(!requireTir || tir >= 1) outRgb.b = t.b;
+        }
+    }
+
+    return outRgb;
+}
+
+#if TC_ARCH_FORWARD_TILE_AABB_OPT && TC_EXACT_RAY_AABB_PRECHECK_OPT
+vec3 tcSafeInvDir(vec3 d)
+{
+    return vec3(
+        (abs(d.x) > 1.0e-7) ? (1.0 / d.x) : ((d.x < 0.0) ? -1.0e7 : 1.0e7),
+        (abs(d.y) > 1.0e-7) ? (1.0 / d.y) : ((d.y < 0.0) ? -1.0e7 : 1.0e7),
+        (abs(d.z) > 1.0e-7) ? (1.0 / d.z) : ((d.z < 0.0) ? -1.0e7 : 1.0e7));
+}
+
+bool tcRayHitsAABB(vec3 orig, vec3 invDir, float maxT, vec3 bMin, vec3 bMax, out float outFarT)
+{
+    const vec3 t0 = (bMin - orig) * invDir;
+    const vec3 t1 = (bMax - orig) * invDir;
+    const vec3 tMinV = min(t0, t1);
+    const vec3 tMaxV = max(t0, t1);
+    const float tNear = max(max(tMinV.x, tMinV.y), max(tMinV.z, 0.0));
+    const float tFar  = min(min(tMaxV.x, tMaxV.y), min(tMaxV.z, maxT));
+    outFarT = tFar;
+    return tNear <= tFar;
+}
+
+void tcScanGlassMaskWord(
+    vec3 orig, vec3 invDir, float maxT, uint word, uint baseIdx,
+    inout bool anyHit, inout float maxFarT)
+{
+    uint w = word;
+    while(w != 0u)
+    {
+        const uint b = uint(findLSB(w));
+        w &= (w - 1u);
+        const uint idx = baseIdx + b;
+        float te;
+        if(tcRayHitsAABB(orig, invDir, maxT, s_glassMin[idx].xyz, s_glassMax[idx].xyz, te))
+        {
+            anyHit = true;
+            maxFarT = max(maxFarT, te);
+        }
+    }
+}
+
+bool tcRayPrecheckGlassMask(
+    vec3 rayStart, vec3 dir, float maxT, uvec4 mask, out float outTightMaxT)
+{
+    outTightMaxT = maxT;
+    if(g_glassOverflow) return true;
+    const vec3 rayEnd = rayStart + dir * maxT;
+    if(!all(greaterThanEqual(min(rayStart, rayEnd), g_covMin)) ||
+       !all(lessThanEqual(max(rayStart, rayEnd), g_covMax)))
+    {
+        return true;
+    }
+    if((mask.x | mask.y | mask.z | mask.w) == 0u) return false;
+    const vec3 invDir = tcSafeInvDir(dir);
+    bool anyHit = false;
+    float maxFarT = 0.0;
+    tcScanGlassMaskWord(rayStart, invDir, maxT, mask.x,  0u, anyHit, maxFarT);
+    tcScanGlassMaskWord(rayStart, invDir, maxT, mask.y, 32u, anyHit, maxFarT);
+    tcScanGlassMaskWord(rayStart, invDir, maxT, mask.z, 64u, anyHit, maxFarT);
+    tcScanGlassMaskWord(rayStart, invDir, maxT, mask.w, 96u, anyHit, maxFarT);
+    if(!anyHit) return false;
+    outTightMaxT = min(maxT, maxFarT + 0.05);
+    return true;
+}
+#endif
+
+void evalDirectSunSpectralPath(
+    vec3 recvPos,
+    vec3 recvN,
+    vec3 sunL,
+    int maxHops,
+    bool spectralDisp,
+    out bool outHitGlass,
+    out vec3 outStraightRahitTrans,
+    out vec3 outTrueDirectTrans)
+{
+    outHitGlass = false;
+    outStraightRahitTrans = vec3(1.0);
+    outTrueDirectTrans = vec3(0.0);
+    if(dot(recvN, sunL) <= 0.03) return;
+
+    const vec3 rayStart = recvPos + recvN * 0.005;
+    float rqMaxT = 38.0;
+#if TC_ARCH_FORWARD_TILE_AABB_OPT && TC_EXACT_RAY_AABB_PRECHECK_OPT
+    const uvec4 dirMask = uvec4(s_tileMasks[0], s_tileMasks[1], s_tileMasks[2], s_tileMasks[3]);
+    if(!tcRayPrecheckGlassMask(rayStart, sunL, rqMaxT, dirMask, rqMaxT)) return;
+#endif
+    rayQueryEXT rq0;
+    rayQueryInitializeEXT(rq0, topLevelAS, gl_RayFlagsNoneEXT, TC_WORLD_CULL_MASK, rayStart, 0.002, sunL, rqMaxT);
+#if TC_PERF_HARDEN_OPT
+    uint rqGuard = 0u;
+    while(rayQueryProceedEXT(rq0) && rqGuard++ < TC_RQ_GUARD_MAX)
+#else
+    while(rayQueryProceedEXT(rq0))
+#endif
+    {
+        if(rayQueryGetIntersectionTypeEXT(rq0, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        const uint gr = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq0, false);
+        if(gr <= TC_SBT_WATER) rayQueryConfirmIntersectionEXT(rq0);
+    }
+    if(rayQueryGetIntersectionTypeEXT(rq0, true) == gl_RayQueryCommittedIntersectionNoneEXT) return;
+    if(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq0, true) != TC_SBT_ALPHA) return;
+
+    vec3 hitP, hitN, hitOutN;
+    vec2 hitUv;
+    vec4 hitCol;
+    float hitMatId;
+    bool hitEntering;
+    if(!loadRayQueryTriangleFast(rq0, sunL, hitP, hitN, hitOutN, hitEntering, hitUv, hitCol, hitMatId) ||
+       !tcLens(TC_SBT_ALPHA, hitMatId))
+    {
+        return;
+    }
+
+    const float firstDist = rayQueryGetIntersectionTEXT(rq0, true);
+    if(!hitEntering && firstDist > 16.0) return;
+
+    outHitGlass = true;
+    outStraightRahitTrans = traceStraightRahitTrans(rayStart, sunL);
+
+    const int profile = int(getTransparentProfileFromRawMaterialId(hitMatId));
+    const bool isClear = (profile == 0 && glassVertexFactorIsFaceShade(hitCol.rgb));
+    const vec3 trans = tcTransmission(profile, hitCol.rgb, hitUv);
+    const vec3 entryP = hitEntering ? hitP : (recvPos + recvN * 0.002);
+    const vec3 entryN = hitEntering ? hitN : -recvN;
+
+    outTrueDirectTrans = traceSpectralEntry12Hop(
+        entryP, entryN, sunL, profile, isClear, trans, sunL, 0.995, false, maxHops, spectralDisp);
+}
+
+vec3 evalDeflectedSunSpectralPath(
+    vec3 recvPos,
+    vec3 recvN,
+    vec3 dRev,
+    vec3 sunL,
+    vec3 sunRad,
+    int pathKind,
+    int maxHops,
+    bool spectralDisp)
+{
+    const float NdotD = dot(recvN, dRev);
+    if(NdotD <= 0.03) return vec3(0.0);
+
+    const float maxLookupT = (pathKind == 3) ? 28.0 : 38.0;
+    const vec3 rayStart = recvPos + recvN * 0.005;
+    float rqMaxT = maxLookupT;
+#if TC_ARCH_FORWARD_TILE_AABB_OPT && TC_EXACT_RAY_AABB_PRECHECK_OPT
+    const uint mOff = (pathKind == 1) ? 4u : ((pathKind == 2) ? 8u : 12u);
+    const uvec4 deflMask = uvec4(
+        s_tileMasks[mOff], s_tileMasks[mOff + 1u],
+        s_tileMasks[mOff + 2u], s_tileMasks[mOff + 3u]);
+    if(!tcRayPrecheckGlassMask(rayStart, dRev, rqMaxT, deflMask, rqMaxT)) return vec3(0.0);
+#endif
+    rayQueryEXT rq0;
+    rayQueryInitializeEXT(rq0, topLevelAS, gl_RayFlagsNoneEXT, TC_WORLD_CULL_MASK, rayStart, 0.002, dRev, rqMaxT);
+#if TC_PERF_HARDEN_OPT
+    uint rqGuard = 0u;
+    while(rayQueryProceedEXT(rq0) && rqGuard++ < TC_RQ_GUARD_MAX)
+#else
+    while(rayQueryProceedEXT(rq0))
+#endif
+    {
+        if(rayQueryGetIntersectionTypeEXT(rq0, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        const uint gr = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq0, false);
+        if(gr <= TC_SBT_WATER) rayQueryConfirmIntersectionEXT(rq0);
+    }
+    if(rayQueryGetIntersectionTypeEXT(rq0, true) == gl_RayQueryCommittedIntersectionNoneEXT) return vec3(0.0);
+    if(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq0, true) != TC_SBT_ALPHA) return vec3(0.0);
+
+    vec3 hitP, hitN, hitOutN;
+    vec2 hitUv;
+    vec4 hitCol;
+    float hitMatId;
+    bool hitEntering;
+    if(!loadRayQueryTriangleFast(rq0, dRev, hitP, hitN, hitOutN, hitEntering, hitUv, hitCol, hitMatId) ||
+       !tcLens(TC_SBT_ALPHA, hitMatId))
+    {
+        return vec3(0.0);
+    }
+
+    const float firstDist = rayQueryGetIntersectionTEXT(rq0, true);
+    const float distFade = 1.0 - smoothstep(maxLookupT * 0.72, maxLookupT, firstDist);
+    if(distFade <= 0.001) return vec3(0.0);
+
+    const int profile = int(getTransparentProfileFromRawMaterialId(hitMatId));
+    const float iorG = max(glassIorForProfile(profile), 1.05);
+    const bool isClear = (profile == 0 && glassVertexFactorIsFaceShade(hitCol.rgb));
+    const vec3 trans = tcTransmission(profile, hitCol.rgb, hitUv);
+
+    vec3 totalThru = vec3(0.0);
+
+    // Sub-path A: External dielectric Fresnel mirror reflection (1-bounce for Mirror X/Z,
+    // plus 2-bounce L-corner external reflection for Mirror XZ!)
+    if(hitEntering)
+    {
+        const vec3 extReflDir = normalize(reflect(dRev, hitN));
+        const bool directAlign = (dot(extReflDir, sunL) > 0.992);
+        const bool lCornerCand = (pathKind == 3 && (abs(hitN.x) > 0.85 || abs(hitN.z) > 0.85));
+        if(directAlign || lCornerCand)
+        {
+            const float fExt = exactDielectricFresnel(abs(dot(dRev, hitN)), 1.0, iorG);
+            int extTir = 0;
+            bool extPrism = false;
+            totalThru += traceGlassTree12Hop(
+                hitP + hitN * 0.004,
+                extReflDir,
+                false,
+                1.0,
+                true,
+                vec3(1.0),
+                vec3(fExt),
+                0.0,
+                sunL,
+                0.992,
+                lCornerCand && !directAlign,
+                maxHops,
+                vec3(0.0),
+                extTir,
+                extPrism);
+        }
+    }
+
+    // Sub-path B: 12-hop internal multi-branch TIR with true physical R/G/B edge dispersion
+    if(hitEntering || firstDist <= 16.0)
+    {
+        const vec3 entryP = hitEntering ? hitP : (recvPos + recvN * 0.002);
+        const vec3 entryN = hitEntering ? hitN : -recvN;
+        totalThru += traceSpectralEntry12Hop(
+            entryP, entryN, dRev, profile, isClear, trans, sunL, 0.992, true, maxHops, spectralDisp);
+    }
+
+    return sunRad * totalThru * (NdotD * distFade);
+}
+
+// Exact wavelength-specific Ice 90-degree corner prism direction
+bool computeIcePrismReverseDirForIor(vec3 sunL, float iceIor, out vec3 outRevDir)
+{
+    const vec3 dSun = -sunL;
+    if(sunL.y < 0.56)
+    {
+        const vec3 dIn = refract(dSun, vec3(0.0, 1.0, 0.0), 1.0 / iceIor);
+        if(dot(dIn, dIn) > 1.0e-6)
+        {
+            const vec3 sideN = (abs(dIn.x) >= abs(dIn.z))
+                ? vec3(dIn.x < 0.0 ? 1.0 : -1.0, 0.0, 0.0)
+                : vec3(0.0, 0.0, dIn.z < 0.0 ? 1.0 : -1.0);
+            const vec3 dOut = refract(normalize(dIn), sideN, iceIor);
+            if(dot(dOut, dOut) > 1.0e-6)
+            {
+                outRevDir = -normalize(dOut);
+                return true;
+            }
+        }
+    }
+    else if(sunL.y > 0.80)
+    {
+        const vec3 sideInN = (abs(sunL.x) >= abs(sunL.z))
+            ? vec3(sunL.x >= 0.0 ? 1.0 : -1.0, 0.0, 0.0)
+            : vec3(0.0, 0.0, sunL.z >= 0.0 ? 1.0 : -1.0);
+        const vec3 dIn = refract(dSun, sideInN, 1.0 / iceIor);
+        if(dot(dIn, dIn) > 1.0e-6)
+        {
+            const vec3 dOut = refract(normalize(dIn), vec3(0.0, 1.0, 0.0), iceIor);
+            if(dot(dOut, dOut) > 1.0e-6)
+            {
+                outRevDir = -normalize(dOut);
+                return true;
+            }
+        }
+    }
+    outRevDir = vec3(0.0);
+    return false;
+}
+
+float evalIcePrismChannel(vec3 recvPos, vec3 recvN, vec3 dRev, vec3 sunL, float iceIor, int ch)
+{
+    const float NdotD = dot(recvN, dRev);
+    if(NdotD <= 0.03) return 0.0;
+
+    const vec3 rayStart = recvPos + recvN * 0.005;
+    rayQueryEXT rq0;
+    rayQueryInitializeEXT(rq0, topLevelAS, gl_RayFlagsNoneEXT, TC_WORLD_CULL_MASK, rayStart, 0.002, dRev, 24.0);
+#if TC_PERF_HARDEN_OPT
+    uint rqGuard = 0u;
+    while(rayQueryProceedEXT(rq0) && rqGuard++ < TC_RQ_GUARD_MAX)
+#else
+    while(rayQueryProceedEXT(rq0))
+#endif
+    {
+        if(rayQueryGetIntersectionTypeEXT(rq0, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        const uint gr = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq0, false);
+        if(gr <= TC_SBT_WATER) rayQueryConfirmIntersectionEXT(rq0);
+    }
+    if(rayQueryGetIntersectionTypeEXT(rq0, true) == gl_RayQueryCommittedIntersectionNoneEXT) return 0.0;
+    if(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq0, true) != TC_SBT_ALPHA) return 0.0;
+
+    vec3 hitP, hitN, hitOutN;
+    vec2 hitUv;
+    vec4 hitCol;
+    float hitMatId;
+    bool hitEntering;
+    if(!loadRayQueryTriangleFast(rq0, dRev, hitP, hitN, hitOutN, hitEntering, hitUv, hitCol, hitMatId) ||
+       !tcLens(TC_SBT_ALPHA, hitMatId))
+    {
+        return 0.0;
+    }
+    const int profile = int(getTransparentProfileFromRawMaterialId(hitMatId));
+    if(profile != 2) return 0.0;
+
+    const float firstDist = rayQueryGetIntersectionTEXT(rq0, true);
+    const float distFade = 1.0 - smoothstep(18.0, 24.0, firstDist);
+    if(distFade <= 0.001 || (!hitEntering && firstDist > 16.0)) return 0.0;
+
+    const vec3 entryP = hitEntering ? hitP : (recvPos + recvN * 0.002);
+    const vec3 entryN = hitEntering ? hitN : -recvN;
+    const float fIn = exactDielectricFresnel(abs(dot(dRev, entryN)), 1.0, iceIor);
+    const vec3 dIn = refract(dRev, entryN, 1.0 / iceIor);
+    if(dot(dIn, dIn) <= 1.0e-6) return 0.0;
+
+    const vec3 trans = tcTransmission(profile, hitCol.rgb, hitUv);
+    int tir = 0;
+    bool icePrism = false;
+    const vec3 thru = traceGlassTree12Hop(
+        entryP - entryN * 0.004, dIn, true, iceIor, false, trans,
+        vec3(1.0 - fIn), iceIor - ICE_IOR_G, sunL, 0.990, false, 8, entryN, tir, icePrism);
+    const float val = (ch == 0) ? thru.r : ((ch == 1) ? thru.g : thru.b);
+    return val * (NdotD * distFade);
+}
+
+vec3 evalIcePrismSpectralPath(vec3 recvPos, vec3 recvN, vec3 sunL, vec3 sunRad)
+{
+    vec3 res = vec3(0.0);
+    vec3 dR, dG, dB;
+    if(computeIcePrismReverseDirForIor(sunL, ICE_IOR_R, dR))
+        res.r = evalIcePrismChannel(recvPos, recvN, dR, sunL, ICE_IOR_R, 0);
+    if(computeIcePrismReverseDirForIor(sunL, ICE_IOR_G, dG))
+        res.g = evalIcePrismChannel(recvPos, recvN, dG, sunL, ICE_IOR_G, 1);
+    if(computeIcePrismReverseDirForIor(sunL, ICE_IOR_B, dB))
+        res.b = evalIcePrismChannel(recvPos, recvN, dB, sunL, ICE_IOR_B, 2);
+    return sunRad * res;
+}
+
+// ============================================================================
+// Pure-Flat Local Light 2x2 LM Shooting SMS with Exact Finite-Distance Parallax
+// Jacobian J = E^T * (dd + (1/r) * dp) & Method-of-Images Mirror X/Z Seeding!
+// ============================================================================
+void evalLocalFlatShootingRay(
+    vec3 recvPos,
+    vec3 recvN,
+    vec3 dir,
+    vec3 seedT,
+    vec3 seedB,
+    vec3 lightPos,
+    int reflMode, // 0 = internal refraction/TIR only, 1 = outer Fresnel reflection only
+    out vec2 outF,
+    out mat2 outJ,
+    out vec3 outThru,
+    out bool outValid)
+{
+    outF = vec2(1.0e6);
+    outJ = mat2(1.0);
+    outThru = vec3(0.0);
+    outValid = false;
+    if(dot(recvN, dir) <= 0.025) return;
+
+    vec3 currPos = recvPos + recvN * 0.005;
+    vec3 currDir = normalize(dir);
+    vec3 dp0 = vec3(0.0);
+    vec3 dp1 = vec3(0.0);
+    vec3 dd0 = seedT - currDir * dot(seedT, currDir);
+    vec3 dd1 = seedB - currDir * dot(seedB, currDir);
+
+    bool insideGlass = false;
+    bool hitAnyGlass = false;
+    float currIor = 1.0;
+    bool currIsClear = true;
+    vec3 currTrans = vec3(1.0);
+    vec3 thru = vec3(1.0);
+    vec3 lastExitPos = currPos;
+    vec3 lastDp0 = dp0;
+    vec3 lastDp1 = dp1;
+
+#if TC_PERF_HARDEN_OPT
+    const int maxLocalHops = (reflMode == 1) ? 3 : 6;
+    for(int hop = 0; hop < maxLocalHops; ++hop)
+#else
+    for(int hop = 0; hop < 8; ++hop)
+#endif
+    {
+        if(max(thru.r, max(thru.g, thru.b)) < 0.005) return;
+
+        float maxT;
+        if(!hitAnyGlass)
+        {
+            maxT = 12.0; // Search for glass block up to 12m (even farther than lightPos!)
+#if TC_ARCH_FORWARD_TILE_AABB_OPT && TC_EXACT_RAY_AABB_PRECHECK_OPT
+            const uvec4 locMask = uvec4(
+                s_tileMasks[16], s_tileMasks[17], s_tileMasks[18], s_tileMasks[19]);
+            if(!tcRayPrecheckGlassMask(currPos, currDir, maxT, locMask, maxT)) return;
+#endif
+        }
+        else if(insideGlass)
+        {
+            maxT = 14.0;
+        }
+        else
+        {
+            // Exiting glass toward lightPos: stops if any opaque block sits in between!
+            maxT = max(length(lightPos - currPos) - 0.52, 0.05);
+        }
+
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, TC_WORLD_CULL_MASK, currPos, 0.002, currDir, maxT);
+#if TC_PERF_HARDEN_OPT
+        uint rqGuard = 0u;
+        while(rayQueryProceedEXT(rq) && rqGuard++ < TC_RQ_GUARD_MAX)
+#else
+        while(rayQueryProceedEXT(rq))
+#endif
+        {
+            if(rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+            const uint gr = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, false);
+            if(gr <= TC_SBT_WATER) rayQueryConfirmIntersectionEXT(rq);
+        }
+
+        if(rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        {
+            if(insideGlass || !hitAnyGlass) return;
+
+            const vec3 toL = lightPos - lastExitPos;
+            const float r = max(length(toL), 0.20);
+            const vec3 dStar = toL / r;
+            if(dot(currDir, dStar) <= 0.35) return;
+
+            vec3 e1, e2;
+            buildOrthonormalBasis(dStar, e1, e2);
+            outF = vec2(dot(currDir, e1), dot(currDir, e2));
+            const float invR = 1.0 / r;
+            const vec3 jCol0 = dd0 + invR * lastDp0;
+            const vec3 jCol1 = dd1 + invR * lastDp1;
+            outJ = mat2(
+                dot(e1, jCol0), dot(e2, jCol0),
+                dot(e1, jCol1), dot(e2, jCol1));
+            outThru = thru;
+            outValid = true;
+            return;
+        }
+
+        const uint gHit = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+        if(gHit != TC_SBT_ALPHA) return;
+
+        vec3 hP, hN, hOutN;
+        vec2 hUv;
+        vec4 hCol;
+        float hMatId;
+        bool hEntering;
+        if(!loadRayQueryTriangleFast(rq, currDir, hP, hN, hOutN, hEntering, hUv, hCol, hMatId) ||
+           !tcLens(gHit, hMatId))
+        {
+            return;
+        }
+
+        const float segT = rayQueryGetIntersectionTEXT(rq, true);
+        const int wProfile = int(getTransparentProfileFromRawMaterialId(hMatId));
+        const float wIor = max(glassIorForProfile(wProfile), 1.05);
+        const bool wIsClear = (wProfile == 0 && glassVertexFactorIsFaceShade(hCol.rgb));
+        const vec3 wTrans = tcTransmission(wProfile, hCol.rgb, hUv);
+
+        // Floor-contacting glass block on hop 0
+        if(!hitAnyGlass && !hEntering)
+        {
+            if(reflMode == 1 || segT > 12.0) return;
+            hitAnyGlass = true;
+            const vec3 entryN = -recvN;
+            const float cIn = -dot(currDir, entryN);
+            if(cIn <= 0.01) return;
+            const vec3 dIn = refract(currDir, entryN, 1.0 / wIor);
+            if(dot(dIn, dIn) <= 1.0e-6) return;
+            const vec3 dInN = normalize(dIn);
+            const float eta = 1.0 / wIor;
+            const float ct = max(-dot(dInN, entryN), 0.025);
+            const float dc0 = -dot(entryN, dd0);
+            const float dc1 = -dot(entryN, dd1);
+            dd0 = eta * dd0 + entryN * (eta * dc0 - (eta * eta * cIn * dc0) / ct);
+            dd1 = eta * dd1 + entryN * (eta * dc1 - (eta * eta * cIn * dc1) / ct);
+            dd0 -= dInN * dot(dInN, dd0);
+            dd1 -= dInN * dot(dInN, dd1);
+
+            thru *= (1.0 - exactDielectricFresnel(cIn, 1.0, wIor));
+            currDir = dInN;
+            currPos = recvPos + recvN * 0.005;
+            insideGlass = true;
+            currIor = wIor;
+            currIsClear = wIsClear;
+            currTrans = wTrans;
+            continue;
+        }
+
+        // Propagate ray differentials onto pure flat hit plane
+        dp0 += segT * dd0;
+        dp1 += segT * dd1;
+        const float denomPlane = min(dot(hN, currDir), -1.0e-4);
+        dp0 -= currDir * (dot(hN, dp0) / denomPlane);
+        dp1 -= currDir * (dot(hN, dp1) / denomPlane);
+        hitAnyGlass = true;
+
+        const float c = -dot(currDir, hN);
+        const float dc0 = -dot(hN, dd0);
+        const float dc1 = -dot(hN, dd1);
+
+        if(insideGlass)
+        {
+            if(hEntering && segT < 0.008)
+            {
+                currIor = wIor;
+                currIsClear = wIsClear;
+                currTrans = wTrans;
+                currPos = hP - hN * 0.004;
+                continue;
+            }
+            if(!currIsClear && segT > 0.004)
+            {
+                thru *= pow(max(currTrans, vec3(0.04)), vec3(min(segT, 1.8)));
+            }
+            if(segT < 0.004)
+            {
+                currPos = hP - hN * 0.004;
+                continue;
+            }
+
+            const vec3 dExit = refract(currDir, hN, currIor);
+            if(dot(dExit, dExit) <= 1.0e-6)
+            {
+                currDir = normalize(reflect(currDir, hN));
+                dd0 += 2.0 * hN * dc0;
+                dd1 += 2.0 * hN * dc1;
+                dd0 -= currDir * dot(currDir, dd0);
+                dd1 -= currDir * dot(currDir, dd1);
+                currPos = hP + hN * 0.004;
+                continue;
+            }
+
+            const vec3 dExitN = normalize(dExit);
+            const float eta = currIor;
+            const float ct = max(-dot(dExitN, hN), 0.025);
+            dd0 = eta * dd0 + hN * (eta * dc0 - (eta * eta * c * dc0) / ct);
+            dd1 = eta * dd1 + hN * (eta * dc1 - (eta * eta * c * dc1) / ct);
+            dd0 -= dExitN * dot(dExitN, dd0);
+            dd1 -= dExitN * dot(dExitN, dd1);
+
+            thru *= (1.0 - exactDielectricFresnel(c, currIor, 1.0));
+            currDir = dExitN;
+            currPos = hP - hN * 0.004;
+            lastExitPos = hP;
+            lastDp0 = dp0;
+            lastDp1 = dp1;
+            insideGlass = false;
+            continue;
+        }
+        else
+        {
+            if(reflMode == 1 && hop == 0)
+            {
+                if(!hEntering) return;
+                const vec3 reflDir = normalize(reflect(currDir, hN));
+                if(dot(reflDir, normalize(lightPos - hP)) < 0.55) return;
+                currDir = reflDir;
+                dd0 += 2.0 * hN * dc0;
+                dd1 += 2.0 * hN * dc1;
+                dd0 -= currDir * dot(currDir, dd0);
+                dd1 -= currDir * dot(currDir, dd1);
+                thru *= exactDielectricFresnel(c, 1.0, wIor);
+                currPos = hP + hN * 0.004;
+                lastExitPos = hP;
+                lastDp0 = dp0;
+                lastDp1 = dp1;
+                insideGlass = false;
+                continue;
+            }
+            if(!hEntering)
+            {
+                const vec3 dExit = refract(currDir, hN, wIor);
+                if(dot(dExit, dExit) <= 1.0e-6) return;
+                thru *= (1.0 - exactDielectricFresnel(c, wIor, 1.0));
+                currDir = normalize(dExit);
+                currPos = hP - hN * 0.004;
+                lastExitPos = hP;
+                lastDp0 = dp0;
+                lastDp1 = dp1;
+                continue;
+            }
+
+            const vec3 dIn = refract(currDir, hN, 1.0 / wIor);
+            if(dot(dIn, dIn) <= 1.0e-6) return;
+            const vec3 dInN = normalize(dIn);
+            const float eta = 1.0 / wIor;
+            const float ct = max(-dot(dInN, hN), 0.025);
+            dd0 = eta * dd0 + hN * (eta * dc0 - (eta * eta * c * dc0) / ct);
+            dd1 = eta * dd1 + hN * (eta * dc1 - (eta * eta * c * dc1) / ct);
+            dd0 -= dInN * dot(dInN, dd0);
+            dd1 -= dInN * dot(dInN, dd1);
+
+            thru *= (1.0 - exactDielectricFresnel(c, 1.0, wIor));
+            currDir = dInN;
+            currPos = hP - hN * 0.004;
+            insideGlass = true;
+            currIor = wIor;
+            currIsClear = wIsClear;
+            currTrans = wTrans;
+            continue;
+        }
+    }
+}
+
+vec2 solveMat2LM(mat2 J, float lambda, vec2 rhs)
+{
+    const mat2 JT = transpose(J);
+    mat2 A = JT * J;
+    A[0][0] += lambda;
+    A[1][1] += lambda;
+    const float detA = A[0][0] * A[1][1] - A[0][1] * A[1][0];
+    const vec2 g = JT * rhs;
+    return vec2(
+        A[1][1] * g.x - A[0][1] * g.y,
+       -A[1][0] * g.x + A[0][0] * g.y) / max(detA, 1.0e-8);
+}
+
+vec3 solveLocalLmSms(
+    vec3 recvPos,
+    vec3 recvN,
+    vec3 seedW,
+    vec3 lightPos,
+    float sigmaL,
+    int reflMode,
+    out vec3 outSolvedDir)
+{
+    outSolvedDir = seedW;
+    if(dot(recvN, seedW) <= 0.03) return vec3(0.0);
+
+    vec3 seedT, seedB;
+    buildOrthonormalBasis(seedW, seedT, seedB);
+
+    vec2 currTheta = vec2(0.0);
+    vec2 bestTheta = vec2(0.0);
+    vec2 bestF = vec2(1.0e6);
+    float bestErr2 = 1.0e12;
+    mat2 bestJ = mat2(1.0);
+    vec3 bestThru = vec3(0.0);
+    bool hasValid = false;
+    float lambda = 1.0e-3;
+    const float convThr2 = (0.35 * sigmaL) * (0.35 * sigmaL);
+
+#if TC_PERF_HARDEN_OPT
+    // On flat Minecraft walls, Method-of-Images seed for outer mirror (reflMode==1)
+    // is already exact on iter 0; internal refraction/TIR converges in <= 2 analytical LM iters.
+    const int maxLmIter = (reflMode == 1) ? 1 : 2;
+#else
+    const int maxLmIter = 3;
+#endif
+    for(int iter = 0; iter < maxLmIter; ++iter)
+    {
+        const vec3 dir = normalize(seedW + currTheta.x * seedT + currTheta.y * seedB);
+        vec2 F;
+        mat2 J;
+        vec3 thru;
+        bool valid;
+        evalLocalFlatShootingRay(recvPos, recvN, dir, seedT, seedB, lightPos, reflMode, F, J, thru, valid);
+
+        const float err2 = valid ? dot(F, F) : 1.0e12;
+        if(!valid || err2 > bestErr2)
+        {
+            if(iter == 0) return vec3(0.0);
+            lambda = min(lambda * 8.0, 1.0);
+            vec2 stepTh = -solveMat2LM(bestJ, lambda, bestF);
+            const float sl = length(stepTh);
+            if(sl > 0.16) stepTh *= (0.16 / sl);
+            currTheta = bestTheta + stepTh;
+            continue;
+        }
+
+        bestTheta = currTheta;
+        bestF = F;
+        bestErr2 = err2;
+        bestJ = J;
+        bestThru = thru;
+        hasValid = true;
+
+        if(err2 < convThr2 || iter + 1 >= maxLmIter) break;
+
+        vec2 stepTh = -solveMat2LM(bestJ, lambda, bestF);
+        const float sl = length(stepTh);
+        if(sl > 0.28) stepTh *= (0.28 / sl);
+        currTheta = bestTheta + stepTh;
+        lambda = max(lambda * 0.5, 1.0e-4);
+    }
+
+    if(!hasValid) return vec3(0.0);
+
+    const float sigmaP2 = 0.14 * 0.14;
+    const float sigmaL2 = sigmaL * sigmaL;
+    const mat2 JT = transpose(bestJ);
+
+    mat2 regJTJ = JT * bestJ;
+    regJTJ[0][0] += sigmaP2;
+    regJTJ[1][1] += sigmaP2;
+    const float detReg = max(regJTJ[0][0] * regJTJ[1][1] - regJTJ[0][1] * regJTJ[1][0], 1.0e-6);
+
+    mat2 M = bestJ * JT;
+    M[0][0] += sigmaL2;
+    M[1][1] += sigmaL2;
+    const float detM = max(M[0][0] * M[1][1] - M[0][1] * M[1][0], 1.0e-8);
+    const vec2 invMF = vec2(
+         M[1][1] * bestF.x - M[0][1] * bestF.y,
+        -M[1][0] * bestF.x + M[0][0] * bestF.y) / detM;
+    const float quad = dot(bestF, invMF);
+    if(quad > 12.0) return vec3(0.0);
+
+    outSolvedDir = normalize(seedW + bestTheta.x * seedT + bestTheta.y * seedB);
+    const float gFocus = min(inversesqrt(detReg), 4.0) * exp(-0.5 * quad);
+    return bestThru * gFocus;
+}
+
+// Method-of-Images seed refinement for a finite point light reflecting/TIR-ing off an X or Z glass wall
+bool findLocalMirrorImageSeed(
+    vec3 recvPos,
+    vec3 recvN,
+    vec3 probeDir,
+    vec3 lightPos,
+    bool isXAxis,
+    out vec3 outSeedDir)
+{
+    outSeedDir = probeDir;
+    if(dot(recvN, probeDir) <= 0.03) return false;
+
+    const vec3 rayStart = recvPos + recvN * 0.005;
+    float rqMaxT = 10.0;
+#if TC_ARCH_FORWARD_TILE_AABB_OPT && TC_EXACT_RAY_AABB_PRECHECK_OPT
+    const uvec4 locMask = uvec4(
+        s_tileMasks[16], s_tileMasks[17], s_tileMasks[18], s_tileMasks[19]);
+    if(!tcRayPrecheckGlassMask(rayStart, probeDir, rqMaxT, locMask, rqMaxT)) return false;
+#endif
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, TC_WORLD_CULL_MASK, rayStart, 0.002, probeDir, rqMaxT);
+#if TC_PERF_HARDEN_OPT
+    uint rqGuard = 0u;
+    while(rayQueryProceedEXT(rq) && rqGuard++ < TC_RQ_GUARD_MAX)
+#else
+    while(rayQueryProceedEXT(rq))
+#endif
+    {
+        if(rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        const uint gr = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, false);
+        if(gr <= TC_SBT_WATER) rayQueryConfirmIntersectionEXT(rq);
+    }
+    if(rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+    if(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true) != TC_SBT_ALPHA) return false;
+
+    vec3 hP, hN, hOutN;
+    vec2 hUv;
+    vec4 hCol;
+    float hMatId;
+    bool hEntering;
+    if(!loadRayQueryTriangleFast(rq, probeDir, hP, hN, hOutN, hEntering, hUv, hCol, hMatId) ||
+       !tcLens(TC_SBT_ALPHA, hMatId))
+    {
+        return false;
+    }
+
+    vec3 lImg = lightPos;
+    if(isXAxis)
+    {
+        const float xw = (abs(hOutN.x) > 0.85)
+            ? hP.x
+            : ((probeDir.x < 0.0) ? floor(hP.x) : ceil(hP.x));
+#if TC_EXACT_SPECTRAL_SHORTCIRCUIT_OPT
+        // Exact mirror geometry: light and receiver must lie on the same side of the mirror plane.
+        if((recvPos.x - xw) * (lightPos.x - xw) <= 0.0) return false;
+#endif
+        lImg.x = 2.0 * xw - lightPos.x;
+    }
+    else
+    {
+        const float zw = (abs(hOutN.z) > 0.85)
+            ? hP.z
+            : ((probeDir.z < 0.0) ? floor(hP.z) : ceil(hP.z));
+#if TC_EXACT_SPECTRAL_SHORTCIRCUIT_OPT
+        if((recvPos.z - zw) * (lightPos.z - zw) <= 0.0) return false;
+#endif
+        lImg.z = 2.0 * zw - lightPos.z;
+    }
+
+    const vec3 toImg = lImg - recvPos;
+    const float lenImg = length(toImg);
+    if(lenImg < 0.15) return false;
+    outSeedDir = toImg / lenImg;
+    return dot(recvN, outSeedDir) > 0.03;
+}
+
+vec3 evalTop2LocalLightCaustics(vec3 recvPos, vec3 recvN, float camDist)
+{
+    if((pc.hasNormalAtlas & 2u) == 0u || camDist >= 28.0) return vec3(0.0);
+#if TC_ARCH_FORWARD_TILE_AABB_OPT
+    const uint iterCnt = s_tileLightCount;
+    if(iterCnt == 0u) return vec3(0.0);
+#else
+    const uint iterCnt = min(causticLights.lightCount, TC_LOCAL_COLLECT_MAX);
+    if(iterCnt == 0u) return vec3(0.0);
+#endif
+
+    int best0 = -1, best1 = -1;
+    float score0 = 0.0, score1 = 0.0;
+
+    for(uint k = 0u; k < iterCnt; ++k)
+    {
+#if TC_ARCH_FORWARD_TILE_AABB_OPT
+        const uint i = s_tileLightIdx[k];
+        const vec4 pr = s_locPosRange[i];
+        const float lPow = s_locPower[i];
+#elif TC_SUBTILE_LOSSLESS_OPT
+        const uint i = k;
+        const vec4 pr = s_locPosRange[i];
+        const float lPow = s_locPower[i];
+#else
+        const uint i = k;
+        const vec4 pr = causticLights.lights[i].posRange;
+        const float lPow = causticLights.lights[i].colorPower.w;
+#endif
+        const vec3 toL = pr.xyz - recvPos;
+        const float d2 = dot(toL, toL);
+        const float maxR = min(pr.w, 16.0);
+        if(d2 < 0.16 || d2 >= maxR * maxR) continue;
+        const float invD = inversesqrt(d2);
+        const float nd = dot(recvN, toL * invD);
+        // Allow lights slightly near horizon too (they can still reflect off vertical glass walls!)
+        if(nd < -0.15) continue;
+        const float sc = lPow * max(nd + 0.25, 0.1) / (0.6 + d2);
+        if(sc > score0)
+        {
+            score1 = score0; best1 = best0;
+            score0 = sc; best0 = int(i);
+        }
+        else if(sc > score1)
+        {
+            score1 = sc; best1 = int(i);
+        }
+    }
+
+    vec3 localSum = vec3(0.0);
+    const float distFadeCam = 1.0 - smoothstep(20.0, 28.0, camDist);
+
+    for(int slot = 0; slot < 2; ++slot)
+    {
+        const int idx = (slot == 0) ? best0 : best1;
+        if(idx < 0) break;
+
+        const CausticLocalLight L = causticLights.lights[idx];
+        const vec3 toL = L.posRange.xyz - recvPos;
+        const float dist = length(toL);
+        const vec3 dirL = toL / max(dist, 1.0e-4);
+        const float bulbRadius = (L.meta.z == 1u) ? 0.14 : 0.30;
+        const float sigmaLoc = clamp(bulbRadius / max(dist, 0.6), 0.025, 0.22);
+        const float rangeFade = vptLocalLightRangeFade(dist, L.meta.x, float(L.meta.y));
+        const float baseAtten = (3.2 * 0.42 * rangeFade) / (1.0 + 0.16 * dist + 0.032 * dist * dist);
+        const vec3 lightRad = L.colorPower.rgb * baseAtten;
+
+        // 1) Direct refracted LM-SMS toward light
+        bool hasD = false;
+        vec3 solvedD = dirL;
+        if(dot(recvN, dirL) > 0.03)
+        {
+            const vec3 tD = solveLocalLmSms(recvPos, recvN, dirL, L.posRange.xyz, sigmaLoc, 0, solvedD);
+            if(max(tD.r, max(tD.g, tD.b)) > 1.0e-4)
+            {
+                hasD = true;
+                // Modest net caustic boost on top of K2-LOC straight transmission
+                localSum += lightRad * tD * (dot(recvN, solvedD) * 0.45);
+            }
+        }
+
+        // 2) Method-of-Images Mirror X / Z (close-up <= 16m runs both Top-2 lights; 16..28m runs Top-1 mirror)
+#if TC_PERF_HARDEN_OPT
+        const bool doMirrorXZ = (slot == 0) || (camDist < 16.0);
+#else
+        const bool doMirrorXZ = true;
+#endif
+        if(doMirrorXZ)
+        {
+            const vec3 probeX = normalize(vec3(-dirL.x, max(dirL.y, 0.28), dirL.z));
+            vec3 seedImgX;
+            if(abs(dirL.x) > 0.06 && findLocalMirrorImageSeed(recvPos, recvN, probeX, L.posRange.xyz, true, seedImgX))
+            {
+                vec3 solvedXi;
+                const vec3 tXi = solveLocalLmSms(recvPos, recvN, seedImgX, L.posRange.xyz, sigmaLoc, 0, solvedXi);
+                if(max(tXi.r, max(tXi.g, tXi.b)) > 1.0e-4 && (!hasD || dot(solvedXi, solvedD) < 0.96))
+                {
+                    localSum += lightRad * tXi * dot(recvN, solvedXi);
+                }
+                vec3 solvedXr;
+                const vec3 tXr = solveLocalLmSms(recvPos, recvN, seedImgX, L.posRange.xyz, sigmaLoc, 1, solvedXr);
+                if(max(tXr.r, max(tXr.g, tXr.b)) > 1.0e-4)
+                {
+                    localSum += lightRad * tXr * dot(recvN, solvedXr);
+                }
+            }
+
+            const vec3 probeZ = normalize(vec3(dirL.x, max(dirL.y, 0.28), -dirL.z));
+            vec3 seedImgZ;
+            if(abs(dirL.z) > 0.06 && findLocalMirrorImageSeed(recvPos, recvN, probeZ, L.posRange.xyz, false, seedImgZ))
+            {
+                vec3 solvedZi;
+                const vec3 tZi = solveLocalLmSms(recvPos, recvN, seedImgZ, L.posRange.xyz, sigmaLoc, 0, solvedZi);
+                if(max(tZi.r, max(tZi.g, tZi.b)) > 1.0e-4 && (!hasD || dot(solvedZi, solvedD) < 0.96))
+                {
+                    localSum += lightRad * tZi * dot(recvN, solvedZi);
+                }
+                vec3 solvedZr;
+                const vec3 tZr = solveLocalLmSms(recvPos, recvN, seedImgZ, L.posRange.xyz, sigmaLoc, 1, solvedZr);
+                if(max(tZr.r, max(tZr.g, tZr.b)) > 1.0e-4)
+                {
+                    localSum += lightRad * tZr * dot(recvN, solvedZr);
+                }
+            }
+        }
+    }
+
+    return localSum * distFadeCam;
+}
+
+#include "translucent_caustic_receiver.glsl"
+
+#if TC_ARCH_FORWARD_TILE_AABB_OPT
+uint tcFloatToOrderedUint(float f)
+{
+    const uint u = floatBitsToUint(f);
+    return ((u & 0x80000000u) != 0u) ? (~u) : (u | 0x80000000u);
+}
+
+float tcOrderedUintToFloat(uint o)
+{
+    const uint u = ((o & 0x80000000u) != 0u) ? (o & 0x7FFFFFFFu) : (~o);
+    return uintBitsToFloat(u);
+}
+
+float tcDistSqPointAABB(vec3 p, vec3 bMin, vec3 bMax)
+{
+    const vec3 d = max(max(bMin - p, vec3(0.0)), p - bMax);
+    return dot(d, d);
+}
+
+float tcDistSqAABBAABB(vec3 aMin, vec3 aMax, vec3 bMin, vec3 bMax)
+{
+    const vec3 d = max(max(aMin - bMax, bMin - aMax), vec3(0.0));
+    return dot(d, d);
+}
+
+#endif
+
+void main()
+{
+    const vec3 camPos = cam.viewInverse[3].xyz;
+    const vec3 sunL = getTimeDrivenSunDirection3D();
+    const bool sunActive = (sunL.y > 0.04 && abs(cam.weatherParams.z - 1.0) < 0.25);
+
+    // =========================================================================
+    // Mode 0: Single-Pass Pure-Flat 12-Hop Spectral Sun + Top-2 Local LM-SMS
+    //         directly updating k2DirectImage (binding 7).
+    //         (Mode 5 & Mode 2 split into translucent_caustic_prep.comp.)
+    // =========================================================================
+    const uint locCntMode0 = min(causticLights.lightCount, TC_LOCAL_COLLECT_MAX);
+    const uint glassCntMode0 = min(causticLights.glassBoxCount, 128u);
+#if TC_ARCH_FORWARD_TILE_AABB_OPT && TC_EXACT_RAY_AABB_PRECHECK_OPT
+    const ivec3 camSec = ivec3(
+        vliFloorDiv(int(floor(camPos.x)), 16),
+        vliFloorDiv(int(floor(camPos.y)), 16),
+        vliFloorDiv(int(floor(camPos.z)), 16));
+    g_covMin = vec3((camSec - ivec3(2)) * 16);
+    g_covMax = vec3((camSec + ivec3(3)) * 16);
+    g_glassOverflow = (causticLights.tileProjOverflow & 16u) != 0u;
+#endif
+#if TC_LOCAL_TILE_GLASS_OPT || TC_SUBTILE_LOSSLESS_OPT || TC_ARCH_FORWARD_TILE_AABB_OPT
+#if TC_LOCAL_TILE_GLASS_OPT
+#if TC_SUBTILE_LOSSLESS_OPT
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        s_wgMaskX = 0u;
+        s_wgMaskZ = 0u;
+        s_wgMaskXZ = 0u;
+        s_wgMaskIce = 0u;
+        s_wgMaskLocal = 0u;
+    }
+#else
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        s_wgDeflectGlassHit = 0u;
+        s_wgLocalGlassHit = 0u;
+    }
+#endif
+#endif
+#if TC_SUBTILE_LOSSLESS_OPT || TC_ARCH_FORWARD_TILE_AABB_OPT
+    if(gl_LocalInvocationIndex < locCntMode0)
+    {
+        s_locPosRange[gl_LocalInvocationIndex] =
+            causticLights.lights[gl_LocalInvocationIndex].posRange;
+        s_locPower[gl_LocalInvocationIndex] =
+            causticLights.lights[gl_LocalInvocationIndex].colorPower.w;
+    }
+#endif
+#if TC_ARCH_FORWARD_TILE_AABB_OPT
+    if(gl_LocalInvocationIndex < glassCntMode0)
+    {
+#if TC_EXACT_RAY_AABB_PRECHECK_OPT
+        // Pad +/-0.06m so grazing / floor-contacting / epsilon-offset rays never miss
+        s_glassMin[gl_LocalInvocationIndex] =
+            causticLights.glassBoxMin[gl_LocalInvocationIndex] - vec4(0.06, 0.06, 0.06, 0.0);
+        s_glassMax[gl_LocalInvocationIndex] =
+            causticLights.glassBoxMax[gl_LocalInvocationIndex] + vec4(0.06, 0.06, 0.06, 0.0);
+#else
+        s_glassMin[gl_LocalInvocationIndex] = causticLights.glassBoxMin[gl_LocalInvocationIndex];
+        s_glassMax[gl_LocalInvocationIndex] = causticLights.glassBoxMax[gl_LocalInvocationIndex];
+#endif
+    }
+#if TC_EXACT_RAY_AABB_PRECHECK_OPT
+    if(gl_LocalInvocationIndex < 20u)
+    {
+        s_tileMasks[gl_LocalInvocationIndex] = 0u;
+    }
+#endif
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        s_tileMinX = 0xFFFFFFFFu;
+        s_tileMinY = 0xFFFFFFFFu;
+        s_tileMinZ = 0xFFFFFFFFu;
+        s_tileMaxX = 0u;
+        s_tileMaxY = 0u;
+        s_tileMaxZ = 0u;
+        s_tileHasNearPx = 0u;
+        s_tileHasNearGlass = 0u;
+        s_tileLightCount = 0u;
+#if TC_EXACT_RAY_AABB_PRECHECK_OPT
+        s_allMinX = 0xFFFFFFFFu;
+        s_allMinY = 0xFFFFFFFFu;
+        s_allMinZ = 0xFFFFFFFFu;
+        s_allMaxX = 0u;
+        s_allMaxY = 0u;
+        s_allMaxZ = 0u;
+        s_tileHasAnyPx = 0u;
+#endif
+    }
+#endif
+    barrier();
+#endif
+
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    const ivec2 ipx = ivec2(px);
+    const uint frameTag = (cam.frameCount % 255u) + 1u;
+
+    bool pxValid = (px.x < pc.fullW && px.y < pc.fullH);
+    float centerDist = 0.0;
+    vec3 centerN = vec3(0.0, 1.0, 0.0);
+    vec3 diffuseBrdf = vec3(0.0);
+    vec3 worldPos = vec3(0.0);
+
+    if(pxValid)
+    {
+        const uint recIdx = (px.y * pc.fullW + px.x) * pc.matReuseSlots;
+        const MatReuseRec mr = matReuseRecords[recIdx];
+        centerDist = uintBitsToFloat(mr.a.x);
+        const uint hitClass = (mr.a.y >> 3u) & 0x3u;
+        if((mr.b.w >> 24u) != frameTag || centerDist <= 0.0 || centerDist >= 56.0 || hitClass != 0u)
+        {
+            pxValid = false;
+        }
+        else
+        {
+            const vec2 rf = unpackHalf2x16(mr.a.w);
+            if(int(round(clamp(rf.y, 0.0, 1.0) * 255.0)) >= 230)
+            {
+                pxValid = false;
+            }
+            else
+            {
+                centerN = ptOctDecode(unpackSnorm2x16(mr.b.x));
+                const vec3 centerAlbedo = unpackAlbedo(mr.a.z);
+                diffuseBrdf = centerAlbedo * 0.318309886;
+                if(!tcReceiverPosition(px, recIdx, mr.a.y, camPos, centerDist, worldPos))
+                {
+                    pxValid = false;
+                }
+            }
+        }
+    }
+
+    const float camFade = pxValid ? (1.0 - smoothstep(42.0, 56.0, centerDist)) : 0.0;
+    // Hardcore UI passes strength = 2.0; calibrate physical optical gain to 1.05
+    const float gainScale = clamp(pc.strength * 0.525, 0.0, 1.20) * camFade;
+
+#if TC_ARCH_FORWARD_TILE_AABB_OPT
+    // Exact 16x16 workgroup 3D AABB -> cull glass-free tiles, build 128-bit
+    // Minkowski-swept sun & local glass masks, and compact 64-light list
+    // to only tile-reachable lights (100% lossless, zero 2x2 flicker, zero temporal).
+    const bool sunWorkWG = sunActive && (causticLights.sunActiveCount > 0u);
+    if(sunWorkWG || locCntMode0 > 0u)
+    {
+        if(pxValid)
+        {
+            const uint ox = tcFloatToOrderedUint(worldPos.x);
+            const uint oy = tcFloatToOrderedUint(worldPos.y);
+            const uint oz = tcFloatToOrderedUint(worldPos.z);
+#if TC_EXACT_RAY_AABB_PRECHECK_OPT
+            atomicMin(s_allMinX, ox);
+            atomicMin(s_allMinY, oy);
+            atomicMin(s_allMinZ, oz);
+            atomicMax(s_allMaxX, ox);
+            atomicMax(s_allMaxY, oy);
+            atomicMax(s_allMaxZ, oz);
+            atomicOr(s_tileHasAnyPx, 1u);
+#endif
+            if(locCntMode0 > 0u && centerDist < 28.0)
+            {
+                atomicMin(s_tileMinX, ox);
+                atomicMin(s_tileMinY, oy);
+                atomicMin(s_tileMinZ, oz);
+                atomicMax(s_tileMaxX, ox);
+                atomicMax(s_tileMaxY, oy);
+                atomicMax(s_tileMaxZ, oz);
+                atomicOr(s_tileHasNearPx, 1u);
+            }
+        }
+        barrier();
+
+        const bool tileHasNear = (s_tileHasNearPx != 0u);
+#if TC_EXACT_RAY_AABB_PRECHECK_OPT
+        const bool tileHasAny = (s_tileHasAnyPx != 0u);
+        if(tileHasAny)
+        {
+            if(g_glassOverflow)
+            {
+                if(tileHasNear && gl_LocalInvocationIndex == 0u) s_tileHasNearGlass = 1u;
+            }
+            else if(gl_LocalInvocationIndex < glassCntMode0)
+            {
+                const uint g = gl_LocalInvocationIndex;
+                const vec3 gMin = s_glassMin[g].xyz;
+                const vec3 gMax = s_glassMax[g].xyz;
+                const uint wIdx = g >> 5u;
+                const uint gBit = 1u << (g & 31u);
+                if(sunWorkWG)
+                {
+                    const vec3 allMin = vec3(
+                        tcOrderedUintToFloat(s_allMinX),
+                        tcOrderedUintToFloat(s_allMinY),
+                        tcOrderedUintToFloat(s_allMinZ));
+                    const vec3 allMax = vec3(
+                        tcOrderedUintToFloat(s_allMaxX),
+                        tcOrderedUintToFloat(s_allMaxY),
+                        tcOrderedUintToFloat(s_allMaxZ));
+                    const vec3 mMin = gMin - allMax;
+                    const vec3 mMax = gMax - allMin;
+                    float dummyExit;
+                    if(tcRayHitsAABB(vec3(0.0), tcSafeInvDir(sunL), 38.0, mMin, mMax, dummyExit))
+                    {
+                        atomicOr(s_tileMasks[0u + wIdx], gBit);
+                    }
+                    if(abs(sunL.x) > 0.05 &&
+                       tcRayHitsAABB(vec3(0.0), tcSafeInvDir(vec3(-sunL.x, sunL.y, sunL.z)), 38.0, mMin, mMax, dummyExit))
+                    {
+                        atomicOr(s_tileMasks[4u + wIdx], gBit);
+                    }
+                    if(abs(sunL.z) > 0.05 &&
+                       tcRayHitsAABB(vec3(0.0), tcSafeInvDir(vec3(sunL.x, sunL.y, -sunL.z)), 38.0, mMin, mMax, dummyExit))
+                    {
+                        atomicOr(s_tileMasks[8u + wIdx], gBit);
+                    }
+                    if(abs(sunL.x) > 0.10 && abs(sunL.z) > 0.10 &&
+                       tcRayHitsAABB(vec3(0.0), tcSafeInvDir(vec3(-sunL.x, sunL.y, -sunL.z)), 28.0, mMin, mMax, dummyExit))
+                    {
+                        atomicOr(s_tileMasks[12u + wIdx], gBit);
+                    }
+                }
+                if(tileHasNear)
+                {
+                    const vec3 tileMin = vec3(
+                        tcOrderedUintToFloat(s_tileMinX),
+                        tcOrderedUintToFloat(s_tileMinY),
+                        tcOrderedUintToFloat(s_tileMinZ));
+                    const vec3 tileMax = vec3(
+                        tcOrderedUintToFloat(s_tileMaxX),
+                        tcOrderedUintToFloat(s_tileMaxY),
+                        tcOrderedUintToFloat(s_tileMaxZ));
+                    if(tcDistSqAABBAABB(tileMin, tileMax, gMin, gMax) <= 12.5 * 12.5)
+                    {
+                        atomicOr(s_tileMasks[16u + wIdx], gBit);
+                        atomicOr(s_tileHasNearGlass, 1u);
+                    }
+                }
+            }
+            barrier();
+            if(tileHasNear && s_tileHasNearGlass != 0u)
+            {
+                if(gl_LocalInvocationIndex < locCntMode0)
+                {
+                    const vec3 tileMin = vec3(
+                        tcOrderedUintToFloat(s_tileMinX),
+                        tcOrderedUintToFloat(s_tileMinY),
+                        tcOrderedUintToFloat(s_tileMinZ));
+                    const vec3 tileMax = vec3(
+                        tcOrderedUintToFloat(s_tileMaxX),
+                        tcOrderedUintToFloat(s_tileMaxY),
+                        tcOrderedUintToFloat(s_tileMaxZ));
+                    const vec4 pr = s_locPosRange[gl_LocalInvocationIndex];
+                    const float maxR = min(pr.w, 16.0);
+                    if(tcDistSqPointAABB(pr.xyz, tileMin, tileMax) < maxR * maxR)
+                    {
+                        const uint dst = atomicAdd(s_tileLightCount, 1u);
+                        if(dst < 64u) s_tileLightIdx[dst] = gl_LocalInvocationIndex;
+                    }
+                }
+                barrier();
+            }
+        }
+#else
+        if(tileHasNear)
+        {
+            const vec3 tileMin = vec3(
+                tcOrderedUintToFloat(s_tileMinX),
+                tcOrderedUintToFloat(s_tileMinY),
+                tcOrderedUintToFloat(s_tileMinZ));
+            const vec3 tileMax = vec3(
+                tcOrderedUintToFloat(s_tileMaxX),
+                tcOrderedUintToFloat(s_tileMaxY),
+                tcOrderedUintToFloat(s_tileMaxZ));
+            if((causticLights.tileProjOverflow & 16u) != 0u)
+            {
+                if(gl_LocalInvocationIndex == 0u) s_tileHasNearGlass = 1u;
+            }
+            else if(gl_LocalInvocationIndex < glassCntMode0)
+            {
+                if(tcDistSqAABBAABB(
+                       tileMin, tileMax,
+                       s_glassMin[gl_LocalInvocationIndex].xyz,
+                       s_glassMax[gl_LocalInvocationIndex].xyz) <= 12.5 * 12.5)
+                {
+                    atomicOr(s_tileHasNearGlass, 1u);
+                }
+            }
+            barrier();
+            if(s_tileHasNearGlass != 0u && gl_LocalInvocationIndex < locCntMode0)
+            {
+                const vec4 pr = s_locPosRange[gl_LocalInvocationIndex];
+                const float maxR = min(pr.w, 16.0);
+                if(tcDistSqPointAABB(pr.xyz, tileMin, tileMax) < maxR * maxR)
+                {
+                    const uint dst = atomicAdd(s_tileLightCount, 1u);
+                    if(dst < 64u) s_tileLightIdx[dst] = gl_LocalInvocationIndex;
+                }
+            }
+            barrier();
+        }
+#endif
+    }
+#endif
+
+    bool directHitGlass = false;
+    vec3 straightRahitTrans = vec3(1.0);
+    vec3 trueDirectTrans = vec3(0.0);
+    vec3 sunRad = vec3(0.0);
+    float directNdotL = 0.0;
+    vec3 deflectedSunIrrad = vec3(0.0);
+    vec3 localIrrad = vec3(0.0);
+
+    const bool doSunWork = pxValid && sunActive && (causticLights.sunActiveCount > 0u);
+    const int sunMaxHops = (centerDist < 18.0) ? 10 : 6;
+    const bool sunSpectralDisp = (centerDist < 24.0);
+
+    if(doSunWork)
+    {
+        sunRad = evalSunCausticRadiance(sunL);
+        directNdotL = max(dot(centerN, sunL), 0.0);
+#if TC_PERF_HARDEN_OPT
+        // Exact 16x16 coarse + 64x64 fine 3x3 (4.5m) sun-glass mask early-out for direct +sunL ray.
+        // Direct +sunL rays have constant (cellU, cellV), so checking 3x3 in sunCellMask matches
+        // Mode-5 coverage identically without 18m coarse dilation false positives.
+        bool directSunGlassPossible = true;
+        {
+            vec3 sunT, sunB;
+            buildOrthonormalBasis(sunL, sunT, sunB);
+            const int cellU = int(floor(dot(worldPos, sunT) / SUN_CELL_SIZE)) - causticLights.sunOriginU + 32;
+            const int cellV = int(floor(dot(worldPos, sunB) / SUN_CELL_SIZE)) - causticLights.sunOriginV + 32;
+            if(cellU >= 0 && cellU < 64 && cellV >= 0 && cellV < 64)
+            {
+                const uint cBit = uint((cellV >> 2) * 16 + (cellU >> 2));
+                directSunGlassPossible =
+                    ((causticLights.sunCoarseMask[cBit >> 5u] >> (cBit & 31u)) & 1u) != 0u;
+#if TC_SUBTILE_LOSSLESS_OPT
+                if(directSunGlassPossible)
+                {
+                    bool fineHit = false;
+                    const int vLo = max(cellV - 1, 0);
+                    const int vHi = min(cellV + 1, 63);
+                    const int uLo = max(cellU - 1, 0);
+                    const int uHi = min(cellU + 1, 63);
+                    for(int fv = vLo; fv <= vHi && !fineHit; ++fv)
+                    {
+                        const uint rowBase = uint(fv) * 64u;
+                        for(int fu = uLo; fu <= uHi; ++fu)
+                        {
+                            const uint fBit = rowBase + uint(fu);
+                            if(((causticLights.sunCellMask[fBit >> 5u] >> (fBit & 31u)) & 1u) != 0u)
+                            {
+                                fineHit = true;
+                                break;
+                            }
+                        }
+                    }
+                    directSunGlassPossible = fineHit;
+                }
+#endif
+            }
+        }
+        if(directSunGlassPossible)
+        {
+            evalDirectSunSpectralPath(
+                worldPos, centerN, sunL, sunMaxHops, sunSpectralDisp,
+                directHitGlass, straightRahitTrans, trueDirectTrans);
+        }
+#else
+        evalDirectSunSpectralPath(
+            worldPos, centerN, sunL, 12, true,
+            directHitGlass, straightRahitTrans, trueDirectTrans);
+#endif
+    }
+
+#if TC_LOCAL_TILE_GLASS_OPT
+    const bool isProbePx =
+        ((gl_LocalInvocationID.x & 1u) == 0u) && ((gl_LocalInvocationID.y & 1u) == 0u);
+
+#if TC_SUBTILE_LOSSLESS_OPT
+    // Phase 1: 2x2 sparse probes stamp independent 4x4 sub-tile bitmasks (+ 1-px border halo)
+    // per caustic path. Overhead skylights (directHitGlass) no longer force deflected/ice paths!
+    if(isProbePx && pxValid)
+    {
+        const uint haloBits = tcSubtileHaloBits(gl_LocalInvocationID.xy);
+        if(doSunWork)
+        {
+            if(abs(sunL.x) > 0.05)
+            {
+                const vec3 cX = evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(-sunL.x, sunL.y, sunL.z), sunL, sunRad, 1, sunMaxHops, sunSpectralDisp);
+                if(any(greaterThan(cX, vec3(1.0e-5))))
+                {
+                    deflectedSunIrrad += cX;
+                    atomicOr(s_wgMaskX, haloBits);
+                }
+            }
+            if(abs(sunL.z) > 0.05)
+            {
+                const vec3 cZ = evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(sunL.x, sunL.y, -sunL.z), sunL, sunRad, 2, sunMaxHops, sunSpectralDisp);
+                if(any(greaterThan(cZ, vec3(1.0e-5))))
+                {
+                    deflectedSunIrrad += cZ;
+                    atomicOr(s_wgMaskZ, haloBits);
+                }
+            }
+            if(centerDist < 36.0 && abs(sunL.x) > 0.10 && abs(sunL.z) > 0.10)
+            {
+                const vec3 cXZ = evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(-sunL.x, sunL.y, -sunL.z), sunL, sunRad, 3, sunMaxHops, sunSpectralDisp);
+                if(any(greaterThan(cXZ, vec3(1.0e-5))))
+                {
+                    deflectedSunIrrad += cXZ;
+                    atomicOr(s_wgMaskXZ, haloBits);
+                }
+            }
+            if(centerDist < 36.0 && causticLights.sunHasIceFlag != 0u)
+            {
+                const vec3 cIce = evalIcePrismSpectralPath(worldPos, centerN, sunL, sunRad);
+                if(any(greaterThan(cIce, vec3(1.0e-5))))
+                {
+                    deflectedSunIrrad += cIce;
+                    atomicOr(s_wgMaskIce, haloBits);
+                }
+            }
+        }
+        localIrrad = evalTop2LocalLightCaustics(worldPos, centerN, centerDist);
+        if(any(greaterThan(localIrrad, vec3(1.0e-5))))
+        {
+            atomicOr(s_wgMaskLocal, haloBits);
+        }
+    }
+    barrier();
+
+    // Phase 2: remaining 75% of tile pixels run ONLY the specific paths active in their 4x4 sub-tile!
+    if(!isProbePx && pxValid)
+    {
+        const uint myBit = 1u << (((gl_LocalInvocationID.y >> 2u) << 2u) | (gl_LocalInvocationID.x >> 2u));
+        if(doSunWork)
+        {
+            if((s_wgMaskX & myBit) != 0u && abs(sunL.x) > 0.05)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(-sunL.x, sunL.y, sunL.z), sunL, sunRad, 1, sunMaxHops, sunSpectralDisp);
+            if((s_wgMaskZ & myBit) != 0u && abs(sunL.z) > 0.05)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(sunL.x, sunL.y, -sunL.z), sunL, sunRad, 2, sunMaxHops, sunSpectralDisp);
+            if((s_wgMaskXZ & myBit) != 0u && centerDist < 36.0 && abs(sunL.x) > 0.10 && abs(sunL.z) > 0.10)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(-sunL.x, sunL.y, -sunL.z), sunL, sunRad, 3, sunMaxHops, sunSpectralDisp);
+            if((s_wgMaskIce & myBit) != 0u && centerDist < 36.0 && causticLights.sunHasIceFlag != 0u)
+                deflectedSunIrrad += evalIcePrismSpectralPath(worldPos, centerN, sunL, sunRad);
+        }
+        if((s_wgMaskLocal & myBit) != 0u)
+        {
+            localIrrad = evalTop2LocalLightCaustics(worldPos, centerN, centerDist);
+        }
+    }
+#else
+    // Phase 1: 2x2 sparse probes (64 pixels per 16x16 tile) detect any deflected sun or local-light glass hit
+    if(isProbePx && pxValid)
+    {
+        if(doSunWork)
+        {
+#if TC_PERF_HARDEN_OPT
+            if(abs(sunL.x) > 0.05)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(-sunL.x, sunL.y, sunL.z), sunL, sunRad, 1, sunMaxHops, sunSpectralDisp);
+            if(abs(sunL.z) > 0.05)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(sunL.x, sunL.y, -sunL.z), sunL, sunRad, 2, sunMaxHops, sunSpectralDisp);
+            if(centerDist < 36.0 && abs(sunL.x) > 0.10 && abs(sunL.z) > 0.10)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(-sunL.x, sunL.y, -sunL.z), sunL, sunRad, 3, sunMaxHops, sunSpectralDisp);
+            if(centerDist < 36.0 && causticLights.sunHasIceFlag != 0u)
+                deflectedSunIrrad += evalIcePrismSpectralPath(worldPos, centerN, sunL, sunRad);
+#else
+            if(abs(sunL.x) > 0.05)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(-sunL.x, sunL.y, sunL.z), sunL, sunRad, 1, 12, true);
+            if(abs(sunL.z) > 0.05)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(sunL.x, sunL.y, -sunL.z), sunL, sunRad, 2, 12, true);
+            if(centerDist < 42.0 && abs(sunL.x) > 0.10 && abs(sunL.z) > 0.10)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(-sunL.x, sunL.y, -sunL.z), sunL, sunRad, 3, 12, true);
+            if(centerDist < 36.0)
+                deflectedSunIrrad += evalIcePrismSpectralPath(worldPos, centerN, sunL, sunRad);
+#endif
+            if(directHitGlass || any(greaterThan(deflectedSunIrrad, vec3(1.0e-5))))
+            {
+                atomicOr(s_wgDeflectGlassHit, 1u);
+            }
+        }
+        localIrrad = evalTop2LocalLightCaustics(worldPos, centerN, centerDist);
+        if(any(greaterThan(localIrrad, vec3(1.0e-5))))
+        {
+            atomicOr(s_wgLocalGlassHit, 1u);
+        }
+    }
+    barrier();
+
+    // Phase 2: remaining 75% of tile pixels run full-res ONLY on tiles where Phase 1 saw glass!
+    if(!isProbePx && pxValid)
+    {
+        if(doSunWork && (s_wgDeflectGlassHit != 0u || directHitGlass))
+        {
+#if TC_PERF_HARDEN_OPT
+            if(abs(sunL.x) > 0.05)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(-sunL.x, sunL.y, sunL.z), sunL, sunRad, 1, sunMaxHops, sunSpectralDisp);
+            if(abs(sunL.z) > 0.05)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(sunL.x, sunL.y, -sunL.z), sunL, sunRad, 2, sunMaxHops, sunSpectralDisp);
+            if(centerDist < 36.0 && abs(sunL.x) > 0.10 && abs(sunL.z) > 0.10)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(-sunL.x, sunL.y, -sunL.z), sunL, sunRad, 3, sunMaxHops, sunSpectralDisp);
+            if(centerDist < 36.0 && causticLights.sunHasIceFlag != 0u)
+                deflectedSunIrrad += evalIcePrismSpectralPath(worldPos, centerN, sunL, sunRad);
+#else
+            if(abs(sunL.x) > 0.05)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(-sunL.x, sunL.y, sunL.z), sunL, sunRad, 1, 12, true);
+            if(abs(sunL.z) > 0.05)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(sunL.x, sunL.y, -sunL.z), sunL, sunRad, 2, 12, true);
+            if(centerDist < 42.0 && abs(sunL.x) > 0.10 && abs(sunL.z) > 0.10)
+                deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                    worldPos, centerN, vec3(-sunL.x, sunL.y, -sunL.z), sunL, sunRad, 3, 12, true);
+            if(centerDist < 36.0)
+                deflectedSunIrrad += evalIcePrismSpectralPath(worldPos, centerN, sunL, sunRad);
+#endif
+        }
+        if(s_wgLocalGlassHit != 0u)
+        {
+            localIrrad = evalTop2LocalLightCaustics(worldPos, centerN, centerDist);
+        }
+    }
+#endif
+#else
+    if(doSunWork)
+    {
+#if TC_ARCH_FORWARD_TILE_AABB_OPT
+        const uint tx = min((px.x * 64u) / max(pc.fullW, 1u), 63u);
+        const uint ty = min((px.y * 36u) / max(pc.fullH, 1u), 35u);
+        const uint tWord = ty * 2u + (tx >> 5u);
+        const uint tBitMask = 1u << (tx & 31u);
+        const uint ov = causticLights.tileProjOverflow;
+        const bool farBypass = (centerDist >= 42.0);
+        const bool allowX   = farBypass || ((ov & 1u) != 0u) || ((causticLights.tileMaskX[tWord] & tBitMask) != 0u);
+        const bool allowZ   = farBypass || ((ov & 2u) != 0u) || ((causticLights.tileMaskZ[tWord] & tBitMask) != 0u);
+        const bool allowXZ  = ((ov & 4u) != 0u) || ((causticLights.tileMaskXZ[tWord] & tBitMask) != 0u);
+        const bool allowIce = ((ov & 8u) != 0u) || ((causticLights.tileMaskIce[tWord] & tBitMask) != 0u);
+#else
+        const bool allowX = true;
+        const bool allowZ = true;
+        const bool allowXZ = true;
+        const bool allowIce = true;
+#endif
+        if(allowX && abs(sunL.x) > 0.05)
+            deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                worldPos, centerN, vec3(-sunL.x, sunL.y, sunL.z), sunL, sunRad, 1, sunMaxHops, sunSpectralDisp);
+        if(allowZ && abs(sunL.z) > 0.05)
+            deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                worldPos, centerN, vec3(sunL.x, sunL.y, -sunL.z), sunL, sunRad, 2, sunMaxHops, sunSpectralDisp);
+        if(allowXZ && centerDist < 36.0 && abs(sunL.x) > 0.10 && abs(sunL.z) > 0.10)
+            deflectedSunIrrad += evalDeflectedSunSpectralPath(
+                worldPos, centerN, vec3(-sunL.x, sunL.y, -sunL.z), sunL, sunRad, 3, sunMaxHops, sunSpectralDisp);
+        if(allowIce && centerDist < 36.0 && causticLights.sunHasIceFlag != 0u)
+            deflectedSunIrrad += evalIcePrismSpectralPath(worldPos, centerN, sunL, sunRad);
+    }
+    if(pxValid)
+    {
+        localIrrad = evalTop2LocalLightCaustics(worldPos, centerN, centerDist);
+    }
+#endif
+
+    if(!pxValid) return;
+
+    const vec3 addedCaustics = (deflectedSunIrrad + localIrrad) * gainScale;
+    const bool hasAdded = any(greaterThan(addedCaustics, vec3(1.0e-5)));
+    if(!directHitGlass && !hasAdded)
+    {
+        return;
+    }
+
+    const vec4 prev = imageLoad(k2DirectImage, ipx);
+    vec3 finalDirect = prev.rgb;
+
+    // Exact TIR hollow shadow carving + spectral sunlit hole restoration on Direct +L
+    if(directHitGlass)
+    {
+        const float carveBlend = clamp(pc.strength, 0.0, 1.0) * camFade;
+        const vec3 expectedRahit = sunRad * (directNdotL * diffuseBrdf) * straightRahitTrans;
+        const float expectedLuma = dot(expectedRahit, vec3(0.2126, 0.7152, 0.0722));
+        if(expectedLuma > 1.0e-5)
+        {
+            const vec3 carveAmount = min(finalDirect, expectedRahit * 1.32);
+            const float actualLuma = dot(carveAmount, vec3(0.2126, 0.7152, 0.0722));
+            const float cloudScale = clamp(actualLuma / expectedLuma, 0.0, 1.32);
+            const vec3 newDirect = sunRad * (directNdotL * cloudScale * diffuseBrdf) * trueDirectTrans;
+            finalDirect = max(finalDirect + carveBlend * (newDirect - carveAmount), vec3(0.0));
+        }
+        else if(any(greaterThan(trueDirectTrans, vec3(1.0e-4))))
+        {
+            const vec3 newDirect = sunRad * (directNdotL * diffuseBrdf) * trueDirectTrans;
+            finalDirect += newDirect * gainScale;
+        }
+    }
+
+    if(hasAdded)
+    {
+        const float cLuma = dot(addedCaustics, vec3(0.2126, 0.7152, 0.0722));
+        const float knee = (cLuma > 1.0e-5) ? (1.0 / (1.0 + cLuma / 24.0)) : 1.0;
+        finalDirect += (addedCaustics * knee) * diffuseBrdf;
+    }
+
+    imageStore(k2DirectImage, ipx, vec4(finalDirect, prev.a));
+}

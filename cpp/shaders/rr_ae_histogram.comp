@@ -60,10 +60,46 @@ const float CENTER_FLOOR = 0.10;
 // 所以覆盖率 = 1 - a，别直接用 a 当 alpha（那样会把整片天空都判成云）。
 const float CLOUD_COVERAGE_EPS = 0.01;
 
+// 2026-12-14: 曝光天空/云测光引导 v2。
+// 1) 修复 rr_guide_relax.comp:279 写入远云深度（cloudDepth ~ 5e-5..3e-4 > skyDepthEps）
+//    导致云像素被错判为实心地面 w=1.0 的问题；
+// 2) 云权重封顶 0.40（平滑按云覆盖率在 skyWeight..min(cloudWeight,0.40) 过渡），
+//    防止云层以 4x 天空权重把整帧曝光砸暗；
+// 3) 测光重心温和下移至 (0.5, 0.58) 并柔和衰减顶屏天空/云权重，贴合第一人称视野。
+// 回退：置 AE_SKY_METERING_V2 0。
+#ifndef AE_SKY_METERING_V2
+#define AE_SKY_METERING_V2 1
+#endif
+
 shared uint tileBins[AE_BIN_COUNT];
 
 float meterWeight(vec2 uv, float depth, float cloudAlpha)
 {
+#if AE_SKY_METERING_V2
+    vec2 center = vec2(0.5, 0.58);
+    vec2 d = (uv - center) * vec2(2.0, 1.85);
+    float r = clamp(length(d) * 0.70710678, 0.0, 1.0);
+    float spatial =
+        mix(1.0, mix(1.0, CENTER_FLOOR, clamp(ae.centerWeight, 0.0, 1.0)),
+            smoothstep(0.0, 1.0, r));
+
+    float w = 1.0;
+    const float coverage = 1.0 - clamp(cloudAlpha, 0.0, 1.0);
+    const bool isSky = (depth <= ae.skyDepthEps);
+    // rr_guide_relax writes nearPlane / farCloudDist (~5e-5..5e-4) into sceneDepth
+    // for far clouds; depth < 0.0012 (~42m+) with cloud coverage > eps is cloud, not ground.
+    const bool isFarCloud = (!isSky && depth < 0.0012 && coverage > CLOUD_COVERAGE_EPS);
+    if(isSky || isFarCloud)
+    {
+        float skyW = clamp(ae.skyWeight, 0.0, 4.0);
+        float cloudW = min(clamp(ae.cloudWeight, 0.0, 4.0), 0.40);
+        w = mix(skyW, cloudW, smoothstep(CLOUD_COVERAGE_EPS, 0.35, coverage));
+        // Gently de-weight upper-screen sky/clouds so horizon views stay grounded.
+        w *= mix(0.65, 1.0, smoothstep(0.0, 0.42, uv.y));
+    }
+
+    return spatial * w;
+#else
     vec2 d = (uv - 0.5) * 2.0;
     float r = clamp(length(d) * 0.70710678, 0.0, 1.0);
     float spatial =
@@ -82,6 +118,7 @@ float meterWeight(vec2 uv, float depth, float cloudAlpha)
     }
 
     return spatial * w;
+#endif
 }
 
 void main()
@@ -113,9 +150,15 @@ void main()
                 max(depthSize - ivec2(1), ivec2(0))
             );
             float depth = texelFetch(sceneDepth, depthCoord, 0).r;
+#if AE_SKY_METERING_V2
+            float cloudAlpha = (depth < 0.0012)
+                ? textureLod(cloudResolvedImage, uv, 0.0).a
+                : 1.0;
+#else
             float cloudAlpha = (depth <= ae.skyDepthEps)
                 ? textureLod(cloudResolvedImage, uv, 0.0).a
                 : 1.0;
+#endif
 
             float w = meterWeight(uv, depth, cloudAlpha);
             if(w > 1.0e-4)
