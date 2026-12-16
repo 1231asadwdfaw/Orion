@@ -1,8 +1,8 @@
 #pragma once
-// UE5 UDS Neural Weather Map Weights (16->32x2->3 FP16 QAT, 3,408 B)
+// Dynamic Neural Weather Map Weights (16->32x2->3 FP16 QAT, 3,408 B)
 // FP16 Hold-out R2: dCov=0.9539 dCtype=0.8465 dTopMod=0.8967
 #include <cstdint>
-struct CloudWeatherNeuralWeightsUdsUbo {
+struct CloudWeatherNeuralWeightsDynamicUbo {
     uint32_t W0[64 * 4];
     uint32_t b0[4 * 4];
     uint32_t W1[128 * 4];
@@ -10,9 +10,9 @@ struct CloudWeatherNeuralWeightsUdsUbo {
     uint32_t W2[12 * 4];
     uint32_t b2[1 * 4];
 };
-static_assert(sizeof(CloudWeatherNeuralWeightsUdsUbo) == 3408u, "CloudWeatherNeuralWeightsUdsUbo size mismatch");
-static inline CloudWeatherNeuralWeightsUdsUbo getTrainedUdsWeatherNeuralWeights() {
-    static const CloudWeatherNeuralWeightsUdsUbo k = {
+static_assert(sizeof(CloudWeatherNeuralWeightsDynamicUbo) == 3408u, "CloudWeatherNeuralWeightsDynamicUbo size mismatch");
+static inline CloudWeatherNeuralWeightsDynamicUbo getTrainedDynamicWeatherNeuralWeights() {
+    static const CloudWeatherNeuralWeightsDynamicUbo k = {
         {
             0xB655B487u, 0xB13B36AAu, 0xB912B1D8u, 0x3644B5BFu, 0xBE472938u, 0x2BE4B688u, 0x38943826u, 0x3762360Au, 
             0xB469B5DDu, 0xBDD6248Cu, 0xB6A4BC52u, 0x3ABEBA7Bu, 0xB44EB3D3u, 0xAC512FE4u, 0xB2CEB329u, 0xB340B402u, 

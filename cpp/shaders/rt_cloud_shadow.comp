@@ -16,8 +16,8 @@ layout(set = 0, binding = 1) uniform sampler2D cloudWeather;
 layout(set = 0, binding = 2) uniform sampler3D cloudBase;
 layout(set = 0, binding = 3) uniform sampler3D cloudErosion;
 layout(rgba8, set = 0, binding = 4) uniform writeonly image2D cloudShadowOut;
-layout(set = 0, binding = 5) uniform sampler2D udsProfile2dTex;
-#define UDS_PROFILE_2D_LUT 1
+layout(set = 0, binding = 5) uniform sampler2D dynamicProfile2dTex;
+#define DYNAMIC_PROFILE_2D_LUT 1
 
 #include "sky_model_common.glsl"
 #include "sky_sun_common.glsl"

@@ -155,15 +155,15 @@ float fogApplySampleCloudShaftVis(vec3 worldPos, vec3 cameraPos, vec3 lightDir)
     const float edgeFade = smoothstep(0.82, 1.0, edgeDist);
     const float lowSunRelax = smoothstep(0.02, 0.28, lightDir.y);
     const float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
-    const bool isUdsShaft = (cam.skyModelParams.x > 0.5) && (cam.cloudMsParams2.y > 0.01);
+    const bool isDynamicShaft = (cam.skyModelParams.x > 0.5) && (cam.cloudMsParams2.y > 0.01);
     float sunTrans = 1.0;
-    if(cam.cloudParams4.y >= 0.5 || isUdsShaft)
+    if(cam.cloudParams4.y >= 0.5 || isDynamicShaft)
     {
-        const float gapStrength = isUdsShaft
+        const float gapStrength = isDynamicShaft
             ? clamp(cam.cloudMsParams2.y * 1.45, 0.25, 3.2)
             : clamp(cam.cloudParams4.z, 0.0, 4.0);
         const float effGapPow = mix(min(gapStrength, 1.35), gapStrength, lowSunRelax);
-        const float gapWidth = isUdsShaft ? 0.65 : clamp(cam.cloudParams4.w, 0.0, 1.0);
+        const float gapWidth = isDynamicShaft ? 0.65 : clamp(cam.cloudParams4.w, 0.0, 1.0);
         float shaped = pow(rawTrans, max(effGapPow, 0.05));
         shaped = smoothstep(clamp(0.45 * (1.0 - gapWidth), 0.0, 0.45) * lowSunRelax, 1.0, shaped);
         sunTrans = mix(shaped, 1.0, edgeFade);
@@ -445,18 +445,18 @@ vec3 evaluateCrispScreenGodRays(
         return vec3(0.0);
     }
 
-    const bool isUdsFog = (cam.skyModelParams.x > 0.5);
-    const float udsCrep = isUdsFog ? clamp(cam.cloudMsParams2.y, 0.0, 2.0) : 0.0;
-    const float effGodRay = godRayGain * (isUdsFog ? mix(0.65, 1.85, clamp(udsCrep * 0.6, 0.0, 1.0)) : 1.0);
+    const bool isDynamicFog = (cam.skyModelParams.x > 0.5);
+    const float dynamicCrep = isDynamicFog ? clamp(cam.cloudMsParams2.y, 0.0, 2.0) : 0.0;
+    const float effGodRay = godRayGain * (isDynamicFog ? mix(0.65, 1.85, clamp(dynamicCrep * 0.6, 0.0, 1.0)) : 1.0);
     const float goldenShaftBoost = mix(1.0, mix(1.45, 1.85, eveningW), goldenWeight * (1.0 - rain * 0.75));
-    const vec3 udsFogDirTint = isUdsFog
+    const vec3 dynamicFogDirTint = isDynamicFog
         ? mix(mix(vec3(0.98, 1.02, 1.06), vec3(1.08, 0.96, 0.84), eveningW), vec3(1.0), smoothstep(0.05, 0.42, max(sunElevation, 0.0)))
         : vec3(1.0);
     vec3 fogTint = cam.fogOpticsParams.yzw;
     fogTint = (dot(fogTint, fogTint) < 0.01) ? vec3(1.0) : clamp(fogTint, vec3(0.5), vec3(1.5));
 
     const float carrierGain = effGodRay * mix(2.65, 3.85, goldenWeight);
-    return fogDirectColor * udsFogDirTint * fogTint *
+    return fogDirectColor * dynamicFogDirTint * fogTint *
         (directEnergy * sunHorizonRamp * goldenShaftBoost * carrierGain * baseCarrier * shaftIntegral);
 #endif
 }
@@ -518,11 +518,11 @@ void main()
                     clamp(effectiveDensity, 0.35, 2.2) *
                     mix(1.0, min(dawnFactor, 2.2), 0.75) *
                     (1.0 - rain * 0.72) * 0.97;
-                const bool isUdsFog = (cam.skyModelParams.x > 0.5);
-                const float udsCrep = isUdsFog ? clamp(cam.cloudMsParams2.y, 0.0, 2.0) : 0.0;
-                const float effGodRay = godRayGain * (isUdsFog ? mix(0.65, 1.85, clamp(udsCrep * 0.6, 0.0, 1.0)) : 1.0);
+                const bool isDynamicFog = (cam.skyModelParams.x > 0.5);
+                const float dynamicCrep = isDynamicFog ? clamp(cam.cloudMsParams2.y, 0.0, 2.0) : 0.0;
+                const float effGodRay = godRayGain * (isDynamicFog ? mix(0.65, 1.85, clamp(dynamicCrep * 0.6, 0.0, 1.0)) : 1.0);
                 const float goldenShaftBoost = mix(1.0, mix(1.45, 1.85, eveningW), goldenWeight * (1.0 - rain * 0.75));
-                const vec3 udsFogDirTint = isUdsFog
+                const vec3 dynamicFogDirTint = isDynamicFog
                     ? mix(mix(vec3(0.98, 1.02, 1.06), vec3(1.08, 0.96, 0.84), eveningW), vec3(1.0), smoothstep(0.05, 0.42, max(sunElevation, 0.0)))
                     : vec3(1.0);
                 vec3 fogTint = cam.fogOpticsParams.yzw;
@@ -531,7 +531,7 @@ void main()
                 s_shaftLightDir = lightDir;
                 s_shaftDay = isSun ? 1.0 : 0.0;
                 s_shaftBandTop = max(cam.cloudParams7.z, cam.cloudParams7.w);
-                s_shaftFinalTint = fogDirectColor * udsFogDirTint * fogTint *
+                s_shaftFinalTint = fogDirectColor * dynamicFogDirTint * fogTint *
                     (directEnergy * sunHorizonRamp * goldenShaftBoost * carrierGain * baseCarrier);
                 s_shaftActive = 1u;
             }

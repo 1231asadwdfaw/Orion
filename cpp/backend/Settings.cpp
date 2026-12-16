@@ -828,7 +828,7 @@ void populateSkyParams(float *params) {
 }
 
 void populateSkyModelParams(float *params) {
-  params[0] = (g_udsSkyCloudMode.load() == 1) ? 1.0f : 0.0f;
+  params[0] = (g_dynamicSkyCloudMode.load() == 1) ? 1.0f : 0.0f;
   params[1] = 0.0f; // UDW dust factor [0..1] (overwritten per-frame in Frame.cpp)
   params[2] = g_atmoNightAirglowScale.load();
   params[3] = g_skyRainDim.load();
@@ -883,8 +883,8 @@ void applyTimeOfDayAtmoProfile(float *p0, float *p1, float sunPhase01,
   const float wMid = smoothstepF(0.28f, 0.56f, sunEl) * clearW;
   const float wNight = smoothstepF(-0.08f, -0.20f, sunEl) * clearW;
 
-  if (g_udsSkyCloudMode.load() == 1) {
-    // UE5 UDS mode: use pure UE5 LUTs & user sliders with zero C++ time-of-day hand-tuning.
+  if (g_dynamicSkyCloudMode.load() == 1) {
+    // Dynamic mode: use pure UE5 LUTs & user sliders with zero C++ time-of-day hand-tuning.
     return;
   }
 
@@ -1067,7 +1067,7 @@ void populateCloudMarchParams(float *params) {
 // 允许负值：<0 表示"回落到着色器编译期宏"，供 A/B 用（BoundaryConfidence 除外，
 // 它被钳到 [0,1]，0 本身就是合法的"关闭"）。
 void populateCloudPhiParams(float *params) {
-  // 2026-12-08：复用无消费死块 CameraUBO.cloudPhiParams 下发 UDS 第二层高空云参数（零 RT 冷编）
+  // 2026-12-08：复用无消费死块 CameraUBO.cloudPhiParams 下发 DYNAMIC 第二层高空云参数（零 RT 冷编）
   params[0] = g_cloudLayer2Coverage.load();
   params[1] = g_cloudLayer2Density.load();
   params[2] = g_cloudLayer2StartH.load();

@@ -313,7 +313,7 @@
   "cloudAlpenglowContrast": 1.5,
   "cloudDriftSpeedMul": 2.0,
   "cloudMorphMode": 0,
-  "udsSkyCloudMode": 1,
+  "dynamicSkyCloudMode": 1,
   "udwWeatherPreset": 0,
   "udwTransitionSeconds": 8.0,
   "cloudAnvilStrength": 1.5,

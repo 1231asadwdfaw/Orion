@@ -1,31 +1,31 @@
-#ifndef CLOUD_UDS_CORE_GLSL
-#define CLOUD_UDS_CORE_GLSL
+#ifndef CLOUD_DYNAMIC_CORE_GLSL
+#define CLOUD_DYNAMIC_CORE_GLSL
 
-// 2026-12-14 Perf Round 2: 100% lossless UDS density fast-path (clear-sky profile guard,
+// 2026-12-14 Perf Round 2: 100% lossless DYNAMIC density fast-path (clear-sky profile guard,
 // exact pow(x,2/3) multiply, high-freq cellsTex upper-bound early-out). Set 0 to roll back.
-#ifndef UDS_DENSITY_LOSSLESS_OPT
-#define UDS_DENSITY_LOSSLESS_OPT 1
+#ifndef DYNAMIC_DENSITY_LOSSLESS_OPT
+#define DYNAMIC_DENSITY_LOSSLESS_OPT 1
 #endif
 
-// UE5 Ultra Dynamic Sky (v10.0) Volumetric Cloud Core (2026-12-07).
+// dynamic sky Volumetric Cloud Core (2026-12-07).
 // Parity with Volumetric_Clouds_Conservative_Density + Volumetric_Clouds_Extinction
 // + Cloud_Profile (packed in FormationVolume.A slices 16/64/112).
 // ZERO local arrays (`funcArr=0`).
 
-bool udsCloudModeActive()
+bool dynamicCloudModeActive()
 {
     return cam.skyModelParams.x > 0.5;
 }
 
-#ifdef UDS_PROFILE_2D_LUT
-vec3 udsSampleCloudProfile(sampler3D formationTex, float u, float v)
+#ifdef DYNAMIC_PROFILE_2D_LUT
+vec3 dynamicSampleCloudProfile(sampler3D formationTex, float u, float v)
 {
     float uc = clamp(u, 0.0, 1.0) * (255.0 / 256.0) + (0.5 / 256.0);
     float vc = clamp(v, 0.0, 1.0) * (255.0 / 256.0) + (0.5 / 256.0);
-    return textureLod(udsProfile2dTex, vec2(uc, vc), 0.0).rgb;
+    return textureLod(dynamicProfile2dTex, vec2(uc, vc), 0.0).rgb;
 }
 #else
-vec3 udsSampleCloudProfile(sampler3D formationTex, float u, float v)
+vec3 dynamicSampleCloudProfile(sampler3D formationTex, float u, float v)
 {
     float uc = clamp(u, 0.0, 1.0) * (255.0 / 256.0) + (0.5 / 256.0);
     float vc = clamp(v, 0.0, 1.0) * (255.0 / 256.0) + (0.5 / 256.0);
@@ -36,10 +36,10 @@ vec3 udsSampleCloudProfile(sampler3D formationTex, float u, float v)
 }
 #endif
 
-// UDS Volumetric_Clouds Floor Variation Color: darkens thick cumulus undersides
-float udsFloorColorDarken(float h01, float cov, float floorColorStrength)
+// DYNAMIC Volumetric_Clouds Floor Variation Color: darkens thick cumulus undersides
+float dynamicFloorColorDarken(float h01, float cov, float floorColorStrength)
 {
-#if UDS_DENSITY_LOSSLESS_OPT
+#if DYNAMIC_DENSITY_LOSSLESS_OPT
     float hNorm = clamp(h01 / 0.36, 0.0, 1.0);
     float baseDark = clamp(hNorm * hNorm, 0.32, 1.0);
 #else
@@ -49,9 +49,9 @@ float udsFloorColorDarken(float h01, float cov, float floorColorStrength)
     return mix(1.0, baseDark, strength * smoothstep(0.35, 0.85, cov));
 }
 
-// UE5 Ultra Dynamic Sky per-time-of-day dynamic cloud lighting state
+// dynamic sky per-time-of-day dynamic cloud lighting state
 // (Day / Dawn-Dusk Golden Hour / Post-Sunset Silhouette Gap / Moonlit Night)
-struct UdsTodLighting
+struct DynamicTodLighting
 {
     float dayW;
     float goldenW;
@@ -71,7 +71,7 @@ struct UdsTodLighting
     vec3 moonScatterScale;
 };
 
-UdsTodLighting udsEvalTodLighting(
+DynamicTodLighting dynamicEvalTodLighting(
     float sunElev,
     float eveningW,
     float rain,
@@ -79,7 +79,7 @@ UdsTodLighting udsEvalTodLighting(
     float sunsetWarmth,
     float stormBuild)
 {
-    UdsTodLighting t;
+    DynamicTodLighting t;
     float clearW = 1.0 - rain * 0.65;
     float cov3 = clamp(coverage * 3.0, 0.0, 3.0);
     t.eveningW = clamp(eveningW, 0.0, 1.0);
@@ -89,7 +89,7 @@ UdsTodLighting udsEvalTodLighting(
     t.twilightSilW = smoothstep(0.055, -0.015, sunElev) * (1.0 - smoothstep(-0.065, -0.120, sunElev)) * (1.0 - rain * 0.55);
     t.nightW = smoothstep(-0.075, -0.150, sunElev);
 
-    // UE5 UDS Blueprint equations:
+    // Cloud lighting equations:
     // - Volumetric Cloud Phase Blend: [1.7, 2.1] -> [0.65, 0.90]
     // - Current Volumetric Cloud Multiscattering Intensity: [1.3, 1.8] -> [1.0, 0.85]
     // - Current Volumetric Cloud Multiscattering Occlusion: abs(SunZ) [0.10, 0.30] -> [0.80, mix(1.0, 0.75, cov3)]
@@ -106,7 +106,7 @@ UdsTodLighting udsEvalTodLighting(
     t.skyAtmoBoost = 1.0 + 0.25 * smoothstep(1.50, 2.00, cov3) * smoothstep(0.025, 0.20, abs(sunElev));
     t.innerEmitLimit = mix(0.20, 0.08, smoothstep(1.60, 2.10, cov3));
 
-    // Normalized UDS DirectionalLight.CloudScatteredLuminanceScale (Sun=2.695/2.963/3.5, Moon=2.188/2.458/3.0)
+    // Normalized DYNAMIC DirectionalLight.CloudScatteredLuminanceScale (Sun=2.695/2.963/3.5, Moon=2.188/2.458/3.0)
     t.sunScatterScale = mix(vec3(1.0), vec3(0.8946, 0.9836, 1.1618), t.dayW * (1.0 - rain * 0.45));
     t.moonScatterScale = vec3(0.8690, 0.9765, 1.1917);
 
@@ -140,7 +140,7 @@ UdsTodLighting udsEvalTodLighting(
 }
 
 // Biome-driven ground bounce albedo (from waterBiomeTint; subtle 38% tint so terrain color softly reflects on cloud bases)
-vec3 udsEvalBiomeGroundAlbedo(vec4 waterBiomeTint)
+vec3 dynamicEvalBiomeGroundAlbedo(vec4 waterBiomeTint)
 {
     const vec3 neutral = vec3(0.30, 0.32, 0.28);
     if(waterBiomeTint.w <= 0.5)
@@ -154,11 +154,11 @@ vec3 udsEvalBiomeGroundAlbedo(vec4 waterBiomeTint)
 }
 
 // UE5 Volumetric_Clouds Top/Bottom Emissive Color (Inner/Outer Emit Limit + pow(1-Ext,3) + Overcast Night Floor)
-vec3 udsEvalEmissive(
+vec3 dynamicEvalEmissive(
     float density,
     float h01,
     float distFrac,
-    UdsTodLighting tod,
+    DynamicTodLighting tod,
     vec3 skyZenithColor,
     vec3 skyHorizColor,
     float stormBuild,
@@ -171,7 +171,7 @@ vec3 udsEvalEmissive(
     float emitDensityGate = clamp(extClamped / max(tod.innerEmitLimit, 0.04), 0.0, 1.0);
     float overcastFrac = smoothstep(0.45, 0.90, coverage);
     float emitGate = mix(emitDensityGate, max(emitDensityGate, 0.30 * overcastFrac), tod.nightW);
-#if UDS_DENSITY_LOSSLESS_OPT
+#if DYNAMIC_DENSITY_LOSSLESS_OPT
     float thinEdgeBase = clamp(1.0 - clamp(extProxy * 0.72, 0.0, 1.0), 0.0, 1.0);
     float thinEdgeAlpha = thinEdgeBase * thinEdgeBase * thinEdgeBase;
 #else
@@ -194,7 +194,7 @@ vec3 udsEvalEmissive(
         * (1.0 - 0.88 * tod.twilightSilW);
 }
 
-float udsSampleDensity(
+float dynamicSampleDensity(
     vec3 posAlt,
     vec3 camAlt,
     float detailMip,
@@ -227,7 +227,7 @@ float udsSampleDensity(
 #endif
     vec2 pXZ = posAlt.xz - windUV - windDir * (outH01 * (260.0 * p.windShearMul));
 
-    // Continuous UDS macro density (Weather_Large_Variation + neural weather field)
+    // Continuous DYNAMIC macro density (Weather_Large_Variation + neural weather field)
     vec2 macroUv = pXZ / (NC_WEATHER_TILE * p.weatherScale) + 0.5;
     vec4 cmap = textureLod(cloudMapTex, macroUv, 0.0);
 #ifdef NC_MARCH_WEATHER_REUSE
@@ -256,18 +256,18 @@ float udsSampleDensity(
     float hMain = clamp(outH01 / mainTop, 0.0, 1.0);
     float mainMask = (outH01 < mainTop) ? 1.0 : 0.0;
 
-    // UDS FormationVolume (256x256x128) calibrated to MC cloud thickness
-    float udsCloudsScale = 7600.0 / max(p.noiseScale, 0.22);
+    // DYNAMIC FormationVolume (256x256x128) calibrated to MC cloud thickness
+    float dynamicCloudsScale = 7600.0 / max(p.noiseScale, 0.22);
     float extMain = 0.0;
     float macroShape = 0.0;
-#if UDS_DENSITY_LOSSLESS_OPT
+#if DYNAMIC_DENSITY_LOSSLESS_OPT
     if(mainMask > 0.5)
     {
-        vec2 cloudUV = pXZ / udsCloudsScale;
+        vec2 cloudUV = pXZ / dynamicCloudsScale;
         float formZ = fract(0.35 + p.timeSec * 0.0018 * p.convectionSpeed - hMain * (0.20 * max(p.windShearMul, 0.45)));
         vec3 form = textureLod(formationTex, vec3(cloudUV, formZ), simpleMode ? 0.8 : clamp(detailMip * 0.30, 0.0, 1.2)).rgb;
 
-        // UDS Density Threshold: exact cube instead of SFU pow(x, 3.0)
+        // DYNAMIC Density Threshold: exact cube instead of SFU pow(x, 3.0)
         float dtBase = max(1.0 - finalDensity / 6.5, 0.0);
         float densityThreshold = dtBase * dtBase * dtBase - 0.25;
         macroShape = clamp(form.r - densityThreshold, 0.0, 1.0) / max(1.0 - densityThreshold, 0.05);
@@ -281,7 +281,7 @@ float udsSampleDensity(
             float floorVar = clamp(
                 mix(hMain, 1.0, -(form.b * form.b) * mix(floorVarClear, floorVarCloudy, clamp(finalDensity - 1.5, 0.0, 1.0))) + overcastTurb * 0.08,
                 0.0, 1.0);
-            vec3 prof = udsSampleCloudProfile(formationTex, clamp(finalDensity / 3.0, 0.0, 1.0), 1.0 - floorVar);
+            vec3 prof = dynamicSampleCloudProfile(formationTex, clamp(finalDensity / 3.0, 0.0, 1.0), 1.0 - floorVar);
             float consR = clamp(macroShape - (1.0 - prof.r), 0.0, 1.0);
 
             if(consR > 0.004)
@@ -297,7 +297,7 @@ float udsSampleDensity(
                 float minErosion = max(prof.b, 0.14);
                 float baseShape = consR - pow(max(mainSample.r, 0.0), erosionPow) * (erosion3D * minErosion);
 
-                // UDS High-Frequency Multi-Octave Custom HLSL Loop (smoothly faded over 10..20 km)
+                // DYNAMIC High-Frequency Multi-Octave Custom HLSL Loop (smoothly faded over 10..20 km)
                 // Upper bound: cellsTex.r <= 1.0 => (hf - 0.55) <= 0.67; skip both 3D fetches if detailedShape <= 0 is guaranteed.
                 float detailedShape = baseShape;
                 float hfFade = 1.0 - smoothstep(10000.0, 20000.0, distToCam);
@@ -332,24 +332,24 @@ float udsSampleDensity(
         }
     }
 #else
-    vec2 cloudUV = pXZ / udsCloudsScale;
+    vec2 cloudUV = pXZ / dynamicCloudsScale;
     float formZ = fract(0.35 + p.timeSec * 0.0018 * p.convectionSpeed - hMain * (0.20 * max(p.windShearMul, 0.45)));
     vec3 form = textureLod(formationTex, vec3(cloudUV, formZ), simpleMode ? 0.8 : clamp(detailMip * 0.30, 0.0, 1.2)).rgb;
 
-    // UDS Floor Variation Level + 2D Overcast floor turbulence
+    // DYNAMIC Floor Variation Level + 2D Overcast floor turbulence
     float floorVarClear = 0.25 * p.baseErosion;
     float floorVarCloudy = 0.58 * p.baseErosion;
     float floorVar = clamp(
         mix(hMain, 1.0, -(form.b * form.b) * mix(floorVarClear, floorVarCloudy, clamp(finalDensity - 1.5, 0.0, 1.0))) + overcastTurb * 0.08,
         0.0, 1.0);
 
-    // UDS Density Threshold & Cloud_Profile lookup
+    // DYNAMIC Density Threshold & Cloud_Profile lookup
     float densityThreshold = pow(max(1.0 - finalDensity / 6.5, 0.0), 3.0) - 0.25;
     macroShape = clamp(form.r - densityThreshold, 0.0, 1.0) / max(1.0 - densityThreshold, 0.05);
-    vec3 prof = udsSampleCloudProfile(formationTex, clamp(finalDensity / 3.0, 0.0, 1.0), 1.0 - floorVar);
+    vec3 prof = dynamicSampleCloudProfile(formationTex, clamp(finalDensity / 3.0, 0.0, 1.0), 1.0 - floorVar);
     float consR = clamp(macroShape - (1.0 - prof.r), 0.0, 1.0) * mainMask;
 
-    // UDS 3D Erosion (3DCells_128) + Minimum Erosion floor (only fetched inside non-empty macro shape)
+    // DYNAMIC 3D Erosion (3DCells_128) + Minimum Erosion floor (only fetched inside non-empty macro shape)
     if(consR > 0.004)
     {
         float mainThick = p.thickness * mainTop;
@@ -363,7 +363,7 @@ float udsSampleDensity(
         float minErosion = max(prof.b, 0.14);
         float baseShape = consR - pow(max(mainSample.r, 0.0), erosionPow) * (erosion3D * minErosion);
 
-        // UDS High-Frequency Multi-Octave Custom HLSL Loop (smoothly faded over 10..20 km)
+        // DYNAMIC High-Frequency Multi-Octave Custom HLSL Loop (smoothly faded over 10..20 km)
         float detailedShape = baseShape;
         float hfFade = 1.0 - smoothstep(10000.0, 20000.0, distToCam);
         if(!simpleMode && hfFade > 0.01)
@@ -389,7 +389,7 @@ float udsSampleDensity(
     }
 #endif
 
-    // UDS TwoLayers High Altocumulus / Streaked Deck [l2Bot, 1.0] (Margin [mainTop, l2Bot], Layer2CloudScale=(0.6, 1.4))
+    // DYNAMIC TwoLayers High Altocumulus / Streaked Deck [l2Bot, 1.0] (Margin [mainTop, l2Bot], Layer2CloudScale=(0.6, 1.4))
     float extL2 = 0.0;
     if(l2Enabled && outH01 > l2Bot)
     {
@@ -399,7 +399,7 @@ float udsSampleDensity(
         vec2 l2PosXZ = pXZ - windUV * 0.42 - windDir * (hL2 * 160.0 * p.windShearMul);
         vec2 windPerp = vec2(-windDir.y, windDir.x);
         vec2 l2Aniso = vec2(dot(l2PosXZ, windDir) * 0.60, dot(l2PosXZ, windPerp) * 1.40);
-        vec2 l2UV = l2Aniso / (udsCloudsScale * 0.72 * p.l2Scale) + vec2(0.37, 0.23);
+        vec2 l2UV = l2Aniso / (dynamicCloudsScale * 0.72 * p.l2Scale) + vec2(0.37, 0.23);
         float l2Z = fract(0.35 + 0.17 + p.timeSec * 0.0016 * p.convectionSpeed - hL2 * 0.10);
         float l2Form = textureLod(formationTex, vec3(l2UV, l2Z), simpleMode ? 0.9 : clamp(detailMip * 0.35 + 0.15, 0.1, 1.2)).r;
         float l2Cov = clamp(p.l2Coverage * (0.65 + p.coverage * 0.45 + p.stormBuild * 0.25 + p.anvilStrength * 0.10), 0.05, 0.98);
@@ -423,7 +423,7 @@ float udsSampleDensity(
     }
     float ext = extMain + extL2;
 
-    // UDS Rain Virga / Precipitation Curtains hanging beneath thick rainy cloud bases
+    // DYNAMIC Rain Virga / Precipitation Curtains hanging beneath thick rainy cloud bases
     if(p.virgaStrength > 0.01 && (p.rain > 0.12 || p.thunder > 0.12) && hMain < 0.28 && macroShape > 0.28)
     {
         float precipW = clamp(max(p.rain, p.thunder), 0.0, 1.0);
@@ -440,7 +440,7 @@ float udsSampleDensity(
         return 0.0;
     }
 
-    // UDS Close Fade (bypassed for shadow/MS-cache simpleMode probes) + Gentle Far Distance Fade
+    // DYNAMIC Close Fade (bypassed for shadow/MS-cache simpleMode probes) + Gentle Far Distance Fade
     float closeFade = simpleMode ? 1.0 : smoothstep(45.0, 260.0, distToCam);
     float df = 1.0 - smoothstep(0.48, 0.98, distFrac);
     float distFade = df * mix(0.60, 1.0, df) * closeFade;

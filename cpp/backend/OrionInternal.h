@@ -684,7 +684,7 @@ struct CameraUBO {
     //   y = 随机下限（滑条值，0.10..5.0）
     //   z = 随机上限（固定 5.0；写进 UBO 便于以后开放上限）
     //   w = 保留（写 0）
-    // 消费方：cloud_neural_core.glsl / cloud_uds_core.glsl（视图、云影、云反射、
+    // 消费方：cloud_neural_core.glsl / cloud_dynamic_core.glsl（视图、云影、云反射、
     // 云在线残差共用同一密度函数，自动一致）。
     float cloudDensityRandParams[4];
 };
@@ -902,7 +902,7 @@ static_assert(offsetof(CameraUBO, atmoParams2) == 3216,
 static_assert(offsetof(CameraUBO, cloudDensityRandParams) == 3232,
     "cloudDensityRandParams must start at 3232, immediately after atmoParams2: "
     "2026-12-10 per-cloud density randomization (enable/min/max/reserved) is "
-    "appended at the tail and read by cloud_neural_core.glsl / cloud_uds_core.glsl");
+    "appended at the tail and read by cloud_neural_core.glsl / cloud_dynamic_core.glsl");
 static_assert(offsetof(CameraUBO, moonParams) == 3104,
     "moonParams must start at 3104, immediately after perfBandParams: "
     "2026-11-16 the two moonlight knobs (lane x = new-moon light floor, "
@@ -3004,7 +3004,7 @@ struct WaterFftPushConstants
     // 时回落出厂 (0.7071, 0.7071)（旧 DLL/旧 GLSL 混跑安全）。
     float windDirX;
     float windDirY;
-    int32_t waveShape;   // 0=Classic Original, 1=Calm Lake (UDS), 2=JONSWAP+TMA, 3=Silky Flow
+    int32_t waveShape;   // 0=Classic Original, 1=Calm Lake (DYNAMIC), 2=JONSWAP+TMA, 3=Silky Flow
     int32_t reserved0;
 };
 static_assert(sizeof(WaterFftPushConstants) == 80u,
@@ -5944,7 +5944,7 @@ extern std::atomic<float> g_cloudDriftSpeedMul;
 extern std::atomic<float> g_cloudConvectionSpeed;
 extern std::atomic<float> g_cirrusMorphMix;
 extern std::atomic<int> g_cloudMorphMode;
-extern std::atomic<int> g_udsSkyCloudMode;
+extern std::atomic<int> g_dynamicSkyCloudMode;
 extern std::atomic<int> g_udwWeatherPreset;
 extern std::atomic<float> g_udwTransitionSeconds;
 void invalidateSkyLuts();

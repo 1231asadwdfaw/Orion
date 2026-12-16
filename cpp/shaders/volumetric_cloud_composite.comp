@@ -65,7 +65,7 @@ layout(std140, set = 0, binding = 16) uniform CloudCirrusNeuralWeights
     uvec4 W2[32];
     uvec4 b2[1];
 } cirrusNn;
-layout(set = 0, binding = 17) uniform sampler2D uds2dPackTex;
+layout(set = 0, binding = 17) uniform sampler2D dynamic2dPackTex;
 
 #include "sky_hillaire_lut.glsl"
 #include "sky_model_common.glsl"
@@ -462,7 +462,7 @@ vec3 evalCompositeCrepuscular(ivec2 pixel, vec2 uv, vec2 ndc, vec3 worldDirectio
     float shaftPhase = 0.75 * ph0 + 0.25 * ph1;
     float jit = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))) + 0.61803398875 * float(cam.frameCount & 31u));
 
-    const bool isUds = (cam.skyModelParams.x > 0.5);
+    const bool isDynamic = (cam.skyModelParams.x > 0.5);
     float botH = max(cam.cloudParams0.x, 96.0);
     float thk = max(cam.cloudParams0.y, 256.0);
     float cloudMidAlt = botH + 0.30 * thk;
@@ -481,23 +481,23 @@ vec3 evalCompositeCrepuscular(ivec2 pixel, vec2 uv, vec2 ndc, vec3 worldDirectio
     float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
     float weatherCoupling = clamp(cam.cloudSkyHueParams.w, 0.0, 2.0);
     float stormBuild = clamp((rain * 0.85 + thunder * 0.70) * weatherCoupling, 0.0, 1.35);
-    float udsCov = clamp(mix(cam.cloudParams0.z, 0.94, clamp(stormBuild * 0.85, 0.0, 1.0)), 0.05, 0.96);
-    float udsBreakup = clamp(cam.cloudTemporalParams.w, 0.0, 1.5);
-    float udsBaseD = mix(0.22, 2.85, udsCov);
-    float udsScale = 7600.0 / max(clamp(cam.cloudParams3.z / 0.55, 0.22, 2.5), 0.22);
-    float udsFormZ = fract(0.35 + tSec * 0.0018 * clamp(cam.cloudDetailParams.y, 0.0, 3.0) - 0.30 * (0.14 * shearMul));
+    float dynamicCov = clamp(mix(cam.cloudParams0.z, 0.94, clamp(stormBuild * 0.85, 0.0, 1.0)), 0.05, 0.96);
+    float dynamicBreakup = clamp(cam.cloudTemporalParams.w, 0.0, 1.5);
+    float dynamicBaseD = mix(0.22, 2.85, dynamicCov);
+    float dynamicScale = 7600.0 / max(clamp(cam.cloudParams3.z / 0.55, 0.22, 2.5), 0.22);
+    float dynamicFormZ = fract(0.35 + tSec * 0.0018 * clamp(cam.cloudDetailParams.y, 0.0, 3.0) - 0.30 * (0.14 * shearMul));
 
     SkyAtmoParams atmoC = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
     vec3 sunTC = skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + 0.5, sunEl);
     vec3 shaftSun = sunTC * (atmoC.sunIrradianceTOA * skyDirectSunAmount(sunEl) * clamp(cam.cloudParams5.z, 0.0, 3.0));
-    float udsMod = isUds ? (1.45 * smoothstep(0.08, 0.30, udsCov) * (1.0 - rain * 0.60)) : 1.0;
-    if(udsMod <= 1.0e-4)
+    float dynamicMod = isDynamic ? (1.45 * smoothstep(0.08, 0.30, dynamicCov) * (1.0 - rain * 0.60)) : 1.0;
+    if(dynamicMod <= 1.0e-4)
     {
         return vec3(0.0);
     }
-    float shaftCoeff = 0.000032 * crepStr * udsMod * vis * angFade * sunFade * distFade;
+    float shaftCoeff = 0.000032 * crepStr * dynamicMod * vis * angFade * sunFade * distFade;
 
-    const int shaftSteps = isUds ? 8 : 6;
+    const int shaftSteps = isDynamic ? 8 : 6;
     float invSteps = 1.0 / float(shaftSteps);
     float shaftAccum = 0.0;
     for(int si = 0; si < shaftSteps; ++si)
@@ -512,11 +512,11 @@ vec3 evalCompositeCrepuscular(ivec2 pixel, vec2 uv, vec2 ndc, vec3 worldDirectio
         vec2 projXZ = airPos.xz + sunD.xz * min(upToCloud, 18000.0) - wOff - wDir * (78.0 * shearMul);
         vec2 cmapS = textureLod(cloudAtlas, projXZ / wTile + 0.5, 0.0).rg;
         float shaftOpen;
-        if(isUds)
+        if(isDynamic)
         {
-            float udsFinalD = clamp(udsBaseD + (cmapS.r - 0.5) * 1.85 * (0.65 + 0.35 * udsBreakup), 0.10, 3.40);
-            float formR = textureLod(baseTex, vec3(projXZ / udsScale, udsFormZ), 1.5).r;
-            float densThresh = pow(max(1.0 - udsFinalD / 6.5, 0.0), 3.0) - 0.25;
+            float dynamicFinalD = clamp(dynamicBaseD + (cmapS.r - 0.5) * 1.85 * (0.65 + 0.35 * dynamicBreakup), 0.10, 3.40);
+            float formR = textureLod(baseTex, vec3(projXZ / dynamicScale, dynamicFormZ), 1.5).r;
+            float densThresh = pow(max(1.0 - dynamicFinalD / 6.5, 0.0), 3.0) - 0.25;
             float macroOcc = clamp(formR - densThresh, 0.0, 1.0) / max(1.0 - densThresh, 0.05);
             shaftOpen = exp(-smoothstep(0.10, 0.75, macroOcc) * 5.5);
         }
@@ -591,7 +591,7 @@ vec4 evalCompositeCirrus(vec3 worldDirection, ivec2 size)
     vec4 highCloud = vec4(0.0, 0.0, 0.0, 1.0);
     if(cam.skyModelParams.x > 0.5)
     {
-        // UE5 UDS 2D High-Altitude Cloud_Wisps + clouds_diverse + CloudsTurbulence + CloudWispsTintDawnDusk
+        // Dynamic 2D High-Altitude Cloud_Wisps + clouds_diverse + CloudsTurbulence + CloudWispsTintDawnDusk
         float cov2d = clamp(cam.highCloudParams1.y, 0.0, 1.0);
         float dens2d = max(cam.highCloudParams1.x, 0.0);
         float bright2d = max(cam.highCloudParams2.x, 0.0);
@@ -618,11 +618,11 @@ vec4 evalCompositeCirrus(vec3 worldDirection, ivec2 size)
                 float tSec = max(uintBitsToFloat(cam.padding), 0.0);
                 vec2 wOff = windDirXZ() * (14.0 * max(cam.highCloudParams0.w, 0.0) * windStrength() * tSec);
                 vec2 uv2d = (hitXZ - wOff) / (46000.0 / max(cam.highCloudParams0.z, 0.1));
-                vec2 turb = textureLod(uds2dPackTex, uv2d * 1.4 + vec2(tSec * 0.0005), 0.0).aa - 0.5;
+                vec2 turb = textureLod(dynamic2dPackTex, uv2d * 1.4 + vec2(tSec * 0.0005), 0.0).aa - 0.5;
                 vec2 warpUv = uv2d + turb * 0.12;
                 vec2 mUv = abs(fract(warpUv * 0.5) * 2.0 - 1.0);
-                float wispTex = textureLod(uds2dPackTex, mUv, 0.0).g;
-                float divTex = textureLod(uds2dPackTex, warpUv * 1.85, 0.0).b;
+                float wispTex = textureLod(dynamic2dPackTex, mUv, 0.0).g;
+                float divTex = textureLod(dynamic2dPackTex, warpUv * 1.85, 0.0).b;
                 float morphMix = clamp(cam.highCloudParams2.y, 0.0, 1.0);
                 float pat = mix(wispTex, divTex, morphMix);
                 float thresh = mix(0.84, 0.18, cov2d);
@@ -663,8 +663,8 @@ vec4 evalCompositeCirrus(vec3 worldDirection, ivec2 size)
     return highCloud;
 }
 
-// UE5 UDS Cloud_Fog_PostProcess: soft volumetric envelope when flying inside the cloud layer
-void applyUdsInsideCloudFog(inout vec3 sceneRgb, vec3 worldDirection, float sceneDist, float blendWeight)
+// Dynamic Cloud_Fog_PostProcess: soft volumetric envelope when flying inside the cloud layer
+void applyDynamicInsideCloudFog(inout vec3 sceneRgb, vec3 worldDirection, float sceneDist, float blendWeight)
 {
     if(cam.skyModelParams.x <= 0.5 || abs(cam.weatherParams.z - 1.0) >= 0.25 || cam.cloudParams1.w < 0.5 || blendWeight <= 1.0e-4)
     {
@@ -690,9 +690,9 @@ void applyUdsInsideCloudFog(inout vec3 sceneRgb, vec3 worldDirection, float scen
     vec4 cmap = textureLod(cloudAtlas, macroUv, 0.0);
     float finalDensity = clamp(mix(0.22, 2.85, coverage) + (cmap.r - 0.5) * 1.85, 0.10, 3.40);
 
-    float udsCloudsScale = 7600.0 / noiseScale;
+    float dynamicCloudsScale = 7600.0 / noiseScale;
     float formZ = fract(0.35 + timeSec * 0.0018 - clamp(hNorm, 0.0, 1.0) * 0.14);
-    float formR = textureLod(baseTex, vec3(pXZ / udsCloudsScale, formZ), 1.0).r;
+    float formR = textureLod(baseTex, vec3(pXZ / dynamicCloudsScale, formZ), 1.0).r;
     float thresh = pow(max(1.0 - finalDensity / 6.5, 0.0), 3.0) - 0.25;
     float macroShape = clamp(formR - thresh, 0.0, 1.0) / max(1.0 - thresh, 0.05);
     float hBell = sin(clamp(hNorm, 0.0, 1.0) * 3.14159265);
@@ -819,7 +819,7 @@ void main()
             ivec2 dPx = clamp(ivec2(uv * vec2(dSize)), ivec2(0), max(dSize - ivec2(1), ivec2(0)));
             float sDist = farBandSceneDistance(ndc, texelFetch(sceneDepth, dPx, 0).r);
             scene.rgb += evalCompositeCrepuscular(pixel, uv, ndc, worldDirection, vis, sDist);
-            applyUdsInsideCloudFog(scene.rgb, worldDirection, sDist, vis);
+            applyDynamicInsideCloudFog(scene.rgb, worldDirection, sDist, vis);
         }
 
         // High-altitude analytic cirrus composited cleanly behind cumulus after temporal resolve
@@ -856,7 +856,7 @@ void main()
             if(overworldDimension && (cam.cloudParams1.w >= 0.5))
             {
                 scene.rgb += evalCompositeCrepuscular(pixel, uv, ndc, worldDirection, 1.0, sDistNear);
-                applyUdsInsideCloudFog(scene.rgb, worldDirection, sDistNear, vis);
+                applyDynamicInsideCloudFog(scene.rgb, worldDirection, sDistNear, vis);
             }
         }
         else
@@ -870,7 +870,7 @@ void main()
                 ivec2 dSizeN = textureSize(sceneDepth, 0);
                 ivec2 dPxN = clamp(pixel, ivec2(0), max(dSizeN - ivec2(1), ivec2(0)));
                 float sDistNear = farBandSceneDistance(ndc, texelFetch(sceneDepth, dPxN, 0).r);
-                applyUdsInsideCloudFog(scene.rgb, worldDirection, sDistNear, vis);
+                applyDynamicInsideCloudFog(scene.rgb, worldDirection, sDistNear, vis);
             }
         }
         imageStore(sceneOutputNear, pixel, scene);

@@ -1577,7 +1577,7 @@ public final class RTXSettingsConfig {
                         // 宿主 FFT 时钟的推进速率、以及旧解析波路径的 waterStyleParams1.x，
                         // 三处共用同一个数才不会出现"纹理在动、波峰不动"的错位。
                         float windSpeed,
-                        // 2026-12-14「波面模式」：0=经典原版, 1=静湖微风(类UDS), 2=物理海谱(JONSWAP/TMA), 3=丝绸流动
+                        // 2026-12-14「波面模式」：0=经典原版, 1=静湖微风, 2=物理海谱(JONSWAP/TMA), 3=丝绸流动
                         int waveShape) {
                 public WaterFftSettings {
                         if (!Float.isFinite(amplitude) || amplitude < 0 || amplitude > 3 ||
@@ -1957,7 +1957,7 @@ public final class RTXSettingsConfig {
 
         private static int cloudMorphMode = 0;
 
-        private static int udsSkyCloudMode = 1;
+        private static int dynamicSkyCloudMode = 1;
 
         private static int udwWeatherPreset = 0;
 
@@ -2351,14 +2351,14 @@ public final class RTXSettingsConfig {
                 }
         }
 
-        public static synchronized int getUdsSkyCloudMode() {
-                return udsSkyCloudMode;
+        public static synchronized int getDynamicSkyCloudMode() {
+                return dynamicSkyCloudMode;
         }
 
-        public static synchronized void setUdsSkyCloudMode(int value) {
+        public static synchronized void setDynamicSkyCloudMode(int value) {
                 final int clamped = Math.max(0, Math.min(1, value));
-                if (udsSkyCloudMode != clamped) {
-                        udsSkyCloudMode = clamped;
+                if (dynamicSkyCloudMode != clamped) {
+                        dynamicSkyCloudMode = clamped;
                         markDirty();
                 }
         }
@@ -4024,7 +4024,7 @@ public final class RTXSettingsConfig {
 
                                 cloudMorphMode = 0;
 
-                                udsSkyCloudMode = 1;
+                                dynamicSkyCloudMode = 1;
 
                                 udwWeatherPreset = 0;
 
@@ -4833,9 +4833,9 @@ public final class RTXSettingsConfig {
                                         ? 0
                                         : Math.max(0, Math.min(5, data.cloudMorphMode));
 
-                        udsSkyCloudMode = data.udsSkyCloudMode == null
+                        dynamicSkyCloudMode = data.dynamicSkyCloudMode == null
                                         ? 1
-                                        : Math.max(0, Math.min(1, data.udsSkyCloudMode));
+                                        : Math.max(0, Math.min(1, data.dynamicSkyCloudMode));
 
                         udwWeatherPreset = data.udwWeatherPreset == null
                                         ? 0
@@ -5134,7 +5134,7 @@ public final class RTXSettingsConfig {
 
                         cloudMorphMode = 0;
 
-                        udsSkyCloudMode = 1;
+                        dynamicSkyCloudMode = 1;
 
                         cloudAnvilStrength = 1.5f;
 
@@ -5585,7 +5585,7 @@ public final class RTXSettingsConfig {
 
                         data.cloudMorphMode = cloudMorphMode;
 
-                        data.udsSkyCloudMode = udsSkyCloudMode;
+                        data.dynamicSkyCloudMode = dynamicSkyCloudMode;
 
                         data.udwWeatherPreset = udwWeatherPreset;
 
@@ -6073,7 +6073,8 @@ public final class RTXSettingsConfig {
 
                 Integer cloudMorphMode = null;
 
-                Integer udsSkyCloudMode = null;
+                @com.google.gson.annotations.SerializedName(value = "dynamicSkyCloudMode", alternate = {"udsSkyCloudMode"})
+                Integer dynamicSkyCloudMode = null;
 
                 Integer udwWeatherPreset = null;
 

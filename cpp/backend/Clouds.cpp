@@ -4,11 +4,11 @@
 
 #include "CloudCirrusNeuralWeights.h"
 #include "CloudFroxelNeuralWeights.h"
-#include "CloudNeuralMsWeightsUds.h"
+#include "CloudNeuralMsWeightsDynamic.h"
 #include "CloudResolveNeuralWeights.h"
 #include "CloudSrNeuralWeights.h"
 #include "CloudWeatherNeuralWeights.h"
-#include "CloudWeatherNeuralWeightsUds.h"
+#include "CloudWeatherNeuralWeightsDynamic.h"
 #include "FogNeuralWeights.h"
 #include "OrionInternal.h"
 #include "TrackingHooks.h"
@@ -22,28 +22,28 @@ VkBuffer g_cloudResolveNeuralWeightsBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_cloudResolveNeuralWeightsMemory = VK_NULL_HANDLE;
 VkBuffer g_cloudWeatherNeuralWeightsBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_cloudWeatherNeuralWeightsMemory = VK_NULL_HANDLE;
-VkBuffer g_cloudWeatherNeuralWeightsUdsBuffer = VK_NULL_HANDLE;
-VkDeviceMemory g_cloudWeatherNeuralWeightsUdsMemory = VK_NULL_HANDLE;
-VkBuffer g_cloudNeuralMsWeightsUdsBuffer = VK_NULL_HANDLE;
-VkDeviceMemory g_cloudNeuralMsWeightsUdsMemory = VK_NULL_HANDLE;
-VkImage g_cloudUdsFormationImage = VK_NULL_HANDLE;
-VkDeviceMemory g_cloudUdsFormationMemory = VK_NULL_HANDLE;
-VkImageView g_cloudUdsFormationView = VK_NULL_HANDLE;
-VkSampler g_cloudUdsFormationSampler = VK_NULL_HANDLE;
-VkImage g_cloudUdsCellsImage = VK_NULL_HANDLE;
-VkDeviceMemory g_cloudUdsCellsMemory = VK_NULL_HANDLE;
-VkImageView g_cloudUdsCellsView = VK_NULL_HANDLE;
-VkSampler g_cloudUdsCellsSampler = VK_NULL_HANDLE;
-VkImage g_cloudUds2dPackImage = VK_NULL_HANDLE;
-VkDeviceMemory g_cloudUds2dPackMemory = VK_NULL_HANDLE;
-VkImageView g_cloudUds2dPackView = VK_NULL_HANDLE;
-VkSampler g_cloudUds2dPackSampler = VK_NULL_HANDLE;
-VkImage g_cloudUdsProfile2dImage = VK_NULL_HANDLE;
-VkDeviceMemory g_cloudUdsProfile2dMemory = VK_NULL_HANDLE;
-VkImageView g_cloudUdsProfile2dView = VK_NULL_HANDLE;
-VkSampler g_cloudUdsProfile2dSampler = VK_NULL_HANDLE;
-bool g_cloudUdsLoadFailed = false;
-int g_cloudAppliedUdsMode = -1;
+VkBuffer g_cloudWeatherNeuralWeightsDynamicBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_cloudWeatherNeuralWeightsDynamicMemory = VK_NULL_HANDLE;
+VkBuffer g_cloudNeuralMsWeightsDynamicBuffer = VK_NULL_HANDLE;
+VkDeviceMemory g_cloudNeuralMsWeightsDynamicMemory = VK_NULL_HANDLE;
+VkImage g_cloudDynamicFormationImage = VK_NULL_HANDLE;
+VkDeviceMemory g_cloudDynamicFormationMemory = VK_NULL_HANDLE;
+VkImageView g_cloudDynamicFormationView = VK_NULL_HANDLE;
+VkSampler g_cloudDynamicFormationSampler = VK_NULL_HANDLE;
+VkImage g_cloudDynamicCellsImage = VK_NULL_HANDLE;
+VkDeviceMemory g_cloudDynamicCellsMemory = VK_NULL_HANDLE;
+VkImageView g_cloudDynamicCellsView = VK_NULL_HANDLE;
+VkSampler g_cloudDynamicCellsSampler = VK_NULL_HANDLE;
+VkImage g_cloudDynamic2dPackImage = VK_NULL_HANDLE;
+VkDeviceMemory g_cloudDynamic2dPackMemory = VK_NULL_HANDLE;
+VkImageView g_cloudDynamic2dPackView = VK_NULL_HANDLE;
+VkSampler g_cloudDynamic2dPackSampler = VK_NULL_HANDLE;
+VkImage g_cloudDynamicProfile2dImage = VK_NULL_HANDLE;
+VkDeviceMemory g_cloudDynamicProfile2dMemory = VK_NULL_HANDLE;
+VkImageView g_cloudDynamicProfile2dView = VK_NULL_HANDLE;
+VkSampler g_cloudDynamicProfile2dSampler = VK_NULL_HANDLE;
+bool g_cloudDynamicLoadFailed = false;
+int g_cloudAppliedDynamicMode = -1;
 VkBuffer g_cloudCirrusNeuralWeightsBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_cloudCirrusNeuralWeightsMemory = VK_NULL_HANDLE;
 
@@ -943,7 +943,7 @@ void uploadCloudV3Image(VkImageType imageType, uint32_t width, uint32_t height,
   sampler = createCloudV3Sampler();
 }
 
-void uploadCloudUds3DImageWithMips(uint32_t width, uint32_t height,
+void uploadCloudDynamic3DImageWithMips(uint32_t width, uint32_t height,
                                    uint32_t depth, uint32_t mipLevels,
                                    const std::vector<uint8_t> &pixels,
                                    VkImage &image, VkDeviceMemory &memory,
@@ -961,7 +961,7 @@ void uploadCloudUds3DImageWithMips(uint32_t width, uint32_t height,
                     VK_IMAGE_USAGE_SAMPLED_BIT;
   imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   check(vkCreateImage(g_device, &imageInfo, nullptr, &image),
-        "cloud uds 3d image create failed");
+        "cloud dynamic 3d image create failed");
 
   VkMemoryRequirements requirements{};
   vkGetImageMemoryRequirements(g_device, image, &requirements);
@@ -971,9 +971,9 @@ void uploadCloudUds3DImageWithMips(uint32_t width, uint32_t height,
       findMemoryType(g_physicalDevice, requirements.memoryTypeBits,
                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   check(vkAllocateMemory(g_device, &allocation, nullptr, &memory),
-        "cloud uds 3d memory failed");
+        "cloud dynamic 3d memory failed");
   check(vkBindImageMemory(g_device, image, memory, 0u),
-        "cloud uds 3d bind failed");
+        "cloud dynamic 3d bind failed");
 
   VkBuffer stagingBuffer = VK_NULL_HANDLE;
   VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
@@ -986,7 +986,7 @@ void uploadCloudUds3DImageWithMips(uint32_t width, uint32_t height,
   void *mapped = nullptr;
   check(vkMapMemory(g_device, stagingMemory, 0u,
                     static_cast<VkDeviceSize>(pixels.size()), 0u, &mapped),
-        "cloud uds staging map failed");
+        "cloud dynamic staging map failed");
   std::memcpy(mapped, pixels.data(), pixels.size());
   vkUnmapMemory(g_device, stagingMemory);
 
@@ -997,10 +997,10 @@ void uploadCloudUds3DImageWithMips(uint32_t width, uint32_t height,
   commandAllocation.commandBufferCount = 1u;
   VkCommandBuffer cmd = VK_NULL_HANDLE;
   check(vkAllocateCommandBuffers(g_device, &commandAllocation, &cmd),
-        "cloud uds cmd failed");
+        "cloud dynamic cmd failed");
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  check(vkBeginCommandBuffer(cmd, &begin), "cloud uds begin failed");
+  check(vkBeginCommandBuffer(cmd, &begin), "cloud dynamic begin failed");
 
   VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
   barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1072,13 +1072,13 @@ void uploadCloudUds3DImageWithMips(uint32_t width, uint32_t height,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr,
                        0u, nullptr, 1u, &barrier);
 
-  check(vkEndCommandBuffer(cmd), "cloud uds end failed");
+  check(vkEndCommandBuffer(cmd), "cloud dynamic end failed");
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.commandBufferCount = 1u;
   submit.pCommandBuffers = &cmd;
   check(vkQueueSubmit(g_queue, 1u, &submit, VK_NULL_HANDLE),
-        "cloud uds submit failed");
-  check(vkQueueWaitIdle(g_queue), "cloud uds wait failed");
+        "cloud dynamic submit failed");
+  check(vkQueueWaitIdle(g_queue), "cloud dynamic wait failed");
   vkFreeCommandBuffers(g_device, g_rtCommandPool, 1u, &cmd);
   vkDestroyBuffer(g_device, stagingBuffer, nullptr);
   vkFreeMemory(g_device, stagingMemory, nullptr);
@@ -1091,7 +1091,7 @@ void uploadCloudUds3DImageWithMips(uint32_t width, uint32_t height,
   viewInfo.subresourceRange.levelCount = mipLevels;
   viewInfo.subresourceRange.layerCount = 1u;
   check(vkCreateImageView(g_device, &viewInfo, nullptr, &view),
-        "cloud uds view failed");
+        "cloud dynamic view failed");
 
   VkSamplerCreateInfo sampInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
   sampInfo.magFilter = VK_FILTER_LINEAR;
@@ -1102,10 +1102,10 @@ void uploadCloudUds3DImageWithMips(uint32_t width, uint32_t height,
   sampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
   sampInfo.maxLod = static_cast<float>(mipLevels - 1u);
   check(vkCreateSampler(g_device, &sampInfo, nullptr, &sampler),
-        "cloud uds sampler failed");
+        "cloud dynamic sampler failed");
 }
 
-void uploadCloudUds2DImageWithMips(uint32_t width, uint32_t height,
+void uploadCloudDynamic2DImageWithMips(uint32_t width, uint32_t height,
                                    uint32_t mipLevels,
                                    const std::vector<uint8_t> &pixels,
                                    VkImage &image, VkDeviceMemory &memory,
@@ -1124,7 +1124,7 @@ void uploadCloudUds2DImageWithMips(uint32_t width, uint32_t height,
   imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   check(vkCreateImage(g_device, &imageInfo, nullptr, &image),
-        "cloud uds 2d image create failed");
+        "cloud dynamic 2d image create failed");
 
   VkMemoryRequirements requirements{};
   vkGetImageMemoryRequirements(g_device, image, &requirements);
@@ -1134,9 +1134,9 @@ void uploadCloudUds2DImageWithMips(uint32_t width, uint32_t height,
       findMemoryType(g_physicalDevice, requirements.memoryTypeBits,
                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   check(vkAllocateMemory(g_device, &allocation, nullptr, &memory),
-        "cloud uds 2d memory failed");
+        "cloud dynamic 2d memory failed");
   check(vkBindImageMemory(g_device, image, memory, 0u),
-        "cloud uds 2d bind failed");
+        "cloud dynamic 2d bind failed");
 
   VkBuffer stagingBuffer = VK_NULL_HANDLE;
   VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
@@ -1149,7 +1149,7 @@ void uploadCloudUds2DImageWithMips(uint32_t width, uint32_t height,
   void *mapped = nullptr;
   check(vkMapMemory(g_device, stagingMemory, 0u,
                     static_cast<VkDeviceSize>(pixels.size()), 0u, &mapped),
-        "cloud uds 2d staging map failed");
+        "cloud dynamic 2d staging map failed");
   std::memcpy(mapped, pixels.data(), pixels.size());
   vkUnmapMemory(g_device, stagingMemory);
 
@@ -1160,10 +1160,10 @@ void uploadCloudUds2DImageWithMips(uint32_t width, uint32_t height,
   commandAllocation.commandBufferCount = 1u;
   VkCommandBuffer cmd = VK_NULL_HANDLE;
   check(vkAllocateCommandBuffers(g_device, &commandAllocation, &cmd),
-        "cloud uds 2d cmd failed");
+        "cloud dynamic 2d cmd failed");
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  check(vkBeginCommandBuffer(cmd, &begin), "cloud uds 2d begin failed");
+  check(vkBeginCommandBuffer(cmd, &begin), "cloud dynamic 2d begin failed");
 
   VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
   barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1232,13 +1232,13 @@ void uploadCloudUds2DImageWithMips(uint32_t width, uint32_t height,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr,
                        0u, nullptr, 1u, &barrier);
 
-  check(vkEndCommandBuffer(cmd), "cloud uds 2d end failed");
+  check(vkEndCommandBuffer(cmd), "cloud dynamic 2d end failed");
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.commandBufferCount = 1u;
   submit.pCommandBuffers = &cmd;
   check(vkQueueSubmit(g_queue, 1u, &submit, VK_NULL_HANDLE),
-        "cloud uds 2d submit failed");
-  check(vkQueueWaitIdle(g_queue), "cloud uds 2d wait failed");
+        "cloud dynamic 2d submit failed");
+  check(vkQueueWaitIdle(g_queue), "cloud dynamic 2d wait failed");
   vkFreeCommandBuffers(g_device, g_rtCommandPool, 1u, &cmd);
   vkDestroyBuffer(g_device, stagingBuffer, nullptr);
   vkFreeMemory(g_device, stagingMemory, nullptr);
@@ -1251,7 +1251,7 @@ void uploadCloudUds2DImageWithMips(uint32_t width, uint32_t height,
   viewInfo.subresourceRange.levelCount = mipLevels;
   viewInfo.subresourceRange.layerCount = 1u;
   check(vkCreateImageView(g_device, &viewInfo, nullptr, &view),
-        "cloud uds 2d view failed");
+        "cloud dynamic 2d view failed");
 
   VkSamplerCreateInfo sampInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
   sampInfo.magFilter = VK_FILTER_LINEAR;
@@ -1262,18 +1262,18 @@ void uploadCloudUds2DImageWithMips(uint32_t width, uint32_t height,
   sampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
   sampInfo.maxLod = static_cast<float>(mipLevels - 1u);
   check(vkCreateSampler(g_device, &sampInfo, nullptr, &sampler),
-        "cloud uds 2d sampler failed");
+        "cloud dynamic 2d sampler failed");
 }
 
-bool ensureCloudUdsResources() {
-  if (g_cloudUdsFormationView != VK_NULL_HANDLE &&
-      g_cloudUdsCellsView != VK_NULL_HANDLE &&
-      g_cloudUdsProfile2dView != VK_NULL_HANDLE &&
-      g_cloudWeatherNeuralWeightsUdsBuffer != VK_NULL_HANDLE &&
-      g_cloudNeuralMsWeightsUdsBuffer != VK_NULL_HANDLE) {
+bool ensureCloudDynamicResources() {
+  if (g_cloudDynamicFormationView != VK_NULL_HANDLE &&
+      g_cloudDynamicCellsView != VK_NULL_HANDLE &&
+      g_cloudDynamicProfile2dView != VK_NULL_HANDLE &&
+      g_cloudWeatherNeuralWeightsDynamicBuffer != VK_NULL_HANDLE &&
+      g_cloudNeuralMsWeightsDynamicBuffer != VK_NULL_HANDLE) {
     return true;
   }
-  if (g_cloudUdsLoadFailed || g_device == VK_NULL_HANDLE) {
+  if (g_cloudDynamicLoadFailed || g_device == VK_NULL_HANDLE) {
     return false;
   }
   try {
@@ -1296,27 +1296,28 @@ bool ensureCloudUdsResources() {
       return buf;
     };
 
+    // Legacy texture filenames only. The active mode is dynamic sky.
     const std::vector<uint8_t> formBytes =
         readBin("shaders/uds/uds_formation_256x256x128_rgba8.bin",
                 256u * 256u * 128u * 4u);
     const std::vector<uint8_t> cellsBytes = readBin(
         "shaders/uds/uds_cells_128x128x128_rgba8.bin", 128u * 128u * 128u * 4u);
     if (formBytes.empty() || cellsBytes.empty()) {
-      RTLog("[CLOUD UDS] failed to load assets, falling back to Orion");
-      g_cloudUdsLoadFailed = true;
+      RTLog("[CLOUD DYNAMIC] failed to load assets, falling back to Orion");
+      g_cloudDynamicLoadFailed = true;
       return false;
     }
 
-    if (g_cloudUdsFormationView == VK_NULL_HANDLE) {
-      uploadCloudUds3DImageWithMips(
-          256u, 256u, 128u, 5u, formBytes, g_cloudUdsFormationImage,
-          g_cloudUdsFormationMemory, g_cloudUdsFormationView,
-          g_cloudUdsFormationSampler);
+    if (g_cloudDynamicFormationView == VK_NULL_HANDLE) {
+      uploadCloudDynamic3DImageWithMips(
+          256u, 256u, 128u, 5u, formBytes, g_cloudDynamicFormationImage,
+          g_cloudDynamicFormationMemory, g_cloudDynamicFormationView,
+          g_cloudDynamicFormationSampler);
     }
-    if (g_cloudUdsProfile2dView == VK_NULL_HANDLE) {
+    if (g_cloudDynamicProfile2dView == VK_NULL_HANDLE) {
       // 2026-12-10 Round 2B #2: 将 formation 3D 纹理 z=16/64/112 切片的 alpha
       // 打包为 256x256 RGBA8 2D LUT（256 KB，常驻 L1/L2），把 3 次 32 MB 3D
-      // 随机采样降为 1 次 2D 采样（与 udsSampleCloudProfile 逐位等价）。
+      // 随机采样降为 1 次 2D 采样（与 dynamicSampleCloudProfile 逐位等价）。
       std::vector<uint8_t> profile2dBytes(256u * 256u * 4u, 255u);
       constexpr size_t kSliceStride = 256u * 256u * 4u;
       const size_t off16 = 16u * kSliceStride;
@@ -1329,54 +1330,54 @@ bool ensureCloudUdsResources() {
         profile2dBytes[p4 + 2u] = formBytes[off112 + p4 + 3u];
         profile2dBytes[p4 + 3u] = 255u;
       }
-      uploadCloudUds2DImageWithMips(
-          256u, 256u, 1u, profile2dBytes, g_cloudUdsProfile2dImage,
-          g_cloudUdsProfile2dMemory, g_cloudUdsProfile2dView,
-          g_cloudUdsProfile2dSampler);
+      uploadCloudDynamic2DImageWithMips(
+          256u, 256u, 1u, profile2dBytes, g_cloudDynamicProfile2dImage,
+          g_cloudDynamicProfile2dMemory, g_cloudDynamicProfile2dView,
+          g_cloudDynamicProfile2dSampler);
     }
-    if (g_cloudUdsCellsView == VK_NULL_HANDLE) {
-      uploadCloudUds3DImageWithMips(
-          128u, 128u, 128u, 4u, cellsBytes, g_cloudUdsCellsImage,
-          g_cloudUdsCellsMemory, g_cloudUdsCellsView, g_cloudUdsCellsSampler);
+    if (g_cloudDynamicCellsView == VK_NULL_HANDLE) {
+      uploadCloudDynamic3DImageWithMips(
+          128u, 128u, 128u, 4u, cellsBytes, g_cloudDynamicCellsImage,
+          g_cloudDynamicCellsMemory, g_cloudDynamicCellsView, g_cloudDynamicCellsSampler);
     }
-    if (g_cloudUds2dPackView == VK_NULL_HANDLE) {
+    if (g_cloudDynamic2dPackView == VK_NULL_HANDLE) {
       const std::vector<uint8_t> pack2dBytes =
           readBin("shaders/uds/uds_2d_pack_1024_rgba8.bin", 1024u * 1024u * 4u);
       if (!pack2dBytes.empty()) {
-        uploadCloudUds2DImageWithMips(
-            1024u, 1024u, 6u, pack2dBytes, g_cloudUds2dPackImage,
-            g_cloudUds2dPackMemory, g_cloudUds2dPackView,
-            g_cloudUds2dPackSampler);
+        uploadCloudDynamic2DImageWithMips(
+            1024u, 1024u, 6u, pack2dBytes, g_cloudDynamic2dPackImage,
+            g_cloudDynamic2dPackMemory, g_cloudDynamic2dPackView,
+            g_cloudDynamic2dPackSampler);
       }
     }
-    if (g_cloudWeatherNeuralWeightsUdsBuffer == VK_NULL_HANDLE) {
-      const CloudWeatherNeuralWeightsUdsUbo wUds =
-          getTrainedUdsWeatherNeuralWeights();
-      uploadDeviceLocalBufferOnce(&wUds,
-                                  sizeof(CloudWeatherNeuralWeightsUdsUbo),
+    if (g_cloudWeatherNeuralWeightsDynamicBuffer == VK_NULL_HANDLE) {
+      const CloudWeatherNeuralWeightsDynamicUbo wDynamic =
+          getTrainedDynamicWeatherNeuralWeights();
+      uploadDeviceLocalBufferOnce(&wDynamic,
+                                  sizeof(CloudWeatherNeuralWeightsDynamicUbo),
                                   VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                  g_cloudWeatherNeuralWeightsUdsBuffer,
-                                  g_cloudWeatherNeuralWeightsUdsMemory);
+                                  g_cloudWeatherNeuralWeightsDynamicBuffer,
+                                  g_cloudWeatherNeuralWeightsDynamicMemory);
     }
-    if (g_cloudNeuralMsWeightsUdsBuffer == VK_NULL_HANDLE) {
-      const CloudFroxelNeuralWeightsUdsUbo fUds =
-          getTrainedUdsFroxelNeuralWeights();
-      uploadDeviceLocalBufferOnce(&fUds, sizeof(CloudFroxelNeuralWeightsUdsUbo),
+    if (g_cloudNeuralMsWeightsDynamicBuffer == VK_NULL_HANDLE) {
+      const CloudFroxelNeuralWeightsDynamicUbo fDynamic =
+          getTrainedDynamicFroxelNeuralWeights();
+      uploadDeviceLocalBufferOnce(&fDynamic, sizeof(CloudFroxelNeuralWeightsDynamicUbo),
                                   VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                  g_cloudNeuralMsWeightsUdsBuffer,
-                                  g_cloudNeuralMsWeightsUdsMemory);
+                                  g_cloudNeuralMsWeightsDynamicBuffer,
+                                  g_cloudNeuralMsWeightsDynamicMemory);
     }
-    RTLog("[CLOUD UDS] 3D textures + neural weights ready");
+    RTLog("[CLOUD DYNAMIC] 3D textures + neural weights ready");
     return true;
   } catch (const std::exception &e) {
     RTLog(std::string(
-              "[CLOUD UDS] failed to load assets, falling back to Orion: ") +
+              "[CLOUD DYNAMIC] failed to load assets, falling back to Orion: ") +
           e.what());
-    g_cloudUdsLoadFailed = true;
+    g_cloudDynamicLoadFailed = true;
     return false;
   } catch (...) {
-    RTLog("[CLOUD UDS] failed to load assets, falling back to Orion");
-    g_cloudUdsLoadFailed = true;
+    RTLog("[CLOUD DYNAMIC] failed to load assets, falling back to Orion");
+    g_cloudDynamicLoadFailed = true;
     return false;
   }
 }
@@ -2675,7 +2676,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
   // 36 = Online Volumetric Fog Residual Calibration 3D Volume (16x8x16)
   renderBindings[36] = {36u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
                         VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-  // 37 = UDS CloudProfile 256x256 2D LUT (packed slices 16/64/112 .a)
+  // 37 = DYNAMIC CloudProfile 256x256 2D LUT (packed slices 16/64/112 .a)
   renderBindings[37] = {37u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
                         VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   VkDescriptorSetLayoutCreateInfo renderLayoutInfo{
@@ -2955,15 +2956,15 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
   cloudBaseNoiseInfo.imageView = g_cloudBaseNoiseView;
   cloudBaseNoiseInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   if (g_cloudV4BaseView != VK_NULL_HANDLE) {
-    const bool useUds =
-        (g_udsSkyCloudMode.load() == 1) && ensureCloudUdsResources();
+    const bool useDynamic =
+        (g_dynamicSkyCloudMode.load() == 1) && ensureCloudDynamicResources();
     cloudBaseNoiseInfo.sampler =
-        useUds ? g_cloudUdsFormationSampler : g_cloudV4BaseSampler;
+        useDynamic ? g_cloudDynamicFormationSampler : g_cloudV4BaseSampler;
     cloudBaseNoiseInfo.imageView =
-        useUds ? g_cloudUdsFormationView : g_cloudV4BaseView;
+        useDynamic ? g_cloudDynamicFormationView : g_cloudV4BaseView;
     v3CurlInfo.sampler =
-        useUds ? g_cloudUdsCellsSampler : g_cloudV4WorleySampler;
-    v3CurlInfo.imageView = useUds ? g_cloudUdsCellsView : g_cloudV4WorleyView;
+        useDynamic ? g_cloudDynamicCellsSampler : g_cloudV4WorleySampler;
+    v3CurlInfo.imageView = useDynamic ? g_cloudDynamicCellsView : g_cloudV4WorleyView;
   }
   VkDescriptorImageInfo cloudRawInfo{};
   cloudRawInfo.sampler = g_volumetricCloudSampler;
@@ -3496,11 +3497,11 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
     vkUpdateDescriptorSets(g_device, 1u, &fogOnlineResWrite, 0u, nullptr);
   }
   {
-    const bool profReady = (g_cloudUdsProfile2dView != VK_NULL_HANDLE &&
-                            g_cloudUdsProfile2dSampler != VK_NULL_HANDLE);
+    const bool profReady = (g_cloudDynamicProfile2dView != VK_NULL_HANDLE &&
+                            g_cloudDynamicProfile2dSampler != VK_NULL_HANDLE);
     VkDescriptorImageInfo profInfo{
-        profReady ? g_cloudUdsProfile2dSampler : v3WeatherInfo.sampler,
-        profReady ? g_cloudUdsProfile2dView : v3WeatherInfo.imageView,
+        profReady ? g_cloudDynamicProfile2dSampler : v3WeatherInfo.sampler,
+        profReady ? g_cloudDynamicProfile2dView : v3WeatherInfo.imageView,
         profReady ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                   : v3WeatherInfo.imageLayout};
     if (profInfo.imageView != VK_NULL_HANDLE &&
@@ -3622,12 +3623,12 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                             &cirrusNnWeightsInfo,
                             nullptr};
   }
-  VkDescriptorImageInfo uds2dPackInfo{
-      (g_cloudUds2dPackView != VK_NULL_HANDLE) ? g_cloudUds2dPackSampler
+  VkDescriptorImageInfo dynamic2dPackInfo{
+      (g_cloudDynamic2dPackView != VK_NULL_HANDLE) ? g_cloudDynamic2dPackSampler
                                                : v3WeatherInfo.sampler,
-      (g_cloudUds2dPackView != VK_NULL_HANDLE) ? g_cloudUds2dPackView
+      (g_cloudDynamic2dPackView != VK_NULL_HANDLE) ? g_cloudDynamic2dPackView
                                                : v3WeatherInfo.imageView,
-      (g_cloudUds2dPackView != VK_NULL_HANDLE)
+      (g_cloudDynamic2dPackView != VK_NULL_HANDLE)
           ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
           : v3WeatherInfo.imageLayout};
   writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -3637,7 +3638,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           0u,
                           1u,
                           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                          &uds2dPackInfo,
+                          &dynamic2dPackInfo,
                           nullptr,
                           nullptr};
   if (g_cloudResolveNeuralWeightsBuffer == VK_NULL_HANDLE) {
@@ -4107,7 +4108,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
     pushBuf(g_volumetricCloudCompositeSetAlt, 16u,
             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &cirrusNnWeightsInfo);
     pushImg(g_volumetricCloudCompositeSetAlt, 17u,
-            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &uds2dPackInfo);
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dynamic2dPackInfo);
     if (!altWrites.empty()) {
       vkUpdateDescriptorSets(g_device, static_cast<uint32_t>(altWrites.size()),
                              altWrites.data(), 0u, nullptr);
@@ -4959,26 +4960,26 @@ bool createCloudShadowPass() {
                                   ? VK_IMAGE_LAYOUT_GENERAL
                                   : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    const bool useUds =
-        (g_udsSkyCloudMode.load() == 1) && ensureCloudUdsResources();
+    const bool useDynamic =
+        (g_dynamicSkyCloudMode.load() == 1) && ensureCloudDynamicResources();
     VkDescriptorImageInfo baseInfo{};
-    baseInfo.sampler = useUds ? g_cloudUdsFormationSampler
+    baseInfo.sampler = useDynamic ? g_cloudDynamicFormationSampler
                               : (g_cloudV4BaseView ? g_cloudV4BaseSampler
                                                    : g_cloudBaseNoiseSampler);
     baseInfo.imageView =
-        useUds ? g_cloudUdsFormationView
+        useDynamic ? g_cloudDynamicFormationView
                : (g_cloudV4BaseView ? g_cloudV4BaseView : g_cloudBaseNoiseView);
     baseInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
     VkDescriptorImageInfo erosionInfo{};
     erosionInfo.sampler =
-        useUds ? g_cloudUdsCellsSampler
+        useDynamic ? g_cloudDynamicCellsSampler
                : (g_cloudV4WorleyView
                       ? g_cloudV4WorleySampler
                       : (g_cloudV3CurlView ? g_cloudV3CurlSampler
                                            : g_cloudBaseNoiseSampler));
     erosionInfo.imageView =
-        useUds ? g_cloudUdsCellsView
+        useDynamic ? g_cloudDynamicCellsView
                : (g_cloudV4WorleyView
                       ? g_cloudV4WorleyView
                       : (g_cloudV3CurlView ? g_cloudV3CurlView
@@ -4990,12 +4991,12 @@ bool createCloudShadowPass() {
     storageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
     VkDescriptorImageInfo profile2dInfo{};
-    const bool useProf2d = (useUds && g_cloudUdsProfile2dView != VK_NULL_HANDLE &&
-                            g_cloudUdsProfile2dSampler != VK_NULL_HANDLE);
+    const bool useProf2d = (useDynamic && g_cloudDynamicProfile2dView != VK_NULL_HANDLE &&
+                            g_cloudDynamicProfile2dSampler != VK_NULL_HANDLE);
     profile2dInfo.sampler =
-        useProf2d ? g_cloudUdsProfile2dSampler : weatherInfo.sampler;
+        useProf2d ? g_cloudDynamicProfile2dSampler : weatherInfo.sampler;
     profile2dInfo.imageView =
-        useProf2d ? g_cloudUdsProfile2dView : weatherInfo.imageView;
+        useProf2d ? g_cloudDynamicProfile2dView : weatherInfo.imageView;
     profile2dInfo.imageLayout =
         useProf2d ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                   : weatherInfo.imageLayout;
@@ -7053,21 +7054,21 @@ bool createCloudNcMapPass() {
     check(vkAllocateDescriptorSets(g_device, &allocInfo, &g_cloudNcMapSet),
           "nc cloud map set allocate failed");
 
-    const bool useUds =
-        (g_udsSkyCloudMode.load() == 1) && ensureCloudUdsResources();
+    const bool useDynamic =
+        (g_dynamicSkyCloudMode.load() == 1) && ensureCloudDynamicResources();
     VkDescriptorBufferInfo camInfo{g_cameraUboBuffer, 0u, sizeof(CameraUBO)};
     VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, g_cloudV4AtlasView,
                                   VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorBufferInfo weatherNnInfo{
-        useUds ? g_cloudWeatherNeuralWeightsUdsBuffer
+        useDynamic ? g_cloudWeatherNeuralWeightsDynamicBuffer
                : g_cloudWeatherNeuralWeightsBuffer,
         0u, sizeof(CloudWeatherNeuralWeightsUbo)};
-    VkDescriptorImageInfo uds2dPackInfo{
-        (g_cloudUds2dPackView != VK_NULL_HANDLE) ? g_cloudUds2dPackSampler
+    VkDescriptorImageInfo dynamic2dPackInfo{
+        (g_cloudDynamic2dPackView != VK_NULL_HANDLE) ? g_cloudDynamic2dPackSampler
                                                  : g_cloudV4AtlasSampler,
-        (g_cloudUds2dPackView != VK_NULL_HANDLE) ? g_cloudUds2dPackView
+        (g_cloudDynamic2dPackView != VK_NULL_HANDLE) ? g_cloudDynamic2dPackView
                                                  : g_cloudV4AtlasView,
-        (g_cloudUds2dPackView != VK_NULL_HANDLE)
+        (g_cloudDynamic2dPackView != VK_NULL_HANDLE)
             ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
             : VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet writes[4]{};
@@ -7108,7 +7109,7 @@ bool createCloudNcMapPass() {
                  0u,
                  1u,
                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                 &uds2dPackInfo,
+                 &dynamic2dPackInfo,
                  nullptr,
                  nullptr};
     vkUpdateDescriptorSets(g_device, 4u, writes, 0u, nullptr);
@@ -7164,43 +7165,43 @@ struct CloudNcMapSignature {
 };
 CloudNcMapSignature g_cloudNcMapSignature{};
 
-void syncCloudUdsModeDescriptorsIfNeeded() {
-  int wantUds = (g_udsSkyCloudMode.load() == 1) ? 1 : 0;
-  if (wantUds == g_cloudAppliedUdsMode) {
+void syncCloudDynamicModeDescriptorsIfNeeded() {
+  int wantDynamic = (g_dynamicSkyCloudMode.load() == 1) ? 1 : 0;
+  if (wantDynamic == g_cloudAppliedDynamicMode) {
     return;
   }
-  if (wantUds == 1 && !ensureCloudUdsResources()) {
-    wantUds = 0;
+  if (wantDynamic == 1 && !ensureCloudDynamicResources()) {
+    wantDynamic = 0;
   }
-  if (wantUds == g_cloudAppliedUdsMode) {
+  if (wantDynamic == g_cloudAppliedDynamicMode) {
     return;
   }
   FGDeviceWaitIdle(g_device);
 
   std::vector<VkWriteDescriptorSet> writes;
   VkDescriptorBufferInfo weatherNnInfo{
-      (wantUds && g_cloudWeatherNeuralWeightsUdsBuffer != VK_NULL_HANDLE)
-          ? g_cloudWeatherNeuralWeightsUdsBuffer
+      (wantDynamic && g_cloudWeatherNeuralWeightsDynamicBuffer != VK_NULL_HANDLE)
+          ? g_cloudWeatherNeuralWeightsDynamicBuffer
           : g_cloudWeatherNeuralWeightsBuffer,
       0u, sizeof(CloudWeatherNeuralWeightsUbo)};
   VkDescriptorBufferInfo msNnInfo{
-      (wantUds && g_cloudNeuralMsWeightsUdsBuffer != VK_NULL_HANDLE)
-          ? g_cloudNeuralMsWeightsUdsBuffer
+      (wantDynamic && g_cloudNeuralMsWeightsDynamicBuffer != VK_NULL_HANDLE)
+          ? g_cloudNeuralMsWeightsDynamicBuffer
           : g_cloudNeuralMsWeightsBuffer,
       0u, sizeof(CloudFroxelNeuralWeightsUbo)};
   VkDescriptorImageInfo baseInfo{
-      (wantUds && g_cloudUdsFormationView != VK_NULL_HANDLE)
-          ? g_cloudUdsFormationSampler
+      (wantDynamic && g_cloudDynamicFormationView != VK_NULL_HANDLE)
+          ? g_cloudDynamicFormationSampler
           : g_cloudV4BaseSampler,
-      (wantUds && g_cloudUdsFormationView != VK_NULL_HANDLE)
-          ? g_cloudUdsFormationView
+      (wantDynamic && g_cloudDynamicFormationView != VK_NULL_HANDLE)
+          ? g_cloudDynamicFormationView
           : g_cloudV4BaseView,
       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
   VkDescriptorImageInfo cellsInfo{
-      (wantUds && g_cloudUdsCellsView != VK_NULL_HANDLE)
-          ? g_cloudUdsCellsSampler
+      (wantDynamic && g_cloudDynamicCellsView != VK_NULL_HANDLE)
+          ? g_cloudDynamicCellsSampler
           : g_cloudV4WorleySampler,
-      (wantUds && g_cloudUdsCellsView != VK_NULL_HANDLE) ? g_cloudUdsCellsView
+      (wantDynamic && g_cloudDynamicCellsView != VK_NULL_HANDLE) ? g_cloudDynamicCellsView
                                                          : g_cloudV4WorleyView,
       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
@@ -7211,30 +7212,30 @@ void syncCloudUdsModeDescriptorsIfNeeded() {
                       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr,
                       &weatherNnInfo, nullptr});
   }
-  VkDescriptorImageInfo uds2dPackInfo{
-      (wantUds && g_cloudUds2dPackView != VK_NULL_HANDLE)
-          ? g_cloudUds2dPackSampler
+  VkDescriptorImageInfo dynamic2dPackInfo{
+      (wantDynamic && g_cloudDynamic2dPackView != VK_NULL_HANDLE)
+          ? g_cloudDynamic2dPackSampler
           : g_cloudV4AtlasSampler,
-      (wantUds && g_cloudUds2dPackView != VK_NULL_HANDLE) ? g_cloudUds2dPackView
+      (wantDynamic && g_cloudDynamic2dPackView != VK_NULL_HANDLE) ? g_cloudDynamic2dPackView
                                                           : g_cloudV4AtlasView,
-      (wantUds && g_cloudUds2dPackView != VK_NULL_HANDLE)
+      (wantDynamic && g_cloudDynamic2dPackView != VK_NULL_HANDLE)
           ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
           : VK_IMAGE_LAYOUT_GENERAL};
   if (g_cloudNcMapSet != VK_NULL_HANDLE &&
-      uds2dPackInfo.imageView != VK_NULL_HANDLE) {
+      dynamic2dPackInfo.imageView != VK_NULL_HANDLE) {
     writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
                       g_cloudNcMapSet, 3u, 0u, 1u,
-                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &uds2dPackInfo,
+                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dynamic2dPackInfo,
                       nullptr, nullptr});
   }
-  VkDescriptorImageInfo udsProfile2dInfo{
-      (wantUds && g_cloudUdsProfile2dView != VK_NULL_HANDLE)
-          ? g_cloudUdsProfile2dSampler
+  VkDescriptorImageInfo dynamicProfile2dInfo{
+      (wantDynamic && g_cloudDynamicProfile2dView != VK_NULL_HANDLE)
+          ? g_cloudDynamicProfile2dSampler
           : g_cloudV4AtlasSampler,
-      (wantUds && g_cloudUdsProfile2dView != VK_NULL_HANDLE)
-          ? g_cloudUdsProfile2dView
+      (wantDynamic && g_cloudDynamicProfile2dView != VK_NULL_HANDLE)
+          ? g_cloudDynamicProfile2dView
           : g_cloudV4AtlasView,
-      (wantUds && g_cloudUdsProfile2dView != VK_NULL_HANDLE)
+      (wantDynamic && g_cloudDynamicProfile2dView != VK_NULL_HANDLE)
           ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
           : VK_IMAGE_LAYOUT_GENERAL};
   if (g_cloudMsCacheSet != VK_NULL_HANDLE &&
@@ -7253,11 +7254,11 @@ void syncCloudUdsModeDescriptorsIfNeeded() {
                       g_cloudMsCacheSet, 6u, 0u, 1u,
                       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &msNnInfo,
                       nullptr});
-    if (udsProfile2dInfo.imageView != VK_NULL_HANDLE) {
+    if (dynamicProfile2dInfo.imageView != VK_NULL_HANDLE) {
       writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
                         g_cloudMsCacheSet, 9u, 0u, 1u,
                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                        &udsProfile2dInfo, nullptr, nullptr});
+                        &dynamicProfile2dInfo, nullptr, nullptr});
     }
   }
   if (g_cloudOnlineResidualSet != VK_NULL_HANDLE &&
@@ -7276,11 +7277,11 @@ void syncCloudUdsModeDescriptorsIfNeeded() {
                       g_cloudOnlineResidualSet, 5u, 0u, 1u,
                       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &msNnInfo,
                       nullptr});
-    if (udsProfile2dInfo.imageView != VK_NULL_HANDLE) {
+    if (dynamicProfile2dInfo.imageView != VK_NULL_HANDLE) {
       writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
                         g_cloudOnlineResidualSet, 9u, 0u, 1u,
                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                        &udsProfile2dInfo, nullptr, nullptr});
+                        &dynamicProfile2dInfo, nullptr, nullptr});
     }
   }
   if (g_volumetricCloudRenderSet != VK_NULL_HANDLE &&
@@ -7294,11 +7295,11 @@ void syncCloudUdsModeDescriptorsIfNeeded() {
                       g_volumetricCloudRenderSet, 10u, 0u, 1u,
                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cellsInfo,
                       nullptr, nullptr});
-    if (udsProfile2dInfo.imageView != VK_NULL_HANDLE) {
+    if (dynamicProfile2dInfo.imageView != VK_NULL_HANDLE) {
       writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
                         g_volumetricCloudRenderSet, 37u, 0u, 1u,
                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                        &udsProfile2dInfo, nullptr, nullptr});
+                        &dynamicProfile2dInfo, nullptr, nullptr});
     }
   }
   if (g_volumetricCloudCompositeSet != VK_NULL_HANDLE &&
@@ -7315,11 +7316,11 @@ void syncCloudUdsModeDescriptorsIfNeeded() {
       writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, cs, 9u,
                         0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                         &cellsInfo, nullptr, nullptr});
-      if (uds2dPackInfo.imageView != VK_NULL_HANDLE) {
+      if (dynamic2dPackInfo.imageView != VK_NULL_HANDLE) {
         writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, cs,
                           17u, 0u, 1u,
                           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                          &uds2dPackInfo, nullptr, nullptr});
+                          &dynamic2dPackInfo, nullptr, nullptr});
       }
     }
   }
@@ -7334,11 +7335,11 @@ void syncCloudUdsModeDescriptorsIfNeeded() {
                       g_cloudReflDomeSet, 3u, 0u, 1u,
                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cellsInfo,
                       nullptr, nullptr});
-    if (udsProfile2dInfo.imageView != VK_NULL_HANDLE) {
+    if (dynamicProfile2dInfo.imageView != VK_NULL_HANDLE) {
       writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
                         g_cloudReflDomeSet, 10u, 0u, 1u,
                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                        &udsProfile2dInfo, nullptr, nullptr});
+                        &dynamicProfile2dInfo, nullptr, nullptr});
     }
   }
   if (g_cloudShadowSet != VK_NULL_HANDLE &&
@@ -7352,11 +7353,11 @@ void syncCloudUdsModeDescriptorsIfNeeded() {
                       g_cloudShadowSet, 3u, 0u, 1u,
                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cellsInfo,
                       nullptr, nullptr});
-    if (udsProfile2dInfo.imageView != VK_NULL_HANDLE) {
+    if (dynamicProfile2dInfo.imageView != VK_NULL_HANDLE) {
       writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
                         g_cloudShadowSet, 5u, 0u, 1u,
                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                        &udsProfile2dInfo, nullptr, nullptr});
+                        &dynamicProfile2dInfo, nullptr, nullptr});
     }
   }
 
@@ -7364,7 +7365,7 @@ void syncCloudUdsModeDescriptorsIfNeeded() {
     vkUpdateDescriptorSets(g_device, static_cast<uint32_t>(writes.size()),
                            writes.data(), 0u, nullptr);
   }
-  g_cloudAppliedUdsMode = wantUds;
+  g_cloudAppliedDynamicMode = wantDynamic;
   g_cloudNcMapSignature.valid = false;
   g_cloudMsCacheNeedsFullRebuild.store(true, std::memory_order_relaxed);
   g_cloudReflDomeNeedsFullRebuild.store(true, std::memory_order_relaxed);
@@ -7374,7 +7375,7 @@ void recordCloudNcMap(VkCommandBuffer cmd) {
   if (cmd == VK_NULL_HANDLE || !createCloudNcMapPass()) {
     return;
   }
-  syncCloudUdsModeDescriptorsIfNeeded();
+  syncCloudDynamicModeDescriptorsIfNeeded();
 
   CloudNcMapSignature cur{};
   cur.coverage = g_cloudCoverage.load();
@@ -7585,25 +7586,25 @@ bool createCloudMsCachePass() {
     check(vkAllocateDescriptorSets(g_device, &allocInfo, &g_cloudMsCacheSet),
           "clipmap light set allocate failed");
 
-    const bool useUds =
-        (g_udsSkyCloudMode.load() == 1) && ensureCloudUdsResources();
+    const bool useDynamic =
+        (g_dynamicSkyCloudMode.load() == 1) && ensureCloudDynamicResources();
     VkDescriptorBufferInfo camInfo{g_cameraUboBuffer, 0u, sizeof(CameraUBO)};
     VkDescriptorImageInfo mapInfo{g_cloudV4AtlasSampler, g_cloudV4AtlasView,
                                   VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo baseInfo{
-        useUds ? g_cloudUdsFormationSampler : g_cloudV4BaseSampler,
-        useUds ? g_cloudUdsFormationView : g_cloudV4BaseView,
+        useDynamic ? g_cloudDynamicFormationSampler : g_cloudV4BaseSampler,
+        useDynamic ? g_cloudDynamicFormationView : g_cloudV4BaseView,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo detailInfo{
-        useUds ? g_cloudUdsCellsSampler : g_cloudV4WorleySampler,
-        useUds ? g_cloudUdsCellsView : g_cloudV4WorleyView,
+        useDynamic ? g_cloudDynamicCellsSampler : g_cloudV4WorleySampler,
+        useDynamic ? g_cloudDynamicCellsView : g_cloudV4WorleyView,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo out0Info{VK_NULL_HANDLE, g_cloudMsCacheView,
                                    VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo out1Info{VK_NULL_HANDLE, g_cloudFroxel1View,
                                    VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorBufferInfo nnWeightsInfo{
-        useUds ? g_cloudNeuralMsWeightsUdsBuffer : g_cloudNeuralMsWeightsBuffer,
+        useDynamic ? g_cloudNeuralMsWeightsDynamicBuffer : g_cloudNeuralMsWeightsBuffer,
         0u, sizeof(CloudFroxelNeuralWeightsUbo)};
     VkDescriptorImageInfo resTexInfo{g_cloudOnlineResidualSampler,
                                      g_cloudOnlineResidualView,
@@ -7612,13 +7613,13 @@ bool createCloudMsCachePass() {
                                        g_cloudOnlineResidualShView,
                                        VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo prof2dInfo{
-        (useUds && g_cloudUdsProfile2dView != VK_NULL_HANDLE)
-            ? g_cloudUdsProfile2dSampler
+        (useDynamic && g_cloudDynamicProfile2dView != VK_NULL_HANDLE)
+            ? g_cloudDynamicProfile2dSampler
             : g_cloudV4AtlasSampler,
-        (useUds && g_cloudUdsProfile2dView != VK_NULL_HANDLE)
-            ? g_cloudUdsProfile2dView
+        (useDynamic && g_cloudDynamicProfile2dView != VK_NULL_HANDLE)
+            ? g_cloudDynamicProfile2dView
             : g_cloudV4AtlasView,
-        (useUds && g_cloudUdsProfile2dView != VK_NULL_HANDLE)
+        (useDynamic && g_cloudDynamicProfile2dView != VK_NULL_HANDLE)
             ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
             : VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet writes[10]{};
@@ -8229,68 +8230,68 @@ void destroyCloudNcPasses() {
     vkDestroyBuffer(g_device, g_cloudWeatherNeuralWeightsBuffer, nullptr);
   if (g_cloudWeatherNeuralWeightsMemory)
     vkFreeMemory(g_device, g_cloudWeatherNeuralWeightsMemory, nullptr);
-  if (g_cloudWeatherNeuralWeightsUdsBuffer)
-    vkDestroyBuffer(g_device, g_cloudWeatherNeuralWeightsUdsBuffer, nullptr);
-  if (g_cloudWeatherNeuralWeightsUdsMemory)
-    vkFreeMemory(g_device, g_cloudWeatherNeuralWeightsUdsMemory, nullptr);
-  if (g_cloudNeuralMsWeightsUdsBuffer)
-    vkDestroyBuffer(g_device, g_cloudNeuralMsWeightsUdsBuffer, nullptr);
-  if (g_cloudNeuralMsWeightsUdsMemory)
-    vkFreeMemory(g_device, g_cloudNeuralMsWeightsUdsMemory, nullptr);
-  if (g_cloudUdsFormationSampler)
-    vkDestroySampler(g_device, g_cloudUdsFormationSampler, nullptr);
-  if (g_cloudUdsFormationView)
-    vkDestroyImageView(g_device, g_cloudUdsFormationView, nullptr);
-  if (g_cloudUdsFormationImage)
-    vkDestroyImage(g_device, g_cloudUdsFormationImage, nullptr);
-  if (g_cloudUdsFormationMemory)
-    vkFreeMemory(g_device, g_cloudUdsFormationMemory, nullptr);
-  if (g_cloudUdsCellsSampler)
-    vkDestroySampler(g_device, g_cloudUdsCellsSampler, nullptr);
-  if (g_cloudUdsCellsView)
-    vkDestroyImageView(g_device, g_cloudUdsCellsView, nullptr);
-  if (g_cloudUdsCellsImage)
-    vkDestroyImage(g_device, g_cloudUdsCellsImage, nullptr);
-  if (g_cloudUdsCellsMemory)
-    vkFreeMemory(g_device, g_cloudUdsCellsMemory, nullptr);
-  if (g_cloudUds2dPackSampler)
-    vkDestroySampler(g_device, g_cloudUds2dPackSampler, nullptr);
-  if (g_cloudUds2dPackView)
-    vkDestroyImageView(g_device, g_cloudUds2dPackView, nullptr);
-  if (g_cloudUds2dPackImage)
-    vkDestroyImage(g_device, g_cloudUds2dPackImage, nullptr);
-  if (g_cloudUds2dPackMemory)
-    vkFreeMemory(g_device, g_cloudUds2dPackMemory, nullptr);
-  if (g_cloudUdsProfile2dSampler)
-    vkDestroySampler(g_device, g_cloudUdsProfile2dSampler, nullptr);
-  if (g_cloudUdsProfile2dView)
-    vkDestroyImageView(g_device, g_cloudUdsProfile2dView, nullptr);
-  if (g_cloudUdsProfile2dImage)
-    vkDestroyImage(g_device, g_cloudUdsProfile2dImage, nullptr);
-  if (g_cloudUdsProfile2dMemory)
-    vkFreeMemory(g_device, g_cloudUdsProfile2dMemory, nullptr);
-  g_cloudWeatherNeuralWeightsUdsBuffer = VK_NULL_HANDLE;
-  g_cloudWeatherNeuralWeightsUdsMemory = VK_NULL_HANDLE;
-  g_cloudNeuralMsWeightsUdsBuffer = VK_NULL_HANDLE;
-  g_cloudNeuralMsWeightsUdsMemory = VK_NULL_HANDLE;
-  g_cloudUdsFormationSampler = VK_NULL_HANDLE;
-  g_cloudUdsFormationView = VK_NULL_HANDLE;
-  g_cloudUdsFormationImage = VK_NULL_HANDLE;
-  g_cloudUdsFormationMemory = VK_NULL_HANDLE;
-  g_cloudUdsCellsSampler = VK_NULL_HANDLE;
-  g_cloudUdsCellsView = VK_NULL_HANDLE;
-  g_cloudUdsCellsImage = VK_NULL_HANDLE;
-  g_cloudUdsCellsMemory = VK_NULL_HANDLE;
-  g_cloudUds2dPackSampler = VK_NULL_HANDLE;
-  g_cloudUds2dPackView = VK_NULL_HANDLE;
-  g_cloudUds2dPackImage = VK_NULL_HANDLE;
-  g_cloudUds2dPackMemory = VK_NULL_HANDLE;
-  g_cloudUdsProfile2dSampler = VK_NULL_HANDLE;
-  g_cloudUdsProfile2dView = VK_NULL_HANDLE;
-  g_cloudUdsProfile2dImage = VK_NULL_HANDLE;
-  g_cloudUdsProfile2dMemory = VK_NULL_HANDLE;
-  g_cloudUdsLoadFailed = false;
-  g_cloudAppliedUdsMode = -1;
+  if (g_cloudWeatherNeuralWeightsDynamicBuffer)
+    vkDestroyBuffer(g_device, g_cloudWeatherNeuralWeightsDynamicBuffer, nullptr);
+  if (g_cloudWeatherNeuralWeightsDynamicMemory)
+    vkFreeMemory(g_device, g_cloudWeatherNeuralWeightsDynamicMemory, nullptr);
+  if (g_cloudNeuralMsWeightsDynamicBuffer)
+    vkDestroyBuffer(g_device, g_cloudNeuralMsWeightsDynamicBuffer, nullptr);
+  if (g_cloudNeuralMsWeightsDynamicMemory)
+    vkFreeMemory(g_device, g_cloudNeuralMsWeightsDynamicMemory, nullptr);
+  if (g_cloudDynamicFormationSampler)
+    vkDestroySampler(g_device, g_cloudDynamicFormationSampler, nullptr);
+  if (g_cloudDynamicFormationView)
+    vkDestroyImageView(g_device, g_cloudDynamicFormationView, nullptr);
+  if (g_cloudDynamicFormationImage)
+    vkDestroyImage(g_device, g_cloudDynamicFormationImage, nullptr);
+  if (g_cloudDynamicFormationMemory)
+    vkFreeMemory(g_device, g_cloudDynamicFormationMemory, nullptr);
+  if (g_cloudDynamicCellsSampler)
+    vkDestroySampler(g_device, g_cloudDynamicCellsSampler, nullptr);
+  if (g_cloudDynamicCellsView)
+    vkDestroyImageView(g_device, g_cloudDynamicCellsView, nullptr);
+  if (g_cloudDynamicCellsImage)
+    vkDestroyImage(g_device, g_cloudDynamicCellsImage, nullptr);
+  if (g_cloudDynamicCellsMemory)
+    vkFreeMemory(g_device, g_cloudDynamicCellsMemory, nullptr);
+  if (g_cloudDynamic2dPackSampler)
+    vkDestroySampler(g_device, g_cloudDynamic2dPackSampler, nullptr);
+  if (g_cloudDynamic2dPackView)
+    vkDestroyImageView(g_device, g_cloudDynamic2dPackView, nullptr);
+  if (g_cloudDynamic2dPackImage)
+    vkDestroyImage(g_device, g_cloudDynamic2dPackImage, nullptr);
+  if (g_cloudDynamic2dPackMemory)
+    vkFreeMemory(g_device, g_cloudDynamic2dPackMemory, nullptr);
+  if (g_cloudDynamicProfile2dSampler)
+    vkDestroySampler(g_device, g_cloudDynamicProfile2dSampler, nullptr);
+  if (g_cloudDynamicProfile2dView)
+    vkDestroyImageView(g_device, g_cloudDynamicProfile2dView, nullptr);
+  if (g_cloudDynamicProfile2dImage)
+    vkDestroyImage(g_device, g_cloudDynamicProfile2dImage, nullptr);
+  if (g_cloudDynamicProfile2dMemory)
+    vkFreeMemory(g_device, g_cloudDynamicProfile2dMemory, nullptr);
+  g_cloudWeatherNeuralWeightsDynamicBuffer = VK_NULL_HANDLE;
+  g_cloudWeatherNeuralWeightsDynamicMemory = VK_NULL_HANDLE;
+  g_cloudNeuralMsWeightsDynamicBuffer = VK_NULL_HANDLE;
+  g_cloudNeuralMsWeightsDynamicMemory = VK_NULL_HANDLE;
+  g_cloudDynamicFormationSampler = VK_NULL_HANDLE;
+  g_cloudDynamicFormationView = VK_NULL_HANDLE;
+  g_cloudDynamicFormationImage = VK_NULL_HANDLE;
+  g_cloudDynamicFormationMemory = VK_NULL_HANDLE;
+  g_cloudDynamicCellsSampler = VK_NULL_HANDLE;
+  g_cloudDynamicCellsView = VK_NULL_HANDLE;
+  g_cloudDynamicCellsImage = VK_NULL_HANDLE;
+  g_cloudDynamicCellsMemory = VK_NULL_HANDLE;
+  g_cloudDynamic2dPackSampler = VK_NULL_HANDLE;
+  g_cloudDynamic2dPackView = VK_NULL_HANDLE;
+  g_cloudDynamic2dPackImage = VK_NULL_HANDLE;
+  g_cloudDynamic2dPackMemory = VK_NULL_HANDLE;
+  g_cloudDynamicProfile2dSampler = VK_NULL_HANDLE;
+  g_cloudDynamicProfile2dView = VK_NULL_HANDLE;
+  g_cloudDynamicProfile2dImage = VK_NULL_HANDLE;
+  g_cloudDynamicProfile2dMemory = VK_NULL_HANDLE;
+  g_cloudDynamicLoadFailed = false;
+  g_cloudAppliedDynamicMode = -1;
   g_cloudNcMapPipeline = VK_NULL_HANDLE;
   g_cloudNcMapPipelineLayout = VK_NULL_HANDLE;
   g_cloudNcMapPool = VK_NULL_HANDLE;
@@ -8550,18 +8551,18 @@ bool createCloudReflDomePass() {
     check(vkAllocateDescriptorSets(g_device, &ai, &g_cloudReflDomeSet),
           "cloud refl dome set allocate failed");
 
-    const bool useUds =
-        (g_udsSkyCloudMode.load() == 1) && ensureCloudUdsResources();
+    const bool useDynamic =
+        (g_dynamicSkyCloudMode.load() == 1) && ensureCloudDynamicResources();
     VkDescriptorBufferInfo camInfo{g_cameraUboBuffer, 0u, sizeof(CameraUBO)};
     VkDescriptorImageInfo atlasInfo{g_cloudV4AtlasSampler, g_cloudV4AtlasView,
                                     VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo baseInfo{
-        useUds ? g_cloudUdsFormationSampler : g_cloudV4BaseSampler,
-        useUds ? g_cloudUdsFormationView : g_cloudV4BaseView,
+        useDynamic ? g_cloudDynamicFormationSampler : g_cloudV4BaseSampler,
+        useDynamic ? g_cloudDynamicFormationView : g_cloudV4BaseView,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo worleyInfo{
-        useUds ? g_cloudUdsCellsSampler : g_cloudV4WorleySampler,
-        useUds ? g_cloudUdsCellsView : g_cloudV4WorleyView,
+        useDynamic ? g_cloudDynamicCellsSampler : g_cloudV4WorleySampler,
+        useDynamic ? g_cloudDynamicCellsView : g_cloudV4WorleyView,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo skySInfo = baseInfo;
     VkDescriptorImageInfo skyTInfo = baseInfo;
@@ -8582,13 +8583,13 @@ bool createCloudReflDomePass() {
     VkDescriptorBufferInfo cirrusNnInfo{g_cloudCirrusNeuralWeightsBuffer, 0u,
                                         sizeof(CloudCirrusNeuralWeightsUbo)};
     VkDescriptorImageInfo prof2dDomeInfo{
-        (useUds && g_cloudUdsProfile2dView != VK_NULL_HANDLE)
-            ? g_cloudUdsProfile2dSampler
+        (useDynamic && g_cloudDynamicProfile2dView != VK_NULL_HANDLE)
+            ? g_cloudDynamicProfile2dSampler
             : g_cloudV4AtlasSampler,
-        (useUds && g_cloudUdsProfile2dView != VK_NULL_HANDLE)
-            ? g_cloudUdsProfile2dView
+        (useDynamic && g_cloudDynamicProfile2dView != VK_NULL_HANDLE)
+            ? g_cloudDynamicProfile2dView
             : g_cloudV4AtlasView,
-        (useUds && g_cloudUdsProfile2dView != VK_NULL_HANDLE)
+        (useDynamic && g_cloudDynamicProfile2dView != VK_NULL_HANDLE)
             ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
             : VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet writes[11]{};

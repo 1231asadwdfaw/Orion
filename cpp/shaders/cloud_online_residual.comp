@@ -31,8 +31,8 @@ layout(std140, set = 0, binding = 5) uniform CloudFroxelNeuralWeights
 layout(set = 0, binding = 6) uniform sampler3D clipLight0Tex;
 layout(set = 0, binding = 7) uniform sampler3D clipLight1Tex;
 layout(rgba16f, set = 0, binding = 8) uniform image3D residualShImg;
-layout(set = 0, binding = 9) uniform sampler2D udsProfile2dTex;
-#define UDS_PROFILE_2D_LUT 1
+layout(set = 0, binding = 9) uniform sampler2D dynamicProfile2dTex;
+#define DYNAMIC_PROFILE_2D_LUT 1
 
 layout(push_constant) uniform CloudResidualPush
 {
@@ -67,7 +67,7 @@ float sampleHG(float g, float u)
     return clamp((1.0 + g * g - sq * sq) / (2.0 * g), -1.0, 1.0);
 }
 
-vec3 samplePhaseDir(vec3 inDir, float iceFrac, bool isUds, float udsG1, float udsG2, float udsBlend, inout uint rng)
+vec3 samplePhaseDir(vec3 inDir, float iceFrac, bool isDynamic, float dynamicG1, float dynamicG2, float dynamicBlend, inout uint rng)
 {
     float g;
     if(rng01(rng) < iceFrac)
@@ -75,9 +75,9 @@ vec3 samplePhaseDir(vec3 inDir, float iceFrac, bool isUds, float udsG1, float ud
         float u = rng01(rng);
         g = (u < 0.55) ? 0.84 : ((u < 0.80) ? 0.32 : -0.22);
     }
-    else if(isUds)
+    else if(isDynamic)
     {
-        g = (rng01(rng) < udsBlend) ? udsG1 : udsG2;
+        g = (rng01(rng) < dynamicBlend) ? dynamicG1 : dynamicG2;
     }
     else
     {
@@ -100,10 +100,10 @@ vec3 sampleSphere(inout uint rng)
     return vec3(r * cos(phi), z, r * sin(phi));
 }
 
-float evalP1(float mu, float iceFrac, bool isUds, float udsG1, float udsG2, float udsBlend)
+float evalP1(float mu, float iceFrac, bool isDynamic, float dynamicG1, float dynamicG2, float dynamicBlend)
 {
-    float wPhase = isUds
-        ? (udsBlend * ncHG(mu, udsG1) + (1.0 - udsBlend) * ncHG(mu, udsG2))
+    float wPhase = isDynamic
+        ? (dynamicBlend * ncHG(mu, dynamicG1) + (1.0 - dynamicBlend) * ncHG(mu, dynamicG2))
         : (0.62 * ncHG(mu, 0.72) + 0.38 * ncHG(mu, -0.42));
     float iPhase = 0.55 * ncHG(mu, 0.84) + 0.25 * ncHG(mu, 0.32) + 0.20 * ncHG(mu, -0.22);
     return mix(wPhase, iPhase, iceFrac);
@@ -184,16 +184,16 @@ void main()
     vec3 eL, eU, eS;
     ncSunBasis(lDir, eL, eU, eS);
 
-    bool isUds = udsCloudModeActive();
-    float udsG1 = 0.75;
-    float udsG2 = 0.10;
-    float udsBlend = 0.60;
-    if(isUds)
+    bool isDynamic = dynamicCloudModeActive();
+    float dynamicG1 = 0.75;
+    float dynamicG2 = 0.10;
+    float dynamicBlend = 0.60;
+    if(isDynamic)
     {
-        UdsTodLighting udsTod = udsEvalTodLighting(sunElev, 0.5, p.rain, p.coverage, p.sunsetWarmth, p.stormBuild);
-        udsG1 = clamp(cam.cloudParams5.x + udsTod.phaseGOffset, 0.08, 0.90);
-        udsG2 = clamp(p.powderEffect - 1.0, -0.80, 0.80);
-        udsBlend = mix(clamp(p.silverStrength, 0.0, 1.0), udsTod.phaseBlend, 0.45);
+        DynamicTodLighting dynamicTod = dynamicEvalTodLighting(sunElev, 0.5, p.rain, p.coverage, p.sunsetWarmth, p.stormBuild);
+        dynamicG1 = clamp(cam.cloudParams5.x + dynamicTod.phaseGOffset, 0.08, 0.90);
+        dynamicG2 = clamp(p.powderEffect - 1.0, -0.80, 0.80);
+        dynamicBlend = mix(clamp(p.silverStrength, 0.0, 1.0), dynamicTod.phaseBlend, 0.45);
     }
 
     vec4 f0, f1, f2, f3, f4, f5;
@@ -275,7 +275,7 @@ void main()
             if(lDir.y > -0.04)
             {
                 float tSun = traceOnlineSunT(pos, camAlt, lDir, p, rng);
-                float c = tp * tSun * evalP1(dot(lDir, dir), localIceFrac, isUds, udsG1, udsG2, udsBlend);
+                float c = tp * tSun * evalP1(dot(lDir, dir), localIceFrac, isDynamic, dynamicG1, dynamicG2, dynamicBlend);
                 if(bounce == 0) s2 += c;
                 else s3p += c;
                 float cw = 4.0 * NC_PI * c;
@@ -303,7 +303,7 @@ void main()
                 orderNum += tailOrder * tailW;
                 orderDen += tailW;
             }
-            dir = samplePhaseDir(dir, localIceFrac, isUds, udsG1, udsG2, udsBlend, rng);
+            dir = samplePhaseDir(dir, localIceFrac, isDynamic, dynamicG1, dynamicG2, dynamicBlend, rng);
         }
         if(!rayTruncated)
         {

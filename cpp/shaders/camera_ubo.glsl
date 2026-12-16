@@ -263,5 +263,5 @@ vec4 atmoParams2;
 // ── 2026-12-10 每朵云密度随机（追加在末尾，与 OrionInternal.h 顺序一致）
 //   x = 开关（1 = 开），y = 随机下限（滑条值 0.10..5.0），
 //   z = 随机上限（固定 5.0），w = 保留
-// 消费方：cloud_neural_core.glsl / cloud_uds_core.glsl
+// 消费方：cloud_neural_core.glsl / cloud_dynamic_core.glsl
 vec4 cloudDensityRandParams;

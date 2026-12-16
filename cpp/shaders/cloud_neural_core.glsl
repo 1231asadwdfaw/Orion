@@ -306,7 +306,7 @@ float ncHeight01(vec3 posAlt, vec3 camAlt, NcCloudParams p)
     return (alt - p.bottomHeight) / max(p.thickness, 1.0);
 }
 
-#include "cloud_uds_core.glsl"
+#include "cloud_dynamic_core.glsl"
 
 float ncHeightProfile(float h, float ct, float profileCurve, float bottomSmoothHeight)
 {
@@ -371,12 +371,12 @@ float ncSampleDensity(
 #endif
     )
 {
-    if(udsCloudModeActive())
+    if(dynamicCloudModeActive())
     {
 #ifdef NC_MARCH_WEATHER_REUSE
-        return udsSampleDensity(posAlt, camAlt, detailMip, simpleMode, p, cloudMapTex, baseTex, detailTex, outH01, weatherSkip);
+        return dynamicSampleDensity(posAlt, camAlt, detailMip, simpleMode, p, cloudMapTex, baseTex, detailTex, outH01, weatherSkip);
 #else
-        return udsSampleDensity(posAlt, camAlt, detailMip, simpleMode, p, cloudMapTex, baseTex, detailTex, outH01);
+        return dynamicSampleDensity(posAlt, camAlt, detailMip, simpleMode, p, cloudMapTex, baseTex, detailTex, outH01);
 #endif
     }
 #ifdef NC_MARCH_WEATHER_REUSE
@@ -673,7 +673,7 @@ float ncEvalDualHG(float mu, float gf, float gb, float wf)
 // plus omega=0.999 energy-restored high-order diffuse reflection on sunlit anti-solar faces.
 vec4 ncComputeV5Phases(float cosTheta, float silverSpread, float phaseFloor)
 {
-    if(udsCloudModeActive())
+    if(dynamicCloudModeActive())
     {
         float u1 = ncEvalDualHG(cosTheta, 0.75, 0.10, 0.60);
         float u2 = ncEvalDualHG(cosTheta, 0.45, -0.15, 0.55);

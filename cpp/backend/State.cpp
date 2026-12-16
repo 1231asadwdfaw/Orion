@@ -817,7 +817,7 @@ float g_aeMinEV = kAE_EXTENDED_MIN_EV ? -5.5f : -4.0f;
 // 让洞穴/夜间最多只能提亮 1 EV（还要被 exposureStrength 再砍一半），所以放开。
 // 回退：改回 1.0f。
 // 2026-12-11：3.0 -> 2.0。实机日志（rt_debug.log 17:21）夜间/暗部 avgLogLuma=-5.5~-7.9 时
-// 叠加 UDS maxEV=4.2/3.2 曾把 exposureEV 顶到 +3.55 EV（×11.7 倍），黑夜与暗部明显发白过亮；
+// 叠加 DYNAMIC maxEV=4.2/3.2 曾把 exposureEV 顶到 +3.55 EV（×11.7 倍），黑夜与暗部明显发白过亮；
 // 白天室外 targetEV≈-0.2 碰不到 maxEV，收紧到 2.0 保留室内暗角适度提亮，夜晚由 Frame.cpp 再平滑压低。
 // 回退：改回 3.0f。
 float g_aeMaxEV = 2.0f;
@@ -2935,7 +2935,7 @@ std::atomic<float> g_cloudDriftSpeedMul{2.0f};
 std::atomic<float> g_cloudConvectionSpeed{1.6f};
 std::atomic<float> g_cirrusMorphMix{1.0f};
 std::atomic<int> g_cloudMorphMode{0};
-std::atomic<int> g_udsSkyCloudMode{1};
+std::atomic<int> g_dynamicSkyCloudMode{1};
 std::atomic<int> g_udwWeatherPreset{0};
 std::atomic<float> g_udwTransitionSeconds{8.0f};
 std::atomic<float> g_cloudAnvilStrength{1.5f};

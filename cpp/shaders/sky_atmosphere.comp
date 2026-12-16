@@ -12,7 +12,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #define PI 3.14159265359
 
 #include "sky_hillaire_lut.glsl"
-#include "sky_uds_atmo_common.glsl"
+#include "sky_dynamic_atmo_common.glsl"
 
 #ifndef SKY_HIL_MARCH_STEPS
 #define SKY_HIL_MARCH_STEPS 32
@@ -65,7 +65,7 @@ vec3 directionForPixel(ivec2 pixel, ivec2 size)
 }
 
 // UE 5.8 SkyAtmosphere.usf IntegrateSingleScatteredLuminance quadratic step distribution
-void skyHilEvaluateLightUds(
+void skyHilEvaluateLightDynamic(
     SkyAtmoParams atmo,
     sampler2D transmittanceLut,
     sampler2D multiScatterLut,
@@ -169,26 +169,26 @@ void skyHilEvaluateLightUds(
     singleMieExcess = accumMie;
 }
 
-float udsHash31(vec3 p)
+float dynamicHash31(vec3 p)
 {
     p = fract(p * vec3(443.8975, 397.2973, 491.1871));
     p += dot(p, p.yxz + 19.19);
     return fract((p.x + p.y) * p.z);
 }
 
-float udsNoise3(vec3 p)
+float dynamicNoise3(vec3 p)
 {
     vec3 i = floor(p);
     vec3 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    float n000 = udsHash31(i + vec3(0.0, 0.0, 0.0));
-    float n100 = udsHash31(i + vec3(1.0, 0.0, 0.0));
-    float n010 = udsHash31(i + vec3(0.0, 1.0, 0.0));
-    float n110 = udsHash31(i + vec3(1.0, 1.0, 0.0));
-    float n001 = udsHash31(i + vec3(0.0, 0.0, 1.0));
-    float n101 = udsHash31(i + vec3(1.0, 0.0, 1.0));
-    float n011 = udsHash31(i + vec3(0.0, 1.0, 1.0));
-    float n111 = udsHash31(i + vec3(1.0, 1.0, 1.0));
+    float n000 = dynamicHash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = dynamicHash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = dynamicHash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = dynamicHash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = dynamicHash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = dynamicHash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = dynamicHash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = dynamicHash31(i + vec3(1.0, 1.0, 1.0));
     float nx00 = mix(n000, n100, f.x);
     float nx10 = mix(n010, n110, f.x);
     float nx01 = mix(n001, n101, f.x);
@@ -196,20 +196,20 @@ float udsNoise3(vec3 p)
     return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
 }
 
-float udsFbm3(vec3 p)
+float dynamicFbm3(vec3 p)
 {
     float v = 0.0;
     float a = 0.5;
     for(int i = 0; i < 3; ++i)
     {
-        v += a * udsNoise3(p);
+        v += a * dynamicNoise3(p);
         p = p * 2.07 + vec3(13.1, 7.7, 19.3);
         a *= 0.5;
     }
     return v;
 }
 
-vec3 evalUdsMilkyWay(vec3 dir, float sunEl, vec3 moonDir, float moonIllum, float cloudCov, float rain)
+vec3 evalDynamicMilkyWay(vec3 dir, float sunEl, vec3 moonDir, float moonIllum, float cloudCov, float rain)
 {
     if(sunEl > 0.02 || dir.y < -0.02)
     {
@@ -239,8 +239,8 @@ vec3 evalUdsMilkyWay(vec3 dir, float sunEl, vec3 moonDir, float moonIllum, float
     float band = exp(-lat * lat * 16.0);
     float core = exp(-lat * lat * 36.0) * (0.60 + 0.40 * cos(lon - 0.8));
 
-    float nCloud = udsFbm3(g * 4.2 + vec3(1.7, 0.4, 2.3));
-    float nDust = udsFbm3(g * 9.5 + vec3(5.2, 3.1, 1.1));
+    float nCloud = dynamicFbm3(g * 4.2 + vec3(1.7, 0.4, 2.3));
+    float nDust = dynamicFbm3(g * 9.5 + vec3(5.2, 3.1, 1.1));
     float dustRift = smoothstep(0.38, 0.72, nDust) * exp(-lat * lat * 110.0);
     float starDust = smoothstep(0.28, 0.82, nCloud);
 
@@ -290,12 +290,12 @@ void main()
     float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
     float cloudCover = (cam.cloudParams1.w >= 0.5) ? clamp(cam.cloudParams0.z, 0.0, 1.0) : 0.0;
     const float udwDust = clamp(cam.skyModelParams.y, 0.0, 1.0);
-    float udsOvercast = udsComputeOvercast01(cloudCover, rain, thunder);
+    float dynamicOvercast = dynamicComputeOvercast01(cloudCover, rain, thunder);
     float moonFloor = cam.moonParams.z > 0.5 ? clamp(cam.moonParams.x, 0.0, 1.0) : 0.35;
     float moonIllum = skyModelMoonPhaseDim(cam.sssParams.z, moonFloor);
 
-    SkyAtmoParams udsAtmo = (cam.skyModelParams.x > 0.5)
-        ? udsBuildSkyAtmoExact(atmo, sunDir.y, cloudCover, rain, thunder, udwDust)
+    SkyAtmoParams dynamicAtmo = (cam.skyModelParams.x > 0.5)
+        ? dynamicBuildSkyAtmoExact(atmo, sunDir.y, cloudCover, rain, thunder, udwDust)
         : atmo;
 
     vec3 sunSky = vec3(0.0);
@@ -304,14 +304,14 @@ void main()
     {
         if(cam.skyModelParams.x > 0.5)
         {
-            skyHilEvaluateLightUds(
-                udsAtmo,
+            skyHilEvaluateLightDynamic(
+                dynamicAtmo,
                 skyHilTransmittanceLut,
                 skyHilMultiScatterLut,
                 cameraAltitudeKm,
                 direction,
                 sunDir,
-                udsAtmo.sunIrradianceTOA,
+                dynamicAtmo.sunIrradianceTOA,
                 SKY_HIL_MARCH_STEPS,
                 sunSky,
                 sunMieExcess);
@@ -340,8 +340,8 @@ void main()
         float moonEffIrradiance = atmo.moonIrradianceTOA * moonIllum * moonStrength;
         if(cam.skyModelParams.x > 0.5)
         {
-            skyHilEvaluateLightUds(
-                udsAtmo,
+            skyHilEvaluateLightDynamic(
+                dynamicAtmo,
                 skyHilTransmittanceLut,
                 skyHilMultiScatterLut,
                 cameraAltitudeKm,
@@ -382,9 +382,9 @@ void main()
 
     if(cam.skyModelParams.x > 0.5)
     {
-        sunSky *= udsOvercastLuminanceFactor(sunEl, udsOvercast, rain);
-        float udsTwMoonSuppress = smoothstep(-0.12, -0.04, sunEl) * (1.0 - smoothstep(-0.01, 0.06, sunEl));
-        moonSky *= mix(1.0, 0.25, udsTwMoonSuppress);
+        sunSky *= dynamicOvercastLuminanceFactor(sunEl, dynamicOvercast, rain);
+        float dynamicTwMoonSuppress = smoothstep(-0.12, -0.04, sunEl) * (1.0 - smoothstep(-0.01, 0.06, sunEl));
+        moonSky *= mix(1.0, 0.25, dynamicTwMoonSuppress);
     }
     else
     {
@@ -466,11 +466,11 @@ void main()
         float vanRhijn = 1.0 / sqrt(max(direction.y * direction.y, 0.0) + 0.08);
         if(cam.skyModelParams.x > 0.5)
         {
-            const vec3 udsNightGlowCol = vec3(0.093045, 0.141694, 0.255208);
-            float udsGlow = (0.6 * 0.020 * 0.50)
+            const vec3 dynamicNightGlowCol = vec3(0.093045, 0.141694, 0.255208);
+            float dynamicGlow = (0.6 * 0.020 * 0.50)
                 * clamp(vanRhijn * 0.55, 0.55, 1.65)
-                * (1.0 - udsOvercast * 0.55);
-            radiance += udsNightGlowCol * udsGlow * airglowMask * atmo.nightAirglowScale;
+                * (1.0 - dynamicOvercast * 0.55);
+            radiance += dynamicNightGlowCol * dynamicGlow * airglowMask * atmo.nightAirglowScale;
         }
         else
         {
@@ -482,7 +482,7 @@ void main()
     radiance += 0.35 * evaluateAurora(direction, sunDir.y);
     if(cam.skyModelParams.x > 0.5)
     {
-        radiance += evalUdsMilkyWay(direction, sunDir.y, moonDir, moonIllum, cloudCover, rain);
+        radiance += evalDynamicMilkyWay(direction, sunDir.y, moonDir, moonIllum, cloudCover, rain);
     }
 
     // Weather overcast attenuation and UDW dust haze

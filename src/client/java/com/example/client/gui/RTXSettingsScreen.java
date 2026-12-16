@@ -419,7 +419,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float pendingCloudAlpenglowContrast;
         private float pendingCloudDriftSpeedMul;
         private int pendingCloudMorphMode;
-        private int pendingUdsSkyCloudMode;
+        private int pendingDynamicSkyCloudMode;
         private int pendingUdwWeatherPreset;
         private float pendingUdwTransitionSeconds;
         private float pendingCloudAnvilStrength;
@@ -740,7 +740,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingCloudAlpenglowContrast = RTXSettingsConfig.getCloudAlpenglowContrast();
                 this.pendingCloudDriftSpeedMul = RTXSettingsConfig.getCloudDriftSpeedMul();
                 this.pendingCloudMorphMode = RTXSettingsConfig.getCloudMorphMode();
-                this.pendingUdsSkyCloudMode = RTXSettingsConfig.getUdsSkyCloudMode();
+                this.pendingDynamicSkyCloudMode = RTXSettingsConfig.getDynamicSkyCloudMode();
                 this.pendingUdwWeatherPreset = RTXSettingsConfig.getUdwWeatherPreset();
                 this.pendingUdwTransitionSeconds = RTXSettingsConfig.getUdwTransitionSeconds();
                 this.pendingCloudAnvilStrength = RTXSettingsConfig.getCloudAnvilStrength();
@@ -1348,11 +1348,11 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.section = PAGE_CLOUD;
                 this.addOptionRow(CycleButton.builder(
                                 mode -> Component.literal(mode == 1 ? "虚幻动态天空" : "原版默认"),
-                                this.pendingUdsSkyCloudMode)
+                                this.pendingDynamicSkyCloudMode)
                                 .withValues(0, 1)
                                 .create(Component.literal("大气与云体系"),
                                                 (button, mode) -> {
-                                                        this.pendingUdsSkyCloudMode = mode;
+                                                        this.pendingDynamicSkyCloudMode = mode;
                                                         this.scheduleRebuild();
                                                 }));
                 this.addPageLink(PAGE_ADV_CLOUD);
@@ -1392,12 +1392,12 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.section = PAGE_CLOUD;
                 }
 
-                if (this.pendingUdsSkyCloudMode == 1) {
+                if (this.pendingDynamicSkyCloudMode == 1) {
 
                         this.addOptionRow(this.presetCycle("云天气预设",
                                         new String[] { "经典积云 · 晴朗多云", "晴空疏云 · 清透", "史诗云海 · 高耸积云",
                                                         "阴云密布 · 浓层云", "暴雨雷云 · 积雨云", "黄昏晚霞 · 火烧云" },
-                                        this::applyUdsCloudStylePreset, this.udsCloudStyleIndex));
+                                        this::applyDynamicCloudStylePreset, this.dynamicCloudStyleIndex));
                         this.addOptionRow(CycleButton.builder(
                                         enabled -> Component.literal(enabled ? "开" : "关"),
                                         this.pendingCloudEnabled)
@@ -3235,12 +3235,12 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.pendingCloudMorphMode = NativeVulkan.getCloudMorphMode();
                         allApplied = false;
                 }
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setUdsSkyCloudMode(
-                                this.pendingUdsSkyCloudMode)) {
-                        RTXSettingsConfig.setUdsSkyCloudMode(
-                                        this.pendingUdsSkyCloudMode);
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setDynamicSkyCloudMode(
+                                this.pendingDynamicSkyCloudMode)) {
+                        RTXSettingsConfig.setDynamicSkyCloudMode(
+                                        this.pendingDynamicSkyCloudMode);
                 } else {
-                        this.pendingUdsSkyCloudMode = NativeVulkan.getUdsSkyCloudMode();
+                        this.pendingDynamicSkyCloudMode = NativeVulkan.getDynamicSkyCloudMode();
                         allApplied = false;
                 }
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setUdwWeatherParams(
@@ -4349,7 +4349,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         // =====================================================================
 
         private int cloudStyleIndex;
-        private int udsCloudStyleIndex;
+        private int dynamicCloudStyleIndex;
         private int fogStyleIndex;
         private int weatherMoodIndex;
         private int waterStyleIndex;
@@ -4733,9 +4733,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.scheduleRebuild();
         }
 
-        // —— UE5 UDS 云天气预设 ——
+        // —— Dynamic 云天气预设 ——
 
-        private void applyUdsCloudStylePreset(int i) {
+        private void applyDynamicCloudStylePreset(int i) {
                 final float coverage;
                 final float density;
                 final float bottom;
@@ -5019,7 +5019,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         NativeVulkan.setCloudWaveDeckStrength(waveDeckStrength);
                 this.pendingCloudAnvilStrength = anvilStrength;
                 this.pendingCloudWaveDeckStrength = waveDeckStrength;
-                this.udsCloudStyleIndex = i;
+                this.dynamicCloudStyleIndex = i;
                 RTXSettingsConfig.flush();
                 this.scheduleRebuild();
         }
@@ -6432,7 +6432,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 return name.startsWith("pendingCloud")
                                                 || name.startsWith("pendingPlaneCloud")
                                                 || name.startsWith("pendingCirrus")
-                                                || name.startsWith("pendingUds")
+                                                || name.startsWith("pendingDynamic")
                                                 || name.startsWith("pendingPowder")
                                                 || name.equals("pendingUeCloud")
                                                 || name.startsWith("ms")

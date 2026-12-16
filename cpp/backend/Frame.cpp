@@ -5845,7 +5845,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
         aePush.minEV = g_aeMinEV;
 
-        // 2026-12-11：主世界昼夜统一平滑收紧 maxEV（UDS 与默认天空同口径，取消旧 4.2/3.2 暴拉）。
+        // 2026-12-11：主世界昼夜统一平滑收紧 maxEV（DYNAMIC 与默认天空同口径，取消旧 4.2/3.2 暴拉）。
         // 日落（sunEl=+0.04）到黑夜（sunEl=-0.14）之间把 maxEV 从 g_aeMaxEV(2.0) 平滑压低到 1.15，
         // 避免夜晚与暗部被 AE 拉成阴天白天；白天室外 targetEV≈-0.2 完全不受影响。
         aePush.maxEV = g_aeMaxEV;

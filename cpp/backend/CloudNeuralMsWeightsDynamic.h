@@ -1,8 +1,8 @@
 #pragma once
-// UE5 UDS Multi-Layer ToD Froxel Neural Cloud Weights (24->64x2->7 FP16 QAT, 12,432 B)
+// Dynamic Multi-Layer ToD Froxel Neural Cloud Weights (24->64x2->7 FP16 QAT, 12,432 B)
 // FP16 Hold-out R2: sun2=0.8257 sun3p=0.9212 sky=0.9384 gnd=0.9347 shL=0.5666 shU=0.7806 order=0.9604
 #include <cstdint>
-struct CloudFroxelNeuralWeightsUdsUbo {
+struct CloudFroxelNeuralWeightsDynamicUbo {
     uint32_t W0[192 * 4];
     uint32_t b0[8 * 4];
     uint32_t W1[512 * 4];
@@ -10,9 +10,9 @@ struct CloudFroxelNeuralWeightsUdsUbo {
     uint32_t W2[56 * 4];
     uint32_t b2[4];
 };
-static_assert(sizeof(CloudFroxelNeuralWeightsUdsUbo) == 12432u, "size mismatch");
-static inline CloudFroxelNeuralWeightsUdsUbo getTrainedUdsFroxelNeuralWeights() {
-    static const CloudFroxelNeuralWeightsUdsUbo k = {
+static_assert(sizeof(CloudFroxelNeuralWeightsDynamicUbo) == 12432u, "size mismatch");
+static inline CloudFroxelNeuralWeightsDynamicUbo getTrainedDynamicFroxelNeuralWeights() {
+    static const CloudFroxelNeuralWeightsDynamicUbo k = {
         {
             0x3685B8DFu, 0xA0A83880u, 0xBBA6B978u, 0xB909A838u, 0xB51422ACu, 0xB9E0341Fu, 0xB532B590u, 0xA76DA61Bu, 
             0xB769B7B1u, 0x1ED1A642u, 0xB52E2BF6u, 0xB86E3548u, 0x3B45C4ACu, 0xA23934F7u, 0xB20EC181u, 0xBEBEB873u, 

@@ -4,15 +4,15 @@
 #include "OrionInternal.h"
 #include "TrackingHooks.h"
 #include "SkyNeuralWeights.h"
-#include "SkyNeuralWeightsUds.h"
+#include "SkyNeuralWeightsDynamic.h"
 #include <algorithm>
 #include <cmath>
 
 static VkBuffer g_skyNeuralWeightsBuffer = VK_NULL_HANDLE;
 static VkDeviceMemory g_skyNeuralWeightsMemory = VK_NULL_HANDLE;
-static VkBuffer g_skyNeuralWeightsUdsBuffer = VK_NULL_HANDLE;
-static VkDeviceMemory g_skyNeuralWeightsUdsMemory = VK_NULL_HANDLE;
-static int g_skyAppliedUdsMode = -1;
+static VkBuffer g_skyNeuralWeightsDynamicBuffer = VK_NULL_HANDLE;
+static VkDeviceMemory g_skyNeuralWeightsDynamicMemory = VK_NULL_HANDLE;
+static int g_skyAppliedDynamicMode = -1;
 
 VkImage g_hilTransmittanceImage = VK_NULL_HANDLE;
 VkDeviceMemory g_hilTransmittanceMemory = VK_NULL_HANDLE;
@@ -360,9 +360,9 @@ uint64_t atmoMediumParamHash(const CameraUBO* ubo)
     hash = fnvFoldBytes(hash, &ubo->atmoParams0[0], sizeof(float) * 2u);
     hash = fnvFoldBytes(hash, &ubo->atmoParams0[3], sizeof(float));
     hash = fnvFoldBytes(hash, &ubo->atmoParams2[0], sizeof(float) * 2u);
-    const uint32_t isUds = (ubo->skyModelParams[0] > 0.5f) ? 1u : 0u;
-    hash = fnvFoldBytes(hash, &isUds, sizeof(isUds));
-    if(isUds != 0u)
+    const uint32_t isDynamic = (ubo->skyModelParams[0] > 0.5f) ? 1u : 0u;
+    hash = fnvFoldBytes(hash, &isDynamic, sizeof(isDynamic));
+    if(isDynamic != 0u)
     {
         hash = fnvFoldBytes(hash, &ubo->atmoParams0[2], sizeof(float));
         const float phase = ubo->historyParamsPadding1;
@@ -845,17 +845,17 @@ void createSkyAtmosphereResources()
             VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
             g_skyNeuralWeightsBuffer, g_skyNeuralWeightsMemory);
     }
-    if(g_skyNeuralWeightsUdsBuffer == VK_NULL_HANDLE)
+    if(g_skyNeuralWeightsDynamicBuffer == VK_NULL_HANDLE)
     {
-        const SkyNeuralWeightsUdsUbo udsSkyWeights = getTrainedUdsSkyNeuralWeights();
-        uploadDeviceLocalBufferOnce(&udsSkyWeights, sizeof(SkyNeuralWeightsUdsUbo),
+        const SkyNeuralWeightsDynamicUbo dynamicSkyWeights = getTrainedDynamicSkyNeuralWeights();
+        uploadDeviceLocalBufferOnce(&dynamicSkyWeights, sizeof(SkyNeuralWeightsDynamicUbo),
             VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-            g_skyNeuralWeightsUdsBuffer, g_skyNeuralWeightsUdsMemory);
+            g_skyNeuralWeightsDynamicBuffer, g_skyNeuralWeightsDynamicMemory);
     }
-    const int wantUds = (g_udsSkyCloudMode.load() == 1) ? 1 : 0;
-    g_skyAppliedUdsMode = wantUds;
+    const int wantDynamic = (g_dynamicSkyCloudMode.load() == 1) ? 1 : 0;
+    g_skyAppliedDynamicMode = wantDynamic;
     VkDescriptorBufferInfo skyNnInfo{};
-    skyNnInfo.buffer = wantUds ? g_skyNeuralWeightsUdsBuffer : g_skyNeuralWeightsBuffer;
+    skyNnInfo.buffer = wantDynamic ? g_skyNeuralWeightsDynamicBuffer : g_skyNeuralWeightsBuffer;
     skyNnInfo.offset = 0u;
     skyNnInfo.range = sizeof(SkyNeuralWeightsUbo);
 
@@ -946,20 +946,20 @@ void recordSkyAtmosphere(VkCommandBuffer cmd)
 
     const CameraUBO* skyLutUbo = static_cast<const CameraUBO*>(g_cameraUboMapped);
 
-    const int wantUdsSky = (g_udsSkyCloudMode.load() == 1) ? 1 : 0;
-    if(wantUdsSky != g_skyAppliedUdsMode && g_skyAtmosphereDescriptorSet != VK_NULL_HANDLE)
+    const int wantDynamicSky = (g_dynamicSkyCloudMode.load() == 1) ? 1 : 0;
+    if(wantDynamicSky != g_skyAppliedDynamicMode && g_skyAtmosphereDescriptorSet != VK_NULL_HANDLE)
     {
         FGDeviceWaitIdle(g_device);
-        if(wantUdsSky && g_skyNeuralWeightsUdsBuffer == VK_NULL_HANDLE)
+        if(wantDynamicSky && g_skyNeuralWeightsDynamicBuffer == VK_NULL_HANDLE)
         {
-            const SkyNeuralWeightsUdsUbo udsSkyWeights = getTrainedUdsSkyNeuralWeights();
-            uploadDeviceLocalBufferOnce(&udsSkyWeights, sizeof(SkyNeuralWeightsUdsUbo),
+            const SkyNeuralWeightsDynamicUbo dynamicSkyWeights = getTrainedDynamicSkyNeuralWeights();
+            uploadDeviceLocalBufferOnce(&dynamicSkyWeights, sizeof(SkyNeuralWeightsDynamicUbo),
                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                g_skyNeuralWeightsUdsBuffer, g_skyNeuralWeightsUdsMemory);
+                g_skyNeuralWeightsDynamicBuffer, g_skyNeuralWeightsDynamicMemory);
         }
         VkDescriptorBufferInfo skyNnInfo{};
-        skyNnInfo.buffer = (wantUdsSky && g_skyNeuralWeightsUdsBuffer != VK_NULL_HANDLE)
-            ? g_skyNeuralWeightsUdsBuffer : g_skyNeuralWeightsBuffer;
+        skyNnInfo.buffer = (wantDynamicSky && g_skyNeuralWeightsDynamicBuffer != VK_NULL_HANDLE)
+            ? g_skyNeuralWeightsDynamicBuffer : g_skyNeuralWeightsBuffer;
         skyNnInfo.offset = 0u;
         skyNnInfo.range = sizeof(SkyNeuralWeightsUbo);
         VkWriteDescriptorSet writeNn{
@@ -968,7 +968,7 @@ void recordSkyAtmosphere(VkCommandBuffer cmd)
             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &skyNnInfo, nullptr
         };
         vkUpdateDescriptorSets(g_device, 1u, &writeNn, 0u, nullptr);
-        g_skyAppliedUdsMode = wantUdsSky;
+        g_skyAppliedDynamicMode = wantDynamicSky;
         g_atmoMediumValid = false;
         g_skyLutValid = false;
     }
@@ -1054,13 +1054,13 @@ void destroySkyAtmosphereResources()
     destroyHillaireLutResources();
     if(g_skyNeuralWeightsBuffer) vkDestroyBuffer(g_device, g_skyNeuralWeightsBuffer, nullptr);
     if(g_skyNeuralWeightsMemory) vkFreeMemory(g_device, g_skyNeuralWeightsMemory, nullptr);
-    if(g_skyNeuralWeightsUdsBuffer) vkDestroyBuffer(g_device, g_skyNeuralWeightsUdsBuffer, nullptr);
-    if(g_skyNeuralWeightsUdsMemory) vkFreeMemory(g_device, g_skyNeuralWeightsUdsMemory, nullptr);
+    if(g_skyNeuralWeightsDynamicBuffer) vkDestroyBuffer(g_device, g_skyNeuralWeightsDynamicBuffer, nullptr);
+    if(g_skyNeuralWeightsDynamicMemory) vkFreeMemory(g_device, g_skyNeuralWeightsDynamicMemory, nullptr);
     g_skyNeuralWeightsBuffer = VK_NULL_HANDLE;
     g_skyNeuralWeightsMemory = VK_NULL_HANDLE;
-    g_skyNeuralWeightsUdsBuffer = VK_NULL_HANDLE;
-    g_skyNeuralWeightsUdsMemory = VK_NULL_HANDLE;
-    g_skyAppliedUdsMode = -1;
+    g_skyNeuralWeightsDynamicBuffer = VK_NULL_HANDLE;
+    g_skyNeuralWeightsDynamicMemory = VK_NULL_HANDLE;
+    g_skyAppliedDynamicMode = -1;
     if(g_skyAtmospherePipeline) vkDestroyPipeline(g_device, g_skyAtmospherePipeline, nullptr);
     if(g_skyAtmospherePipelineLayout) vkDestroyPipelineLayout(g_device, g_skyAtmospherePipelineLayout, nullptr);
     if(g_skyAtmosphereDescriptorPool) vkDestroyDescriptorPool(g_device, g_skyAtmosphereDescriptorPool, nullptr);

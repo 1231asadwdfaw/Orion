@@ -564,8 +564,8 @@ public final class NativeVulkan {
     public static native float getCloudDriftSpeedMul();
     public static native boolean setCloudMorphMode(int value);
     public static native int getCloudMorphMode();
-    public static native boolean setUdsSkyCloudMode(int value);
-    public static native int getUdsSkyCloudMode();
+    public static native boolean setDynamicSkyCloudMode(int value);
+    public static native int getDynamicSkyCloudMode();
     public static native boolean setUdwWeatherParams(int preset, float transitionSeconds);
     public static native boolean setCloudAnvilStrength(float value);
     public static native float getCloudAnvilStrength();
@@ -1342,7 +1342,7 @@ public final class NativeVulkan {
 
                     // 2026-12-15: 保留相对路径（shaders/uds/*.bin 等子目录）。
                     // 原先用 getFileName() 平铺会把 uds/*.bin 解到 shaders/ 根，
-                    // C++ 读取 shaders/uds/... 失败 ⇒ UDS 云天气回退旧 Orion。
+                    // C++ 读取 shaders/dynamic/... 失败 ⇒ DYNAMIC 云天气回退旧 Orion。
                     final Path relative = shaderRoot.relativize(source);
                     final Path target =
                             targetDir.resolve(relative.toString());
@@ -2348,10 +2348,10 @@ public final class NativeVulkan {
         )) {
             System.err.println("[RTX CONFIG] Failed to restore cloud morph mode");
         }
-        if(!setUdsSkyCloudMode(
-                RTXSettingsConfig.getUdsSkyCloudMode()
+        if(!setDynamicSkyCloudMode(
+                RTXSettingsConfig.getDynamicSkyCloudMode()
         )) {
-            System.err.println("[RTX CONFIG] Failed to restore UDS sky/cloud mode");
+            System.err.println("[RTX CONFIG] Failed to restore DYNAMIC sky/cloud mode");
         }
         if(!setUdwWeatherParams(
                 RTXSettingsConfig.getUdwWeatherPreset(),

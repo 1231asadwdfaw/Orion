@@ -33,8 +33,8 @@ layout(std140, set = 0, binding = 6) uniform CloudFroxelNeuralWeights
 
 layout(set = 0, binding = 7) uniform sampler3D residualGridTex;
 layout(set = 0, binding = 8) uniform sampler3D residualShTex;
-layout(set = 0, binding = 9) uniform sampler2D udsProfile2dTex;
-#define UDS_PROFILE_2D_LUT 1
+layout(set = 0, binding = 9) uniform sampler2D dynamicProfile2dTex;
+#define DYNAMIC_PROFILE_2D_LUT 1
 
 layout(push_constant) uniform CloudClipmapPush
 {
@@ -116,9 +116,9 @@ void main()
     vec3 moonDir0 = moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
     vec3 lDir = skyDirectIsSun(sunElev) ? lightDir0 : moonDir0;
 
-    // 2026-12-10 Round 2B #3: UDS 模式下 mapCov 几乎恒 > 0.005，对真空体素做
+    // 2026-12-10 Round 2B #3: DYNAMIC 模式下 mapCov 几乎恒 > 0.005，对真空体素做
     // 保守 4 探针早退（本点 + 太阳近距 + 上下邻点均无云），跳过剩余 19 探针与 6080-FMA MLP。
-    if(udsCloudModeActive())
+    if(dynamicCloudModeActive())
     {
         float dhCheck = 0.0;
         float dCenter = ncSampleDensity(posAlt, camAlt, 1.4, true, p, cloudMapTex, baseTex, detailTex, dhCheck);

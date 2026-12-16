@@ -30,8 +30,8 @@ layout(std140, set = 0, binding = 9) uniform CloudCirrusNeuralWeights
     uvec4 W2[32];
     uvec4 b2[1];
 } cirrusNn;
-layout(set = 0, binding = 10) uniform sampler2D udsProfile2dTex;
-#define UDS_PROFILE_2D_LUT 1
+layout(set = 0, binding = 10) uniform sampler2D dynamicProfile2dTex;
+#define DYNAMIC_PROFILE_2D_LUT 1
 
 layout(push_constant) uniform CloudReflDomePush
 {
@@ -127,11 +127,11 @@ void main()
     float effectiveCloudSunAmt = max(sunDirectAmount, cloudSubHorizSunAmt * 0.85);
     bool cloudHasSunAfterglow = (sunElevation > -0.085);
     float subHorizBlend = smoothstep(0.04, -0.04, sunElevation);
-    const bool isUdsGlobal = udsCloudModeActive();
-    if(isUdsGlobal)
+    const bool isDynamicGlobal = dynamicCloudModeActive();
+    if(isDynamicGlobal)
     {
-        float udsSunTrans = smoothstep(-0.025, 0.045, sunElevation);
-        effectiveCloudSunAmt = mix(sunDirectAmount * 0.22, sunDirectAmount, udsSunTrans);
+        float dynamicSunTrans = smoothstep(-0.025, 0.045, sunElevation);
+        effectiveCloudSunAmt = mix(sunDirectAmount * 0.22, sunDirectAmount, dynamicSunTrans);
         cloudSubHorizSunAmt *= smoothstep(-0.045, 0.015, sunElevation) * 0.22;
         subHorizBlend *= 0.25;
     }
@@ -175,17 +175,17 @@ void main()
         * (1.0 + max(p.sunsetWarmth - 1.0, 0.0) * goldenWindowL * mix(vec3(0.22, 0.12, 0.06), vec3(0.30, 0.10, 0.03), eveningW));
     vec3 alpenglowTopTint = mix(vec3(1.0), mix(vec3(1.18, 0.92, 0.76), vec3(1.28, 0.84, 0.58), eveningW), goldenWindowL * p.alpenglowContrast);
     vec3 alpenglowBotDirect = mix(vec3(1.0), mix(vec3(1.12, 0.88, 0.78), vec3(1.24, 0.78, 0.56), eveningW), fireWindowL * p.alpenglowContrast * 0.75);
-    vec3 sunColorBot = isUdsGlobal
+    vec3 sunColorBot = isDynamicGlobal
         ? (directLightColorBot * directLightEnergy)
         : (directLightColorBot * directLightEnergy * warmBoost * alpenglowBotDirect);
-    vec3 sunColorTop = isUdsGlobal
+    vec3 sunColorTop = isDynamicGlobal
         ? (directLightColorTop * directLightEnergy)
         : (directLightColorTop * directLightEnergy * warmBoost * alpenglowTopTint);
-    vec3 twilightShadowTint = isUdsGlobal
+    vec3 twilightShadowTint = isDynamicGlobal
         ? vec3(1.0)
         : mix(vec3(1.0), mix(vec3(0.68, 0.76, 1.06), vec3(0.54, 0.56, 0.96), eveningW),
             max(goldenWindowL * p.alpenglowContrast * 0.72, blueWindowL * 0.85));
-    if(isUdsGlobal)
+    if(isDynamicGlobal)
     {
         blueWindowL = 0.0;
         subHorizAfterglowSunColor = vec3(0.0);
@@ -213,7 +213,7 @@ void main()
     float sunSideBias = pow(max(dot(rayDir, lightDir0) * 0.5 + 0.5, 0.0), 1.5);
     vec3 skyHoriz = mix(skyAntiSunColor, skySunSideColor, sunSideBias);
     vec3 skyTop = mix(skyZenithColor, skyHoriz, 0.30);
-    UdsTodLighting udsTod = udsEvalTodLighting(
+    DynamicTodLighting dynamicTod = dynamicEvalTodLighting(
         sunElevation, eveningW, p.rain, p.coverage, p.sunsetWarmth, p.stormBuild);
 
     vec3 scattering = vec3(0.0);
@@ -316,27 +316,27 @@ void main()
                 float sunlitDiffuse = t1 * (0.065 * (0.45 + 0.55 * antiSun)) * powder;
                 float deepGlowBoost = 1.0 + 0.35 * meanOrder;
                 vec3 fireTint = mix(vec3(1.0), limbSpectrum, limbRed * (0.85 * (1.0 - p.rain * 0.70)));
-                vec3 orionMod = (!isUdsGlobal && sunIsDirectLight)
+                vec3 orionMod = (!isDynamicGlobal && sunIsDirectLight)
                     ? (fireTint * underBoost * topCrownDim * earthShadowVis)
                     : (sunIsDirectLight ? vec3(earthShadowVis) : vec3(1.0));
                 vec3 localSunColor = mix(sunColorBot, sunColorTop, smoothstep(0.08, 0.85, h01)) * orionMod;
                 vec3 directL = vec3(0.0);
-                float udsFloorDark = 1.0;
-                float udsTwilightSil = isUdsGlobal ? udsTod.twilightSilW : 0.0;
-                float udsSunsetLowW = isUdsGlobal
+                float dynamicFloorDark = 1.0;
+                float dynamicTwilightSil = isDynamicGlobal ? dynamicTod.twilightSilW : 0.0;
+                float dynamicSunsetLowW = isDynamicGlobal
                     ? (smoothstep(0.24, 0.02, sunElevation) * smoothstep(-0.08, 0.01, sunElevation) * (1.0 - p.rain * 0.55))
                     : 0.0;
-                float udsShadowCore = 0.0;
-                if(isUdsGlobal)
+                float dynamicShadowCore = 0.0;
+                if(isDynamicGlobal)
                 {
                     float msS = 0.65;
-                    float msE = clamp(0.20 * clamp(p.waveDeckStrength / 0.55, 0.35, 2.20) * udsTod.msOccMul, 0.06, 0.48);
+                    float msE = clamp(0.20 * clamp(p.waveDeckStrength / 0.55, 0.35, 2.20) * dynamicTod.msOccMul, 0.06, 0.48);
                     float msP = clamp(0.20 * clamp(p.silverSpread, 0.05, 1.50), 0.01, 0.45);
                     float farT = clamp(f0.r, 0.0, 1.0);
-                    float udsPhaseG = clamp(cam.cloudParams5.x + udsTod.phaseGOffset, 0.08, 0.90);
-                    float udsPhaseG2 = clamp(p.powderEffect - 1.0, -0.80, 0.80);
-                    float udsPhaseBlend = mix(clamp(p.silverStrength, 0.0, 1.0), udsTod.phaseBlend, 0.45);
-                    float basePhase = mix(ncEvalDualHG(cosTheta, udsPhaseG, udsPhaseG2, udsPhaseBlend),
+                    float dynamicPhaseG = clamp(cam.cloudParams5.x + dynamicTod.phaseGOffset, 0.08, 0.90);
+                    float dynamicPhaseG2 = clamp(p.powderEffect - 1.0, -0.80, 0.80);
+                    float dynamicPhaseBlend = mix(clamp(p.silverStrength, 0.0, 1.0), dynamicTod.phaseBlend, 0.45);
+                    float basePhase = mix(ncEvalDualHG(cosTheta, dynamicPhaseG, dynamicPhaseG2, dynamicPhaseBlend),
                                           0.65 * ncHG(cosTheta, 0.80) + 0.35 * ncHG(cosTheta, 0.25), iceFrac * 0.45);
                     float t0  = t1;
                     float t1o = exp(-localSunOd * msE) * mix(1.0, farT, msE);
@@ -344,19 +344,19 @@ void main()
                     float ph0 = max(basePhase, phaseFloor);
                     float ph1 = max(mix(NC_INV_4PI, basePhase, msP), phaseFloor);
                     float ph2 = max(mix(NC_INV_4PI, basePhase, msP * msP), phaseFloor);
-                    float effMs = p.msStrength * udsTod.msStrengthMul;
-                    udsFloorDark = udsFloorColorDarken(h01, p.coverage, p.anvilStrength);
-                    float udsHorizRim = exp(-max(rayDir.y, 0.0) * 9.0) * smoothstep(-0.10, 0.85, cosTheta);
-                    udsShadowCore = 1.0 - smoothstep(0.02, 0.42, t1 * mix(0.65, 1.0, farT));
-                    float msDeepDamp = mix(1.0, mix(0.20, 0.48, udsHorizRim), udsSunsetLowW * udsShadowCore);
+                    float effMs = p.msStrength * dynamicTod.msStrengthMul;
+                    dynamicFloorDark = dynamicFloorColorDarken(h01, p.coverage, p.anvilStrength);
+                    float dynamicHorizRim = exp(-max(rayDir.y, 0.0) * 9.0) * smoothstep(-0.10, 0.85, cosTheta);
+                    dynamicShadowCore = 1.0 - smoothstep(0.02, 0.42, t1 * mix(0.65, 1.0, farT));
+                    float msDeepDamp = mix(1.0, mix(0.20, 0.48, dynamicHorizRim), dynamicSunsetLowW * dynamicShadowCore);
                     float msOct = t0 * ph0 + (msS * t1o * ph1 + msS * msS * t2o * ph2) * (0.72 * effMs * msDeepDamp);
                     float msNeural = (f0.g * shMod2 * p2Mie + f0.b * shMod3p * p3pMie * deepGlowBoost) * (0.55 * effMs * msDeepDamp);
-                    float udsUnderlit = mix(1.0, mix(1.16, 0.92, smoothstep(0.12, 0.82, h01)), udsTod.goldenW * (1.0 - udsShadowCore));
-                    vec3 udsScatterCol = sunIsDirectLight ? udsTod.sunScatterScale : udsTod.moonScatterScale;
-                    directL = localSunColor * udsTod.directTint * udsScatterCol * (msOct + msNeural * msWarmTint) * (udsFloorDark * udsUnderlit);
+                    float dynamicUnderlit = mix(1.0, mix(1.16, 0.92, smoothstep(0.12, 0.82, h01)), dynamicTod.goldenW * (1.0 - dynamicShadowCore));
+                    vec3 dynamicScatterCol = sunIsDirectLight ? dynamicTod.sunScatterScale : dynamicTod.moonScatterScale;
+                    directL = localSunColor * dynamicTod.directTint * dynamicScatterCol * (msOct + msNeural * msWarmTint) * (dynamicFloorDark * dynamicUnderlit);
                     if(sunIsDirectLight)
                     {
-                        directL *= mix(1.0, mix(0.06, 0.38, udsHorizRim), udsTwilightSil);
+                        directL *= mix(1.0, mix(0.06, 0.38, dynamicHorizRim), dynamicTwilightSil);
                     }
                 }
                 else
@@ -380,47 +380,47 @@ void main()
                         f0.b * (p.msStrength * 0.45));
                 }
 
-                float bellyDarken = isUdsGlobal ? 0.0 : clamp(0.05 * p.stormDarkness + 0.24 * p.stormBuild * (0.5 + 0.5 * p.stormDarkness), 0.0, 0.42);
+                float bellyDarken = isDynamicGlobal ? 0.0 : clamp(0.05 * p.stormDarkness + 0.24 * p.stormBuild * (0.5 + 0.5 * p.stormDarkness), 0.0, 0.42);
                 float stormBellyMod = mix(1.0, 1.0 - bellyDarken, smoothstep(0.80, 0.12, h01));
-                float shSkyMod = isUdsGlobal ? 1.0 : clamp(1.0 + 0.18 * p.sh1Strength * shU, 0.84, 1.18);
-                float shadowSilhouette = isUdsGlobal ? 1.0 : mix(1.0, mix(0.32, 1.0, earthShadowVis), fireWindowL * (1.0 - p.rain * 0.75));
+                float shSkyMod = isDynamicGlobal ? 1.0 : clamp(1.0 + 0.18 * p.sh1Strength * shU, 0.84, 1.18);
+                float shadowSilhouette = isDynamicGlobal ? 1.0 : mix(1.0, mix(0.32, 1.0, earthShadowVis), fireWindowL * (1.0 - p.rain * 0.75));
                 vec3 skyL = (skyTop * (f1.r * stormBellyMod * shSkyMod) + nightAmbientFloor * f1.r)
-                    * skyDepthTint * twilightShadowTint * shadowSilhouette * udsFloorDark;
-                if(isUdsGlobal)
+                    * skyDepthTint * twilightShadowTint * shadowSilhouette * dynamicFloorDark;
+                if(isDynamicGlobal)
                 {
-                    skyL *= udsTod.skyTint * udsTod.skyAtmoBoost;
+                    skyL *= dynamicTod.skyTint * dynamicTod.skyAtmoBoost;
                 }
                 skyL += skyTop * (0.14 * blueWindowL * smoothstep(0.25, 0.85, h01) * f1.r);
-                vec3 groundAlb = isUdsGlobal ? udsEvalBiomeGroundAlbedo(cam.waterBiomeTint) : vec3(0.30);
+                vec3 groundAlb = isDynamicGlobal ? dynamicEvalBiomeGroundAlbedo(cam.waterBiomeTint) : vec3(0.30);
                 vec3 groundL = (localSunColor * max(lightDirection.y, 0.0) * (0.73 * groundAlb / NC_PI) + skyHoriz * groundAlb) * f1.g;
-                if(isUdsGlobal && udsSunsetLowW > 0.001)
+                if(isDynamicGlobal && dynamicSunsetLowW > 0.001)
                 {
                     float thickCoreSun = smoothstep(0.0004, 0.009, density);
-                    float backDark = udsSunsetLowW * udsShadowCore * mix(0.55, 1.0, thickCoreSun);
+                    float backDark = dynamicSunsetLowW * dynamicShadowCore * mix(0.55, 1.0, thickCoreSun);
                     skyL *= mix(vec3(1.0), vec3(0.24, 0.20, 0.32), backDark);
                     groundL *= mix(1.0, 0.18, backDark);
                 }
-                if(isUdsGlobal && udsTwilightSil > 0.001)
+                if(isDynamicGlobal && dynamicTwilightSil > 0.001)
                 {
                     float thickCore = smoothstep(0.0004, 0.010, density);
                     vec3 silTint = mix(vec3(0.28, 0.21, 0.28), vec3(0.14, 0.08, 0.12), thickCore);
-                    skyL *= mix(vec3(1.0), silTint, udsTwilightSil);
-                    groundL *= mix(1.0, 0.15, udsTwilightSil);
+                    skyL *= mix(vec3(1.0), silTint, dynamicTwilightSil);
+                    groundL *= mix(1.0, 0.15, dynamicTwilightSil);
                 }
                 float albedoStorm = clamp(0.015 * p.stormDarkness + 0.08 * p.stormBuild, 0.0, 0.10);
                 float albedo = mix(0.996, 0.90, clamp((1.0 - h01) * albedoStorm * 3.5, 0.0, 1.0));
                 albedo = mix(albedo, min(albedo + 0.018, 0.998), iceFrac);
-                vec3 udsEmissive = vec3(0.0);
+                vec3 dynamicEmissive = vec3(0.0);
                 vec3 albedoRgb = vec3(albedo);
-                if(isUdsGlobal)
+                if(isDynamicGlobal)
                 {
-                    albedoRgb *= udsTod.albedoTint;
-                    udsEmissive = udsEvalEmissive(
-                        density, h01, 0.35, udsTod, skyZenithColor, skyHoriz,
+                    albedoRgb *= dynamicTod.albedoTint;
+                    dynamicEmissive = dynamicEvalEmissive(
+                        density, h01, 0.35, dynamicTod, skyZenithColor, skyHoriz,
                         p.stormBuild, p.coverage, p.sunsetWarmth);
-                    udsEmissive *= mix(1.0, 0.16, udsSunsetLowW * udsShadowCore);
+                    dynamicEmissive *= mix(1.0, 0.16, dynamicSunsetLowW * dynamicShadowCore);
                 }
-                vec3 stepL = (directL + skyL + groundL) * albedoRgb + udsEmissive;
+                vec3 stepL = (directL + skyL + groundL) * albedoRgb + dynamicEmissive;
 
                 float sT = exp(-density * dt);
                 float w = transmittance * (1.0 - sT);
@@ -473,11 +473,11 @@ void main()
             sunElevation, cirrusSkyRay, cirrusZenith, cirrusDirect,
             cirrusSunSide, cirrusAntiSun, afterglowSunColor, cirrusAltKm,
             0.003, p.sunsetWarmth, 1.0e30, sunIsDirectLight, cirrusBoltEnv, highDistance);
-        if(isUdsGlobal)
+        if(isDynamicGlobal)
         {
             float wispGoldW = smoothstep(-0.075, 0.015, sunElevation) * (1.0 - smoothstep(0.14, 0.30, sunElevation)) * (1.0 - p.rain * 0.65);
             vec3 wispTint = mix(vec3(1.0), mix(vec3(1.28, 0.86, 0.78), vec3(1.44, 0.74, 0.52), eveningW), wispGoldW)
-                * mix(vec3(1.0), vec3(0.86, 0.93, 1.08), udsTod.nightW);
+                * mix(vec3(1.0), vec3(0.86, 0.93, 1.08), dynamicTod.nightW);
             highCloud.rgb *= wispTint;
         }
         highCloud.rgb = mix(highCloud.rgb, vec3(0.0), bvec3(isnan(highCloud.rgb.x), isnan(highCloud.rgb.y), isnan(highCloud.rgb.z)));

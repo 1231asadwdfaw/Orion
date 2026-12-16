@@ -43,7 +43,7 @@ const uint RT_PURPOSE_PRIMARY_SKY = 7u;
 
 // 2026-12-13 R8-7: rt_test_nocloud.rmiss.spv 仅服务于漫反射 GI (K2-I / SHaRC-Update)
 // 与 K2-SunB，剔除星图/极光/日盘/月面/彩虹/冰晕/110 步末地光球 SDF，直读预烘焙天空 LUT
-// + 1-tap UDS 云穹顶（131.9 KB -> <15 KB）。回退：-DRMISS_NOCLOUD_SLIM_R8=0。
+// + 1-tap DYNAMIC 云穹顶（131.9 KB -> <15 KB）。回退：-DRMISS_NOCLOUD_SLIM_R8=0。
 #ifndef RMISS_NOCLOUD_SLIM_R8
 #define RMISS_NOCLOUD_SLIM_R8 1
 #endif
@@ -145,7 +145,7 @@ void main()
     }
 #endif
 
-    // rt_test_nocloud.rmiss (GI / SHaRC): in UE5 UDS mode, capture clouds into SkyLight GI via 1-tap dome
+    // rt_test_nocloud.rmiss (GI / SHaRC): in Dynamic mode, capture clouds into SkyLight GI via 1-tap dome
     if((payload.state & 0x7u) != RT_PURPOSE_PRIMARY_SKY &&
        cam.skyModelParams.x > 0.5 &&
        abs(cam.weatherParams.z - 1.0) < 0.25 &&
@@ -710,7 +710,7 @@ vec3 analyticSunTint(float elevationSin)
     return exp(-vec3(0.020, 0.065, 0.185) * airmass);
 }
 
-// Visible solar disk. UDS Sun_Disk uses a radial power (SunSoftness=3
+// Visible solar disk. DYNAMIC Sun_Disk uses a radial power (SunSoftness=3
 // in the BP defaults). Keep a photosphere under that gradient so the
 // angular diameter UI still describes the limb. The cloud composite
 // already attenuates direct sunlight, including its ballistic component.
@@ -741,7 +741,7 @@ vec3 evaluateSolarDisk(vec3 ray, vec3 sun, float rCamKm, float pixel,
     vec3 profile = mix(max(limb,vec3(0.0)),vec3(solarCubic(r)),0.38);
     vec3 radiance = coverage*profile;
 
-    // UDS Sun_Centered_Gradient flattens near the horizon. Only fill
+    // DYNAMIC Sun_Centered_Gradient flattens near the horizon. Only fill
     // the narrow gap between limb and atmospheric Mie scattering.
     // Keep additional glare out of GI, water and glass reflection rays.
     if(cameraRay)
@@ -1072,8 +1072,8 @@ void main() {
     vec3 moonDiskColor = vec3(0.97, 0.95, 0.92) * moonT;
     if(cam.skyModelParams.x > 0.5 && !isEnd)
     {
-        vec3 udsMoonDiskTint = mix(vec3(1.18, 0.84, 0.52), vec3(0.96, 0.98, 1.04), smoothstep(0.0, 0.24, moonDir.y));
-        moonDiskColor *= udsMoonDiskTint;
+        vec3 dynamicMoonDiskTint = mix(vec3(1.18, 0.84, 0.52), vec3(0.96, 0.98, 1.04), smoothstep(0.0, 0.24, moonDir.y));
+        moonDiskColor *= dynamicMoonDiskTint;
     }
     float diskScale = max(cam.skyParams0.x, 0.0) * atmo.sunIrradianceTOA * 8.5;
     float moonDiskScale = max(cam.skyParams0.x, 0.0) * 0.28;
@@ -1108,10 +1108,10 @@ void main() {
     // 2026-09-30 P1 雨天：星随雨隐没（穹顶散射已在 sky_atmosphere 压暗，
     // 这里补非穹顶成分）。雨天能量 0.05 ≈ 原版"雨中看不见星"。
     float rainCelestial = mix(1.0, 0.05, clamp(cam.weatherParams.x, 0.0, 1.0));
-    float udsTwilightStar = (cam.skyModelParams.x > 0.5 && !isEnd)
+    float dynamicTwilightStar = (cam.skyModelParams.x > 0.5 && !isEnd)
         ? smoothstep(0.05, -0.055, sunDir.y) * smoothstep(0.06, 0.36, rayDir.y) * 0.55
         : 0.0;
-    float effStarFactor = max(nightFactor, udsTwilightStar);
+    float effStarFactor = max(nightFactor, dynamicTwilightStar);
     if(effStarFactor > 0.001 && cam.skyParams0.w > 0.001)
     {
         float horizonFade = smoothstep(-0.05, 0.18, rayDir.y);
@@ -1656,14 +1656,14 @@ void main() {
             cam.cloudParams1.w >= 0.5 &&
             rayDir.y > -0.02)
     {
-        // UE5 UDS SkyLight Cloud-GI Capture (1-tap octahedral dome, zero raymarch)
+        // Dynamic SkyLight Cloud-GI Capture (1-tap octahedral dome, zero raymarch)
         vec4 dome = textureLod(cloudReflDome, rmissDirToOctUv(rayDir), ORION_CLOUD_GI_DOME_LOD);
         dome.rgb = clamp(mix(dome.rgb, vec3(0.0), bvec3(isnan(dome.rgb.x), isnan(dome.rgb.y), isnan(dome.rgb.z))), vec3(0.0), vec3(64.0));
         dome.a = clamp(dome.a, 0.0, 1.0);
         finalColor = finalColor * dome.a + dome.rgb;
     }
 #else
-    // rt_test_nocloud.rmiss (GI / SHaRC): in UE5 UDS mode, capture clouds into SkyLight GI via 1-tap dome
+    // rt_test_nocloud.rmiss (GI / SHaRC): in Dynamic mode, capture clouds into SkyLight GI via 1-tap dome
     if((payload.state & 0x7u) != RT_PURPOSE_PRIMARY_SKY &&
        cam.skyModelParams.x > 0.5 &&
        abs(cam.weatherParams.z - 1.0) < 0.25 &&

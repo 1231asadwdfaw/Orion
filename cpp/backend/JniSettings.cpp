@@ -1419,7 +1419,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setUdwWeatherPar
 }
 
 extern "C"
-JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setUdsSkyCloudMode(
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setDynamicSkyCloudMode(
     JNIEnv*,
     jclass,
     jint value)
@@ -1429,7 +1429,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setUdsSkyCloudMo
     {
         return JNI_FALSE;
     }
-    const int prev = g_udsSkyCloudMode.exchange(requested);
+    const int prev = g_dynamicSkyCloudMode.exchange(requested);
     if(prev != requested)
     {
         invalidateSkyLuts();
@@ -1439,11 +1439,11 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setUdsSkyCloudMo
 }
 
 extern "C"
-JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getUdsSkyCloudMode(
+JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getDynamicSkyCloudMode(
     JNIEnv*,
     jclass)
 {
-    return static_cast<jint>(g_udsSkyCloudMode.load());
+    return static_cast<jint>(g_dynamicSkyCloudMode.load());
 }
 
 extern "C"

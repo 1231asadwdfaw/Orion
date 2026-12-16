@@ -59,30 +59,30 @@ const float STAR_MAP_EXPONENT = STAR_MAP_GAMMA * STAR_MAP_CONTRAST;
 const float STAR_MAP_GAIN = 1.0;
 const bool STAR_MAP_ENABLED = true;
 
-float udsStarHash21(vec2 p)
+float dynamicStarHash21(vec2 p)
 {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
     return fract((p3.x + p3.y) * p3.z);
 }
 
-float udsStarNoise2D(vec2 p)
+float dynamicStarNoise2D(vec2 p)
 {
     vec2 i = floor(p);
     vec2 f = fract(p);
     vec2 u = f * f * (3.0 - 2.0 * f);
     return mix(
-        mix(udsStarHash21(i), udsStarHash21(i + vec2(1.0, 0.0)), u.x),
-        mix(udsStarHash21(i + vec2(0.0, 1.0)), udsStarHash21(i + vec2(1.0, 1.0)), u.x),
+        mix(dynamicStarHash21(i), dynamicStarHash21(i + vec2(1.0, 0.0)), u.x),
+        mix(dynamicStarHash21(i + vec2(0.0, 1.0)), dynamicStarHash21(i + vec2(1.0, 1.0)), u.x),
         u.y);
 }
 
-// UE5 UDS Stars.uasset twinkling: dual counter-scrolling noise + Twinkle Floor/Strength
-vec3 udsStarTwinkle(vec3 rotDir, vec3 worldDir, float timeSec)
+// Dynamic star twinkling: dual counter-scrolling noise + Twinkle Floor/Strength
+vec3 dynamicStarTwinkle(vec3 rotDir, vec3 worldDir, float timeSec)
 {
     vec2 p = directionToEquirect(rotDir) * vec2(180.0, 90.0);
-    float n1 = udsStarNoise2D(p + vec2(timeSec * 1.15, -timeSec * 0.72));
-    float n2 = udsStarNoise2D(p * 1.37 + vec2(-timeSec * 0.85, timeSec * 1.05));
+    float n1 = dynamicStarNoise2D(p + vec2(timeSec * 1.15, -timeSec * 0.72));
+    float n2 = dynamicStarNoise2D(p * 1.37 + vec2(-timeSec * 0.85, timeSec * 1.05));
     float tw = mix(0.28, 1.0, clamp(n1 * n2 * 2.1, 0.0, 1.0));
     float horizScint = (1.0 - smoothstep(0.0, 0.35, worldDir.y)) * 0.35;
     vec3 chroma = mix(vec3(1.0), vec3(1.0 + 0.18 * (n1 - 0.5), 1.0, 1.0 + 0.22 * (n2 - 0.5)), horizScint);
@@ -101,7 +101,7 @@ vec3 evaluateStarMapRate(vec3 dir, float rate)
     vec3 col = pow(max(texel, vec3(0.0)), vec3(STAR_MAP_EXPONENT)) * STAR_MAP_GAIN;
     if(cam.skyModelParams.x > 0.5)
     {
-        col *= udsStarTwinkle(dir, worldDir, float(cam.frameCount) * 0.0167);
+        col *= dynamicStarTwinkle(dir, worldDir, float(cam.frameCount) * 0.0167);
     }
     return col;
 }
