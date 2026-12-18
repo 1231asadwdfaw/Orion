@@ -35,6 +35,7 @@ uniform image2D glassAlphaBlendLightImage;
 #endif
 
 #include "glass_tint_common.glsl"
+#include "glass_atlas_uv.glsl"
 // LOD / 远场几何的角色表与每柱覆盖位图（binding 19/20）。
 #include "lod_coverage.glsl"
 
@@ -684,10 +685,11 @@ void main() {
     float interpV = v0.v * barycentrics.x + v1.v * barycentrics.y + v2.v * barycentrics.z;
     vec2 texCoord = vec2(interpU, interpV);
 
-    float materialId =
-        v0.materialId * barycentrics.x +
-        v1.materialId * barycentrics.y +
-        v2.materialId * barycentrics.z;
+    // Glass sits exactly on the >= 2.0 threshold. Interpolate differences
+    // so a constant ID survives rounding even when the weights sum to < 1.
+    precise float materialId = v0.materialId +
+        (v1.materialId - v0.materialId) * barycentrics.y +
+        (v2.materialId - v0.materialId) * barycentrics.z;
 
     // =====================================================
     // T1-2 Straight transparent continuation
@@ -848,6 +850,14 @@ if(
                 0
             );
 
+        if(isGlassMaterial && !isVoxyAnyHit)
+        {
+            vec2 a = vec2(v0.u, v0.v);
+            vec2 b = vec2(v1.u, v1.v);
+            vec2 c = vec2(v2.u, v2.v);
+            texCoord = glassAtlasUV(texCoord, min(a, min(b, c)), max(a, max(b, c)),
+                                    1.0 / vec2(atlasSize), int(round(v0.pad2)));
+        }
         ivec2 atlasTexel =
             ivec2(
                 clamp(

@@ -615,6 +615,44 @@ void ncSampleWorldClipmap(
     out vec4 outL1)
 {
     vec2 snap0 = (floor(camAlt.xz / NC_CLIP_V0) + 0.5) * NC_CLIP_V0;
+#ifdef NC_MARCH_LAZY_CLIP
+    // Each cascade has one fetch pair. Only the overlap needs both pairs.
+    float halfSpan0 = float(NC_CLIP_XZ) * 0.5 * NC_CLIP_V0;
+    float edge0 = max(abs(posAlt.x - snap0.x), abs(posAlt.z - snap0.y)) / halfSpan0;
+    float hClamped = clamp(h01, 0.0, 1.0);
+    if(edge0 < 0.96)
+    {
+        vec2 uw0 = fract(posAlt.xz / (float(NC_CLIP_XZ) * NC_CLIP_V0));
+        float v0 = (0.5 + hClamped * float(NC_CLIP_Y - 1)) / float(NC_CLIP_Y * 2);
+        vec3 uvw0 = vec3(uw0.x, v0, uw0.y);
+        outL0 = textureLod(clip0Tex, uvw0, 0.0);
+        outL1 = textureLod(clip1Tex, uvw0, 0.0);
+        if(edge0 < 0.80) return;
+    }
+
+    vec2 snap1 = (floor(camAlt.xz / NC_CLIP_V1) + 0.5) * NC_CLIP_V1;
+    float halfSpan1 = float(NC_CLIP_XZ) * 0.5 * NC_CLIP_V1;
+    vec2 rel1 = posAlt.xz - snap1;
+    float r1 = length(rel1);
+    float maxR1 = halfSpan1 * 0.90;
+    vec2 clampedXZ1 = (r1 > maxR1) ? (snap1 + rel1 * (maxR1 / max(r1, 1.0))) : posAlt.xz;
+    vec2 uw1 = fract(clampedXZ1 / (float(NC_CLIP_XZ) * NC_CLIP_V1));
+    float v1 = (float(NC_CLIP_Y) + 0.5 + hClamped * float(NC_CLIP_Y - 1)) / float(NC_CLIP_Y * 2);
+    vec3 uvw1 = vec3(uw1.x, v1, uw1.y);
+    vec4 far0 = textureLod(clip0Tex, uvw1, 0.0);
+    vec4 far1 = textureLod(clip1Tex, uvw1, 0.0);
+    if(edge0 < 0.96)
+    {
+        float blend = smoothstep(0.80, 0.96, edge0);
+        outL0 = mix(outL0, far0, blend);
+        outL1 = mix(outL1, far1, blend);
+    }
+    else
+    {
+        outL0 = far0;
+        outL1 = far1;
+    }
+#else
     vec2 snap1 = (floor(camAlt.xz / NC_CLIP_V1) + 0.5) * NC_CLIP_V1;
     float halfSpan0 = float(NC_CLIP_XZ) * 0.5 * NC_CLIP_V0;
     float halfSpan1 = float(NC_CLIP_XZ) * 0.5 * NC_CLIP_V1;
@@ -654,6 +692,7 @@ void ncSampleWorldClipmap(
         outL0 = textureLod(clip0Tex, uvw1, 0.0);
         outL1 = textureLod(clip1Tex, uvw1, 0.0);
     }
+#endif
 }
 
 float ncHG(float cosTheta, float g)

@@ -83,7 +83,12 @@ void main()
     wgSgOffset = subgroupBroadcastFirst(wgSgOffset);
     barrier();
 
-    if(gl_LocalInvocationIndex == 0u && s_wgCount > 0u)
+    // The count is uniform after the barrier. Empty tiles need no base or final sync.
+    if(s_wgCount == 0u)
+    {
+        return;
+    }
+    if(gl_LocalInvocationIndex == 0u)
     {
         s_wgBase = atomicAdd(k2iCompact.headers[0].activeCount, s_wgCount);
         const uint compactHeight = max(k2iCompact.headers[0].height, 1u);
@@ -92,9 +97,13 @@ void main()
             ? endCount
             : ((endCount + compactHeight - 1u) / compactHeight);
         atomicMax(k2iCompact.headers[0].width, neededCols);
-        // R8-3: 存在玻璃像素时在 pad0/pad1 写好 Glass-Optics 全屏工作组维度，0 玻璃帧保持 (0,0) 零开销跳过。
-        k2iCompact.headers[0].pad0 = (uint(size.x) + 15u) / 16u;
-        k2iCompact.headers[0].pad1 = (uint(size.y) + 15u) / 16u;
+        // The host clears activeCount and both dimensions. Only the first
+        // nonempty reservation gets base zero and publishes the optics dispatch.
+        if(s_wgBase == 0u)
+        {
+            k2iCompact.headers[0].pad0 = (uint(size.x) + 15u) / 16u;
+            k2iCompact.headers[0].pad1 = (uint(size.y) + 15u) / 16u;
+        }
     }
     barrier();
 

@@ -1,6 +1,6 @@
 // Match binding 22/23 in rt_test.rgen (8192 linear-probed slots, 16^3 words).
 // One invocation per cell, first 128 groups only. No extra dispatch or readback.
-layout(std430,binding=22,set=0) readonly buffer ApertureTable { uint words[]; } apertureTable;
+layout(std430,binding=22,set=0) readonly buffer ApertureTable { uvec4 slots[]; } apertureTable;
 layout(std430,binding=23,set=0) readonly buffer AperturePages { uint words[]; } aperturePages;
 
 int apertureBase(ivec3 section)
@@ -10,10 +10,10 @@ int apertureBase(ivec3 section)
     // A missed page only removes a proposal; never invent visibility.
     for(uint probe=0u; probe<16u; ++probe)
     {
-        uint b = ((h+probe)&8191u)*4u;
-        uint page = apertureTable.words[b+3u];
+        uvec4 entry = apertureTable.slots[(h+probe)&8191u];
+        uint page = entry.w;
         if(page==0u) return -1;
-        if(all(equal(section,ivec3(apertureTable.words[b],apertureTable.words[b+1u],apertureTable.words[b+2u]))))
+        if(all(equal(section,ivec3(entry.xyz))))
             return int(page-1u)*4096;
     }
     return -1;
@@ -42,9 +42,11 @@ void findAperture()
     if(c!=0u && c!=3u) return;
     const ivec3 X=ivec3(1,0,0), Y=ivec3(0,1,0), Z=ivec3(0,0,1);
     uint xp=apertureClass(p+X,section,b), xm=apertureClass(p-X,section,b);
+    // A framed axis must be solid on both sides or open on both sides.
+    if(xp != xm || xp > 1u) return;
     uint yp=apertureClass(p+Y,section,b), ym=apertureClass(p-Y,section,b);
     bool wx=xp==1u && xm==1u, wy=yp==1u && ym==1u;
-    if(!wx && !wy) return;
+    if(yp != ym || yp > 1u || (!wx && !wy)) return;
     uint zp=apertureClass(p+Z,section,b), zm=apertureClass(p-Z,section,b);
     bool wz=zp==1u && zm==1u;
     // High bits favor the nearest framed aperture; low bits break ties

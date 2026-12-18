@@ -43,11 +43,16 @@ bool apertureSample(vec3 pos,vec3 n,uvec2 pixel,int sampleId,inout vec3 dir,
 {
     throughHole=false;
     holeCenter=vec3(0);
+    // Uniform empty scan: leave the cosine direction and mixture weight untouched.
+    uint xKey=k2iSparseCompact.headers[4].pad0;
+    uint yKey=k2iSparseCompact.headers[4].pad1;
+    uint zKey=k2iSparseCompact.headers[1].pad0;
+    if((xKey|yKey|zKey)==0u) return false;
     float best=0.0;
     vec3 v=vec3(0), axis=vec3(0);
-    considerAperture(k2iSparseCompact.headers[4].pad0,vec3(1,0,0),pos,n,best,v,axis);
-    considerAperture(k2iSparseCompact.headers[4].pad1,vec3(0,1,0),pos,n,best,v,axis);
-    considerAperture(k2iSparseCompact.headers[1].pad0,vec3(0,0,1),pos,n,best,v,axis);
+    considerAperture(xKey,vec3(1,0,0),pos,n,best,v,axis);
+    considerAperture(yKey,vec3(0,1,0),pos,n,best,v,axis);
+    considerAperture(zKey,vec3(0,0,1),pos,n,best,v,axis);
     if(best<=0.0) return false;
     holeCenter=floor(pos+v);
     vec3 u=axis.yzx, w=axis.zxy;

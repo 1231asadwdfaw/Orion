@@ -188,12 +188,13 @@ float glassInclusion(vec3 p, int profile, float dist)
     return (0.32*bubble+0.19*seam)*(1.0-smoothstep(3.0,10.0,dist));
 }
 
-vec3 glassBackSource(vec3 pos, vec3 dir, vec3 dye, float dist)
+vec3 glassBackSource(vec3 pos, vec3 dir, vec3 dye, float dist, int profile)
 {
     vec3 sun = getTimeDrivenSunDirection();
     float facing = smoothstep(0.3,0.98,dot(dir,sun))*smoothstep(0.0,0.15,sun.y);
     if(facing<=0.0 || dist>=36.0) return vec3(0);
-    if(sssVolumeContinues(pos,sun)) return vec3(0);
+    facing*=sssVolumeFade(pos,sun,uint(profile));
+    if(facing<=0.0) return vec3(0);
     rayQueryEXT shadow;
     rayQueryInitializeEXT(shadow,topLevelAS,gl_RayFlagsOpaqueEXT|gl_RayFlagsTerminateOnFirstHitEXT,
                           0x04u,pos,0.005,sun,128.0);

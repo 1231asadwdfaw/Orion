@@ -263,23 +263,29 @@ vec3 traceGlassSceneReflectionOneRay(
                 reflSkyOpen = 0.35;
             }
 #endif
-            const vec3 reflSkyZenith =
-                samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
-            vec3 reflSkyHemiDir =
-                normalize(mix(hitNormal, vec3(0.0, 1.0, 0.0), 0.45));
-            reflSkyHemiDir.y = max(reflSkyHemiDir.y, 0.03);
-            const vec3 reflSkySample =
-                samplePhysicalClearSkyForAerialPerspective(normalize(reflSkyHemiDir));
-            const vec3 reflSkyGi = max(
-                mix(reflSkyZenith, reflSkySample, 0.55),
-                reflSkyZenith * 0.50);
-            const float reflHemiLift = mix(
-                0.68,
-                1.0,
-                clamp(hitNormal.y * 0.5 + 0.5, 0.0, 1.0));
+            // Only the sky term vanishes under full occlusion. Keep ambient below.
+            vec3 skyTerm = vec3(0.0);
+            if(reflSkyOpen > 0.0)
+            {
+                const vec3 reflSkyZenith =
+                    samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
+                vec3 reflSkyHemiDir =
+                    normalize(mix(hitNormal, vec3(0.0, 1.0, 0.0), 0.45));
+                reflSkyHemiDir.y = max(reflSkyHemiDir.y, 0.03);
+                const vec3 reflSkySample =
+                    samplePhysicalClearSkyForAerialPerspective(normalize(reflSkyHemiDir));
+                const vec3 reflSkyGi = max(
+                    mix(reflSkyZenith, reflSkySample, 0.55),
+                    reflSkyZenith * 0.50);
+                const float reflHemiLift = mix(
+                    0.68,
+                    1.0,
+                    clamp(hitNormal.y * 0.5 + 0.5, 0.0, 1.0));
+                skyTerm = reflSkyGi * (0.55 * 1.8 * reflSkyOpen) * reflHemiLift;
+            }
             const vec3 reflIndirect =
                 hitAlbedo * (
-                    reflSkyGi * (0.55 * 1.8 * reflSkyOpen) * reflHemiLift +
+                    skyTerm +
                     evaluateDeterministicIndirectAmbient(hitNormal, reflSkyOpen) *
                         mix(0.15, 1.0, reflSkyOpen)
                 );
@@ -545,23 +551,29 @@ vec3 traceGlassSceneReflectionOneRay(
                     escSkyOpen = 0.35;
                 }
 #endif
-                const vec3 reflSkyZenith =
-                    samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
-                vec3 reflSkyHemiDir =
-                    normalize(mix(escNormal, vec3(0.0, 1.0, 0.0), 0.45));
-                reflSkyHemiDir.y = max(reflSkyHemiDir.y, 0.03);
-                const vec3 reflSkySample =
-                    samplePhysicalClearSkyForAerialPerspective(normalize(reflSkyHemiDir));
-                const vec3 reflSkyGi = max(
-                    mix(reflSkyZenith, reflSkySample, 0.55),
-                    reflSkyZenith * 0.50);
-                const float reflHemiLift = mix(
-                    0.68,
-                    1.0,
-                    clamp(escNormal.y * 0.5 + 0.5, 0.0, 1.0));
+                // Only the sky term vanishes under full occlusion. Keep ambient below.
+                vec3 skyTerm = vec3(0.0);
+                if(escSkyOpen > 0.0)
+                {
+                    const vec3 reflSkyZenith =
+                        samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
+                    vec3 reflSkyHemiDir =
+                        normalize(mix(escNormal, vec3(0.0, 1.0, 0.0), 0.45));
+                    reflSkyHemiDir.y = max(reflSkyHemiDir.y, 0.03);
+                    const vec3 reflSkySample =
+                        samplePhysicalClearSkyForAerialPerspective(normalize(reflSkyHemiDir));
+                    const vec3 reflSkyGi = max(
+                        mix(reflSkyZenith, reflSkySample, 0.55),
+                        reflSkyZenith * 0.50);
+                    const float reflHemiLift = mix(
+                        0.68,
+                        1.0,
+                        clamp(escNormal.y * 0.5 + 0.5, 0.0, 1.0));
+                    skyTerm = reflSkyGi * (0.55 * 1.8 * escSkyOpen) * reflHemiLift;
+                }
                 const vec3 reflIndirect =
                     escAlbedo * (
-                        reflSkyGi * (0.55 * 1.8 * escSkyOpen) * reflHemiLift +
+                        skyTerm +
                         evaluateDeterministicIndirectAmbient(escNormal, escSkyOpen) *
                             mix(0.15, 1.0, escSkyOpen)
                     );

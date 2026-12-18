@@ -1,16 +1,5 @@
 # Third-Party Notices
 
-## Optional cloud data and lens water
-
-The UDS texture packs and cloud_weather_nubis_512.rgba8 are excluded from
-source control and release archives pending redistribution clearance.
-Do not redistribute local copies without appropriate permission.
-The renderer falls back to Orion clouds when the UDS volumes are absent.
-
-The packed lens_water.rgba8 uses four CC0 displacement maps from ambientCG
-by Lennart Demes. See src/main/resources/LENS_WATER_CREDITS.txt for sources
-and processing details.
-
 `LICENSE` (MIT) covers **Orion's own source code and assets only**. The third-party
 components redistributed alongside it (NVIDIA RTX SDKs binaries, Distant Horizons,
 Dear ImGui, third-party textures, ...) remain under their own terms — see the
@@ -213,3 +202,31 @@ Minecraft is not redistributed by this project. Orion is a mod that runs on top
 of a user-supplied, legitimately licensed Minecraft installation. Minecraft is a
 trademark of Mojang Studios; the Fabric loader is a separate project with its
 own license.
+
+## Crest foam texture
+
+`crest_foam.r8` contains the original 450 × 450 grayscale samples of
+[Wave Harmonic's Foam2.png](https://github.com/wave-harmonic/crest/blob/03cad6837584918bfcc9c8cb54b8888b987178cc/crest/Assets/Crest/Crest/Textures/Foam2.png)
+decoded without resampling.
+
+MIT License
+
+Copyright (c) 2019 Wave Harmonic and contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

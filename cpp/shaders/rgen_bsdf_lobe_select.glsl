@@ -17,6 +17,12 @@ bool orionGlossyInRange(float distanceToHit, float tierScale, int metalCode)
     return distanceToHit < 160.0 * tierScale || metalCode >= 230;
 }
 
+// Test the dry material before the shading/AA roughness floor.
+bool orionMirrorCandidate(int code, float dryRoughness)
+{
+    return code >= 230 && dryRoughness <= 0.003;
+}
+
 int orionComputeGlossySampleLevel(
     float primaryHitDistance,
     float tierScale,
@@ -28,6 +34,7 @@ int orionComputeGlossySampleLevel(
     float pbr2ReflectionStrength
 )
 {
+    if(orionMirrorCandidate(f0MetalCode, roughness)) return 0;
     int glossySampleLevel = 0;
     if(primaryHitDistance >= glossyFullResDistance &&
        primaryHitDistance < 128.0 * tierScale)

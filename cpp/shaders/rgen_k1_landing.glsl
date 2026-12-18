@@ -82,12 +82,44 @@ void ptLandingInvalidate(uint index)
     ptLandingRecords[index].c.w = 0u;
 }
 
+#ifdef ORION_K1_DEFER_GLASS
 void ptLandingMarkGlass(uint index, vec2 dbgMotion)
 {
-    ptLandingRecords[index].a.x = 0.25;
-    ptLandingRecords[index].b.z = packHalf2x16(clamp(dbgMotion, vec2(-65000.0), vec2(65000.0)));
+    // Pending glass (0.25) owns binding 110 until K1-Glass replaces it
+    // with the refracted endpoint (2.0). Preserve all hit fields at full
+    // precision, keeping the two uint fields out of floating-point storage.
+    ptLandingRecords[index].a = vec4(0.25, payload.hitDistance, payload.roughness, payload.f0Metal);
+    ptLandingRecords[index].b = uvec4(payload.albedoPacked, payload.state,
+        packHalf2x16(clamp(dbgMotion, vec2(-65000.0), vec2(65000.0))), 0u);
+    glassHandoffRecords[index].a = vec4(payload.normal, payload.glassAlpha);
+    glassHandoffRecords[index].b = vec4(payload.emission, payload.parallaxRayTravel);
+    glassHandoffRecords[index].c.xy = vec2(payload.pomSelfShadow, payload.pomMicroOcclusion);
     ptLandingRecords[index].c.w = 0u;
 }
+
+#endif
+
+#ifdef ORION_K1_GLASS_ONLY
+void ptLandingLoadPendingGlass(uint index)
+{
+    vec4 a = ptLandingRecords[index].a;
+    uvec2 b = ptLandingRecords[index].b.xy;
+    vec4 surface = glassHandoffRecords[index].a;
+    vec4 light = glassHandoffRecords[index].b;
+    vec2 pom = glassHandoffRecords[index].c.xy;
+    payload.hitDistance = a.y;
+    payload.roughness = a.z;
+    payload.f0Metal = a.w;
+    payload.albedoPacked = b.x;
+    payload.state = b.y;
+    payload.normal = surface.xyz;
+    payload.glassAlpha = surface.w;
+    payload.emission = light.xyz;
+    payload.parallaxRayTravel = light.w;
+    payload.pomSelfShadow = pom.x;
+    payload.pomMicroOcclusion = pom.y;
+}
+#endif
 
 // 切点身份快照。payload 此刻 = K1 精简 rchit 播种的身份五元组：
 //   hitDistance = gl_HitTEXT

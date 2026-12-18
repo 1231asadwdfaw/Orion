@@ -20,6 +20,9 @@ layout(binding = 9, rg16f) uniform image2D specularMotionImage;
 layout(binding = 10) uniform sampler3D fogIntegrated;
 layout(binding = 11, rgba16f) readonly uniform image3D fogDensityMeta;
 
+layout(binding = 12, r32f) writeonly uniform image2D rrDepthOutput;
+layout(binding = 13, rg16f) writeonly uniform image2D rrMotionOutput;
+
 layout(push_constant) uniform RRGuideRelaxPush
 {
     uvec2 extent;
@@ -188,6 +191,11 @@ void main()
     // Specular motion vectors for DLSS-RR (virtual reflected point from primaryHit + specHitDist)
     vec2 primaryMV = imageLoad(primaryMotionImage, pixel).rg;
     float specHitDist = imageLoad(specularHitDistanceImage, pixel).r;
+    // Signed specular alpha is private to raygen -> RR preparation.
+    vec4 specGuide = imageLoad(specularAlbedoImage, pixel);
+    bool psr = specGuide.a < 0.0 && centerDepth > 1.0e-6 && deltaHere < 0.5;
+    float rrDepth = centerDepth;
+    vec2 rrMotion = primaryMV;
 #if ORION_GLASS_CAUSTICA_COHERENT_GUIDES
     const bool glassPixelPreserveSpecMV = (deltaHere > 0.5);
     bool writeSpecMV = !glassPixelPreserveSpecMV;
@@ -206,7 +214,7 @@ void main()
     bool needRayReconstruct =
         (pc.farCloudDistance > 0.0) ||
         (pc.fogMaxDistance > 0.0) ||
-        allowSpecVirtualMV;
+        allowSpecVirtualMV || psr;
 
     vec3 worldDirection = vec3(0.0, 0.0, -1.0);
     float nearPlane = 0.05;
@@ -230,17 +238,24 @@ void main()
             ? fogSceneDistanceForDepth(uv, centerDepth, cam.projInverse)
             : 1.0e30;
 
-        if(allowSpecVirtualMV)
+        if(allowSpecVirtualMV || psr)
         {
             vec3 camOrigin = (cam.viewInverse * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
-            vec3 virtualPos = camOrigin + worldDirection * (sceneDist + specHitDist);
+            vec3 virtualPos = camOrigin + worldDirection * (sceneDist + (psr ? -specGuide.a : specHitDist));
             vec4 prevClip = cam.prevViewProj * vec4(virtualPos, 1.0);
             vec4 curClip = cam.viewProj * vec4(virtualPos, 1.0);
+            if(psr && curClip.w > 1.0e-6)
+                rrDepth = clamp(curClip.z / curClip.w, 0.0, 1.0);
             if(abs(prevClip.w) > 1.0e-6 && abs(curClip.w) > 1.0e-6)
             {
                 vec2 virtualMV = (prevClip.xy / prevClip.w - curClip.xy / curClip.w) * vec2(0.5, -0.5);
                 float specWeight = 1.0 - smoothstep(0.20, 0.35, roughness);
                 specMV = mix(primaryMV, virtualMV, specWeight);
+                if(psr && prevClip.w > 0.0 && curClip.w > 0.0)
+                {
+                    rrMotion = virtualMV;
+                    specMV = virtualMV;
+                }
             }
         }
     }
@@ -253,9 +268,9 @@ void main()
 #else
     bool writeNormalRough = (pc.relaxScale > 0.0 && centerDepth > 1.0e-6);
 #endif
-    vec4 outDiffAlbedo = vec4(0.0);
-    vec4 outSpecAlbedo = vec4(0.0);
-    bool writeAlbedo = false;
+    vec4 outDiffAlbedo = centerDiffAlbedo;
+    vec4 outSpecAlbedo = vec4(specGuide.rgb, 1.0);
+    bool writeAlbedo = specGuide.a < 0.0;
     vec2 outSpecMV = specMV;
 
     if(pc.farCloudDistance > 0.0)
@@ -480,6 +495,8 @@ void main()
     }
 #endif
 
+    imageStore(rrDepthOutput, pixel, vec4(isCloudOverride ? effectiveDepth : rrDepth));
+    imageStore(rrMotionOutput, pixel, vec4(isCloudOverride ? primaryMV : rrMotion, 0.0, 0.0));
     if(writeSpecMV)
     {
         imageStore(specularMotionImage, pixel, vec4(outSpecMV, 0.0, 0.0));

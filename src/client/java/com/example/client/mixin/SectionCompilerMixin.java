@@ -1404,8 +1404,23 @@ public class SectionCompilerMixin {
                     final float maxU = Math.max(Math.max(u[0], u[1]), Math.max(u[2], u[3]));
                     minV = Math.min(Math.min(v[0], v[1]), Math.min(v[2], v[3]));
                     final float maxV = Math.max(Math.max(v[0], v[1]), Math.max(v[2], v[3]));
-                    spanU = Math.max(maxU - minU, 1.0e-7f);
-                    spanV = Math.max(maxV - minV, 1.0e-7f);
+                    // A pane side can occupy just 2/16 of its sprite. Normalizing by
+                    // the quad stretches the entire replacement tile onto each strip.
+                    // Keep the source sprite's local UVs, including rotations and flips.
+                    final var sourceSprite = PBRAtlasStorage.findOmmSpriteRegion(
+                            (minU + maxU) * 0.5f, (minV + maxV) * 0.5f);
+                    if (sourceSprite != null && sourceSprite.containsPoint(minU, minV)
+                            && sourceSprite.containsPoint(maxU, maxV)
+                            && sourceSprite.u1() > sourceSprite.u0()
+                            && sourceSprite.v1() > sourceSprite.v0()) {
+                        minU = sourceSprite.u0();
+                        minV = sourceSprite.v0();
+                        spanU = sourceSprite.u1() - minU;
+                        spanV = sourceSprite.v1() - minV;
+                    } else {
+                        spanU = Math.max(maxU - minU, 1.0e-7f);
+                        spanV = Math.max(maxV - minV, 1.0e-7f);
+                    }
                 }
 
                 for (int vertex = 0; vertex < 4; ++vertex) {
@@ -1415,10 +1430,10 @@ public class SectionCompilerMixin {
 
                     if (remapClearGlassCleanUv) {
                         final float nu = PBRAtlasStorage.clearGlassCleanU0 +
-                                ((u[vertex] - minU) / spanU) *
+                                Math.clamp((u[vertex] - minU) / spanU, 0.0f, 1.0f) *
                                         (PBRAtlasStorage.clearGlassCleanU1 - PBRAtlasStorage.clearGlassCleanU0);
                         final float nv = PBRAtlasStorage.clearGlassCleanV0 +
-                                ((v[vertex] - minV) / spanV) *
+                                Math.clamp((v[vertex] - minV) / spanV, 0.0f, 1.0f) *
                                         (PBRAtlasStorage.clearGlassCleanV1 - PBRAtlasStorage.clearGlassCleanV0);
                         vertices.putFloat(vertexBase + 16, nu);
                         vertices.putFloat(vertexBase + 20, nv);

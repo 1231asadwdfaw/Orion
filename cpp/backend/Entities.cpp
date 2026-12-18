@@ -267,9 +267,11 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_uploadEntityBatch(
             vertex.pad1 = (vertex.pad1 > 4.5f) ? -1.0f : 0.0f;
         }
         const float incomingPad2 = source[index].pad2;
+        // EntityRtCapture uses slot - 1/32 for skin. Match the shader's
+        // nearest-slot decode: floor would move skin to the next descriptor.
         const float classFraction =
             incomingPad2 > 0.0f
-                ? incomingPad2 - std::floor(incomingPad2)
+                ? incomingPad2 - std::round(incomingPad2)
                 : 0.0f;
         // 2026-11-26：pad2 == 0 是 Java 侧显式声明的「图集材质」批次（掉落物/展示框物品/
         // 手持物/活塞方块等，Sampler0 = 方块图集）。保持 0 ⇒ rchit/rahit 的 encodedTextureSlot
@@ -399,7 +401,7 @@ bool updateEntityLayerBucketed()
         }
         else
         {
-            const int slot = static_cast<int>(g_entityFrameVertices[i].pad2);
+            const int slot = static_cast<int>(std::round(g_entityFrameVertices[i].pad2));
             bucket = slot > 0
                 ? (static_cast<uint32_t>(slot) % buckets)
                 : 0u;

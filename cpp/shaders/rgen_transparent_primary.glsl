@@ -13,6 +13,7 @@ vec3 tracePrimaryGenericTransparentRadiance(
     // 方向 —— 平行板出射时与视线逐位一致，侧面出射（掠射少数）为一阶近似。
     vec3 rayDirection,
     vec3 glassNormal,
+    vec3 reflectionNormal,
     vec3 glassTint,
     float glassAlpha,
     // 2026-10-05 粗糙透射/磨砂（#28）：玻璃的 LabPBR 粗糙度（透射方向锥形
@@ -70,6 +71,7 @@ vec3 tracePrimaryGenericTransparentRadiance(
         glassSurfacePosition,
         rayDirection,
         glassNormal,
+        reflectionNormal,
         glassTint,
         glassRoughness,
         transparentProfile,

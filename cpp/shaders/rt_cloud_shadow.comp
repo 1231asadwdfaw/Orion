@@ -90,8 +90,7 @@ void main()
     }
 
     s_shadow[lid.y][lid.x] = vec2(rawTrans, overheadCov);
-    barrier();
-    memoryBarrierShared();
+    barrier(); // Includes acquire/release for workgroup memory.
 
     if(!validPixel)
     {
@@ -100,16 +99,14 @@ void main()
 
     // 3x3 weighted in-tile blur (matches NC DensityShadowBlur) for smooth god-ray shafts
     vec2 accum = vec2(0.0);
-    float wSum = 0.0;
     for(int dy = -1; dy <= 1; ++dy)
     for(int dx = -1; dx <= 1; ++dx)
     {
         ivec2 np = clamp(lid + ivec2(dx, dy), ivec2(0), ivec2(7));
         float w = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
         accum += s_shadow[np.y][np.x] * w;
-        wSum += w;
     }
-    vec2 blurred = accum / wSum;
+    vec2 blurred = accum / 16.0; // Fixed 3x3 weights sum to 16 even at clamped edges.
 
     imageStore(cloudShadowOut, pixel, vec4(blurred.x, blurred.y, stormWeight, 1.0));
 }

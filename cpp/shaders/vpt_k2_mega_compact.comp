@@ -31,6 +31,10 @@ shared uint s_wgBase5;
 shared uint s_wgSkyMiss;
 shared uint s_wgGlassWater;
 shared uint s_wgSunlit;
+shared uint s_wgSunProbeClaim0;
+shared uint s_wgSunProbeClaim1;
+shared uint s_wgSunProbeClaim2;
+shared uint s_wgSunProbeClaim3;
 
 layout(binding = 2, set = 0) uniform CameraProperties
 {
@@ -322,16 +326,13 @@ bool vliVoxelProvablyNonSssMega(ivec3 worldBlock)
     uint slot = h & 8191u;
     for(uint probe = 0u; probe < 64u; ++probe)
     {
-        const uint b = slot * 4u;
-        const uint pagePlusOne = apertureTable.words[b + 3u];
+        const uvec4 entry = apertureTable.slots[slot];
+        const uint pagePlusOne = entry.w;
         if(pagePlusOne == 0u)
         {
             return true;
         }
-        if(all(equal(sectionCoord, ivec3(
-            apertureTable.words[b],
-            apertureTable.words[b + 1u],
-            apertureTable.words[b + 2u]))))
+        if(all(equal(sectionCoord, ivec3(entry.xyz))))
         {
             const uint pageIndex = pagePlusOne - 1u;
             const ivec3 local = worldBlock & 15;
@@ -348,6 +349,100 @@ bool vliVoxelProvablyNonSssMega(ivec3 worldBlock)
     return false;
 }
 #endif
+
+// 2026-12-16 Batch 7: Conservative 48-step 3D voxel DDA sun-reachability probe
+// (runs only on <=4 elected threads per 16x16 enclosed tile when s_wgSkyMiss==0
+// and s_wgGlassWater==0, zero extra cost outdoors/in glass scenes, zero local arrays).
+// Returns true (conservatively sunlit) if unobstructed for 48 blocks or outside loaded VLI.
+bool vliLookupSectionPageMega(ivec3 sectionCoord, out uint pageIndex)
+{
+    uint h = uint(sectionCoord.x) * 0x8da6b343u ^
+             uint(sectionCoord.y) * 0xd8163841u ^
+             uint(sectionCoord.z) * 0xcb1ab31fu;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    uint slot = h & 8191u;
+    for(uint probe = 0u; probe < 64u; ++probe)
+    {
+        const uvec4 entry = apertureTable.slots[slot];
+        const uint pagePlusOne = entry.w;
+        if(pagePlusOne == 0u)
+        {
+            pageIndex = 0u;
+            return false;
+        }
+        if(all(equal(sectionCoord, ivec3(entry.xyz))))
+        {
+            pageIndex = pagePlusOne - 1u;
+            return true;
+        }
+        slot = (slot + 1u) & 8191u;
+    }
+    pageIndex = 0u;
+    return false;
+}
+
+bool vliVoxelSunReachableMega(vec3 hitPos, vec3 hitNormal, vec3 sunDir)
+{
+    const vec3 safeDir = normalize(sunDir);
+    const vec3 startPos = hitPos + hitNormal * 0.08 + safeDir * 0.08;
+    const ivec3 selfBlock = ivec3(floor(hitPos - hitNormal * 0.05));
+    ivec3 cell = ivec3(floor(startPos));
+    const ivec3 stepDir = ivec3(
+        safeDir.x >= 0.0 ? 1 : -1,
+        safeDir.y >= 0.0 ? 1 : -1,
+        safeDir.z >= 0.0 ? 1 : -1);
+    const vec3 invDir = vec3(
+        abs(safeDir.x) > 1.0e-5 ? (1.0 / abs(safeDir.x)) : 1.0e9,
+        abs(safeDir.y) > 1.0e-5 ? (1.0 / abs(safeDir.y)) : 1.0e9,
+        abs(safeDir.z) > 1.0e-5 ? (1.0 / abs(safeDir.z)) : 1.0e9);
+    const vec3 nextBoundary = vec3(
+        stepDir.x > 0 ? float(cell.x + 1) : float(cell.x),
+        stepDir.y > 0 ? float(cell.y + 1) : float(cell.y),
+        stepDir.z > 0 ? float(cell.z + 1) : float(cell.z));
+    vec3 tMax = vec3(
+        abs(safeDir.x) > 1.0e-5 ? abs(nextBoundary.x - startPos.x) * invDir.x : 1.0e9,
+        abs(safeDir.y) > 1.0e-5 ? abs(nextBoundary.y - startPos.y) * invDir.y : 1.0e9,
+        abs(safeDir.z) > 1.0e-5 ? abs(nextBoundary.z - startPos.z) * invDir.z : 1.0e9);
+
+    ivec3 cachedSec = ivec3(0x7fffffff);
+    uint cachedPage = 0u;
+    bool cachedValid = false;
+
+    for(int step = 0; step < 48; ++step)
+    {
+        if(any(notEqual(cell, selfBlock)))
+        {
+            const ivec3 sec = cell >> 4;
+            if(any(notEqual(sec, cachedSec)))
+            {
+                cachedSec = sec;
+                cachedValid = vliLookupSectionPageMega(sec, cachedPage);
+            }
+            if(!cachedValid)
+            {
+                return true;
+            }
+            const ivec3 local = cell & 15;
+            const uint idx = uint(local.x) + 16u * (uint(local.z) + 16u * uint(local.y));
+            const uint word = aperturePages.words[cachedPage * 4096u + idx];
+            if((word & 3u) == 1u)
+            {
+                return false;
+            }
+        }
+        // Preserve one-axis stepping and X/Y/Z tie order.
+        bool takeX = (tMax.x <= tMax.y) && (tMax.x <= tMax.z);
+        bool takeY = !takeX && (tMax.y <= tMax.z);
+        bvec3 advance = bvec3(takeX, takeY, !(takeX || takeY));
+        cell = mix(cell, cell + stepDir, advance);
+        tMax = mix(tMax, tMax + invDir, advance);
+    }
+    return true;
+}
 void main()
 {
     findAperture();
@@ -361,6 +456,10 @@ void main()
         s_wgSkyMiss = 0u;
         s_wgGlassWater = 0u;
         s_wgSunlit = 0u;
+        s_wgSunProbeClaim0 = 0u;
+        s_wgSunProbeClaim1 = 0u;
+        s_wgSunProbeClaim2 = 0u;
+        s_wgSunProbeClaim3 = 0u;
     }
     barrier();
 
@@ -382,6 +481,10 @@ void main()
     bool visSkyMiss = false;
     bool visGlassWater = false;
     bool visSunlit = false;
+    bool visSunProbeCand = false;
+    float visSunProbeDist = 0.0;
+    vec3 visSunProbeNormal = vec3(0.0, 1.0, 0.0);
+    vec3 visSunProbeDir = vec3(0.0, 1.0, 0.0);
 
     if(inBounds)
     {
@@ -604,9 +707,15 @@ void main()
                         const vec3 hitNormal = ptOctDecode(unpackSnorm2x16(mr.b.x));
                         const float rainStrength = overworldRainStrength();
                         const vec3 sunDir = getTimeDrivenSunDirection3D();
-                        if(sunDir.y > 0.01 && dot(hitNormal, sunDir) > -0.02)
+                        const vec3 directCelestialDir = (sunDir.y > 0.01) ? sunDir : -sunDir;
+                        if(abs(cam.weatherParams.z - 1.0) < 0.25 &&
+                           directCelestialDir.y > 0.01 &&
+                           dot(hitNormal, directCelestialDir) > -0.02)
                         {
-                            visSunlit = true;
+                            visSunProbeCand = true;
+                            visSunProbeDist = primaryHitDistance;
+                            visSunProbeNormal = hitNormal;
+                            visSunProbeDir = directCelestialDir;
                         }
 
                         if(mode3 != 0u)
@@ -702,7 +811,7 @@ void main()
                                     cam.giHalfParams.w > 0.5f,
                                     wetPossible,
                                     f0MetalCode,
-                                    max(dryRoughness, 0.05),
+                                    dryRoughness,
                                     pbr2Strength);
                                 glossyCandidate = (glossySampleLevel < 3);
                             }
@@ -897,6 +1006,39 @@ void main()
     }
     barrier();
 
+    // 2026-12-16 Batch 7: Only on enclosed solid tiles (s_wgSkyMiss == 0 && s_wgGlassWater == 0),
+    // elect at most 1 sun-facing pixel per 8x8 quadrant (<=4 probes / 16x16 WG) to verify
+    // true sun reachability via 48-step voxel DDA, allowing daytime interiors/caves to skip
+    // cloud prepass (rtpipe) and froxel solar rays cleanly.
+    if(s_wgSkyMiss == 0u && s_wgGlassWater == 0u && s_wgSunlit == 0u && visSunProbeCand)
+    {
+        const uint quadIdx = ((gl_LocalInvocationID.y >> 3u) << 1u) | (gl_LocalInvocationID.x >> 3u);
+        uint prevClaim = 1u;
+        if(quadIdx == 0u)      prevClaim = atomicCompSwap(s_wgSunProbeClaim0, 0u, 1u);
+        else if(quadIdx == 1u) prevClaim = atomicCompSwap(s_wgSunProbeClaim1, 0u, 1u);
+        else if(quadIdx == 2u) prevClaim = atomicCompSwap(s_wgSunProbeClaim2, 0u, 1u);
+        else                   prevClaim = atomicCompSwap(s_wgSunProbeClaim3, 0u, 1u);
+        if(prevClaim == 0u)
+        {
+            const vec2 inUV = (vec2(pixelCoord) + vec2(0.5) + cam.cloudLightParams.xy) / vec2(size);
+            vec2 ndc = inUV * 2.0 - 1.0;
+            ndc.y = -ndc.y;
+            const vec4 target = cam.projInverse * vec4(ndc.x, ndc.y, 1.0, 1.0);
+            const vec3 viewTarget = abs(target.w) > 1.0e-6 ? (target.xyz / target.w) : target.xyz;
+            const float vtLenSq = dot(viewTarget, viewTarget);
+            const vec3 rayDirView = vtLenSq > 1.0e-12
+                ? viewTarget * inversesqrt(vtLenSq)
+                : vec3(0.0, 0.0, -1.0);
+            const vec3 rayDirWorld = normalize((cam.viewInverse * vec4(rayDirView, 0.0)).xyz);
+            const vec3 probeHitPos = cam.viewInverse[3].xyz + rayDirWorld * visSunProbeDist;
+            if(vliVoxelSunReachableMega(probeHitPos, visSunProbeNormal, visSunProbeDir))
+            {
+                atomicAdd(s_wgSunlit, 1u);
+            }
+        }
+    }
+    barrier();
+
     if(gl_LocalInvocationIndex == 0u && s_wgCount1 > 0u)
     {
         s_wgBase1 = atomicAdd(k2iCompact.headers[1].activeCount, s_wgCount1);
@@ -937,18 +1079,24 @@ void main()
         const uint cols5 = (compactH == 1u) ? end5 : ((end5 + compactH - 1u) / compactH);
         atomicMax(k2iCompact.headers[5].width, cols5);
     }
+    // 2026-12-16 Batch 7: Store visibility counts in collision-free header slots
+    // (headers[1].pad0 and headers[4].pad0/pad1 are owned by aperture_scan.glsl!).
     if(gl_LocalInvocationIndex == 5u && s_wgSkyMiss > 0u)
     {
-        atomicAdd(k2iCompact.headers[1].pad0, s_wgSkyMiss);
+        atomicAdd(k2iCompact.headers[3].pad0, s_wgSkyMiss);
     }
     if(gl_LocalInvocationIndex == 6u && s_wgGlassWater > 0u)
     {
-        atomicAdd(k2iCompact.headers[1].pad1, s_wgGlassWater);
+        atomicAdd(k2iCompact.headers[3].pad1, s_wgGlassWater);
     }
     if(gl_LocalInvocationIndex == 7u && s_wgSunlit > 0u)
     {
-        atomicAdd(k2iCompact.headers[2].pad0, s_wgSunlit);
+        atomicAdd(k2iCompact.headers[5].pad0, s_wgSunlit);
     }
+    // Preserve visibility counters above even for tiles without trace work.
+    // All five counts are stable since the post-ballot workgroup barrier.
+    if((s_wgCount1 | s_wgCount2 | s_wgCount3 | s_wgCount4 | s_wgCount5) == 0u)
+        return;
     barrier();
 
     const uint packedCoord =

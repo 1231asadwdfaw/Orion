@@ -35,7 +35,8 @@ const float SPATIAL_PI = 3.14159265359;
 
 layout(std430, binding = 22, set = 0) readonly buffer PageTable
 {
-    uint words[];
+    // One 16-byte VLITableSlot per probe. xyz hold signed section coordinates.
+    uvec4 slots[];
 } vliPageTableBuffer;
 
 layout(std430, binding = 23, set = 0) readonly buffer VLIPagesBuffer
@@ -206,18 +207,14 @@ bool vliLookupSectionPage(ivec3 sectionCoord, out uint pageIndex)
     uint slot = vliHash32(sectionCoord) & (VLI_PAGE_TABLE_CAPACITY - 1u);
     for(uint probe = 0u; probe < VLI_PAGE_TABLE_CAPACITY; ++probe)
     {
-        uint base = slot * 4u;
-        uint pagePlusOne = vliPageTableBuffer.words[base + 3u];
+        uvec4 entry = vliPageTableBuffer.slots[slot];
+        uint pagePlusOne = entry.w;
         if(pagePlusOne == 0u)
         {
             pageIndex = 0u;
             return false;
         }
-        if(
-            int(vliPageTableBuffer.words[base + 0u]) == sectionCoord.x &&
-            int(vliPageTableBuffer.words[base + 1u]) == sectionCoord.y &&
-            int(vliPageTableBuffer.words[base + 2u]) == sectionCoord.z
-        )
+        if(all(equal(ivec3(entry.xyz), sectionCoord)))
         {
             pageIndex = pagePlusOne - 1u;
             return true;
@@ -314,21 +311,12 @@ bool vptSpatialVoxelBlocked(vec3 origin, vec3 target, ivec3 emitterBlock)
         {
             break;
         }
-        if(tMax.x <= tMax.y && tMax.x <= tMax.z)
-        {
-            cell.x += stepDir.x;
-            tMax.x += invDir.x;
-        }
-        else if(tMax.y <= tMax.z)
-        {
-            cell.y += stepDir.y;
-            tMax.y += invDir.y;
-        }
-        else
-        {
-            cell.z += stepDir.z;
-            tMax.z += invDir.z;
-        }
+        // Advance exactly one axis, retaining X then Y priority at edges and corners.
+        bool takeX = tMax.x == nextT;
+        bool takeY = !takeX && tMax.y == nextT;
+        bvec3 advance = bvec3(takeX, takeY, !(takeX || takeY));
+        cell = mix(cell, cell + stepDir, advance);
+        tMax = mix(tMax, tMax + invDir, advance);
 
         if(all(equal(cell, emitterBlock)))
         {
@@ -946,10 +934,18 @@ void main()
         if(nbW > 0.0 && nbEm > 0u)
         {
             vec3 nbEmitterCenter = vec3(nbBlock) + vec3(0.5);
-            targetAtC = vptSpatialProxyTarget(
-                cHitPos, cN, cViewDir, cAlbedoLuma, cSpecGain,
-                cGeomKnown, cGeomFace, nbEmitterCenter, nbEm, nbTc
-            );
+            // The proxy uses the block center, but visibility still uses the exact sample.
+            if(cValid && nbPackedId == cPackedId && all(equal(nbEmitterCenter, cEmitterCenter)))
+            {
+                targetAtC = cTargetPdf;
+            }
+            else
+            {
+                targetAtC = vptSpatialProxyTarget(
+                    cHitPos, cN, cViewDir, cAlbedoLuma, cSpecGain,
+                    cGeomKnown, cGeomFace, nbEmitterCenter, nbEm, nbTc
+                );
+            }
             if(targetAtC > 1.0e-6 &&
                !vptSpatialVoxelBlocked(cHitPos, nbSamp, nbBlock))
             {

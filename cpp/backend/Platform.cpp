@@ -659,6 +659,9 @@ namespace
     std::atomic<uint64_t> g_rtFrameHeartbeat{0u};
     std::atomic<uint32_t> g_rtRenderThreadId{0u};
     std::atomic<bool> g_rtHangWatchdogStarted{false};
+    std::mutex g_rtHangMutex;
+    std::condition_variable g_rtHangCv;
+    bool g_rtHangStopping = false;
     std::atomic<bool> g_rtHangReported{false};
 }
 
@@ -1340,15 +1343,19 @@ void rtHangHeartbeatTick()
         return;
     }
 
+    std::lock_guard<std::mutex> startLock(g_rtHangMutex);
+    g_rtHangStopping = false;
+    g_rtHangReported.store(false);
     std::thread([]()
     {
+        std::unique_lock<std::mutex> lock(g_rtHangMutex);
         uint64_t lastBeat = g_rtFrameHeartbeat.load(std::memory_order_relaxed);
         std::chrono::steady_clock::time_point lastProgress =
             std::chrono::steady_clock::now();
 
-        for(;;)
+        while(!g_rtHangCv.wait_for(lock, std::chrono::milliseconds(250),
+                                  [] { return g_rtHangStopping; }))
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
             const uint64_t beat =
                 g_rtFrameHeartbeat.load(std::memory_order_relaxed);
@@ -1378,7 +1385,28 @@ void rtHangHeartbeatTick()
                 rtDumpHangState();
             }
         }
+        g_rtHangWatchdogStarted.store(false);
+        g_rtHangCv.notify_all();
     }).detach();
+}
+
+void rtStopHangWatchdog()
+{
+    std::unique_lock<std::mutex> lock(g_rtHangMutex);
+    g_rtHangStopping = true;
+    g_rtHangCv.notify_all();
+    g_rtHangCv.wait(lock, [] { return !g_rtHangWatchdogStarted.load(); });
+}
+
+void rtReleaseHangMarkers()
+{
+    if(g_rtHangMarkerMapped) vkUnmapMemory(g_device, g_rtHangMarkerMemory);
+    if(g_rtHangMarkerBuffer) vkDestroyBuffer(g_device, g_rtHangMarkerBuffer, nullptr);
+    if(g_rtHangMarkerMemory) vkFreeMemory(g_device, g_rtHangMarkerMemory, nullptr);
+    g_rtHangMarkerMapped = nullptr;
+    g_rtHangMarkerBuffer = VK_NULL_HANDLE;
+    g_rtHangMarkerMemory = VK_NULL_HANDLE;
+    g_rtHangWriteMarker = nullptr;
 }
 
 

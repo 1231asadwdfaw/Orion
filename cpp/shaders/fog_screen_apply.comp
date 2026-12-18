@@ -180,12 +180,25 @@ float fogApplySampleCloudShaftVis(vec3 worldPos, vec3 cameraPos, vec3 lightDir)
     return max(sunTrans, mix(0.42, 0.0, lowSunRelax) * (1.0 - rain * 0.70));
 }
 
-// Add a broad daylight lobe only to sun-visible shaft samples. The original
-// forward lobe, the haze phase and the rear-sector trace budget stay intact.
-float shaftSidePhase(float mu)
+// Fade both lobes to zero before skipping rear rays. At low sun the
+// golden-hour gain should emphasize forward beams, not tint the entire
+// visible side of the fog. Keep the daytime and lunar profiles intact.
+vec2 screenShaftPhases(float mu, float elevation, float day)
 {
+    float lowSun = day * (1.0 - smoothstep(0.0, 0.25, elevation));
+    float g = clamp(cam.cloudParams8.x, 0.72, 0.88);
+    float forward = fogPhaseShaft(mu, g);
+#if FOG_SCREEN_SHAFT_FAST_TRACE
+    float rearFade = smoothstep(-0.45, -0.15, mu);
+#else
+    float rearFade = 1.0;
+#endif
     float lateral = max(0.0, 1.0 - mu * mu);
-    return 0.12 * lateral * lateral * smoothstep(-0.45, 0.0, mu);
+    float side = day * 0.12 * lateral * lateral;
+    float wideFade = smoothstep(-0.45, 0.75, mu);
+    float sideGain = mix(0.25, 1.0, smoothstep(0.25, 0.75, mu));
+    return vec2(forward * mix(rearFade, wideFade, lowSun),
+                side * mix(smoothstep(-0.45, 0.0, mu), sideGain * wideFade, lowSun));
 }
 
 // Favor nearby beams over a long, uniformly lit outdoor sightline.
@@ -215,17 +228,10 @@ vec3 evaluateCrispScreenGodRays(
     {
         return vec3(0.0);
     }
-    const float backSectorFade = smoothstep(-0.45, -0.15, cosTheta);
-#else
-    const float backSectorFade = 1.0;
 #endif
-    const float anisotropyG = clamp(cam.cloudParams8.x, 0.0, 0.92);
-    const float shaftPhase = fogPhaseShaft(cosTheta, clamp(max(anisotropyG, 0.72), 0.65, 0.88)) *
-        backSectorFade;
-    if(shaftPhase <= 1.0e-4)
-    {
-        return vec3(0.0);
-    }
+    const vec2 phases = screenShaftPhases(cosTheta, lightDir.y, s_shaftDay);
+    const float shaftPhase = phases.x;
+    const float sidePhase = phases.y;
 
     const float shaftMaxRange = min(maxDistance, 112.0);
     const float shaftStart = max(min(startDistance, 2.0), 1.5);
@@ -238,7 +244,6 @@ vec3 evaluateCrispScreenGodRays(
 
     const vec3 cameraPos = cam.viewInverse[3].xyz;
     const float bandTop = s_shaftBandTop;
-    const float sidePhase = shaftSidePhase(cosTheta) * s_shaftDay;
     const int shaftSteps = (shaftSpan < 6.0) ? 2 : ((shaftSpan < 24.0 || cosTheta < 0.0) ? 4 : 6);
     const float EXP_K = 2.6;
     const float INV_EXP_DEN = 1.0 / (exp(EXP_K) - 1.0);
@@ -337,17 +342,10 @@ vec3 evaluateCrispScreenGodRays(
     {
         return vec3(0.0);
     }
-    const float backSectorFade = smoothstep(-0.45, -0.15, cosTheta);
-#else
-    const float backSectorFade = 1.0;
 #endif
-    const float anisotropyG = clamp(cam.cloudParams8.x, 0.0, 0.92);
-    const float shaftPhase = fogPhaseShaft(cosTheta, clamp(max(anisotropyG, 0.72), 0.65, 0.88)) *
-        backSectorFade;
-    if(shaftPhase <= 1.0e-4)
-    {
-        return vec3(0.0);
-    }
+    const vec2 phases = screenShaftPhases(cosTheta, lightDir.y, isSun ? 1.0 : 0.0);
+    const float shaftPhase = phases.x;
+    const float sidePhase = phases.y;
 
     const float shaftMaxRange = min(maxDistance, 112.0);
     const float shaftStart = max(min(startDistance, 2.0), 1.5);
@@ -404,7 +402,6 @@ vec3 evaluateCrispScreenGodRays(
     const float INV_EXP_DEN = 1.0 / (exp(EXP_K) - 1.0);
     const float jitter = fogInterleavedGradientNoise(vec2(pixel), cam.frameCount);
     const float spanInv = 1.0 / max(shaftEnd - shaftStart, 1.0);
-    const float sidePhase = isSun ? shaftSidePhase(cosTheta) : 0.0;
 
     float shaftIntegral = 0.0;
     float prevD = shaftStart;

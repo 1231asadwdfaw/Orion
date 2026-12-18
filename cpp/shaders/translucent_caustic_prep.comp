@@ -58,7 +58,7 @@ layout(std430, binding = 2, set = 0) readonly buffer SectionVertexAddressBuffer
 
 layout(std430, binding = 8, set = 0) readonly buffer PageTable
 {
-    uint words[];
+    uvec4 slots[]; // VLITableSlot, 16 bytes
 } vliPageTableBuffer;
 
 layout(std430, binding = 10, set = 0) readonly buffer VPTEmitterIndexPagesBuffer
@@ -199,16 +199,14 @@ bool vliLookupSectionPage(ivec3 sectionCoord, out uint pageIndex)
     uint slot = vliHash32(sectionCoord) & (VLI_PAGE_TABLE_CAPACITY - 1u);
     for(uint probe = 0u; probe < 64u; ++probe)
     {
-        const uint base = slot * 4u;
-        const uint pagePlusOne = vliPageTableBuffer.words[base + 3u];
+        uvec4 entry = vliPageTableBuffer.slots[slot];
+        uint pagePlusOne = entry.w;
         if(pagePlusOne == 0u)
         {
             pageIndex = 0u;
             return false;
         }
-        if(int(vliPageTableBuffer.words[base + 0u]) == sectionCoord.x &&
-           int(vliPageTableBuffer.words[base + 1u]) == sectionCoord.y &&
-           int(vliPageTableBuffer.words[base + 2u]) == sectionCoord.z)
+        if(all(equal(ivec3(entry.xyz), sectionCoord)))
         {
             pageIndex = pagePlusOne - 1u;
             return true;
@@ -786,10 +784,7 @@ void main()
             }
         }
 
-        const ivec3 camSec = ivec3(
-            vliFloorDiv(int(floor(camPos.x)), 16),
-            vliFloorDiv(int(floor(camPos.y)), 16),
-            vliFloorDiv(int(floor(camPos.z)), 16));
+        const ivec3 camSec = ivec3(floor(camPos)) >> 4;
         const int side = 5;
 
 #if TC_ARCH_FORWARD_TILE_AABB_OPT

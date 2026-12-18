@@ -28,6 +28,14 @@ public abstract class VulkanDeviceMixin {
 
     @Shadow @Final private VkDevice vkDevice;
 
+    @Inject(method = "close()V", at = @At("HEAD"))
+    private void orion$beforeDeviceClose(CallbackInfo ci) {
+        if (vkDevice.address() != NativeVulkan.pendingDeviceHandle) return;
+        NativeVulkan.handlesPending = false;
+        NativeVulkan.pendingDeviceHandle = 0L;
+        if (NativeVulkan.isLoaded()) NativeVulkan.cleanup();
+    }
+
     @Inject(
             method = "<init>(Lcom/mojang/renderpearl/backend/vulkan/VulkanInstance;Lcom/mojang/renderpearl/backend/vulkan/VulkanPhysicalDevice;Lcom/mojang/renderpearl/backend/vulkan/init/FeatureSet;Lorg/lwjgl/vulkan/VkDevice;JLcom/mojang/renderpearl/backend/vulkan/checkpoints/CheckpointExtension;)V",
             at = @At("RETURN")

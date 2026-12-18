@@ -999,6 +999,12 @@ void recordSunShadowFarMap(VkCommandBuffer cmd)
         return;
     }
 
+    if(g_sceneSkipCloudPrepassThisFrame &&
+       g_sunShadowFarLayout == VK_IMAGE_LAYOUT_GENERAL)
+    {
+        return;
+    }
+
     if(!sunShadowSignatureChanged(
         2.0f * sunShadowFarExtent() /
             static_cast<float>(SUN_SHADOW_FAR_RESOLUTION),

@@ -2002,6 +2002,7 @@ public final class RTXSettingsConfig {
         private static float cloudOnlineResidual = 1.0f;
 
         private static int giRoulette = 1;
+        private static int pathGuiding = 0;
 
         private static int directLightMode = 0;
 
@@ -2634,6 +2635,19 @@ public final class RTXSettingsConfig {
                 final int clamped = enabled == 0 ? 0 : 1;
                 if (giRoulette != clamped) {
                         giRoulette = clamped;
+                        markDirty();
+                }
+        }
+
+        public static synchronized int getPathGuiding() {
+                return pathGuiding;
+        }
+
+        public static synchronized void setPathGuiding(
+                        int enabled) {
+                final int clamped = enabled >= 0 && enabled <= 3 ? enabled : 0;
+                if (pathGuiding != clamped) {
+                        pathGuiding = clamped;
                         markDirty();
                 }
         }
@@ -4068,6 +4082,7 @@ public final class RTXSettingsConfig {
 
                                 cloudOnlineResidual = 1.0f;
                                 giRoulette = 1;
+                                pathGuiding = 0;
 
                                 directLightMode = 0;
 
@@ -4940,6 +4955,8 @@ public final class RTXSettingsConfig {
                                                         ? 1.0f
                                                         : Math.max(0.0f, Math.min(1.0f, data.cloudOnlineResidual));
 
+                        pathGuiding = data.pathGuiding != null && data.pathGuiding >= 0 && data.pathGuiding <= 3
+                                        ? data.pathGuiding : 0;
                         giRoulette = data.giRoulette == null
                                         ? 1
                                         : (data.giRoulette == 0 ? 0 : 1);
@@ -5158,6 +5175,7 @@ public final class RTXSettingsConfig {
 
                         cloudFarStepDensity = 1.0f;
                         giRoulette = 1;
+                        pathGuiding = 0;
 
                         directLightMode = 0;
 
@@ -5630,6 +5648,7 @@ public final class RTXSettingsConfig {
                         data.cloudOnlineResidual = cloudOnlineResidual;
 
                         data.giRoulette = giRoulette;
+                        data.pathGuiding = pathGuiding;
 
                         data.directLightMode = directLightMode;
 
@@ -6119,6 +6138,7 @@ public final class RTXSettingsConfig {
                 Float cloudOnlineResidual = null;
 
                 Integer giRoulette = null;
+                Integer pathGuiding = null;
 
                 Integer directLightMode = null;
 

@@ -716,7 +716,7 @@ void createCameraUBO() {
     ubo->auroraParams[3] = 0.0f;
     ubo->rtSampleParams[0] = 1.0f;
     ubo->rtSampleParams[1] = 1.0f;
-    ubo->rtSampleParams[2] = 32.0f;
+    ubo->rtSampleParams[2] = 0.0f; // path guiding defaults off
     ubo->rtSampleParams[3] = 0.0f;
     populateCloudParams(ubo->cloudParams);
     populateSkyParams(ubo->skyParams);

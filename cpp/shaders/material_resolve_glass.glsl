@@ -150,10 +150,15 @@ vec2 texCoord =
     );
 
 
-float materialId =
-    v0.materialId * barycentrics.x +
-    v1.materialId * barycentrics.y +
-    v2.materialId * barycentrics.z;
+// Constant glass IDs must survive exactly: fract(1.99999988) decodes as honey.
+// Keep the original interpolation only for genuinely mixed triangles.
+float materialId = v0.materialId;
+if(v1.materialId != v0.materialId || v2.materialId != v0.materialId)
+{
+    materialId = v0.materialId * barycentrics.x +
+                 v1.materialId * barycentrics.y +
+                 v2.materialId * barycentrics.z;
+}
 float voxyLodMarker =
     v0.pad1 * barycentrics.x +
     v1.pad1 * barycentrics.y +
@@ -795,7 +800,10 @@ vec4 baseNormalSample =
     vec4(0.0);
 
 
-if(!isWaterMaterial)
+// Secondary architectural panes use geoNormal (glassFace is primary-only).
+const bool secondaryPane = materialId > 1.5 && materialId < 2.15 &&
+    getRayPurpose(payload.state) != RT_PURPOSE_PRIMARY_SKY;
+if(!isWaterMaterial && !secondaryPane)
 {
     baseNormalSample =
         textureLod(
@@ -836,9 +844,7 @@ parallaxHit.valid =
     false;
 
 
-// This shader is reached only through group3, the non-water translucent
-// partition.  Glass and stained glass use the existing POM path to create a
-// shaded surface layer; it still does not change ray topology or refraction.
+// Group 3 also handles ice, slime and honey.
 bool isGlassSurface =
     materialId >= 1.5 &&
     materialId < 2.5;
@@ -848,13 +854,7 @@ bool isGlassSurface =
 //
 //   bits 0..3 = CTM 邻接掩码：1 = sprite u-min 边 / 2 = u-max 边 /
 //               4 = v-min 边 / 8 = v-max 边
-//   bit 4     = 平窗档：这块面的主人是**原版普通玻璃**（2026-10-12 起含玻璃板，
-//               Java: SectionCompilerMixin.isFlatGlassOwner）。命中就退成"贴图 +
-//               背后直接透视"：不做 POM 位移、不采法线贴图、不吃图集 AO
-//               （2026-10-08 用户要的效果，10-12 明确扩到普通玻璃板）。
-//               染色玻璃/染色板（marker 3..18）、遮光玻璃、冰/粘液/蜂蜜都不带
-//               这一位，浮雕与受光观感保持原样。
-//
+//   bit 4 = clear glass block or pane (cutout border handling).
 // voxy / DH LOD 的 pad2 是 mip+shade 编码（见上面 1443 / 1683 行），必须先排除；
 // 实体的 pad2 是纹理槽 1..16，靠 isGlassSurface 一并挡掉。
 // =====================================================
@@ -875,34 +875,14 @@ const bool isArchitecturalFlatGlass =
     (materialId < 2.15);
 
 // =====================================================
-// 2026-10-28：玻璃**默认不做 POM 位移**
-//
-// 现象：除正对面外的所有玻璃面都有"固定形状的块状噪点"，正对面干净。
-//
-// 机理（逐条可查）：
-//   · traceParallax 的 UV 偏移
-//       (viewDirTS.xy / stableViewZ) * spriteSpan * pomDepthScale * grazingFade
-//     只在 viewZ < 0.10 时才衰减（POM_GRAZING_MIN_Z 0.04 / FULL_Z 0.10）。
-//     玻璃的邻面 viewZ 在 0.1~0.5 ⇒ 仍是**全强度**：viewZ=0.2 时
-//     |xy/viewZ| ≈ 4.9，乘 spriteSpan 与 pomDepthScale 就是半个 sprite 宽。
-//   · 高度场是 texelFetch 的**单纹素**（sampleLabPBRDepthInSprite），
-//     越界立刻 break、保留"最后一个有效 texel"（isPOMSpriteUVInBounds）。
-//     ⇒ 相邻像素停在不同 texel 上，块大小 = 一个 texel 的屏幕投影，
-//        而且完全确定性 ⇒ 逐帧不闪的固定图案。
-//   · 正对面 viewDirTS.xy ≈ 0 ⇒ 偏移 ≈ 0 ⇒ 不 march ⇒ 干净。
-//
-// 所以这不是"噪声"，是 POM 在玻璃上的越界切块。
-// 玻璃表面的浮雕信息由法线贴图继续提供（正常采样，不受本开关影响）。
-//
-// ORION_GLASS_POM=1 恢复浮雕（此时走下面的掠射角衰减缓解越界）。
-// =====================================================
+// Architectural glass never marches the height field, even in POM builds.
 #ifndef ORION_GLASS_POM
 #define ORION_GLASS_POM 0
 #endif
 
 bool isPOMEligibleMaterial =
     ORION_GLASS_POM != 0 &&
-    isGlassSurface &&
+    isGlassSurface && !isArchitecturalFlatGlass &&
     !isFlatGlassWindow;
 
 bool isPOMSurface =
@@ -972,75 +952,11 @@ if(
 
 
 // =====================================================
-// 玻璃连接纹理（CTM）—— 边框抑制
-//
-// 原版玻璃 sprite 的最外一圈 texel 是不透明的"框"。每个方块各画一圈，
-// 相邻玻璃之间就多出一条亮线，整片玻璃看起来是格子。资源包的 OptiFine
-// CTM 图集（optifine/ctm/**_glass*）做的正是"把与邻居相接的那条边的最外
-// 圈去掉"，但那张图集不在 RT 的 blockAtlas 里（blockAtlas 是原版 blocks.png，
-// MC 本身忽略 optifine/ctm）。
-//
-// 这里用同一套语义、不碰图集：Java 在截面编译时按方块邻居算出四条 sprite
-// 边哪些与玻璃相接，掩码经顶点 pad2 传进来；命中的边就把采样坐标向内挪
-// 一个 texel —— 相当于采到边框内侧的像素。区域外框按原样保留，只有区块
-// 之间接缝消失。
-//
-// 位（对齐 SectionCompilerMixin 的 GLASS_CONNECT_MASK_*）：
-//   1 = sprite u-min 边   2 = u-max 边   4 = v-min 边   8 = v-max 边
-// pad2 为 0（非玻璃族、voxy / DH LOD、实体）时整段跳过。bit 4 是上面那段
-// 的平窗标志，这里按 & 15 取邻接掩码，因此平窗玻璃照样能去掉相邻边框。
-// =====================================================
-if(
-    isGlassSurface &&
-    !isVoxyLod &&
-    !isDhLod
-)
+// Match the any-hit atlas bounds even when the connection mask is zero.
+if(isGlassSurface && !isVoxyLod && !isDhLod)
 {
-    int glassConnectMask =
-        glassVertexFlags &
-        15;
-
-    if(glassConnectMask != 0)
-    {
-        vec2 glassSpriteTexels =
-            spriteSpan *
-            atlasSize;
-
-        vec2 glassOneTexel =
-            1.0 /
-            max(glassSpriteTexels, vec2(1.0));
-
-        vec2 glassLocalUv =
-            (texCoord - spriteMin) /
-            spriteSpan;
-
-        if((glassConnectMask & 1) != 0 && glassLocalUv.x < glassOneTexel.x)
-        {
-            glassLocalUv.x += glassOneTexel.x;
-        }
-
-        if((glassConnectMask & 2) != 0 && glassLocalUv.x > 1.0 - glassOneTexel.x)
-        {
-            glassLocalUv.x -= glassOneTexel.x;
-        }
-
-        if((glassConnectMask & 4) != 0 && glassLocalUv.y < glassOneTexel.y)
-        {
-            glassLocalUv.y += glassOneTexel.y;
-        }
-
-        if((glassConnectMask & 8) != 0 && glassLocalUv.y > 1.0 - glassOneTexel.y)
-        {
-            glassLocalUv.y -= glassOneTexel.y;
-        }
-
-        texCoord =
-            spriteMin +
-            glassLocalUv *
-            spriteSpan;
-    }
+    texCoord = glassAtlasUV(texCoord, spriteMin, spriteMax, atlasTexel, glassVertexFlags);
 }
-
 
 // =====================================================
 // IMPORTANT:
@@ -1151,7 +1067,7 @@ vec4 normalSample =
     vec4(0.5, 0.5, 1.0, 1.0);
 
 
-if(!isWaterMaterial)
+if(!isWaterMaterial && !secondaryPane)
 {
     normalSample =
         textureLod(
@@ -1160,14 +1076,13 @@ if(!isWaterMaterial)
             0.0
         );
 }
-// 平窗档把整条 LabPBR 通道当成不存在：法线不偏、AO 不乘、高度场清零，
-// 只剩 sprite 本身。下面 materialAO / heightDepth / pomSelfShadow 都读这个
-// 布尔量，所以一处退档就够。
-bool hasNormalData =
-    hasPBRNormalData &&
-    !isFlatGlassWindow &&
-    !isArchitecturalFlatGlass;
-
+// Only the camera reflection needs the mapped normal. Secondary
+// interfaces keep their geometric normal for the entire dielectric walk.
+const uint glassFace = isArchitecturalFlatGlass && hasPBRNormalData &&
+    getRayPurpose(payload.state) == RT_PURPOSE_PRIMARY_SKY
+    ? glassFaceCode(dot(geoNormal, rayDirection) > 0.0 ? -geoNormal : geoNormal) : 0u;
+bool hasNormalData = hasPBRNormalData &&
+    (isArchitecturalFlatGlass ? glassFace != 0u : !isFlatGlassWindow);
 
 vec3 worldNormal =
     geoNormal;
@@ -1272,7 +1187,8 @@ vec4 specularSample =
     vec4(0.0, 0.0, 0.0, 1.0);
 
 
-if(!isWaterMaterial)
+// K1 passes opaque receivers by identity; intermediate panes only need tint and geometry.
+if(!isWaterMaterial && !(secondaryPane && (payload.state & RT_STATE_K1_LANDING_BIT) != 0u))
 {
     specularSample =
         textureLod(
@@ -1328,7 +1244,8 @@ float emissiveAlpha =
     1.0;
 
 
-if(!isWaterMaterial)
+// Glass emission is explicitly zero at the payload store.
+if(!isWaterMaterial && !(materialId > 1.5 && materialId < 2.5))
 {
     emissiveAlpha = (specularSample.a >= 1.0)
         ? 1.0
@@ -1562,13 +1479,7 @@ if(
 // =====================================================
 // Translucent PBR/POM
 //
-// pomSelfShadow keeps its original POM meaning for every
-// POM-eligible surface, including exact glass/stained glass.
-//
-// Glass alpha has its own payload field so it can no longer
-// overwrite POM information.
-// =====================================================
-
+// Glass keeps neutral POM factors.
 payload.pomSelfShadow = clamp(
         pomSelfShadow,
         0.0,
@@ -1766,6 +1677,7 @@ else
         true, glassBottomFace,
         uint(getTransparentProfileFromRawMaterialId(materialId))
     );
+    payload.state |= glassFace << 24u;
 
     // 2026-10-07（用户要求）：**普通玻璃当空气**。
     //

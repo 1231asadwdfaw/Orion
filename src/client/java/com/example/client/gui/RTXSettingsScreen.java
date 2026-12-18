@@ -454,6 +454,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float pendingPlaneCloudBrightness;
 
         private int pendingGiRoulette;
+        private int pendingPathGuiding;
 
         private int pendingMotionDebugView;
 
@@ -763,6 +764,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingCloudOnlineResidual = RTXSettingsConfig.getCloudOnlineResidual();
                 this.pendingCloudFarStepDensity = RTXSettingsConfig.getCloudFarStepDensity();
                 this.pendingGiRoulette = RTXSettingsConfig.getGiRoulette();
+                this.pendingPathGuiding = RTXSettingsConfig.getPathGuiding();
                 this.pendingMotionDebugView = RTXSettingsConfig.getMotionDebugView();
                 this.pendingDirectLightMode = RTXSettingsConfig.getDirectLightMode();
                 this.pendingIndirectMode = RTXSettingsConfig.getIndirectMode();
@@ -1167,6 +1169,16 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                         this.addOptionRow(performanceButton("GI 俄罗斯轮盘", pendingGiRoulette,
                                         List.of(0, 1), value -> pendingGiRoulette = value));
+                        this.addOptionRow(CycleButton.builder(
+                                        mode -> Component.literal(switch (mode) {
+                                                case 1 -> "画质 V3";
+                                                case 2 -> "引导热图";
+                                                case 3 -> "性能 V4";
+                                                default -> "关";
+                                        }), this.pendingPathGuiding)
+                                        .withValues(0, 1, 3, 2)
+                                        .create(Component.literal("GI 路径引导（实验）"),
+                                                (button, mode) -> this.pendingPathGuiding = mode));
                         this.addOptionRow(performanceButton("直接光采样（RTXDI 复用）", pendingDirectLightMode,
                                         List.of(0, 1), value -> pendingDirectLightMode = value));
                         this.addOptionRow(performanceButton("间接光模式（SHaRC，需重启）", pendingIndirectMode,
@@ -3375,6 +3387,14 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                         this.pendingGiRoulette);
                 } else {
                         this.pendingGiRoulette = NativeVulkan.getGiRoulette();
+                        allApplied = false;
+                }
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setPathGuiding(
+                                this.pendingPathGuiding)) {
+                        RTXSettingsConfig.setPathGuiding(
+                                        this.pendingPathGuiding);
+                } else {
+                        this.pendingPathGuiding = NativeVulkan.getPathGuiding();
                         allApplied = false;
                 }
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setDirectLightMode(
@@ -6500,6 +6520,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 return name.equals("pendingSerEnabled")
                                                 || name.equals("pendingSLDevPlugins")
                                                 || name.equals("pendingGiRoulette")
+                                                || name.equals("pendingPathGuiding")
                                                 || name.equals("pendingDirectLightMode")
                                                 || name.equals("pendingIndirectMode")
                                                 || name.equals("pendingSparseRatePercent")

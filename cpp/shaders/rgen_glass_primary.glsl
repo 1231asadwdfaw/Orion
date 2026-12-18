@@ -745,10 +745,12 @@ bool glassSolveTwoPlaneFermatPrevEntry(
 }
 #endif
 #endif
+#include "glass_face_state.glsl"
 vec3 tracePrimaryDielectricGlassRadiance(
     vec3 glassSurfacePosition,
     vec3 rayDirection,
     vec3 glassNormal,
+    vec3 reflectionNormal,
     vec3 glassTint,
     float glassRoughness,
     int transparentProfile,
@@ -905,6 +907,15 @@ vec3 tracePrimaryDielectricGlassRadiance(
     vec3 reflectionRadiance = vec3(0.0);
     vec3 sunSpecularGlint = vec3(0.0);
 #if VPT_GLASS_REFLECTION
+    // Keep bevels and rain, but apply the LabPBR slope only to reflection.
+    vec3 reflectionN = entryNormal;
+    if(any(notEqual(reflectionNormal, glassNormal)))
+    {
+        vec3 candidate = reflectionNormal + (entryNormal - normalize(glassNormal));
+        if(dot(candidate, viewDirection) < -1e-4 &&
+           dot(reflect(viewDirection, normalize(candidate)), glassNormal) > 0.0)
+            reflectionN = normalize(candidate);
+    }
     if(entryFresnel > 1.0e-4)
     {
         // 2026-11-27: 取消假天空短路，全距离/全角度统一走确定性极速反射射线，
@@ -912,7 +923,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
         reflectionRadiance =
             traceGlassSceneReflectionOneRay(
                 glassSurfacePosition,
-                entryNormal,
+                reflectionN,
                 -viewDirection,
                 sunDirection);
 
@@ -920,18 +931,19 @@ vec3 tracePrimaryDielectricGlassRadiance(
         // so >98% of translucent pixels pay zero extra shadow rays).
         const vec3 reflV = -viewDirection;
         const vec3 reflL = normalize(sunDirection);
-        const float reflNdotL = max(dot(entryNormal, reflL), 0.0);
-        const vec3 reflDir = reflect(viewDirection, entryNormal);
+        const float reflNdotL = max(dot(reflectionN, reflL), 0.0);
+        const vec3 reflDir = reflect(viewDirection, reflectionN);
         if(reflL.y > 0.0 && reflNdotL > 0.0 && dot(reflDir, reflL) > 0.92)
         {
-            const float GLASS_MIRROR_SUN_ROUGHNESS = 0.04;
+            const float sunRoughness = transparentProfile <= 1
+                ? clamp(glassRoughness, 0.04, 1.0) : 0.04;
             const vec3 reflH = normalize(reflV + reflL);
             const float reflVdotH = max(dot(reflV, reflH), 0.0);
             const float reflSunF = glassDielectricFresnel(reflVdotH, 1.0, entryIor);
-            const float reflD = distributionGGX(entryNormal, reflH, GLASS_MIRROR_SUN_ROUGHNESS);
-            const float reflG = geometrySmith(entryNormal, reflV, reflL, GLASS_MIRROR_SUN_ROUGHNESS);
+            const float reflD = distributionGGX(reflectionN, reflH, sunRoughness);
+            const float reflG = geometrySmith(reflectionN, reflV, reflL, sunRoughness);
             const float reflSpecBrdf =
-                (reflD * reflG * reflSunF) / max(4.0 * entryCosine * reflNdotL, 1.0e-4);
+                (reflD * reflG * reflSunF) / max(4.0 * max(dot(reflectionN, reflV), 0.0) * reflNdotL, 1.0e-4);
             if(reflSpecBrdf * reflNdotL > 1.0e-4)
             {
                 const vec3 sunTrans = traceSunTransmittanceAir(
@@ -1013,7 +1025,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
         vec3 interior = glassSurfacePosition + travelDirection * min(0.19, glassBodyLength * 0.5);
         vec3 source = vec3(0.0);
 #if GLASS_BACKLIGHT
-        source = glassBackSource(interior, travelDirection, surfaceTint, detailDist);
+        source = glassBackSource(interior, travelDirection, surfaceTint, detailDist, transparentProfile);
         // Only redirect light already removed by the original sheet tint.
         vec3 removed = (1.0-entryFresnel) * (vec3(1.0)-surfaceTint);
         mediumScatter += removed * source * getTransparentProfileSubsurfaceWeight(transparentProfile);
@@ -1320,7 +1332,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
                 vec3 interior = travelOrigin+travelDirection*min(0.19,segment*0.5);
                 vec3 source = vec3(0.0);
 #if GLASS_BACKLIGHT
-                source = glassBackSource(interior,travelDirection,mediumDye,detailDist);
+                source = glassBackSource(interior,travelDirection,mediumDye,detailDist,mediumProfile);
                 mediumScatter += (incoming-throughput)*source*getTransparentProfileSubsurfaceWeight(mediumProfile);
 #endif
 #if GLASS_INCLUSIONS
@@ -2581,23 +2593,29 @@ vec3 tracePrimaryDielectricGlassRadiance(
             glassRxSkyOpen = 0.35;
         }
 #endif
-        const vec3 glassRxSkyZenith =
-            samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
-        vec3 glassRxSkyHemiDir =
-            normalize(mix(opqHitNormal, vec3(0.0, 1.0, 0.0), 0.45));
-        glassRxSkyHemiDir.y = max(glassRxSkyHemiDir.y, 0.03);
-        const vec3 glassRxSkySample =
-            samplePhysicalClearSkyForAerialPerspective(normalize(glassRxSkyHemiDir));
-        const vec3 glassRxSkyGi = max(
-            mix(glassRxSkyZenith, glassRxSkySample, 0.55),
-            glassRxSkyZenith * 0.50);
-        const float glassRxHemiLift = mix(
-            0.68,
-            1.0,
-            clamp(opqHitNormal.y * 0.5 + 0.5, 0.0, 1.0));
+        // Only the sky term vanishes under full occlusion. Keep ambient below.
+        vec3 skyTerm = vec3(0.0);
+        if(glassRxSkyOpen > 0.0)
+        {
+            const vec3 glassRxSkyZenith =
+                samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
+            vec3 glassRxSkyHemiDir =
+                normalize(mix(opqHitNormal, vec3(0.0, 1.0, 0.0), 0.45));
+            glassRxSkyHemiDir.y = max(glassRxSkyHemiDir.y, 0.03);
+            const vec3 glassRxSkySample =
+                samplePhysicalClearSkyForAerialPerspective(normalize(glassRxSkyHemiDir));
+            const vec3 glassRxSkyGi = max(
+                mix(glassRxSkyZenith, glassRxSkySample, 0.55),
+                glassRxSkyZenith * 0.50);
+            const float glassRxHemiLift = mix(
+                0.68,
+                1.0,
+                clamp(opqHitNormal.y * 0.5 + 0.5, 0.0, 1.0));
+            skyTerm = glassRxSkyGi * (0.55 * 1.8) * glassRxSkyOpen * glassRxHemiLift;
+        }
         const vec3 glassRxIndirect =
             opqHitAlbedo * (
-                glassRxSkyGi * (0.55 * 1.8) * glassRxSkyOpen * glassRxHemiLift +
+                skyTerm +
                 evaluateDeterministicIndirectAmbient(opqHitNormal, glassRxSkyOpen) *
                     mix(0.15, 1.0, glassRxSkyOpen)
             );

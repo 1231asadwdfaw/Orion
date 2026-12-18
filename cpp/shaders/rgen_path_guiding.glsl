@@ -1,0 +1,256 @@
+#ifdef ORION_K2_INDIRECT_TRACE_ONLY
+// Two 512 KiB banks at the end of binding 100. See preparePathGuide in
+// Sharc.cpp. A dispatch only samples the previous frame, never its own writes.
+const uint GUIDE_CELLS = 16384u;
+const uint GUIDE_STRIDE = 8u;
+
+uint guideBin(vec3 d)
+{
+    vec3 a = abs(d);
+    uint i = a.x >= max(a.y,a.z) ? 0u : (a.y >= a.z ? 1u : 2u);
+    return 2u*i + (d[i] < 0.0 ? 1u : 0u);
+}
+
+// The low 12K slots hold block faces. Reserve 4K for 4x4 tiles on
+// the same plane. Never round the perpendicular coordinate into the tile.
+const uint GUIDE_FINE = 12288u;
+uint guideKeyForFace(ivec3 cell, uint face)
+{
+    cell.x = cell.x*6 + int(face);
+    return vliHash32(cell) | 0x80000000u;
+}
+
+uvec3 guideKeys(vec3 p, vec3 n)
+{
+    uint face = guideBin(n);
+    uint a = (face/2u + 1u) % 3u;
+    uint b = (face/2u + 2u) % 3u;
+    vec3 pos = p + 0.01*n;
+    ivec3 cell = ivec3(floor(pos));
+    ivec3 tile = cell;
+    tile[a] >>= 2;
+    tile[b] >>= 2;
+    // Also cover tile boundaries, without a scan of all four neighbours.
+    vec3 delta = fract(pos)-0.5;
+    uint edge = abs(delta[a]) > abs(delta[b]) ? a : b;
+    ivec3 neighbour = cell;
+    neighbour[edge] += delta[edge] < 0.0 ? -1 : 1;
+    return uvec3(guideKeyForFace(cell,face), guideKeyForFace(tile,face),
+                 guideKeyForFace(neighbour,face));
+}
+
+uint guideOffset(uint key, uint frame, bool sharedTile)
+{
+    uint bankSize = GUIDE_CELLS * GUIDE_STRIDE;
+    uint slot = sharedTile ? GUIDE_FINE + (key & 4095u) : key % GUIDE_FINE;
+    return uint(k2iSparseCompact.activeCoords.length()) - 2u*bankSize
+         + (frame & 1u)*bankSize + slot*GUIDE_STRIDE;
+}
+
+// Cell layout: key, sample count, energy, biased XYZ first moment, peak,
+// V4 sum of squared energy. 1024 samples plus a late history merge
+// of 96 fit uint32 even at peak energy (3.975^2 * 131072 per sample).
+uint guideCountLimit()
+{
+    return cam.rtSampleParams.z == 3.0 ? 1024u : 65536u;
+}
+
+float guidePower(float x, bool narrow)
+{
+    float a = max(x, 0.0);
+    a *= a;
+    a *= a;
+    a *= a;
+    return narrow ? a*a*a*a : a;
+}
+
+// Returns an axis and a proposed mixture probability. Only read history;
+// the current frame is a write-only training target until the next dispatch.
+float guideProposal(uint key, bool sharedTile, vec3 n, out vec3 axis, out bool narrow)
+{
+    axis = n;
+    narrow = false;
+    uint base = guideOffset(key, cam.frameCount ^ 1u, sharedTile);
+    if(k2iSparseCompact.activeCoords[base] != key) return 0.0;
+    uint count = min(k2iSparseCompact.activeCoords[base+1u], guideCountLimit());
+    if(count < 8u) return 0.0;
+    float total = float(k2iSparseCompact.activeCoords[base+2u]);
+    if(total < 2.0*float(count)) return 0.0;
+    vec3 m = vec3(k2iSparseCompact.activeCoords[base+3u],
+                  k2iSparseCompact.activeCoords[base+4u],
+                  k2iSparseCompact.activeCoords[base+5u]) * (2.0/total) - 1.0;
+    float r = length(m);
+    if(r < 0.45) return 0.0;
+    axis = m/r;
+    float facing = dot(axis,n);
+    if(facing <= 0.0) return 0.0;
+
+    // Uniform light under cosine sampling has E[dir] = 2*n/3.
+    // A sideways shift can be useful even for a moderately broad lobe.
+    float side = length(m - n*dot(n,m));
+    float signal = max(smoothstep(0.70,0.94,r), smoothstep(0.12,0.52,side));
+    float peak = float(k2iSparseCompact.activeCoords[base+6u]);
+    float confidence = smoothstep(7.0,32.0,float(count))
+                     * (1.0-smoothstep(0.35,0.9,peak/total));
+    narrow = !sharedTile && r > 0.93 && confidence > 0.7;
+    return 0.6*signal*confidence;
+}
+
+// Fold both lobes into the receiving hemisphere. The mirror preimage
+// contributes to the density even when the cosine proposal was selected.
+float guideDensity(vec3 axis, bool narrow, vec3 dir, vec3 mirrored)
+{
+    return (narrow ? 16.5 : 4.5)*(guidePower(dot(axis,dir),narrow)
+                              + guidePower(dot(axis,mirrored),narrow));
+}
+
+// Thin only genuinely stable local GI. The old bank and camera transforms
+// determine the budget before sampling, independently of the new direction.
+float guideKeepProbability(uint key, float localP, float distanceToHit)
+{
+    if(localP <= 0.10 || cam.historyValid == 0u || cam.giRayParams.y > 0.5)
+        return 1.0;
+    float shift = distance(cam.viewInverse[3].xyz,cam.prevViewInverse[3].xyz);
+    float turn = max(distance(cam.viewInverse[2].xyz,cam.prevViewInverse[2].xyz),
+                     distance(cam.viewInverse[0].xyz,cam.prevViewInverse[0].xyz));
+    float motion = turn + shift/max(1.0,distanceToHit)
+                 + abs(cam.projInverse[1].y-cam.prevProjInverse[1].y);
+    if(motion >= 0.025 || shift >= 0.20) return 1.0;
+
+    uint base = guideOffset(key,cam.frameCount ^ 1u,false);
+    float count = float(min(k2iSparseCompact.activeCoords[base+1u],guideCountLimit()));
+    float total = float(k2iSparseCompact.activeCoords[base+2u]);
+    float peak = float(k2iSparseCompact.activeCoords[base+6u]);
+    if(count < 32.0 || total <= 0.0 || peak >= 65126.0 || peak*8.0 > total)
+        return 1.0;
+    // Word 7 rounds squares upward. Dim or noisy cells therefore err on
+    // the side of keeping rays. Compare variance relative to mean squared.
+    float squared = float(k2iSparseCompact.activeCoords[base+7u])*2048.0;
+    float cv2 = max(0.0, count*squared/(total*total)-1.0);
+    float stable = smoothstep(31.0,80.0,count) * smoothstep(0.10,0.38,localP)
+                 * (1.0-smoothstep(0.35,1.8,cv2))
+                 * (1.0-smoothstep(0.003,0.025,motion));
+    // Account for the existing near-field interleave. Quarter-rate GI
+    // must not be halved again. Protect very sparse configurations too.
+    float maxDrop = cam.giRayParams.x > 1.5 ? 0.25 :
+                    cam.giRayParams.x > 0.5 ? 0.375 : 0.5;
+    if(cam.sparseParams.y > 0.0 && cam.sparseParams.y < 25.0)
+        maxDrop = min(maxDrop,0.125);
+    return 1.0-maxDrop*stable;
+}
+
+float guideSample(uvec3 keys, vec3 n, uvec2 pixel, uint sampleId, vec2 u,
+                  inout vec3 dir, inout float weight, out bool borrowed,
+                  float distanceToHit, out float keep)
+{
+    vec3 localAxis, otherAxis = n;
+    bool sharp, unused;
+    float localP = guideProposal(keys.x,false,n,localAxis,sharp);
+    borrowed = false;
+    keep = 1.0;
+    if(cam.rtSampleParams.z == 3.0)
+    {
+        keep = guideKeepProbability(keys.x,localP,distanceToHit);
+        // Separate stream from lobe selection and training subsampling.
+        uint h = vliHash32(ivec3(pixel,(cam.frameCount*5u+sampleId)^0xd1b54a35u));
+        if(float(h >> 8u)*(1.0/16777216.0) >= keep)
+        {
+            keep = 0.0;
+            return 0.0;
+        }
+    }
+    float sharedP = 0.0;
+    // A reliable local distribution wins. Otherwise use a broad proposal
+    // from the pooled patch or, at a poorly supported edge, the closest peer.
+    if(localP < 0.45)
+    {
+        float pooled = guideProposal(keys.y,true,n,otherAxis,unused);
+        if(pooled < 0.05 && localP < 0.10)
+            pooled = guideProposal(keys.z,false,n,otherAxis,unused);
+        // Fade out borrowing as the local estimate stabilizes. Preserve a
+        // cosine floor even for conflicting local and neighbouring directions.
+        sharedP = min(min(0.32,0.6-localP),pooled*0.65)*(1.0-smoothstep(0.10,0.45,localP));
+        if(sharedP < 0.025) sharedP = 0.0;
+    }
+    borrowed = sharedP > 0.0;
+    float p = localP + sharedP;
+    if(p < 0.025) return 0.0;
+
+    uint coin = vliHash32(ivec3(pixel,cam.frameCount*5u+sampleId)) >> 8u;
+    float pick = float(coin)*(1.0/16777216.0);
+    if(pick < p)
+    {
+        bool localPick = pick < localP;
+        float exponent = localPick && sharp ? 32.0 : 8.0;
+        dir = sampleHemisphereCosine2D(localPick ? localAxis : otherAxis,
+            vec2(u.x, 1.0-pow(1.0-u.y,2.0/(exponent+1.0))));
+        if(dot(dir,n) < 0.0) dir = reflect(dir,n);
+    }
+    float cosine = max(dot(n,dir),0.0);
+    vec3 mirrored = reflect(dir,n);
+    float pdf = (1.0-p)*cosine;
+    if(localP > 0.0) pdf += localP*guideDensity(localAxis,sharp,dir,mirrored);
+    if(borrowed) pdf += sharedP*guideDensity(otherAxis,false,dir,mirrored);
+    weight = cosine / max(pdf,1e-8);
+    return p;
+}
+
+void guideLearn(uvec2 keys, uvec2 pixel, uint sampleId, vec3 dir, vec3 contribution,
+                float distanceToHit, float probability)
+{
+    // Disjoint training subsets: one path updates at most one cell.
+    // Keep the fine update rate and sample the pooled tile at 1/16 or 1/8.
+    uint mask = distanceToHit < 4.0 ? 7u : (distanceToHit < 10.0 ? 3u : 1u);
+    // Stable, strongly directional nearby cells need fewer atomic updates.
+    // Do not thin distant cells or the already sparse patch stream.
+    if(probability > 0.5 && distanceToHit < 10.0) mask = 2u*mask + 1u;
+    uint randomBits = vliHash32(ivec3(pixel,cam.frameCount*5u+sampleId));
+    bool sharedTile = (randomBits & (distanceToHit < 10.0 ? 15u : 7u)) == 1u;
+    if(!sharedTile && (randomBits & mask) != 0u) return;
+    uint key = sharedTile ? keys.y : keys.x;
+    float y = dot(contribution,vec3(0.2126,0.7152,0.0722));
+    if(isnan(y) || isinf(y)) return;
+    uint base = guideOffset(key,cam.frameCount,sharedTile);
+    uint owner = atomicCompSwap(k2iSparseCompact.activeCoords[base],0u,key);
+    if(owner != 0u && owner != key) return;
+
+    // Exactly one invocation carries history forward. All additions are
+    // atomic so a late owner cannot overwrite other lanes' fresh samples.
+    if(owner == 0u)
+    {
+        uint prev = guideOffset(key,cam.frameCount ^ 1u,sharedTile);
+        if(k2iSparseCompact.activeCoords[prev] == key)
+        {
+            uint oldCount = min(k2iSparseCompact.activeCoords[prev+1u],guideCountLimit());
+            if(oldCount > 0u)
+            {
+                uint keep = min(96u, (oldCount*7u+7u)/8u);
+                float decay = float(keep)/float(oldCount);
+                atomicAdd(k2iSparseCompact.activeCoords[base+1u],keep);
+                for(uint i=2u; i<=5u; ++i)
+                    atomicAdd(k2iSparseCompact.activeCoords[base+i],
+                        uint(round(float(k2iSparseCompact.activeCoords[prev+i])*decay)));
+                if(cam.rtSampleParams.z == 3.0 && !sharedTile)
+                    atomicAdd(k2iSparseCompact.activeCoords[base+7u],
+                        uint(ceil(float(k2iSparseCompact.activeCoords[prev+7u])*decay)));
+                atomicMax(k2iSparseCompact.activeCoords[base+6u],
+                    uint(round(float(k2iSparseCompact.activeCoords[prev+6u])*decay)));
+            }
+        }
+    }
+    uint count = atomicAdd(k2iSparseCompact.activeCoords[base+1u],1u);
+    if(count >= guideCountLimit()) return;
+    // Four times the precision for dim GI. Only the training signal is
+    // clipped; 65,536 contributions plus retained history fit in uint32.
+    uint e = uint(round(clamp(y,0.0,3.975)*16384.0));
+    if(e == 0u) return;
+    uvec3 m = uvec3(round(clamp(dir*0.5+0.5,0.0,1.0)*float(e)));
+    atomicAdd(k2iSparseCompact.activeCoords[base+2u],e);
+    atomicAdd(k2iSparseCompact.activeCoords[base+3u],m.x);
+    atomicAdd(k2iSparseCompact.activeCoords[base+4u],m.y);
+    atomicAdd(k2iSparseCompact.activeCoords[base+5u],m.z);
+    atomicMax(k2iSparseCompact.activeCoords[base+6u],e);
+    if(cam.rtSampleParams.z == 3.0 && !sharedTile)
+        atomicAdd(k2iSparseCompact.activeCoords[base+7u], (e*e+2047u) >> 11u);
+}
+#endif

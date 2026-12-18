@@ -2,7 +2,7 @@
 // Shared water wave field.
 //
 // 水面形态由**波方程场单独决定**：
-//   · water_sim.comp 的常驻风源 + 交互脉冲 → 波高/速度场（RG16F 双缓冲）
+//   · water_sim.comp 的常驻风源 + 交互脉冲 → 波高/速度场（RGBA16F 双缓冲）
 //   · 本文件只负责把该场转成光学斜率（waterInteractionSlope）
 // 这与参考 HPWater 的机制一致（HPWaterFluidDynamics.cs：没有解析波带、没有风场，
 // 只有一套波方程场 + 外部波源；HPWaterFluidHeightToNormal 就是同一套中心差分）。
@@ -592,10 +592,11 @@ vec2 waterInteractionSlope(vec2 worldXZ, out float stateAndBorderMask)
 
     float calibration = clamp(cam.waterWaveParams.x, 0.0, 1.0);
     float strength = clamp(cam.waterWaveParams.y, 0.0, 2.0);
-    float interactionScale = mix(0.19, 0.5, calibration) * strength;
-    return vec2(
-        heightRight - heightLeft,
-        heightUp - heightDown
-    ) * (interactionScale / max(worldTexel, 1.0e-4));
+    // Boost faint wakes before compression, preserving the 0.85 slope limit.
+    float interactionScale = 1.8 * mix(0.19, 0.5, calibration) * strength;
+    vec2 tilt = vec2(heightRight - heightLeft, heightUp - heightDown) *
+        (interactionScale / max(worldTexel, 1.0e-4));
+    // Lift faint returning rings without turning a fresh impact into a mirror wall.
+    return tilt * (1.70 * inversesqrt(1.0 + 4.0 * dot(tilt, tilt)));
 #endif
 }

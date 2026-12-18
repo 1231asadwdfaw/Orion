@@ -2208,7 +2208,29 @@ void appendVliUpload(std::vector<VliUploadRef> &refs, uint32_t pageIndex,
 
   refs.push_back(ref);
 }
-void recordVLIUpdates(VkCommandBuffer cmd) {
+// 2026-12-16 Batch 7: Defer VLI-Irradiance & VPT-LightGrid GPU compute dispatches
+// into traceK1K2 right alongside K1-Primary (K1-Primary reads 0 VLI/LightGrid bindings,
+// and VLI-Irradiance vs LightGrid write disjoint buffers -> 3-way RT+Compute overlap!).
+struct DeferredVliSolveState {
+  bool pending = false;
+  uint32_t dispatchX = 0u;
+  uint32_t eventSerial = 0u;
+};
+struct DeferredLightGridBuildState {
+  bool pending = false;
+  uint32_t dispatchGroups = 0u;
+  uint32_t push[4] = {0u, 0u, 0u, 0u};
+  bool publishNow = false;
+};
+static DeferredVliSolveState s_deferredVliSolve{};
+static DeferredLightGridBuildState s_deferredLightGridBuild{};
+
+void resetDeferredVliAndLightGridCompute() {
+  s_deferredVliSolve = {};
+  s_deferredLightGridBuild = {};
+}
+
+void recordVLIUpdates(VkCommandBuffer cmd, bool deferComputeSolve) {
   if (cmd == VK_NULL_HANDLE || g_vliPageTableBuffer == VK_NULL_HANDLE ||
       g_vliPageBuffer == VK_NULL_HANDLE ||
       g_vliScratchBuffer == VK_NULL_HANDLE ||
@@ -3026,8 +3048,9 @@ void recordVLIUpdates(VkCommandBuffer cmd) {
       rayReadBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
       rayReadBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
       vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, 0, 1,
-                           &rayReadBarrier, 0, nullptr, 0, nullptr);
+                           VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                               (deferComputeSolve ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u),
+                           0, 1, &rayReadBarrier, 0, nullptr, 0, nullptr);
     }
     return;
   }
@@ -3037,21 +3060,33 @@ void recordVLIUpdates(VkCommandBuffer cmd) {
   workBarrier.dstAccessMask =
       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &workBarrier,
-                       0, nullptr, 0, nullptr);
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                           (deferComputeSolve ? VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR : 0u),
+                       0, 1, &workBarrier, 0, nullptr, 0, nullptr);
+
+  const uint64_t totalSurfaceFaces =
+      static_cast<uint64_t>(solvePages.size()) * VPT_SURFACE_FACES_PER_SECTION;
+  const uint32_t surfaceDispatchX =
+      static_cast<uint32_t>((totalSurfaceFaces + 63u) / 64u);
+  const uint32_t eventSerial = g_vptTemporalFrame++;
+
+  if (deferComputeSolve && surfaceDispatchX > 0u) {
+    s_deferredVliSolve.pending = true;
+    s_deferredVliSolve.dispatchX = surfaceDispatchX;
+    s_deferredVliSolve.eventSerial = eventSerial;
+    g_vliMsSolve = std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - vliBreakdownSolveBegin)
+                       .count();
+    return;
+  }
 
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vliComputePipeline);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                           g_vliComputePipelineLayout, 0, 1,
                           &g_rayTracingDescriptorSet, 0, nullptr);
 
-  const uint64_t totalSurfaceFaces =
-      static_cast<uint64_t>(solvePages.size()) * VPT_SURFACE_FACES_PER_SECTION;
-  const uint32_t surfaceDispatchX =
-      static_cast<uint32_t>((totalSurfaceFaces + 63u) / 64u);
-
   VPTPushConstants pushConstants{};
-  pushConstants.eventSerial = g_vptTemporalFrame++;
+  pushConstants.eventSerial = eventSerial;
   pushConstants.passIndex = 1u;
   vkCmdPushConstants(cmd, g_vliComputePipelineLayout,
                      VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VPTPushConstants),
@@ -4414,6 +4449,7 @@ void destroyVPTLightGridResources() {
                             nullptr);
     g_vptRestirInactiveCarryPipelineLayout = VK_NULL_HANDLE;
   }
+  resetDeferredVliAndLightGridCompute();
   if (g_vptLightGridBackBuffer != VK_NULL_HANDLE) {
     vkDestroyBuffer(g_device, g_vptLightGridBackBuffer, nullptr);
     g_vptLightGridBackBuffer = VK_NULL_HANDLE;
@@ -4581,7 +4617,7 @@ void createVPTLightGridResources() {
                     g_vptRestirInactiveCarryPipeline);
 }
 
-void recordVPTLightGridBuild(VkCommandBuffer cmd) {
+void recordVPTLightGridBuild(VkCommandBuffer cmd, bool deferComputeBuild) {
   if (g_vptLightGridPipeline == VK_NULL_HANDLE ||
       g_vptLightGridPipelineLayout == VK_NULL_HANDLE ||
       g_vptLightGridBuffer == VK_NULL_HANDLE ||
@@ -4798,6 +4834,33 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd) {
     }
   }
 
+  const uint32_t push[4] = {
+      static_cast<uint32_t>(buildOriginX), static_cast<uint32_t>(buildOriginY),
+      static_cast<uint32_t>(buildOriginZ),
+      (buildLivePages & 0xFFFFu) | ((sliceMode & 0xFFFFu) << 16u)};
+
+  if (deferComputeBuild) {
+    // Emit transfer->compute visibility for VLI uploads up front so when
+    // recordDeferredVliAndLightGridCompute runs right alongside K1-Primary,
+    // zero RT barrier stalls K1-Primary!
+    VkMemoryBarrier preTransferBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    preTransferBarrier.srcAccessMask =
+        VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    preTransferBarrier.dstAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u,
+                         &preTransferBarrier, 0u, nullptr, 0u, nullptr);
+    s_deferredLightGridBuild.pending = (dispatchGroups > 0u || publishNow);
+    s_deferredLightGridBuild.dispatchGroups = dispatchGroups;
+    s_deferredLightGridBuild.push[0] = push[0];
+    s_deferredLightGridBuild.push[1] = push[1];
+    s_deferredLightGridBuild.push[2] = push[2];
+    s_deferredLightGridBuild.push[3] = push[3];
+    s_deferredLightGridBuild.publishNow = publishNow;
+    return;
+  }
+
   VkMemoryBarrier preBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   preBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT |
                              VK_ACCESS_TRANSFER_READ_BIT |
@@ -4817,10 +4880,6 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd) {
                           g_vptLightGridPipelineLayout, 0u, 1u,
                           &s_vptLightGridBuildSet, 0u, nullptr);
 
-  const uint32_t push[4] = {
-      static_cast<uint32_t>(buildOriginX), static_cast<uint32_t>(buildOriginY),
-      static_cast<uint32_t>(buildOriginZ),
-      (buildLivePages & 0xFFFFu) | ((sliceMode & 0xFFFFu) << 16u)};
   vkCmdPushConstants(cmd, g_vptLightGridPipelineLayout,
                      VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), push);
   vkCmdDispatch(cmd, dispatchGroups, 1u, 1u);
@@ -4926,4 +4985,72 @@ void recordVPTRestirInactiveCarryPass(VkCommandBuffer cmd, uint32_t width,
   vkCmdPushConstants(cmd, g_vptRestirInactiveCarryPipelineLayout,
                      VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), push);
   vkCmdDispatch(cmd, (width + 7u) / 8u, (height + 7u) / 8u, 1u);
+}
+
+bool recordDeferredVliAndLightGridCompute(VkCommandBuffer cmd) {
+  const bool doVli = s_deferredVliSolve.pending &&
+                     s_deferredVliSolve.dispatchX > 0u &&
+                     g_vliComputePipeline != VK_NULL_HANDLE &&
+                     g_vliComputePipelineLayout != VK_NULL_HANDLE &&
+                     g_rayTracingDescriptorSet != VK_NULL_HANDLE;
+  const bool doLg = s_deferredLightGridBuild.pending &&
+                    g_vptLightGridPipeline != VK_NULL_HANDLE &&
+                    g_vptLightGridPipelineLayout != VK_NULL_HANDLE &&
+                    s_vptLightGridBuildSet != VK_NULL_HANDLE &&
+                    g_vptLightGridBackBuffer != VK_NULL_HANDLE &&
+                    g_vptLightGridBuffer != VK_NULL_HANDLE;
+  const DeferredVliSolveState vliState = s_deferredVliSolve;
+  const DeferredLightGridBuildState lgState = s_deferredLightGridBuild;
+  s_deferredVliSolve = {};
+  s_deferredLightGridBuild = {};
+
+  if (cmd == VK_NULL_HANDLE || (!doVli && !doLg)) {
+    return false;
+  }
+
+  // Launch VLI-Irradiance (writes binding 30) and VPT-LightGrid-Build (writes
+  // BackBuffer) back-to-back with ZERO barrier between them and ZERO leading RT
+  // barrier -> runs 100% concurrently with K1-Primary RT!
+  if (doVli) {
+    ScopedVkDebugLabel vliOverlapLabel(cmd, "VLI-Irradiance-OverlapK1");
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vliComputePipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            g_vliComputePipelineLayout, 0, 1,
+                            &g_rayTracingDescriptorSet, 0, nullptr);
+    VPTPushConstants pushConstants{};
+    pushConstants.eventSerial = vliState.eventSerial;
+    pushConstants.passIndex = 1u;
+    vkCmdPushConstants(cmd, g_vliComputePipelineLayout,
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VPTPushConstants),
+                       &pushConstants);
+    vkCmdDispatch(cmd, vliState.dispatchX, 1, 1);
+  }
+
+  if (doLg) {
+    ScopedVkDebugLabel lgOverlapLabel(cmd, "VPT-LightGrid-OverlapK1");
+    if (lgState.dispatchGroups > 0u) {
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        g_vptLightGridPipeline);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              g_vptLightGridPipelineLayout, 0u, 1u,
+                              &s_vptLightGridBuildSet, 0u, nullptr);
+      vkCmdPushConstants(cmd, g_vptLightGridPipelineLayout,
+                         VK_SHADER_STAGE_COMPUTE_BIT, 0u,
+                         sizeof(lgState.push), lgState.push);
+      vkCmdDispatch(cmd, lgState.dispatchGroups, 1u, 1u);
+    }
+    if (lgState.publishNow) {
+      // Only wait for Compute write to BackBuffer (K1-Primary never reads FrontBuffer).
+      VkMemoryBarrier copyPreBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      copyPreBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      copyPreBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 1u,
+                           &copyPreBarrier, 0u, nullptr, 0u, nullptr);
+      const VkBufferCopy swapCopy{0u, 0u, VPT_LIGHT_GRID_BYTES};
+      vkCmdCopyBuffer(cmd, g_vptLightGridBackBuffer, g_vptLightGridBuffer, 1u,
+                      &swapCopy);
+    }
+  }
+  return true;
 }

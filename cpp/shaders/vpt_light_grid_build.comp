@@ -33,7 +33,7 @@ const uint VPT_LIGHT_GRID_SLOTS = 32u;
 
 layout(std430, binding = 22, set = 0) readonly buffer PageTable
 {
-    uint words[];
+    uvec4 slots[]; // VLITableSlot, 16 bytes
 } vliPageTableBuffer;
 
 layout(std430, binding = 23, set = 0) readonly buffer VLIPagesBuffer
@@ -213,18 +213,14 @@ bool vliLookupSectionPage(ivec3 sectionCoord, out uint pageIndex)
     uint slot = vliHash32(sectionCoord) & (VLI_PAGE_TABLE_CAPACITY - 1u);
     for(uint probe = 0u; probe < VLI_PAGE_TABLE_CAPACITY; ++probe)
     {
-        uint base = slot * 4u;
-        uint pagePlusOne = vliPageTableBuffer.words[base + 3u];
+        uvec4 entry = vliPageTableBuffer.slots[slot];
+        uint pagePlusOne = entry.w;
         if(pagePlusOne == 0u)
         {
             pageIndex = 0u;
             return false;
         }
-        if(
-            int(vliPageTableBuffer.words[base + 0u]) == sectionCoord.x &&
-            int(vliPageTableBuffer.words[base + 1u]) == sectionCoord.y &&
-            int(vliPageTableBuffer.words[base + 2u]) == sectionCoord.z
-        )
+        if(all(equal(ivec3(entry.xyz), sectionCoord)))
         {
             pageIndex = pagePlusOne - 1u;
             return true;
@@ -339,21 +335,12 @@ bool vptGridVoxelBlocked(
         {
             break;
         }
-        if(tMax.x <= tMax.y && tMax.x <= tMax.z)
-        {
-            cell.x += stepDir.x;
-            tMax.x += invDir.x;
-        }
-        else if(tMax.y <= tMax.z)
-        {
-            cell.y += stepDir.y;
-            tMax.y += invDir.y;
-        }
-        else
-        {
-            cell.z += stepDir.z;
-            tMax.z += invDir.z;
-        }
+        // Preserve one-axis stepping and X/Y/Z tie order.
+        bool takeX = (tMax.x <= tMax.y) && (tMax.x <= tMax.z);
+        bool takeY = !takeX && (tMax.y <= tMax.z);
+        bvec3 advance = bvec3(takeX, takeY, !(takeX || takeY));
+        cell = mix(cell, cell + stepDir, advance);
+        tMax = mix(tMax, tMax + invDir, advance);
 
         if(all(equal(cell, emitterBlock)) || all(equal(cell, targetBlock)))
         {
@@ -389,7 +376,7 @@ shared int   s_srcSecZ[125];
 shared uint  s_count;
 shared float s_minP;
 shared uint  s_hasResidual;
-shared uint  s_batchValid;
+shared uint  s_batchMask; // One bit per lane in the 32-emitter batch.
 shared uint  s_cornerState[8];
 #if VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
 shared uint  s_cellSectionHasPage;
@@ -462,7 +449,7 @@ void main()
         s_count = 0u;
         s_minP = 0.0;
         s_hasResidual = 0u;
-        s_batchValid = 0u;
+        s_batchMask = 0u;
     }
 
     barrier();
@@ -506,7 +493,7 @@ void main()
         s_count = 0u;
         s_minP = 0.0;
         s_hasResidual = 0u;
-        s_batchValid = 0u;
+        s_batchMask = 0u;
     }
 
     barrier();
@@ -604,7 +591,7 @@ void main()
         {
             if(lane == 0u)
             {
-                s_batchValid = 0u;
+                s_batchMask = 0u;
             }
             s_pCell[32u + lane] = -1.0;
             barrier();
@@ -844,21 +831,24 @@ void main()
                             (((emission << 5u) | typeCode) << 16u);
                         s_blockZ[32u + lane] = emitterBlock.z;
                         s_pCell[32u + lane] = pCell;
-                        atomicAdd(s_batchValid, 1u);
+                        atomicOr(s_batchMask, 1u << lane);
                     }
                 }
             }
             barrier();
 
-            if(s_batchValid > 0u)
+            uint batchMask = s_batchMask;
+            if(batchMask != 0u)
             {
-                if(s_count + s_batchValid <= VPT_LIGHT_GRID_SLOTS)
+                if(s_count + uint(bitCount(batchMask)) <= VPT_LIGHT_GRID_SLOTS)
                 {
                     if(lane == 0u)
                     {
                         uint cur = s_count;
-                        for(uint i = 0u; i < 32u; ++i)
+                        // Consume low bits first to keep slot order and alias weights identical.
+                        for(uint pending = batchMask; pending != 0u; pending &= pending - 1u)
                         {
+                            uint i = uint(findLSB(pending));
                             if(s_pCell[32u + i] > 0.0)
                             {
                                 s_blockX[cur] = s_blockX[32u + i];

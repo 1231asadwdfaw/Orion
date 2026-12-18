@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "underwater_jitter.glsl"
 #extension GL_EXT_ray_query : require
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -468,6 +469,8 @@ vec3 marchUnderwaterGodRays(
     vec3 transmittance = vec3(1.0);
     float distance = jitter * stepLength;
     float terrainVisibility = 1.0;
+    float nextVisibility = 1.0;
+    int nextProbe = -1;
 
 #if WATER_VOLUMETRIC_BIOME_SYNC
     vec3 refractedLightIn = refract(-lightDirection, vec3(0.0, 1.0, 0.0), 1.0 / 1.33);
@@ -502,13 +505,32 @@ vec3 marchUnderwaterGodRays(
             vec3 surfaceCrossing = position + lightDirection * slantDepth;
 #endif
             vec3 lightPathTransmittance = exp(-sigmaAbsorption * slantDepth);
-            if(step % VL_SHADOW_RAY_STEP_STRIDE == 0)
-            {
 #if WATER_UNDERWATER_GODRAYS_FIX && WATER_VOLUMETRIC_BIOME_SYNC
-                terrainVisibility = sunVisibilityRayQuery(position, underwaterLightDir);
+            vec3 shadowDir = underwaterLightDir;
 #else
-                terrainVisibility = sunVisibilityRayQuery(position, lightDirection);
+            vec3 shadowDir = lightDirection;
 #endif
+            // Reuse the far endpoint of each span. Previously a binary
+            // shadow at its first sample switched four steps at once, making
+            // the screen jitter visible when looking out of a dark cave.
+            if(step >= nextProbe)
+            {
+                terrainVisibility = nextProbe < 0
+                    ? sunVisibilityRayQuery(position, shadowDir) : nextVisibility;
+                nextProbe = min(step + VL_SHADOW_RAY_STEP_STRIDE, steps - 1);
+                if(worldDirection.y > 0.0)
+                {
+                    float waterSteps = depthBelowSurface / max(worldDirection.y * stepLength, 1e-7);
+                    nextProbe = min(nextProbe, step + int(clamp(ceil(waterSteps) - 1.0,
+                        0.0, float(VL_SHADOW_RAY_STEP_STRIDE))));
+                }
+                vec3 endPos = position + worldDirection * (float(nextProbe - step) * stepLength);
+                nextVisibility = nextProbe > step
+                    ? sunVisibilityRayQuery(endPos, shadowDir) : terrainVisibility;
+            }
+            else if(terrainVisibility != nextVisibility)
+            {
+                terrainVisibility = sunVisibilityRayQuery(position, shadowDir);
             }
             float visibility = surfaceTransmittance *
                 waterGodRayShimmer(surfaceCrossing.xz, lightDirection) *
@@ -664,7 +686,7 @@ void main()
             lightEnergy,
             strength,
             rayleighPhase(dot(worldDirection, lightDirection)),
-            jitter,
+            waterMarchJitter(pixel, godRayJitterFrameSeed()),
             steps);
 #if WATER_UNDERWATER_GODRAYS_FIX
         vec4 existing = imageLoad(godRayTarget, pixel);

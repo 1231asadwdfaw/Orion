@@ -80,7 +80,9 @@ vec3 sssChromaTint(uint id,vec3 albedo)
 // Continuous (1.0) across air and neighboring SSS blocks; fades gently near solid non-SSS seams.
 float sssEdgeSeamBlend(vec3 p,vec3 faceN,uint id)
 {
-    if(id==8u || id==9u) return 1.0;
+    // LabPBR-only materials share class zero with ordinary walls. Do not
+    // paint a dark grid on them when the voxel map lacks a material ID.
+    if(id>=8u) return 1.0;
     vec3 an=abs(faceN);
     vec3 t1=an.x>0.5?vec3(0,1,0):vec3(1,0,0);
     vec3 t2=an.z>0.5?vec3(0,1,0):vec3(0,0,1);
@@ -90,7 +92,7 @@ float sssEdgeSeamBlend(vec3 p,vec3 faceN,uint id)
     float u2=clamp(dot(p-cellF,t2),0.0,1.0);
     // Use the closest seam, so two perpendicular seams cannot multiply to black.
     vec2 edge=min(vec2(u1,u2),1.0-vec2(u1,u2));
-    float w=0.22;
+    float w=0.32;
     float nearest=w;
     if(edge.x<w)
     {
@@ -102,41 +104,37 @@ float sssEdgeSeamBlend(vec3 p,vec3 faceN,uint id)
         uint a=vliReadSourceVoxel(cell+ivec3(t2)*(u2<0.5?-1:1));
         if((a&3u)==1u && sssClass(a)==0u) nearest=edge.y;
     }
-    return mix(0.72,1.0,smoothstep(0.0,w,nearest));
+    return smoothstep(0.0,w,nearest);
 }
 
-// Only cross the receiver cell. A diagonal chord may exceed one block in
-// length. An adjacent emitting voxel is the endpoint, not a second layer.
-float sssThicknessThroughBlock(vec3 p,vec3 l,vec3 cell,ivec3 lampCell,bool hasLampCell,out bool blocked)
+// Lateral samples can cross a coplanar join, but never borrow radiance
+// from air or an unrelated material. Only the centre casts a visibility ray.
+vec3 sssSideResponse(vec3 q,vec3 n,vec3 l,ivec3 cell,uint id,vec3 invMfp,
+                     ivec3 lampCell,bool hasLampCell,vec3 fallback)
 {
-    vec3 face;
-    float d=sssBoxExit(p,l,cell,face);
-    blocked=d<=0.0;
-    if(blocked) return 0.0;
-    ivec3 next=ivec3(floor(p+l*(d+0.004)));
-    if(hasLampCell && all(equal(next,lampCell))) return d;
-    uint w=vliReadSourceVoxel(next);
-    blocked=(w&3u)==1u || sssDenseVolume(w);
-    return d;
+    ivec3 start=ivec3(floor(q-n*0.004));
+    if(any(notEqual(start,cell)) && !sssMatchingCell(vliReadSourceVoxel(start),id,0u))
+        return fallback;
+    bool blocked;
+    float d=sssMediumDepth(q,l,start,id,0u,lampCell,hasLampCell,7.5,blocked);
+    return blocked ? vec3(0) : exp(-d*invMfp);
 }
 
-// Approximate lateral diffusion across the lit footprint of this face.
-// Sample optical lengths only. The centre owns visibility and the exit point.
-vec3 sssResponse(float depth,vec3 invMfp,vec3 p,vec3 n,vec3 l,bool solid,float dist)
+vec3 sssResponse(float depth,vec3 invMfp,vec3 p,vec3 n,vec3 l,bool solid,float dist,
+                 uint id,ivec3 lampCell,bool hasLampCell)
 {
     vec3 t=exp(-depth*invMfp);
     float nearWeight=1.0-smoothstep(10.0,24.0,dist);
     if(solid && nearWeight>0.0)
     {
-        vec3 cell=floor(p-n*0.004);
-        vec3 lateral=l-n*dot(n,l);
-        vec3 offset=0.19*lateral;
-        vec3 lo=cell+0.0001, hi=cell+0.9999;
-        vec3 face;
-        float a=sssBoxExit(clamp(p+offset,lo,hi),l,cell,face);
-        float b=sssBoxExit(clamp(p-offset,lo,hi),l,cell,face);
-        vec3 side=0.5*(exp(-a*invMfp)+exp(-b*invMfp));
-        t=mix(t,side,0.42*nearWeight);
+        ivec3 cell=ivec3(floor(p-n*0.004));
+        vec3 offset=0.19*(l-n*dot(n,l));
+        if(dot(offset,offset)>1e-5)
+        {
+            vec3 a=sssSideResponse(p+offset,n,l,cell,id,invMfp,lampCell,hasLampCell,t);
+            vec3 b=sssSideResponse(p-offset,n,l,cell,id,invMfp,lampCell,hasLampCell,t);
+            t=mix(t,0.5*(a+b),0.42*nearWeight);
+        }
     }
     return mix(t,sqrt(t),0.23);
 }
@@ -185,7 +183,8 @@ vec3 sssSunEval(vec3 hitPos,vec3 shadingN,vec3 geomN,vec3 eyeDir,vec3 sunDir,
             bool blocked=false;
             if(solid)
             {
-                thickness=sssThicknessThroughBlock(hitPos,sssL,floor(hitPos-faceN*0.004),ivec3(0),false,blocked);
+                thickness=sssMediumDepth(hitPos,sssL,ivec3(floor(hitPos-faceN*0.004)),id,0u,
+                                         ivec3(0),false,7.5,blocked);
             }
             else
             {
@@ -205,7 +204,7 @@ vec3 sssSunEval(vec3 hitPos,vec3 shadingN,vec3 geomN,vec3 eyeDir,vec3 sunDir,
                     while(rayQueryProceedEXT(sq)) {}
                     if(rayQueryGetIntersectionTypeEXT(sq,true)==gl_RayQueryCommittedIntersectionNoneEXT)
                     {
-                        vec3 response=sssResponse(thickness,invMfp,hitPos,faceN,sssL,solid,dist)
+                        vec3 response=sssResponse(thickness,invMfp,hitPos,faceN,sssL,solid,dist,id,ivec3(0),false)
                             *smoothstep(0.02,0.06,max(trans.r,max(trans.g,trans.b)));
                         float phase=min(1.35,0.45+0.55*sssPhase(dot(eyeDir,sssL)));
                         vec3 filterColor=mix(vec3(1),sunTransmission,
@@ -318,8 +317,8 @@ vec3 sssLampResponse(SssLamp lamp,vec3 p,vec3 n,vec3 eyeDir,uint id,
         if(ndl<0.0)
         {
             bool blocked;
-            depth=sssThicknessThroughBlock(p,l,floor(p-n*0.004),
-                                           ivec3(floor(lamp.p)),!lamp.moving,blocked);
+            depth=sssMediumDepth(p,l,ivec3(floor(p-n*0.004)),id,0u,
+                                 ivec3(floor(lamp.p)),!lamp.moving,7.5,blocked);
             if(blocked) return vec3(0);
             origin=p+l*(depth+0.003);
         }
@@ -335,7 +334,7 @@ vec3 sssLampResponse(SssLamp lamp,vec3 p,vec3 n,vec3 eyeDir,uint id,
     if(depth>=lampDist || wrapBack<=1e-4) return vec3(0);
     float opticalDepth=depth*min(invMfp.r,min(invMfp.g,invMfp.b));
     if(opticalDepth>=5.3 || !sssVisible(origin,lamp)) return vec3(0);
-    vec3 response=sssResponse(depth,invMfp,p,n,l,solid && ndl<0.0,dist);
+    vec3 response=sssResponse(depth,invMfp,p,n,l,solid && ndl<0.0,dist,id,ivec3(floor(lamp.p)),!lamp.moving);
     float phase=min(1.25,0.48+0.48*sssPhase(dot(eyeDir,l)));
     return lamp.power*response*(wrapBack*phase*(1.0-smoothstep(4.2,5.3,opticalDepth)));
 }
@@ -391,7 +390,8 @@ vec3 sssGlassVolumeLocal(vec3 exitPos,vec3 exitDir,vec3 eyeDir,vec3 gDye,uint gP
     vec3 eDir=(exitLenSq>1e-8)?(exitDir*inversesqrt(exitLenSq)):eyeDir;
     // Step back inside the translucent slab from the exact exit point (jitter-stable).
     vec3 p=exitPos-eDir*min(0.32,min(gLen*0.45,max(camDist*0.5,0.05)));
-    if(sssVolumeContinues(p,-eDir)) return vec3(0);
+    fade*=sssVolumeFade(p,-eDir,gProf);
+    if(fade<=0.0) return vec3(0);
     float detail=1.0-smoothstep(16.0,28.0,camDist);
     uint id=gProf+3u; // 2->5 ice, 3->6 slime, 4->7 honey
     vec3 mfp=sssLength(id);
@@ -445,13 +445,14 @@ vec3 sssGlassVolumeLocal(vec3 exitPos,vec3 exitDir,vec3 eyeDir,vec3 gDye,uint gP
         float lod=(k<count ? k>=2u : k-count>=1u) ? detail : 1.0;
         if(lod<=0.0) continue;
         vec3 l=delta/d;
-        vec3 face;
-        float exitD=sssBoxExit(p,l,floor(p),face);
-        if(exitD<d && sssVolumeContinues(p,l)) continue;
+        bool blocked;
+        float exitD=sssMediumDepth(p,l,ivec3(floor(p)),0u,gProf+1u,
+                                   ivec3(floor(pos)),k<count,min(d,5.5),blocked);
+        if(blocked || exitD>=5.5) continue;
         if(vptVoxelPathBlocked(p,pos,ivec3(floor(pos)),max(d-0.05,0.0))) continue;
-        float thickness=clamp(min(d,exitD),0.14,1.0);
+        float thickness=max(exitD,0.14);
         vec3 trans=exp(-thickness*dens/mfp);
-        vec3 response=mix(trans,sqrt(trans),0.32);
+        vec3 response=mix(trans,sqrt(trans),0.32)*(1.0-smoothstep(4.0,5.5,exitD));
         float phase=mix(0.58,1.22,clamp(0.45*sssPhase(dot(eyeDir,l)),0.0,1.0));
         vec3 power=ltint*(1.35*LOCAL_LIGHT_ENERGY_SCALE*localLightIntensity()*
             localLightProfileBrightness(kind,level)*vptLocalLightDistanceAttenuation(d)*

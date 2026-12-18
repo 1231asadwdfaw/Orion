@@ -77,20 +77,8 @@ public class VulkanCameraMixin {
     private Level waterEntityLastLevel = null;
     private final float[] waterBoatData = new float[WATER_ENTITY_MAX_BOATS * 5];
 
-    // 2026-11-21 尾迹 stamp（船 + 徒步玩家）：沿路径按位移间隔入队小脉冲，
-    // stamp 进波场后自行传播、实体停下后自然存留衰减 —— 取代旧"挂在实体
-    // 身上、停住即消失"的解析尾迹图案。间隔 0.75 格。
-    // 2026-11-21 顾问轮1（F4）：getDeltaMovement() 的单位是 **格/tick**（20Hz），
-    // 不是格/秒 —— 旧档阈值 0.35 直接比较导致游泳玩家（~0.28/tick）永远
-    // 触发不了、船只在满速（~0.40/tick）勉强触发。统一换算成格/秒（×20）
-    // 后再判：最低 0.5 格/s（约等于慢速划水）。
-    private static final double WATER_TRAIL_STAMP_INTERVAL_SQR = 0.75 * 0.75;
+    // Boat velocities are sent to the shallow-water solver in blocks per second.
     private static final double WATER_TRAIL_TICKS_TO_SECONDS = 20.0;
-    private static final double WATER_TRAIL_MIN_SPEED_PS = 0.5;
-    private final java.util.Map<Integer, double[]> waterTrailLastStamp =
-            new java.util.HashMap<>();
-    private double waterPlayerStampX = Double.NaN;
-    private double waterPlayerStampZ = Double.NaN;
 
     // 2026-11-21 水体掩码：玩家周围 48×48 块在水面 Y 平面逐块查流体
     // 2026-11-22 Round 2：升级为 48×48 RGBA8（RGB = BiomeColors.getAverageWaterColor，
@@ -828,7 +816,7 @@ public class VulkanCameraMixin {
         }
         float playerInWater = !playerInWaterRaw
                 ? 0.0f
-                : (playerTouchesSurface ? 1.0f : 2.0f);
+                : (playerTouchesSurface && this.minecraft.player.getVehicle() == null ? 1.0f : 2.0f);
 
         // 2026-11-26 (Batch V, Bug 2): Encode sky light above water surface into [1.0, 2.0] when camera is submerged.
         boolean camInWaterBool = isRenderCameraInWater(pos);
@@ -909,7 +897,7 @@ public class VulkanCameraMixin {
                 projInvArray
         );
 
-        tickWaterInteractionEntities(waterSurfaceY, playerTouchesSurface);
+        tickWaterInteractionEntities();
 
         frameCount++;
 
@@ -1069,7 +1057,7 @@ public class VulkanCameraMixin {
                 this.camFxWetSmooth);
     }
 
-    private void tickWaterInteractionEntities(float waterSurfaceY, boolean playerTouchesSurface) {
+    private void tickWaterInteractionEntities() {
         final Level level = this.minecraft == null ? null : this.minecraft.level;
         if (level == null) {
             return;
@@ -1138,50 +1126,8 @@ public class VulkanCameraMixin {
 
         if (waterEntityWasInWater.size() > 1024) {
             waterEntityWasInWater.clear();
-            waterTrailLastStamp.clear();
         }
         NativeVulkan.updateWaterBoats(waterBoatData, boatCount);
-
-        stampPlayerWaterTrail(playerTouchesSurface);
-    }
-
-    /**
-     * 2026-11-21 徒步玩家尾迹 stamp：与船同款按位移间隔入队；坐船/坐其他
-     * 载具时不发（载具自己有 stamp，避免双份）。速度停摆或完全潜入水下即重置锚点。
-     */
-    private void stampPlayerWaterTrail(boolean playerTouchesSurface) {
-        if (this.minecraft == null || this.minecraft.player == null) {
-            return;
-        }
-        final var player = this.minecraft.player;
-        if (!playerTouchesSurface || player.getVehicle() != null) {
-            waterPlayerStampX = Double.NaN;
-            return;
-        }
-        final net.minecraft.world.phys.Vec3 delta = player.getDeltaMovement();
-        final double speedPS = Math.sqrt(delta.x * delta.x + delta.z * delta.z)
-                * WATER_TRAIL_TICKS_TO_SECONDS;
-        if (speedPS <= WATER_TRAIL_MIN_SPEED_PS) {
-            waterPlayerStampX = Double.NaN;
-            return;
-        }
-        if (Double.isNaN(waterPlayerStampX)) {
-            waterPlayerStampX = player.getX();
-            waterPlayerStampZ = player.getZ();
-            return;
-        }
-        final double ddx = player.getX() - waterPlayerStampX;
-        final double ddz = player.getZ() - waterPlayerStampZ;
-        if (ddx * ddx + ddz * ddz >= WATER_TRAIL_STAMP_INTERVAL_SQR) {
-            NativeVulkan.queueWaterImpulse(
-                    (float) player.getX(),
-                    (float) player.getZ(),
-                    (float) (0.10 + 0.05 * Math.min(speedPS, 6.0)),
-                    0.55f
-            );
-            waterPlayerStampX = player.getX();
-            waterPlayerStampZ = player.getZ();
-        }
     }
 
     /**
@@ -1237,29 +1183,49 @@ public class VulkanCameraMixin {
 
         java.util.Arrays.fill(waterSimTileHasWater, false);
         boolean anyWater = false;
+        com.example.client.AmbientParticles.beginFalls(clientLevel);
         for (int dz = 0; dz < WATER_SIM_MASK_EXTENT; ++dz) {
             final int rowBase = dz * WATER_SIM_MASK_EXTENT;
             final int tzBase = (dz >> 2) * WATER_SIM_MASK_TILE_COUNT;
             for (int dx = 0; dx < WATER_SIM_MASK_EXTENT; ++dx) {
                 waterSimMaskCursor.set(originX + dx, probeY, originZ + dz);
-                final boolean isWater =
-                        clientLevel.getFluidState(waterSimMaskCursor).is(FluidTags.WATER);
+                final var fluid = clientLevel.getFluidState(waterSimMaskCursor);
+                final boolean isWater = fluid.is(FluidTags.WATER);
                 final int offset = (rowBase + dx) * 4;
-                // Preserve the existing dry/wet threshold. The top three
-                // alpha codes carry a local depth class for the wave solver.
+                // A=255-3*flow-depthClass. Still water keeps its existing codes.
                 int wetCode = isWater ? 255 : 0;
                 int localX = dx - WATER_SIM_MASK_EXTENT / 2;
                 int localZ = dz - WATER_SIM_MASK_EXTENT / 2;
                 if (isWater && localX * localX + localZ * localZ <= 144) {
-                    waterSimMaskCursor.set(originX + dx, probeY - 1, originZ + dz);
-                    if (!clientLevel.getFluidState(waterSimMaskCursor).is(FluidTags.WATER)) {
+                    var falling = net.minecraft.world.level.material.FlowingFluid.FALLING;
+                    boolean vertical = fluid.hasProperty(falling) && fluid.getValue(falling);
+                    int flow = 0;
+                    if (!vertical && !fluid.isSource()) {
+                        var v = fluid.getFlow(clientLevel, waterSimMaskCursor);
+                        if (v.x*v.x + v.z*v.z > 0.001)
+                            flow = 1 + ((int)Math.round(Math.atan2(v.z,v.x) * (4.0/Math.PI)) & 7);
+                    }
+                    waterSimMaskCursor.setY(probeY - 1);
+                    var below = clientLevel.getFluidState(waterSimMaskCursor);
+                    if (!below.is(FluidTags.WATER)) {
                         wetCode = 253;
                     } else {
-                        waterSimMaskCursor.set(originX + dx, probeY - 2, originZ + dz);
-                        if (!clientLevel.getFluidState(waterSimMaskCursor).is(FluidTags.WATER)) {
+                        waterSimMaskCursor.setY(probeY - 2);
+                        if (!clientLevel.getFluidState(waterSimMaskCursor).is(FluidTags.WATER))
                             wetCode = 254;
-                        }
                     }
+                    if (vertical) {
+                        flow = below.is(FluidTags.WATER) && below.hasProperty(falling)
+                                && below.getValue(falling) ? 10 : 9;
+                    } else {
+                        waterSimMaskCursor.setY(probeY + 1);
+                        var above = clientLevel.getFluidState(waterSimMaskCursor);
+                        if (above.is(FluidTags.WATER) && above.hasProperty(falling)
+                                && above.getValue(falling)) flow = 9;
+                    }
+                    if (flow == 9 && localX * localX + localZ * localZ <= 100)
+                        com.example.client.AmbientParticles.addFall(originX + dx, probeY + 1, originZ + dz);
+                    wetCode -= flow * 3;
                 }
                 waterSimMaskData[offset + 3] = (byte) wetCode;
                 if (isWater) {
@@ -1407,7 +1373,18 @@ public class VulkanCameraMixin {
                 waterSimMaskData[offset + 1] = (byte) ((waterSimSmoothG[i00] * w00 + waterSimSmoothG[i10] * w10 + waterSimSmoothG[i01] * w01 + waterSimSmoothG[i11] * w11 + 8) >> 4);
                 waterSimMaskData[offset + 2] = (byte) ((waterSimSmoothB[i00] * w00 + waterSimSmoothB[i10] * w10 + waterSimSmoothB[i01] * w01 + waterSimSmoothB[i11] * w11 + 8) >> 4);
                 // waterShoreSky decodes these three low bits before filtering.
-                // Leave alpha untouched for the shallow-water solver.
+                // Still water: tags 11..25 cache a four-bit dry-neighbor mask.
+                // The low depth class survives. Avoid extra mask taps in ray generation.
+                int a = offset + 3;
+                if ((waterSimMaskData[a] & 255) >= 253 && dx > 0 && dz > 0 &&
+                        dx + 1 < WATER_SIM_MASK_EXTENT && dz + 1 < WATER_SIM_MASK_EXTENT) {
+                    int stride = 4 * WATER_SIM_MASK_EXTENT;
+                    int bank = (waterSimMaskData[a-4] == 0 ? 1 : 0)
+                            | (waterSimMaskData[a+4] == 0 ? 2 : 0)
+                            | (waterSimMaskData[a-stride] == 0 ? 4 : 0)
+                            | (waterSimMaskData[a+stride] == 0 ? 8 : 0);
+                    if (bank != 0) waterSimMaskData[a] -= (byte)(3 * (10 + bank));
+                }
                 int localX = dx - WATER_SIM_MASK_EXTENT / 2;
                 int localZ = dz - WATER_SIM_MASK_EXTENT / 2;
                 if (waterSimMaskData[offset + 3] != 0 && localX * localX + localZ * localZ <= 144) {

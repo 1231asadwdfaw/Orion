@@ -197,6 +197,7 @@ public final class ParticleRtCapture {
                 && minecraft.level.getRainLevel(1.0F) > 0.01F;
         if (!raining) {
             weatherRainWasActive = false;
+            nextEaveScan = 0;
             weatherRainLastBuildNanos = 0L;
             return true;
         }
@@ -648,6 +649,85 @@ public final class ParticleRtCapture {
         }
     }
 
+    // Eave beads share the impact atlas. Only refresh nearby exposed edges four times/s.
+    private record Eave(double x, double z, float lip, float floor, int seed) {}
+    private static final Eave[] eaves = new Eave[64];
+    private static int eaveCount;
+    private static long nextEaveScan;
+    private static final int[] roofHeight = new int[19 * 19];
+
+    private static void scanEaves(Minecraft mc, int cx, int cz, float eye) {
+        var level = mc.level;
+        eaveCount = 0;
+        for (int i = 0; i < roofHeight.length; i++) {
+            int x = cx + i % 19 - 9, z = cz + i / 19 - 9;
+            roofHeight[i] = level.hasChunk(x >> 4, z >> 4)
+                    ? level.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z) : Integer.MAX_VALUE;
+        }
+        for (int i = 20; i < 341 && eaveCount < eaves.length; i++) {
+            int dx = i % 19 - 9, dz = i / 19 - 9;
+            int top = roofHeight[i];
+            if (dx*dx + dz*dz > 64 || top < eye - 1 || top > eye + 10) continue;
+            int x = cx + dx, z = cz + dz;
+            for (int side = 0; side < 4; side++) {
+                int sx = side == 0 ? 1 : side == 1 ? -1 : 0;
+                int sz = side == 2 ? 1 : side == 3 ? -1 : 0;
+                int floor = roofHeight[i + sx + 19*sz];
+                if (floor > top - 3) continue;
+                // Require an overhang, excluding vertical walls and ordinary cliffs.
+                if (!level.getBlockState(weatherProbe.set(x, top-2, z)).isAir()) continue;
+                if (level.getPrecipitationAt(weatherProbe.set(x, top, z)) != Biome.Precipitation.RAIN) continue;
+                var pos = weatherProbe.set(x, top-1, z);
+                var state = level.getBlockState(pos);
+                if (!state.getFluidState().isEmpty() || state.is(net.minecraft.tags.BlockTags.LEAVES)) continue;
+                var shape = state.getCollisionShape(level, pos);
+                if (shape.isEmpty()) continue;
+                var box = shape.bounds();
+                if (box.getXsize() < 0.95 || box.getZsize() < 0.95) continue;
+                int seed = hashWeatherSeed(x * 0x9e3779b1 ^ z * 0x85ebca77 ^ side * 137 ^ top);
+                float offset = (unitFromSeed(seed) - 0.5F) * 0.72F;
+                eaves[eaveCount++] = new Eave(x + 0.5 + sx*0.535 + sz*offset,
+                        z + 0.5 + sz*0.535 + sx*offset, (float)(top-1+box.minY), floor, seed);
+                if (eaveCount == eaves.length) return;
+            }
+        }
+    }
+
+    private static void appendEaveDrips(Minecraft mc, Quaternionf camera, float eye, float seconds,
+            float rain, int color, float splash) {
+        long now = System.nanoTime();
+        if (now >= nextEaveScan) {
+            scanEaves(mc, (int)Math.floor(mc.player.getX()), (int)Math.floor(mc.player.getZ()), eye);
+            nextEaveScan = now + 250_000_000L;
+        }
+        for (int i = 0; i < eaveCount; i++) {
+            Eave e = eaves[i];
+            float x = (float)(e.x - mc.player.getX()), z = (float)(e.z - mc.player.getZ());
+            float fade = 1 - smoothstep(36, 64, x*x + z*z);
+            if (fade <= 0 || unitFromSeed(hashWeatherSeed(e.seed ^ 17)) > rain) continue;
+            float period = 0.77F + 0.84F * unitFromSeed(hashWeatherSeed(e.seed ^ 31));
+            float age = fract(seconds / period + unitFromSeed(hashWeatherSeed(e.seed ^ 43))) * period;
+            float size = 0.048F * fade;
+            float bead = size * smoothstep(0, 0.38F, age);
+            if (bead > 0.006F)
+                appendWeatherQuad(x, e.lip-eye-bead*0.55F, z, bead, 0, 0.25F, 0.5F, 0.625F,
+                        camera.x, camera.y, camera.z, camera.w, color, RT_SNOW_MARKER);
+            // A previous drop may still be falling as the next bead forms.
+            for (int j = 0; j < 3; j++, age += period) {
+                float y = e.lip - 0.035F - 4.905F*age*age;
+                if (y <= e.floor) {
+                    float since = age - (float)Math.sqrt((e.lip - 0.035F - e.floor)/4.905F);
+                    if (splash > 0 && since < 0.28F)
+                        appendRainImpact(camera, x, e.floor-eye, z, since, e.seed, splash*fade, color);
+                    break;
+                }
+                if (y < eye - 8) break;
+                appendWeatherQuad(x, y-eye, z, size, 0, 0.25F, 0.5F, 0.625F,
+                        camera.x, camera.y, camera.z, camera.w, color, RT_SNOW_MARKER);
+            }
+        }
+    }
+
     private static void buildRtWeather() {
         Minecraft minecraft = Minecraft.getInstance();
         if (minecraft.level == null || minecraft.player == null || !minecraft.level.isRaining()) {
@@ -701,6 +781,9 @@ public final class ParticleRtCapture {
                 Math.min(1.0F, 0.75F*rainBrightness), Math.min(1.0F, 0.88F*rainBrightness),
                 Math.min(1.0F, rainBrightness));
 
+
+        if (dropCount > 0) appendEaveDrips(minecraft, cameraRotation, eyeY, seconds, rain,
+                splashColor, ripple.strength() > 0 ? splashSize : 0);
 
         for (int cell = 0; cell < MAX_RT_RAIN_DROPS; ++cell) {
             int gridX = cell % WEATHER_GRID_SIZE;

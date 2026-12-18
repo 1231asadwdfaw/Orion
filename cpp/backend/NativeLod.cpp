@@ -3758,7 +3758,8 @@ void recordOrionLodPass(VkCommandBuffer cmd) {
       sdz /= sdLen;
     }
 
-    if (isOverworld && sdy > 0.015f && ensureOrionLodShadowResources()) {
+    // Keep the LOD map eligible until the direct light switches to the moon.
+    if (isOverworld && sdy >= 0.0f && ensureOrionLodShadowResources()) {
       const float dxCam = static_cast<float>(camX) - g_orionLodShadowLastCamX;
       const float dzCam = static_cast<float>(camZ) - g_orionLodShadowLastCamZ;
       const float sunDot = sdx * g_orionLodShadowLastSunDir[0] +

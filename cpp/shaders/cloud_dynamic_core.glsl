@@ -246,6 +246,12 @@ float dynamicSampleDensity(
 #else
     float distFrac = clamp(distToCam / ncEffectiveViewDistance(p), 0.0, 1.0);
 #endif
+#ifdef NC_MARCH_ZERO_FADE
+    // Preserve outH01 and the weather alpha used for empty-space stepping.
+    // Shadow probes bypass the close fade. Use the same saturated endpoints.
+    if(distFrac >= 0.98 || (!simpleMode && distToCam <= 45.0))
+        return 0.0;
+#endif
     float farCovTrim = smoothstep(0.32, 0.92, distFrac) * 0.40;
     finalDensity = clamp(finalDensity - farCovTrim, 0.08, 3.40);
 
@@ -309,6 +315,16 @@ float dynamicSampleDensity(
                         float oct = min(3200.0 / max(distToCam, 120.0), 2.0);
                         vec3 hfUvw = noisePos * 3.5 + mainSample * (0.12 * p.turbulenceBoil);
                         float hf = 0.5;
+#ifdef NC_MARCH_FIXED_OCTAVES
+                        // For either accepted octave, oct > .3 implies clamp(oct*4,0,1) == 1.
+                        // Keep the subtraction before the second test for float32 boundary parity.
+                        if(oct > 0.3)
+                        {
+                            hf += textureLod(cellsTex, fract(hfUvw), 0.0).r - 0.55;
+                            if(oct - 1.0 > 0.3)
+                                hf += (textureLod(cellsTex, fract(hfUvw * 2.0), 0.0).r - 0.55) * 0.6;
+                        }
+#else
                         float strength = 1.0;
                         for(int o = 0; o < 2; ++o)
                         {
@@ -320,6 +336,7 @@ float dynamicSampleDensity(
                                 oct -= 1.0;
                             }
                         }
+#endif
                         detailedShape = baseShape + (hf - 0.55) * hfScale;
                     }
                 }

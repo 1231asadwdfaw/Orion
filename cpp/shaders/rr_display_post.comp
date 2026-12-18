@@ -74,12 +74,16 @@ void main()
     const float sharpness = clamp(display.sharpness, 0.0, 1.0);
 
 #if POST_FUSED_LENS_FLARE_SHARED_R10
-    if(gl_LocalInvocationIndex == 0u)
+    vec4 flareSun = vec4(0.0);
+    if(post.wbColumn2.w > 1.0e-4)
     {
-        s_flareSunTintEnergy = postEvalFusedLensFlareSun(size);
+        if(gl_LocalInvocationIndex == 0u)
+        {
+            s_flareSunTintEnergy = postEvalFusedLensFlareSun(size);
+        }
+        barrier();
+        flareSun = s_flareSunTintEnergy;
     }
-    barrier();
-    const vec4 flareSun = s_flareSunTintEnergy;
 #endif
 
     if(sharpness <= 1.0e-4)
@@ -104,8 +108,11 @@ void main()
 
     const ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * ivec2(16, 16) - ivec2(1, 1);
     const ivec2 maxCoord = max(size - ivec2(1), ivec2(0));
-    for(uint i = gl_LocalInvocationIndex; i < 18u * 18u; i += 256u)
+    // RCAS uses a five-tap cross. The four halo corners are never read.
+    // Fill 1..16, 18..305, 307..322 so the second iteration has exactly 64 lanes.
+    for(uint j = gl_LocalInvocationIndex; j < 320u; j += 256u)
     {
+        const uint i = j + 1u + uint(j >= 16u) + uint(j >= 304u);
         const ivec2 local = ivec2(int(i % 18u), int(i / 18u));
         const ivec2 sc = clamp(tileOrigin + local, ivec2(0), maxCoord);
         vec4 raw = imageLoad(rrSceneImage, sc);

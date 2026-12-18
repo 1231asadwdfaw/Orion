@@ -307,10 +307,10 @@ public final class EntityRtCapture {
     private static long textPathNanos;
     private static long lastGlyphEntryNanos;
 
-    private static long evictionsInUseTotal;
+    private static long slotOverflowsTotal;
 
     private static int textSlotChanges;
-    private static int evictionsInUse;
+    private static int slotOverflows;
     private static final java.util.HashSet<Identifier> textFrameTextures =
             new java.util.HashSet<>();
 
@@ -458,7 +458,7 @@ public final class EntityRtCapture {
         textBytes = 0;
         textUploads = 0;
         textSlotChanges = 0;
-        evictionsInUse = 0;
+        slotOverflows = 0;
         textPathNanos = 0L;
         lastGlyphEntryNanos = 0L;
         textFrameTextures.clear();
@@ -494,8 +494,8 @@ public final class EntityRtCapture {
                             + " textPathUs=" + (textPathNanos / 1000L)
                             + " tex=" + textFrameTextures.size()
                             + " changes=" + textSlotChanges
-                            + " evictInUse=" + evictionsInUse
-                            + " evictInUseTotal=" + evictionsInUseTotal
+                            + " slotOverflows=" + slotOverflows
+                            + " slotOverflowsTotal=" + slotOverflowsTotal
                             + " tableSize=" + frameTextureSlotCount
                             + " disabled=" + (TEXT_CAPTURE_ENABLED ? 0 : 1));
         }
@@ -3190,6 +3190,8 @@ public final class EntityRtCapture {
             victim = -1;
             int bestAge = -1;
             for (int index = 0; index < MAX_REGULAR_TEXTURE_SLOTS; ++index) {
+                // Earlier batches still reference this descriptor until the frame is traced.
+                if (slotLastSeenFrame[index] == captureFrameSerial) continue;
                 final int age = captureFrameSerial - slotLastSeenFrame[index];
                 if (age >= SLOT_EVICTION_GRACE_FRAMES) {
                     victim = index;
@@ -3201,14 +3203,12 @@ public final class EntityRtCapture {
                 }
             }
             if (victim < 0) {
-                if (isDiagnosticFrame()) {
-                    System.err.println("[RTX-ENTITY] slot table full, dropping texture " + texture);
+                ++slotOverflowsTotal;
+                if (++slotOverflows == 1 && (slotOverflowsTotal == 1 || isDiagnosticFrame())) {
+                    System.err.println("[RTX-ENTITY] all " + MAX_REGULAR_TEXTURE_SLOTS
+                            + " slots in use, skipping RT batch for " + texture);
                 }
                 return 0;
-            }
-            if (slotLastSeenFrame[victim] == captureFrameSerial) {
-                ++evictionsInUse;
-                ++evictionsInUseTotal;
             }
         }
         frameTextureSlots[victim] = texture;

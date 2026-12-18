@@ -254,7 +254,7 @@ float lodComputeScreenSpaceSunVis(
     vec3 sunDir,
     float ign)
 {
-    if(lodDist >= 1100.0 || sunDir.y <= 0.01 || dot(lodN, sunDir) <= 0.01)
+    if(lodDist >= 1100.0 || sunDir.y < 0.0 || dot(lodN, sunDir) <= 0.01)
     {
         return 1.0;
     }
@@ -890,6 +890,26 @@ void main()
         }
 
         modified = true;
+    }
+    else if(isOverworld && realSunY >= 0.0)
+    {
+        // Below the daytime enhancement threshold, only attenuate existing direct light.
+        vec3 horizonDir = sunDirection();
+        if(dot(lodN, horizonDir) > 0.01)
+        {
+            float coverage;
+            float noise = lodIgnNoise(pixel, pc.frameSeed);
+            float visibility = lodSampleOrthoSunShadow(
+                worldPos, lodN, lodDist, horizonDir, noise, coverage);
+            if(coverage < 0.99)
+            {
+                float screenVis = lodComputeScreenSpaceSunVis(
+                    pixel, extent, camPos, worldPos, lodN, lodDist, horizonDir, noise);
+                visibility = mix(screenVis, visibility, coverage);
+            }
+            L_direct_cur *= visibility;
+            modified = modified || visibility < 1.0;
+        }
     }
     L_surf_base = max(L_indirect_cur + L_direct_cur, vec3(0.0));
 #else

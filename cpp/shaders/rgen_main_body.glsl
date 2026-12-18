@@ -24,6 +24,7 @@
 // Reflecting a negative Y component upward while retaining the original
 // grazing Fresnel turns hidden back slopes into bright sky patches.
 #include "rgen_aperture.glsl"
+#include "rgen_path_guiding.glsl"
 
 #ifndef WATER_REMIX_BENT_NORMAL
 #define WATER_REMIX_BENT_NORMAL 1
@@ -353,6 +354,8 @@ void main() {
     vec3 k2iGiTraceAccum = vec3(0.0);
     bool k2iGiTraceAny = false;
     float apertureTraceTag = 1.0;
+#elif defined(ORION_K2_INDIRECT_COMPOSE_ONLY)
+    float guideDebugTag = 0.0;
 #endif
 
     // "这个像素对我们是远场"的标记，供 main 末尾的 DH 合成块使用。
@@ -389,6 +392,7 @@ vec3 rrSpecularAlbedo =
 vec4 rrNormalRoughness =
     vec4(0.0);
 
+float rrPsrTravel = 0.0;
 float rrSpecularHitDistance =
     65504.0;
 
@@ -551,7 +555,7 @@ vec2 inUV =
 // rgen_k1_landing.glsl）。payload 快照 = 切点前的完整主命中状态。
 // 非 opaque 像素（miss/水/玻璃）K1 已独立完成全部输出，K2 直接跳样本。
 // =====================================================
-#if defined(ORION_K1_PRIMARY) && !defined(ORION_K1_GLASS_ONLY)
+#if defined(ORION_K1_PRIMARY) && !defined(ORION_K1_GLASS_ONLY) && !defined(ORION_K1_DEFER_GLASS)
     // 每样本先盖哨兵：本样本若不走 opaque 切点，这条记录保持 valid=0，
     // K2 就不会读到上一帧的陈旧记录。
     ptLandingInvalidate(
@@ -563,6 +567,18 @@ vec2 inUV =
 #endif
 
 #ifndef ORION_K2_TRANSPORT
+#ifdef ORION_K1_GLASS_ONLY
+    // Compact launches only contain pending pixels. In the full-grid path
+    // sample zero was checked above, but later samples can have a different hit.
+    const uint pendingIndex = ptLandingRecordIndex(
+        uint(pixelCoord.y) * uint(size.x) + uint(pixelCoord.x), s);
+    if(s != 0 && ptLandingRecords[pendingIndex].a.x != 0.25)
+    {
+        anyLandingStored = true;
+        continue;
+    }
+    ptLandingLoadPendingGlass(pendingIndex);
+#else
         hit.albedoPacked = packAlbedoUnorm(vec3(1.0));
 #if defined(ORION_K1_PRIMARY) && !defined(ORION_K1_GLASS_ONLY)
 hit.state = makeTraceState(RT_PURPOSE_PRIMARY_SKY) | RT_STATE_K1_LANDING_BIT;
@@ -618,6 +634,7 @@ else
     );
 }
 #endif
+#endif // ORION_K1_GLASS_ONLY
 
 
 // =====================================================
@@ -1686,6 +1703,12 @@ const vec4 k2DirectFromImage = vec4(0.0, 0.0, 0.0, 1.0);
         // 步骤 2: ClosestHit 结果判定 (若未击中则输出天空)
         // ==========================================
 if (primaryHitDistance < 0.0) {
+#ifdef ORION_K1_DEFER_GLASS
+    // Every hit writes both a.x and c.w in ptLandingStore or ptLandingMarkGlass.
+    // Only misses need a separate invalidation, including later samples.
+    ptLandingInvalidate(ptLandingRecordIndex(
+        uint(pixelCoord.y) * uint(size.x) + uint(pixelCoord.x), s));
+#endif
 #ifdef ORION_K1_GLASS_ONLY
     anyLandingStored = true;
     continue;
@@ -1909,16 +1932,29 @@ if (matId > 0.5 && matId < 2.5) {
                 continue;
 #endif
                 vec3 viewDir = -worldDir.xyz;
+#if !defined(WATER_UNDERWATER_SNELL_WINDOW) || WATER_UNDERWATER_SNELL_WINDOW
+                // Primary hit from below: duplicated surface triangles can
+                // disagree on winding. Keep the reflected lobe in the water
+                // hemisphere even when a grazing wave faces the camera.
+                if(cam.waterSimState.w != 0u && viewDir.y < 0.0 && normal.y < -0.25)
+                {
+                    matId = 2.0;
+                    normal = -waterVisibleInterface(-normal, -viewDir);
+                }
+#endif
                 bool waterTop = matId < 1.5 && normal.y > 0.25 && viewDir.y > 0.0 &&
                     cam.waterSimState.w == 0u && abs(cam.weatherParams.z - 1.0) < 0.25;
+                float waterWash = 0.0;
                 float waterRain = waterTop ? clamp(cam.weatherParams.x, 0.0, 1.0) : 0.0;
                 float farWater = waterTop ? smoothstep(38.0, 145.0, primaryHitDistance) : 0.0;
                 if(waterTop)
                 {
-                    normal = waterContactNormal(hitPos, normal, primaryHitDistance);
+                    normal = waterContactNormal(hitPos, normal, primaryHitDistance, waterWash);
                     // Reduce subpixel slope excursions before tracing both lobes.
                     normal = normalize(mix(normal, vec3(0.0, 1.0, 0.0), 0.30 * farWater));
                 }
+                else if(matId < 1.5 && abs(primaryGeometricNormal.y) < 0.1 && cam.waterSimState.w == 0u)
+                    normal = waterFallNormal(hitPos, normal, primaryHitDistance);
                 bool useWaterBentNormal = WATER_REMIX_BENT_NORMAL != 0 &&
                     matId < 1.5 && normal.y > 0.25 && viewDir.y > 0.0;
                 if(useWaterBentNormal)
@@ -2482,23 +2518,11 @@ else
 #endif
 }
 
-                // =====================================================
-                // 2026-10-26 Persistent foam, sampled once (Crest route B).
-                //
-                // One texture fetch + two ALU-noise octaves per water pixel; no
-                // extra BVH ray.  The map itself is advanced by water_foam.comp
-                // at 30 Hz (fade + whitecap / interaction / shoreline injection).
-                //
-                // Foam is a diffuse layer: sun visibility and cloud shadow use
-                // the same values as the water glint above, so foam in a cave
-                // or under a cloud does not glow.  The 0.45 ambient term keeps
-                // shaded foam readable instead of black.
-                //
-                // 2026-10-26 21:1x 用户不要泡沫 ⇒ 回退：整块采样/着色屏蔽保留，
-                // 水面回到"只有反射+折射+烧结"的旧观感。
-                // 2026-11-16 清理：随泡沫函数族一并删除（见 rgen_water_caustics
-                // 的清理注释）；git 历史可找回。
-                // =====================================================
+                if(waterTop)
+                    sampleColor = waterWhitecaps(sampleColor, hitPos, primaryHitDistance, waterWash,
+                        waterSurfaceSunTransmittance * waterSurfaceCloudShadow *
+                        max(sunDir.y, 0.0) * getTimeDrivenSkyLightColorRaw() *
+                        getTimeDrivenSkyLightRadianceScale());
 
 #endif // ORION_K2_INDIRECT_STAGE（③：水着色半段归 K2-D，K2-I 用图像载入替换）
 
@@ -2790,6 +2814,7 @@ else if(
                         glassSurface.position,
                         glassWalkExitPosition,
                         glassWalkExitDirection,
+                        glassFaceNormal(payload.state, glassSurface.normal),
                         glassSurface.normal,
                         glassSurface.tint,
                         glassSurface.alpha,
@@ -3635,6 +3660,7 @@ if(rainTopSurfaceCandidate && getOverworldRainStrength() > 0.01)
 }
 #endif
 
+const bool mirrorCandidate = orionMirrorCandidate(dryBaseF0MetalCode, dryBaseRoughness);
 bool bsdfKeepGlossy = true;
 float bsdfGlossyWeightMul = 1.0;
 bool bsdfKeepDiffuseGi = true;
@@ -3665,7 +3691,7 @@ float bsdfGiWeightMul = 1.0;
         cam.giHalfParams.w > 0.5f,
         bsdfWetPossible,
         dryBaseF0MetalCode,
-        max(dryBaseRoughness, 0.05),
+        dryBaseRoughness,
         bsdfDryPbr2Strength);
     const bool bsdfGlossyCandidate =
         (cam.ssHybridParams.z >= 0.5f) &&
@@ -4016,7 +4042,16 @@ ptLandingLoadGlossyExtra(
     k2GlossyExtra,
     k2SpecHitDistFromLanding
 );
-rrSpecularHitDistance = k2SpecHitDistFromLanding;
+// A negative landing distance tags this sample's opaque PSR handoff.
+rrSpecularHitDistance = abs(k2SpecHitDistFromLanding);
+if(s == 0 && !k2HasGlassHandoff && k2SpecHitDistFromLanding < 0.0)
+{
+    uint idx = ptLandingRecordIndex(uint(pixelCoord.y) * uint(size.x) + uint(pixelCoord.x), s);
+    rrNormalRoughness = glassHandoffRecords[idx].a;
+    rrDiffuseAlbedo = glassHandoffRecords[idx].b.rgb;
+    rrSpecularAlbedo = glassHandoffRecords[idx].c.rgb;
+    rrPsrTravel = glassHandoffRecords[idx].b.w;
+}
 const vec3 directLight = k2DirectFromImage.rgb;
 const vec3 localDirectLight = vec3(0.0);
 const vec3 localSecondaryLight = vec3(0.0);
@@ -4071,6 +4106,12 @@ float g2bPrimaryMixtureWeight =
 //    也拿不到方向（bounceDir 保持零向量）⇒ traceRay 方向为零 ⇒ 静默变黑。
 bool prepareDiffuseGI =
     rtLodDiffuseGiEnabled && bsdfKeepDiffuseGi;
+#ifdef ORION_K2_INDIRECT_TRACE_ONLY
+uvec2 guideTrainingKeys = uvec2(0u);
+bool guideBorrowed = false;
+float guideProbability = 0.0;
+float guideKeep = 1.0;
+#endif
 
 #if defined(ORION_K2_INDIRECT_TRACE_ONLY) && ORION_APERTURE_MIS
 bool apertureGuided=false, aperturePath=false;
@@ -4093,6 +4134,28 @@ if(prepareDiffuseGI)
        !rrParticlePixel && cam.giHalfParams.x==0.0)
         apertureGuided=apertureSample(hitPos+normal*0.001,normalize(normal),
             uvec2(pixelCoord),s,bounceDir,g2bPrimaryMixtureWeight,aperturePath,apertureBlock);
+#endif
+#ifdef ORION_K2_INDIRECT_TRACE_ONLY
+    if(cam.rtSampleParams.z >= 1.0 && vptPixelActive && rtLodDistance < 32.0 &&
+       matId < 0.2 && !k2HasGlassHandoff && !primaryHandPixel && !rrParticlePixel
+#if ORION_APERTURE_MIS
+       && !apertureGuided
+#endif
+    )
+    {
+        uvec3 keys = guideKeys(hitPos, primaryGeometricNormal);
+        guideTrainingKeys = keys.xy;
+        guideProbability = guideSample(keys, normalize(normal), uvec2(pixelCoord), uint(s),
+                    giBn, bounceDir, g2bPrimaryMixtureWeight, guideBorrowed,
+                    rtLodDistance, guideKeep);
+        if(guideKeep == 0.0)
+        {
+            // Compose still consumes this slot. Publish a zero sample rather
+            // than leaving a stale texel. Other SPP samples retain their sum.
+            k2iGiTraceAny = true;
+            continue;
+        }
+    }
 #endif
 }
 else
@@ -6515,6 +6578,7 @@ if(cam.giHalfParams.w > 0.5f)
     }
 }
 
+if(mirrorCandidate) glossySampleLevel = 0;
 if(glossySampleLevel == 1)
 {
     runGlossyRT =
@@ -6589,7 +6653,7 @@ else
 #define VPT_SPARSE_GLOSSY 0
 #endif
 #if VPT_SPARSE_GLOSSY
-if(!vptPixelActive)
+if(!vptPixelActive && !mirrorCandidate)
 {
     runGlossyRT = false;
 }
@@ -6637,40 +6701,49 @@ if(runGlossyRT)
     // [14] 光泽反射求值（每像素最多一次；真正的那根光线在本块之后才发）。
     perfRayStatAdd(14u, 1u);
 
-    vec2 glossyBn = vec2(
-        glassBlueNoiseSample(uvec2(pixelCoord), cam.frameCount, 41u),
-        glassBlueNoiseSample(uvec2(pixelCoord), cam.frameCount, 42u)
-    );
-#if ORION_ANISOTROPIC_GGX
-    glossyAniso = computeSurfaceAnisotropy(
-        metallic,
-        roughness,
-        max(materialF0.r, max(materialF0.g, materialF0.b)),
-        primaryLabPbrPorosity);
-    if(glossyAniso > 0.05)
+    // Use the same deterministic direction as mirror continuation. Allow
+    // residual specular AA from quantized flat normals, but respect weather.
+    if(mirrorCandidate && roughness <= 0.05)
     {
-        buildAxisAlignedTangentFrame(glossyRayNormal, glossyAnisoT, glossyAnisoB);
-        computeAnisoRoughnessAlphas(roughness, glossyAniso, glossyAx, glossyAy);
-        glossyH = sampleGGXVNDFAniso(
-            glossyRayNormal,
-            glossyAnisoT,
-            glossyAnisoB,
-            V,
-            glossyAx,
-            glossyAy,
-            glossyBn
-        );
+        glossyH = glossyRayNormal;
     }
     else
-#endif
     {
-        glossyH =
-            sampleGGXVNDF(
+        vec2 glossyBn = vec2(
+            glassBlueNoiseSample(uvec2(pixelCoord), cam.frameCount, 41u),
+            glassBlueNoiseSample(uvec2(pixelCoord), cam.frameCount, 42u)
+        );
+#if ORION_ANISOTROPIC_GGX
+        glossyAniso = computeSurfaceAnisotropy(
+            metallic,
+            roughness,
+            max(materialF0.r, max(materialF0.g, materialF0.b)),
+            primaryLabPbrPorosity);
+        if(glossyAniso > 0.05)
+        {
+            buildAxisAlignedTangentFrame(glossyRayNormal, glossyAnisoT, glossyAnisoB);
+            computeAnisoRoughnessAlphas(roughness, glossyAniso, glossyAx, glossyAy);
+            glossyH = sampleGGXVNDFAniso(
                 glossyRayNormal,
+                glossyAnisoT,
+                glossyAnisoB,
                 V,
-                roughness,
+                glossyAx,
+                glossyAy,
                 glossyBn
             );
+        }
+        else
+#endif
+        {
+            glossyH =
+                sampleGGXVNDF(
+                    glossyRayNormal,
+                    V,
+                    roughness,
+                    glossyBn
+                );
+        }
     }
 
     glossyDir =
@@ -6793,6 +6866,14 @@ if(
         (glossyG / max(glossyG1V, 1.0e-5));
 
 
+    bool trackMirror = mirrorCandidate && roughness <= 0.05 &&
+        matId < 0.2 && !primaryHandPixel && !rrParticlePixel &&
+        !rrTransparentReceiverGuideValid && rrDeltaCrossedFlag < 0.5;
+#ifdef ORION_K2_TRANSPORT
+    trackMirror = trackMirror && !k2HasGlassHandoff;
+#endif
+    vec4 psrNR, psrDiffuse;
+    vec3 psrSpec;
     vec3 incomingGlossyRadiance =
         tracePrimaryGlossyReflectionRadiance(
             hitPos,
@@ -6802,8 +6883,16 @@ if(
             sunDir,
             roughness,
             seed,
-            glossySpecularHitDistance
+            glossySpecularHitDistance,
+            trackMirror, normalize(glossyRayNormal), psrNR, psrDiffuse, psrSpec
         );
+    if(s == 0 && psrDiffuse.w > 0.0)
+    {
+        rrPsrTravel = psrDiffuse.w;
+        rrNormalRoughness = psrNR;
+        rrDiffuseAlbedo = clamp(psrDiffuse.rgb * glossyWeight, 0.0, 1.0);
+        rrSpecularAlbedo = clamp(psrSpec * glossyWeight, 0.0, 1.0);
+    }
 
     // 当主光追镜面射线在视距边缘未命中 TLAS 时，利用 LOD 光栅 G-Buffer 做 6 步快速投影 SSR
 #if !defined(ORION_K2_LOC_GLOSSY_ONLY) && !defined(ORION_K2_DIRECT_SUN_STAGE_B) && !defined(ORION_K2_LOC_NEE_ONLY) && !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !SHARC_UPDATE && !defined(ORION_K2_DIRECT_SUN_STAGE_A) && !defined(ORION_K1_GLASS_ONLY)
@@ -6913,6 +7002,18 @@ if(s == 0 && matId <= 0.5)
         glossySpecularHitDistance;
 #endif
 }
+#if defined(ORION_K2_DIRECT_STAGE) || defined(ORION_K2_DIRECT_LOCAL_STAGE)
+if(s == 0 && rrPsrTravel > 0.0 && !k2HasGlassHandoff)
+{
+    // Binding 110 is unused by opaque samples. Only the glossy producer
+    // writes here, and the landing tag prevents reuse of stale records.
+    uint idx = ptLandingRecordIndex(uint(pixelCoord.y) * uint(size.x) + uint(pixelCoord.x), s);
+    glassHandoffRecords[idx].a = rrNormalRoughness;
+    glassHandoffRecords[idx].b = vec4(rrDiffuseAlbedo, rrPsrTravel);
+    glassHandoffRecords[idx].c = vec4(rrSpecularAlbedo, 0.0);
+    rrSpecularHitDistance = -rrSpecularHitDistance;
+}
+#endif
 #endif // ORION_K2_INDIRECT_STAGE（③：水面太阳/镜面/spec guide 快照归 K2-D）
 
 #ifdef ORION_K2_DIRECT_STAGE
@@ -9387,6 +9488,7 @@ currentDir =
 #else
 vec4 rawTrace=vec4(0.0);
 if(runDiffuseGI) rawTrace=imageLoad(k2GiTraceImage,pixelCoord);
+guideDebugTag = rawTrace.a;
 #if ORION_APERTURE_HISTORY && ORION_APERTURE_MIS
 if(SAMPLES_PER_FRAME==1 && !giTemporalEnabled() && rtLodDistance<32.0 &&
    matId<0.2 && !k2HasGlassHandoff && !primaryHandPixel && !rrParticlePixel)
@@ -9404,7 +9506,20 @@ if(apertureGuided && runDiffuseGI && SAMPLES_PER_FRAME==1 && !giTemporalEnabled(
     apertureTraceTag=float(2u+2u*holeKey+(aperturePath?1u:0u));
 }
 #endif
-k2iGiTraceAccum += indirectLight;
+#if ORION_APERTURE_MIS
+if(cam.rtSampleParams.z == 2.0 && apertureGuided && apertureTraceTag == 1.0)
+    apertureTraceTag = -3.0;
+#endif
+if(guideTrainingKeys.x != 0u && runDiffuseGI && giBounceLimit > 0)
+{
+    guideLearn(guideTrainingKeys, uvec2(pixelCoord), uint(s), bounceDir, indirectLight,
+               rtLodDistance, guideProbability);
+    // Negative alpha is disjoint from the positive aperture history IDs.
+    if(cam.rtSampleParams.z == 2.0) apertureTraceTag = (guideBorrowed ? -4.0 : -1.0) - guideProbability;
+}
+// Compensate once after training so the cache sees unthinned samples.
+// Avoid changing path throughput, SHaRC, bounce roulette or direct lighting.
+k2iGiTraceAccum += indirectLight / guideKeep;
 k2iGiTraceAny = true;
 continue;
 #elif (defined(ORION_K2_INDIRECT_STAGE) || defined(ORION_K2_DIRECT_LOCAL_STAGE)) && !SHARC_UPDATE && !defined(ORION_K2_INDIRECT_COMPOSE_ONLY)
@@ -9640,7 +9755,7 @@ const float sparseSunScale = 1.0;
 // 反射项的 1/rate 补偿：只有它真的被稀疏（VPT_SPARSE_GLOSSY=1）时才该乘。
 // 默认（0）反射逐像素满采样，乘了就是整屏镜面偏亮 1/rate 倍。
 #if VPT_SPARSE_GLOSSY
-const float sparseGlossyScale = sparseIndirectTermScale;
+const float sparseGlossyScale = mirrorCandidate ? 1.0 : sparseIndirectTermScale;
 #else
 const float sparseGlossyScale = 1.0;
 #endif
@@ -10046,7 +10161,6 @@ nrdDiffuseLit += ambientLight;
 #if defined(ORION_LOCAL_SSS_GLSL) && (defined(ORION_K2I_COMPOSE_COMPUTE) || defined(ORION_K2_INDIRECT_COMPOSE_ONLY))
             vec3 volSssScatter = vec3(0.0);
             uint volSssProf = 0u;
-            uint volSssFlags = 0u;
             if(k2GlassHandoff.a.w >= 1.0 && k2GlassHandoff.a.w < 2.0 && camToGlassDist < 40.0)
             {
                 uint gFlags = floatBitsToUint(k2GlassHandoff.a.w);
@@ -10065,7 +10179,6 @@ nrdDiffuseLit += ambientLight;
                     );
                     sampleColor += volSssScatter;
                     volSssProf = gProf;
-                    volSssFlags = gFlags;
                 }
             }
 #endif
@@ -10117,8 +10230,11 @@ nrdDiffuseLit += ambientLight;
                     // 1) Include scattering medium albedo so DLSS-RR does not demodulate bright
                     //    volumetric SSS by tiny refracted-background albedo (bg * tpClamp).
                     // 2) Smooth refracted background normal/roughness seams where volumetric SSS glows.
-                    // 3) Restore front-block MV (preserved from K1-Primary in ptLandingRecords.b.z)
-                    //    and smooth block depth when K1-Glass wrote far background virtualPos.
+                    // 2026-12-18 实机回归红线（性能优化交接 §89）：保留 K1 的深度和运动矢量。
+                    // 不要用 volDist/volClip 重写 depthImage。Probe 09/13 出现固定斜纹，12/14 干净。
+                    // 不要把 ptLandingRecords[].b.z 的 frontMv 写回 dlssMotionImage。
+                    // 前表面与透射背景的视差不同。完整效果下撤销这次覆盖后，背景不再抖动、模糊。
+                    // 此处仅调整材质引导，保留 K1 折射和反射运动矢量。
                     const float volSubW = getTransparentProfileSubsurfaceWeight(int(volSssProf)) * sssDistanceWeight(camToGlassDist);
                     const vec3 volRemoved = clamp(vec3(1.0) - tpClamp, vec3(0.10), vec3(0.90));
                     const vec3 volAlbedo = sssChromaTint(volSssProf + 3u, mix(tpClamp, vec3(1.0), 0.22)) * volRemoved;
@@ -10135,28 +10251,6 @@ nrdDiffuseLit += ambientLight;
                             : (-k2CamWorldDir);
                         const float volR = mix(rrNormalRoughness.w, 0.90, volGuideW);
                         rrNormalRoughness = vec4(volN, volR);
-                    }
-
-                    if((volSssFlags & 1u) == 0u)
-                    {
-                        const float volDist = max(camToGlassDist - min(0.35, camToGlassDist * 0.35), 0.05);
-                        const vec3 volPos = k2CamOrigin + k2CamWorldDir * volDist;
-                        const vec4 volClip = projectionMatrix * (viewMatrix * vec4(volPos, 1.0));
-                        if(volClip.w > 1.0e-6)
-                        {
-                            imageStore(depthImage, pixelCoord,
-                                vec4(clamp(volClip.z / volClip.w, 0.0, 1.0), 0.0, 0.0, 0.0));
-                        }
-                        if(cam.perfAblationStage.z != 0u)
-                        {
-                            const uint frontIdx = ptLandingRecordIndex(
-                                uint(pixelCoord.y) * uint(size.x) + uint(pixelCoord.x), 0);
-                            const vec2 frontMv = unpackHalf2x16(ptLandingRecords[frontIdx].b.z);
-                            if(!any(isnan(frontMv)) && !any(isinf(frontMv)))
-                            {
-                                imageStore(dlssMotionImage, pixelCoord, vec4(frontMv, 0.0, 1.0));
-                            }
-                        }
                     }
                 }
 #endif
@@ -10396,7 +10490,7 @@ imageStore(
     pixelCoord,
     vec4(
         rrSpecularAlbedo,
-        1.0
+        rrPsrTravel > 0.0 ? -rrPsrTravel : 1.0
     )
 );
 
@@ -10598,7 +10692,8 @@ if (dhFarModeRequested == 16 && dhFarFieldOurs > 0.5) {
 
         // 3) 真实投射阴影：近场 TLAS 实体投影到 LOD + LOD 投影空间太阳射线阴影（端点一次投影、步进零矩阵乘）
         float lodSunVis = 1.0;
-        if (!lodIsNether && lodSunDir.y > 0.015 && dot(lodN, lodSunDir) > 0.01) {
+        bool lodHorizonSun = lodIsOverworld && getTimeDrivenSunElevation() >= 0.0;
+        if (!lodIsNether && (lodSunDir.y > 0.015 || lodHorizonSun) && dot(lodN, lodSunDir) > 0.01) {
             if (lodDist < 220.0) {
                 rayQueryEXT lodSunQuery;
                 rayQueryInitializeEXT(
@@ -11726,6 +11821,20 @@ if(cam.waterSimState.w != 0u && abs(cam.weatherParams.z - 1.0) < 0.25)
 if(dbgGlassHistoryProbeWanted && dbgGlassHistoryProbe.x >= 0.0)
 {
     currentColor = dbgGlassHistoryProbe;
+}
+#endif
+
+#ifdef ORION_K2_INDIRECT_COMPOSE_ONLY
+// Replace display colour only, after learning and GI history updates.
+if(cam.rtSampleParams.z == 2.0 && guideDebugTag != 0.0)
+{
+    float strength = clamp((-guideDebugTag-1.0)/0.6, 0.0, 1.0);
+    currentColor = (guideDebugTag > 1.5 || guideDebugTag == -3.0) ? vec3(0.55,0.06,0.75)
+                : guideDebugTag <= -4.0 ? vec3(0.0,0.7,0.95)
+                : guideDebugTag > 0.0 ? vec3(0.04)
+                : strength == 0.0 ? vec3(0.01,0.05,0.65)
+                : mix(vec3(0.0,0.65,0.12),vec3(1.0,0.42,0.0),strength);
+    nrdPixelSplittable = false;
 }
 #endif
 

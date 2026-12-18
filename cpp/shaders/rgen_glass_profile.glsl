@@ -370,27 +370,55 @@ vec3 applyLocalGlassTint(vec3 radiance, vec3 transmittance)
 
     return glassApplyStainedTint(radiance, transmittance);
 }
-float sssBoxExit(vec3 p,vec3 l,vec3 cell,out vec3 face)
-{
-    vec3 v=mix(l,vec3(1e-7),lessThan(abs(l),vec3(1e-7)));
-    vec3 d=(cell+step(vec3(0),v)-p)/v;
-    vec3 m=mix(d,vec3(1e6),lessThan(abs(l),vec3(1e-7)));
-    face=m.x<=min(m.y,m.z)?vec3(sign(v.x),0,0):
-         m.y<=m.z?vec3(0,sign(v.y),0):vec3(0,0,sign(v.z));
-    return max(0.0,min(m.x,min(m.y,m.z)));
-}
-
 bool sssDenseVolume(uint word)
 {
     uint tag=word>>27u;
     return (word&63u)==2u && tag>=3u && tag<=5u;
 }
 
-// Inspect the adjacent voxel only. Optical absorption and refraction still
-// use the original full path through the medium.
-bool sssVolumeContinues(vec3 p,vec3 l)
+// Walk only contiguous cells of the same optical class. Use distances
+// from the original point so crossing a seam introduces no bias per cell.
+// volumeTag is profile+1 for ice/slime/honey, zero for opaque SSS.
+bool sssMatchingCell(uint w,uint id,uint volumeTag)
 {
-    vec3 face;
-    float d=sssBoxExit(p,l,floor(p),face);
-    return sssDenseVolume(vliReadSourceVoxel(ivec3(floor(p+l*(d+0.004)))));
+    if(volumeTag!=0u) return sssDenseVolume(w) && (w>>27u)==volumeTag;
+    // No material identity for generic LabPBR (10). Never join arbitrary walls.
+    return id>=1u && id<=7u && (w&63u)==1u && ((w>>6u)&31u)==id;
+}
+
+float sssMediumDepth(vec3 p,vec3 l,ivec3 cell,uint id,uint volumeTag,
+                     ivec3 lampCell,bool hasLampCell,float limit,out bool blocked)
+{
+    blocked=false;
+    vec3 stride=1.0/max(abs(l),vec3(1e-7));
+    vec3 plane=vec3(cell)+step(vec3(0),l);
+    vec3 t=mix((plane-p)*sign(l)*stride,vec3(1e6),lessThan(abs(l),vec3(1e-7)));
+    ivec3 stepDir=ivec3(sign(l));
+    for(int i=0;i<12;++i)
+    {
+        float d=min(t.x,min(t.y,t.z));
+        if(d>=limit) return limit;
+        // Advance tied axes together; a corner is not a layer of material.
+        ivec3 axes=ivec3(lessThanEqual(t,vec3(d+1e-5)));
+        cell+=axes*stepDir;
+        if(hasLampCell && all(equal(cell,lampCell))) return max(d,0.0);
+        uint w=vliReadSourceVoxel(cell);
+        if(!sssMatchingCell(w,id,volumeTag))
+        {
+            blocked=(w&3u)==1u || sssDenseVolume(w);
+            return max(d,0.0);
+        }
+        t+=vec3(axes)*stride;
+    }
+    blocked=true;
+    return limit;
+}
+
+float sssVolumeFade(vec3 p,vec3 l,uint profile)
+{
+    bool blocked;
+    float d=sssMediumDepth(p,l,ivec3(floor(p)),0u,profile+1u,ivec3(0),false,5.5,blocked);
+    if(blocked) return 0.0;
+    // Preserve a thin sheet and attenuate continuously across thicker stacks.
+    return exp(-1.3*max(d-0.8,0.0))*(1.0-smoothstep(4.0,5.5,d));
 }

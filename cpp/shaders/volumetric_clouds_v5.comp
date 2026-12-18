@@ -40,6 +40,10 @@ layout(set = 0, binding = 37) uniform sampler2D dynamicProfile2dTex;
 #include "terrain_height.glsl"
 #define NC_MARCH_WEATHER_REUSE 1
 #define NC_MARCH_DENSITY_PRECOMPUTE 1
+// V5 march only. Other consumers keep their own density and cache paths.
+#define NC_MARCH_LAZY_CLIP 1
+#define NC_MARCH_FIXED_OCTAVES 1
+#define NC_MARCH_ZERO_FADE 1
 #include "cloud_neural_core.glsl"
 
 const float V4_EMPTY = 1000000.0;
@@ -745,6 +749,19 @@ void main()
                 }
                 float farStepMul = dynamicCloudModeActive() ? mix(1.0, 1.55, smoothstep(10000.0, 28000.0, absDist)) : 1.0;
                 float dt = inCloud ? (dtFine * farStepMul) : dtCoarse;
+#ifndef CLOUD_MARCH_INTERIOR_OPT
+#define CLOUD_MARCH_INTERIOR_OPT 1
+#endif
+#if CLOUD_MARCH_INTERIOR_OPT
+                // Keep the first refined interval and gaps at full density.
+                // Integrate with the actual step, including the shell's last partial step.
+                if(inCloud && emptyFine == 0 && dist >= fineUntilDist && transmittance < 0.80)
+                {
+                    float covered = 1.0 - smoothstep(0.12, 0.80, transmittance);
+                    float boost = mix(0.18, 0.42, smoothstep(1200.0, 7000.0, absDist));
+                    dt = min(dt * (1.0 + boost * covered), totalDist - dist);
+                }
+#endif
 
                 // Interval-midpoint sampling (zero asymmetric step bias)
                 float sampleDist = absDist + 0.5 * dt;

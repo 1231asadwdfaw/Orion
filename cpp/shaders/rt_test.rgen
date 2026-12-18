@@ -364,7 +364,11 @@ struct CompactSlotHeader
     uint pad1;
 };
 
-layout(std430, binding = 100, set = 0) readonly buffer K2iSparseCompactSSBO
+layout(std430, binding = 100, set = 0)
+#ifndef ORION_K2_INDIRECT_TRACE_ONLY
+readonly
+#endif
+buffer K2iSparseCompactSSBO
 {
     CompactSlotHeader headers[6];
     uint activeCoords[];
@@ -486,6 +490,7 @@ uniform sampler2D sunShadowMapNear;
 layout(binding = 76, set = 0, std430) readonly buffer GlassBlueNoiseBuffer
 {
     uint words[64u * 128u * 128u / 4u];
+    uint foamWords[450u * 450u / 4u];
 } glassBlueNoise;
 
 vec2 glassBlueNoiseR2(uint index)
@@ -887,6 +892,7 @@ ivec2 rtLaunchSize()
 // 2026-10-31：本地光源档案表（每档自带色温/发射色、满级亮度、基础传播距离）。
 // 与 rt_vpt_irradiance.comp、volumetric_fog.glsl 共用同一份，避免多处调色板漂移。
 #include "local_light_profile.glsl"
+#include "local_bevel_sampling.glsl"
 #include "guide_filter.glsl"
 
 // =====================================================
@@ -2640,11 +2646,16 @@ uint vptFaceIndexFromBlockFaceNormal(vec3 normal)
 // is not resident or the voxel is not solid, so interpolating callers can
 // renormalise over the samples that do exist instead of treating an unloaded
 // page as black -- that would draw seams along Section borders.
-bool vptBakedFaceSample(ivec3 block, uint dirIndex, out vec3 value)
+uint vptFacePage(ivec3 sectionCoord)
 {
-    ivec3 sectionCoord = vliSectionCoord(block);
     uint pageIndex;
-    if(!vliLookupSectionPage(sectionCoord, pageIndex))
+    if(!vliLookupSectionPage(sectionCoord, pageIndex)) return 0xffffffffu;
+    return pageIndex;
+}
+
+bool vptBakedFaceSample(ivec3 block, uint dirIndex, uint pageIndex, out vec3 value)
+{
+    if(pageIndex == 0xffffffffu)
     {
         value = vec3(0.0);
         return false;
@@ -2751,7 +2762,11 @@ vec3 evaluateVPTExactFaceDirectLighting(
     // 2026-10-01：接收面自身那一份缓存样本，用作"邻块无效"时的兜底值。
     // 见下面的 VPT_EXACT_FACE_CONTINUOUS。
     vec3 ownSample = vec3(0.0);
-    bool hasOwnSample = vptBakedFaceSample(block, dirIndex, ownSample);
+    // The page table and face data are immutable throughout the dispatch.
+    // Reuse missing pages too, keeping tap order and cross-section lookups.
+    ivec3 ownSection = vliSectionCoord(block);
+    uint ownPage = vptFacePage(ownSection);
+    bool hasOwnSample = vptBakedFaceSample(block, dirIndex, ownPage, ownSample);
     for(int i = 0; i < 4; ++i)
     {
         float weightU = (i & 1) == 0 ? (1.0 - fracU) : fracU;
@@ -2767,8 +2782,17 @@ vec3 evaluateVPTExactFaceDirectLighting(
             cell += stepV;
         }
 
-        vec3 bakedSample;
-        if(vptBakedFaceSample(cell, dirIndex, bakedSample))
+        vec3 bakedSample = ownSample;
+        bool validSample = hasOwnSample;
+        if(any(notEqual(cell, block)))
+        {
+            ivec3 section = vliSectionCoord(cell);
+            uint page = ownPage;
+            if(any(notEqual(section, ownSection)))
+                page = vptFacePage(section);
+            validSample = vptBakedFaceSample(cell, dirIndex, page, bakedSample);
+        }
+        if(validSample)
         {
             sum += bakedSample * weight;
             totalWeight += weight;
@@ -2796,13 +2820,12 @@ vec3 evaluateVPTExactFaceDirectLighting(
     if(totalWeight <= 0.0)
     {
         // Every neighbour was absent: fall back to the receiver's own face.
-        vec3 own;
-        if(!vptBakedFaceSample(block, dirIndex, own))
+        if(!hasOwnSample)
         {
             return vec3(0.0);
         }
         return vptExactFaceDirectReadout(
-            own * max(hitAlbedo, vec3(0.0)) * VPT_EXACT_FACE_DIFFUSE_SCALE
+            ownSample * max(hitAlbedo, vec3(0.0)) * VPT_EXACT_FACE_DIFFUSE_SCALE
         );
     }
 
@@ -3791,9 +3814,11 @@ vec3 vptSampleLocalEmitterPoint(
     ivec3 emitterBlock,
     uint typeCode,
     vec3 hitPos,
-    inout uint rngState
+    inout uint rngState,
+    out int faceAxis
 )
 {
+    faceAxis = -1;
     const vec3 bMin = vec3(emitterBlock);
 #if VPT_LOCAL_EMITTER_SHAPE_SHADOW
     const bool useShapeShadowSample =
@@ -3928,12 +3953,16 @@ vec3 vptSampleLocalEmitterPoint(
 
     vec2 uv = vec2(rand(rngState), rand(rngState)) * 0.960 + vec2(0.020);
 #if VPT_LOCAL_EMITTER_SHAPE_SHADOW
-    float faceCoord = useShapeShadowSample
-        ? (selectedSign > 0.0 ? 0.91 : 0.09)
-        : (selectedSign > 0.0 ? 0.998 : 0.002);
+    // Full block lamps are sampled on their actual face. A 0.09 inset
+    // misidentified the outer UV strip as a side face in the angular PDF,
+    // rejecting valid samples next to a solid neighbour. Keep enough depth
+    // to include the face in the shape query (tMax = segLen - 0.002).
+    float inset = useShapeShadowSample ? 0.008 : 0.002;
+    float faceCoord = selectedSign > 0.0 ? 1.0 - inset : inset;
 #else
     float faceCoord = selectedSign > 0.0 ? 0.998 : 0.002;
 #endif
+    faceAxis = selectedAxis;
     vec3 localPos = vec3(0.0);
     if(selectedAxis == 0)
     {
@@ -4145,6 +4174,7 @@ vec3 evaluateVPTDirectLightReservoirTail(
     float initialW,
     float initialProxyTarget,
     vec3 currentSample,
+    int currentFaceAxis,
     uint currentEmission,
     uint currentTypeCode,
     bool shadingActive,
@@ -4784,6 +4814,7 @@ vec3 evaluateVPTRISDirectLightingSingle(
 #endif
 
     vec3 selectedContribution = vec3(0.0);
+    int selectedFaceAxis = -1;
     vec3 selectedSample = vec3(0.0);
     ivec3 selectedBlock = ivec3(0);
     // 灯的持久身份（WRS 历史只存世界坐标/发射强度/类型，不存临时索引）。
@@ -5461,7 +5492,7 @@ vec3 evaluateVPTRISDirectLightingSingle(
             max(effectiveProposalCount * selectedProxyTarget, 1.0e-6);
 #if VPT_LOCAL_SHAPE_SAMPLING
         selectedSample = vptSampleLocalEmitterPoint(
-            selectedBlock, selectedTypeCode, hitPos, rngState
+            selectedBlock, selectedTypeCode, hitPos, rngState, selectedFaceAxis
         );
 #else
         vec3 selCenter = vec3(selectedBlock) + vec3(0.5);
@@ -5500,6 +5531,7 @@ vec3 evaluateVPTRISDirectLightingSingle(
             initialW,
             selectedProxyTarget,
             selectedSample,
+            selectedFaceAxis,
             selectedEmission,
             selectedTypeCode,
             shadingActive,
@@ -9240,6 +9272,7 @@ vec3 evaluateVPTDirectLightReservoirTail(
     float initialW,
     float initialProxyTarget,
     vec3 currentSample,
+    int currentFaceAxis,
     uint currentEmission,
     uint currentTypeCode,
     bool shadingActive,
@@ -9269,14 +9302,16 @@ vec3 evaluateVPTDirectLightReservoirTail(
     vec3 receiverNormal = geometricFaceKnown
         ? normalize(geometricFaceRecovered)
         : N;
-    const float receiverPositionEpsilon =
-        vptJitterCompensatedPositionEpsilon(hitPos);
+    const bool bevel = !waterColumnReceiver && geometricFaceKnown &&
+        localRoughMetalBevel(metallic, roughness, N, receiverNormal);
+    const float receiverPositionEpsilon = min(vptJitterCompensatedPositionEpsilon(hitPos),
+        bevel ? LOCAL_BEVEL_REUSE_RADIUS : 1.0e30);
     const vec3 camPos =
         (cam.viewInverse * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
     const float receiverPlaneEpsilon =
         clamp(0.015 * length(camPos - hitPos), 0.05, 0.25);
 
-    // Scheme B Step 1: test initial proposal visibility BEFORE temporal Pairwise MIS (at most 1 ray/px).
+    // Test visibility before temporal MIS. Only rough metal bevels pair face samples.
     float qM = shadingActive ? 1.0 : 0.0;
     float qTargetPdf = 0.0;
     float qW = 0.0;
@@ -9297,10 +9332,30 @@ vec3 evaluateVPTDirectLightReservoirTail(
             currentTypeCode,
             receiverNormal
         );
-        if(max(initTrans.r, max(initTrans.g, initTrans.b)) > 0.0)
+        bool visible = any(greaterThan(initTrans, vec3(0.0)));
+        float visibleFraction = visible ? 1.0 : 0.0;
+        if(bevel && currentFaceAxis >= 0)
+        {
+            // Broville: a slab masks part of a ceiling lamp. Pair opposite
+            // UVs before storing visibility so a single binary test does not
+            // turn its penumbra into a hard edge. The proxy is per emitter.
+            vec3 other = localOppositeFaceSample(currentSample, currentFaceAxis);
+            vec3 otherTrans = vptLocalEmitterSampleTransmittance(
+                hitPos, other, currentTypeCode, receiverNormal);
+            bool otherVisible = any(greaterThan(otherTrans, vec3(0.0)));
+            visibleFraction = 0.5 * (float(visible) + float(otherVisible));
+            // Uniform among visible samples. Keep its own glass tint and
+            // direction together, and account for a masked half exactly once.
+            if(otherVisible && (!visible || rand(rngState) < 0.5))
+            {
+                qSample = other;
+                initTrans = otherTrans;
+            }
+        }
+        if(visibleFraction > 0.0)
         {
             qTargetPdf = initialProxyTarget;
-            qW = initialW;
+            qW = initialW * visibleFraction;
             qTrans = initTrans;
         }
     }
@@ -9398,7 +9453,7 @@ vec3 evaluateVPTDirectLightReservoirTail(
             vec3 histNorm = normalize(hist.reservoirNormalAndPadding.xyz);
             qTargetAtHist = vptLocalEmitterProxyTarget(
                 hist.normalAndPadding.xyz,
-                histNorm,
+                bevel ? N : histNorm,
                 viewDir, albedoLuma, specProxyGain,
                 waterColumnReceiver, true, histNorm,
                 qCenter, qEmission, qTypeCode

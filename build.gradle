@@ -278,10 +278,6 @@ tasks.named("jar") {
 // 不再手工维护白名单（旧白名单缺 fog_froxel_* / volumetric_clouds_v5 / uds/*.bin 等
 // 78 个运行时文件 ⇒ distZip 缺文件导致 fog/cloud/UDS 初始化回退或报 "Failed shader"）。
 // 排除备份 (.bak*) 与隐藏文件；保留 uds/ 等子目录相对路径。
-// Keep optional local cloud data available in development only.
-tasks.withType(Jar).configureEach {
-	exclude "shaders/uds/**", "shaders/cloud_weather_nubis_512.rgba8"
-}
 def rtxRuntimeShaderFiles = []
 def rtxShaderRoot = file("src/main/resources/shaders")
 rtxShaderRoot.eachFileRecurse { f ->
@@ -338,7 +334,6 @@ tasks.register("distZip", Zip) {
 
 	from(rtxShaderSrc) {
 		include rtxRuntimeShaderFiles
-		exclude "uds/**", "cloud_weather_nubis_512.rgba8"
 		into "shaders"
 	}
 

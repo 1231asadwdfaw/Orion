@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "underwater_jitter.glsl"
 
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -197,7 +198,9 @@ void main()
     float previousViewZ = nearPlane;
 
     // 2026-11-09 P3：逐像素 + 逐帧的步进相位偏移（见 volStepJitter 注释）。
-    const float stepJitter = volStepJitter(blockCenter, cam.frameCount);
+    const float stepJitter = underwater
+        ? waterMarchJitter(pixel / downscale, cam.frameCount)
+        : volStepJitter(blockCenter, cam.frameCount);
 
     for(int step = 1; step <= stepCount; ++step)
     {

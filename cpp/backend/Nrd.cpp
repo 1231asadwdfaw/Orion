@@ -4348,7 +4348,7 @@ void createRRGuideRelaxResources()
         return;
     }
 
-    VkDescriptorSetLayoutBinding bindings[12]{};
+    VkDescriptorSetLayoutBinding bindings[14]{};
     for(uint32_t i = 0u; i < 5u; ++i)
     {
         bindings[i] = { i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
@@ -4368,16 +4368,18 @@ void createRRGuideRelaxResources()
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     bindings[11] = { 11u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    bindings[12] = { 12u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    bindings[13] = { 13u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     VkDescriptorSetLayoutCreateInfo layoutInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
     };
-    layoutInfo.bindingCount = 12u;
+    layoutInfo.bindingCount = 14u;
     layoutInfo.pBindings = bindings;
     check(vkCreateDescriptorSetLayout(g_device, &layoutInfo, nullptr,
         &g_rrGuideRelaxSetLayout), "rr guide relax set layout failed");
 
     VkDescriptorPoolSize poolSizes[3] = {
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16u },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 20u },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6u },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u }
     };
@@ -4431,7 +4433,7 @@ void createRRGuideRelaxResources()
     vkDestroyShaderModule(g_device, shader, nullptr);
     RTLog("[RRRELAX] cross-delta guide roughness relaxation pipeline created");
 }
-void recordRRGuideRelax(VkCommandBuffer cmd)
+bool recordRRGuideRelax(VkCommandBuffer cmd)
 {
     const bool relaxEnabled = g_rrGuideRelaxEnabled.load();
     // 2026-11-13："远云脱离RR"开关退役，远云 guide 注入不再被它压制
@@ -4503,7 +4505,7 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
 
     if(cmd == VK_NULL_HANDLE)
     {
-        return;
+        return false;
     }
 
     if((!relaxEnabled && !farCloudEnabled && !specMotionEnabled && !fogGuideActive) ||
@@ -4520,12 +4522,12 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
        g_rrSpecularHitDistanceImage == VK_NULL_HANDLE ||
        g_rrSpecularHitDistanceView == VK_NULL_HANDLE ||
        g_cameraUboBuffer == VK_NULL_HANDLE ||
-       !specMotionEnabled ||
+       !specMotionEnabled || !g_rrPsrDepthView || !g_rrPsrMotionView ||
        (farCloudEnabled &&
         g_rrSpecularAlbedoView == VK_NULL_HANDLE))
     {
         emitRRFallbackBarriers();
-        return;
+        return false;
     }
 
     static VkDescriptorSet s_rrGuideRelaxSetAlt = VK_NULL_HANDLE;
@@ -4548,7 +4550,7 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
             g_rrGuideRelaxSet = VK_NULL_HANDLE;
             s_rrGuideRelaxSetAlt = VK_NULL_HANDLE;
             emitRRFallbackBarriers();
-            return;
+            return false;
         }
         g_rrGuideRelaxSet = allocatedSets[0];
         s_rrGuideRelaxSetAlt = allocatedSets[1];
@@ -4636,10 +4638,16 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
         specularMotionInfo.imageView = g_rrSpecularMotionView;
         specularMotionInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-        VkWriteDescriptorSet writes[24]{};
+        VkDescriptorImageInfo psrDepth{ VK_NULL_HANDLE, g_rrPsrDepthView, VK_IMAGE_LAYOUT_GENERAL };
+        VkDescriptorImageInfo psrMotion{ VK_NULL_HANDLE, g_rrPsrMotionView, VK_IMAGE_LAYOUT_GENERAL };
+        VkWriteDescriptorSet writes[28]{};
         uint32_t writeCount = 0u;
         auto fillSet = [&](VkDescriptorSet dst, const VkDescriptorImageInfo* cloudInfo) {
             if(dst == VK_NULL_HANDLE) return;
+            writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                dst, 12u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &psrDepth, nullptr, nullptr };
+            writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                dst, 13u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &psrMotion, nullptr, nullptr };
             for(uint32_t i = 0u; i < 5u; ++i)
             {
                 writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
@@ -4700,7 +4708,7 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
     // 2026-12-10 RR 优化包: 将原先分散的 4 道屏障（Frame slInputBarriers +
     // guide barriers + cloudBarriers + fogBarriers）合并为单次进入屏障与单次出图屏障，
     // 并同步涵盖 g_rtOutputImage / g_rrSpecularMotionImage / g_rrTransparencyHintImage。
-    VkImageMemoryBarrier inBarriers[11]{};
+    VkImageMemoryBarrier inBarriers[13]{};
     uint32_t inCount = 0u;
     auto pushInBar = [&](VkImage img, VkAccessFlags srcAccess, VkAccessFlags dstAccess) {
         if(img == VK_NULL_HANDLE) return;
@@ -4716,6 +4724,12 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
         b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
     };
     const VkAccessFlags rwAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    // Full overwrite every frame. Discard previous RR-only guides after the previous evaluation.
+    for (VkImage output : { g_rrPsrDepthImage, g_rrPsrMotionImage })
+    {
+        pushInBar(output, 0u, VK_ACCESS_SHADER_WRITE_BIT);
+        inBarriers[inCount - 1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
     pushInBar(g_rrNormalRoughnessImage, VK_ACCESS_SHADER_WRITE_BIT, rwAccess);
     pushInBar(g_dlssDepthImage, VK_ACCESS_SHADER_WRITE_BIT, rwAccess);
     pushInBar(g_rrDiffuseAlbedoImage, VK_ACCESS_SHADER_WRITE_BIT, rwAccess);
@@ -4766,7 +4780,7 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
         (g_rrGBufferHeight + 15u) / 16u,
         1u);
 
-    VkImageMemoryBarrier outBarriers[9]{};
+    VkImageMemoryBarrier outBarriers[11]{};
     uint32_t outCount = 0u;
     auto pushOutBar = [&](VkImage img) {
         if(img == VK_NULL_HANDLE) return;
@@ -4789,6 +4803,8 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
     pushOutBar(g_rrSpecularHitDistanceImage);
     pushOutBar(g_motionImage);
     pushOutBar(g_rrSpecularMotionImage);
+    pushOutBar(g_rrPsrDepthImage);
+    pushOutBar(g_rrPsrMotionImage);
     pushOutBar(g_rrTransparencyHintImage);
     vkCmdPipelineBarrier(cmd,
         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
@@ -4797,6 +4813,7 @@ void recordRRGuideRelax(VkCommandBuffer cmd)
             VK_PIPELINE_STAGE_TRANSFER_BIT,
         0u, 0u, nullptr, 0u, nullptr,
         outCount, outBarriers);
+    return true;
 }
 void destroyRRGuideRelaxResources()
 {

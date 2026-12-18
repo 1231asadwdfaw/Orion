@@ -52,7 +52,7 @@ vec4 bilateralGodRay(vec2 uv, float centerDistance)
     {
         for(int x = -1; x <= 1; ++x)
         {
-            if(!upsampling && x != 0 && y != 0)
+            if(!upsampling && cam.waterSimState.w == 0u && x != 0 && y != 0)
             {
                 continue;
             }
@@ -65,6 +65,10 @@ vec4 bilateralGodRay(vec2 uv, float centerDistance)
                 ? VL_UPSAMPLE_DEPTH_SHARPNESS_FAR
                 : VL_UPSAMPLE_DEPTH_SHARPNESS_NEAR;
             float depthWeight = 1.0 / (1.0 + abs(depthDelta) * depthSharpness);
+            // Resolve the stratified water samples in both axes. Keep
+            // scene depth rejection so shafts cannot bleed over the shore.
+            if(cam.waterSimState.w != 0u && !upsampling)
+                depthWeight *= (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
             accum += value * depthWeight;
             weightSum += depthWeight;
         }

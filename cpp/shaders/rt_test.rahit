@@ -33,6 +33,7 @@ uniform image2D glassAlphaBlendLightImage;
 #endif
 
 #include "glass_tint_common.glsl"
+#include "glass_atlas_uv.glsl"
 // LOD / 远场几何的角色表与每柱覆盖位图（binding 19/20）。
 #include "lod_coverage.glsl"
 
@@ -708,10 +709,11 @@ void main() {
     float interpV = v0.v * barycentrics.x + v1.v * barycentrics.y + v2.v * barycentrics.z;
     vec2 texCoord = vec2(interpU, interpV);
 
-    float materialId =
-        v0.materialId * barycentrics.x +
-        v1.materialId * barycentrics.y +
-        v2.materialId * barycentrics.z;
+    // Glass sits exactly on the >= 2.0 threshold. Interpolate differences
+    // so a constant ID survives rounding even when the weights sum to < 1.
+    precise float materialId = v0.materialId +
+        (v1.materialId - v0.materialId) * barycentrics.y +
+        (v2.materialId - v0.materialId) * barycentrics.z;
 
     float voxyAnyHitMarker =
         v0.pad1 * barycentrics.x +
@@ -728,8 +730,10 @@ void main() {
     bool isVoxyAnyHit =
         VOXY_LOD_ENABLE != 0 && (lodInstanceRole() == LOD_ROLE_VOXY_LOD);
 
+    // Glass uses pad2 for connected edges and the flat-window flag.
+    const bool isGlassMaterial = isGlassPaneVertexMaterial(materialId);
     float encodedTextureSlot =
-        isVoxyAnyHit ? 0.0 :
+        (isVoxyAnyHit || isGlassMaterial) ? 0.0 :
         (v0.pad2 * barycentrics.x +
          v1.pad2 * barycentrics.y +
          v2.pad2 * barycentrics.z);
@@ -776,6 +780,15 @@ void main() {
     // =====================================================
     bool transparentPassthrough =
         getRayPurpose(payload.state) == RT_PURPOSE_PASSTHROUGH;
+
+#ifndef GI_GLASS_FULL_COVERAGE
+#define GI_GLASS_FULL_COVERAGE 1
+#endif
+    // Skip atlas reads only when coverage is unconditional and no tint is accumulated.
+    if(GI_GLASS_FULL_COVERAGE != 0 && isGlassMaterial && !isVoxyAnyHit &&
+       !transparentPassthrough && !isPrimaryTransmissionRay(payload.state) &&
+       getRayPurpose(payload.state) != RT_PURPOSE_GLASS_VISIBILITY)
+        return;
 
     // 2026-11-26 Batch AA: parity with rt_test_translucent.rahit — visibility rays
     // clipping water (materialId ~ 1.0) must pass through rather than occluding as solid.
@@ -872,6 +885,14 @@ void main() {
     else
     {
         ivec2 atlasSize = textureSize(blockAtlas, 0);
+        if(isGlassMaterial && !isVoxyAnyHit)
+        {
+            vec2 a = vec2(v0.u, v0.v);
+            vec2 b = vec2(v1.u, v1.v);
+            vec2 c = vec2(v2.u, v2.v);
+            texCoord = glassAtlasUV(texCoord, min(a, min(b, c)), max(a, max(b, c)),
+                                    1.0 / vec2(atlasSize), int(round(v0.pad2)));
+        }
         ivec2 atlasTexel = ivec2(
             clamp(
                 floor(texCoord * vec2(atlasSize)),
@@ -927,9 +948,6 @@ void main() {
     // 只绕过 cutout，后面的可见性（GLASS_VISIBILITY）分支行为不变。
     // A/B：-DGI_GLASS_FULL_COVERAGE=0
     // =====================================================
-#ifndef GI_GLASS_FULL_COVERAGE
-#define GI_GLASS_FULL_COVERAGE 1
-#endif
 
     bool glassFullCoverage =
         GI_GLASS_FULL_COVERAGE != 0 &&
@@ -941,11 +959,11 @@ void main() {
     // "门没渲染"。实测日志已证明捕获链路全对（geometry captured / 贴图正确 / 槽位 28 /
     // 无 slot table full）⇒ 只剩裁切这一环。只对类 7 放行，其余实体/粒子/雨照旧。
     // 类号编码在纹理槽的**小数位**（Java: textureSlot + class/32 ⇒ rchit 用
-    // floor(fract(slot)*32 + 0.5) 解），这里用同一个约定。
+    // 按最近槽位解出有符号偏移，皮肤为 -1）。
     bool uncutoutEntity = false;
     if(entityTextureSlot != 0u)
     {
-        float entityClass = floor(fract(encodedTextureSlot) * 32.0 + 0.5);
+        float entityClass = floor((encodedTextureSlot - float(entityTextureSlot)) * 32.0 + 0.5);
         uncutoutEntity = entityClass > 6.5 && entityClass < 7.5;
     }
     if(!uncutoutEntity && !glassFullCoverage && combinedAlpha < alphaCutoff)

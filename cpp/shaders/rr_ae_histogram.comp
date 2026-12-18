@@ -126,8 +126,7 @@ void main()
     // 16x16 线程组恰好 1:1 映射 256 bins；所有线程同步通过 barrier() 防死锁。
     tileBins[gl_LocalInvocationIndex] = 0u;
 
-    barrier();
-    memoryBarrierShared();
+    barrier(); // Includes acquire/release for workgroup memory.
 
     ivec2 size = imageSize(rrOutputImage);
     ivec2 p = ivec2(gl_GlobalInvocationID.xy) * 2;
@@ -183,8 +182,7 @@ void main()
         }
     }
 
-    barrier();
-    memoryBarrierShared();
+    barrier(); // Includes acquire/release for workgroup memory.
 
     uint c = tileBins[gl_LocalInvocationIndex];
     if(c != 0u)

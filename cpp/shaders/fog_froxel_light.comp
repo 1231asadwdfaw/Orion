@@ -243,7 +243,7 @@ float fogTraceViewLineOfSight(vec3 camOrigin, vec3 viewDir, float tStart, float 
 
 vec2 fogSampleCloudInfo(vec3 worldPos, vec3 cameraPos, vec3 lightDir, float cloudFogCoupling)
 {
-    if(pc.params.w < 0.5 || cam.cloudParams1.w < 0.5)
+    if(mod(pc.params.w, 2.0) < 0.5 || cam.cloudParams1.w < 0.5)
     {
         return vec2(1.0, 0.0);
     }
@@ -963,7 +963,9 @@ void main()
             float nnAmbWarmCool = 0.0;
 
             // 1) Direct Sun / Moon volumetric lighting with sceneDepth-verified LOS + sun RT occlusion.
-            if(directEnergy > 1.0e-5 && sunHorizonRamp > 0.001)
+            // 2026-12-16 Batch 7: Skip solar & roof RT queries in confirmed enclosed sunless interiors.
+            const bool sceneEnclosedNoSun = (pc.params.w >= 1.5);
+            if(!sceneEnclosedNoSun && directEnergy > 1.0e-5 && sunHorizonRamp > 0.001)
             {
                 const float viewVis = sampleBehindDepth ? 0.0 : 1.0;
                 if(viewVis < 0.5)
@@ -1017,10 +1019,17 @@ void main()
             const bool sampleVisibleFromCam = !occludedFromCamera;
             if(sampleVisibleFromCam && geomVis < 0.5 && localSkyOpenness > 0.20 && dist < 24.0)
             {
-                const float roofVis = fogTraceVisibility(fogPos, vec3(0.0, 1.0, 0.0), 18.0);
-                if(roofVis < 0.5)
+                if(sceneEnclosedNoSun)
                 {
                     localSkyOpenness = min(localSkyOpenness, 0.12);
+                }
+                else
+                {
+                    const float roofVis = fogTraceVisibility(fogPos, vec3(0.0, 1.0, 0.0), 18.0);
+                    if(roofVis < 0.5)
+                    {
+                        localSkyOpenness = min(localSkyOpenness, 0.12);
+                    }
                 }
             }
 

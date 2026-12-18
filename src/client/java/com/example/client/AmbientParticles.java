@@ -22,7 +22,7 @@ import java.util.SplittableRandom;
 
 /** Small client-only pool. Simulation runs at most once per game tick, after vanilla capture. */
 public final class AmbientParticles {
-    private static final int DUST = 0, LEAF = 1, EMBER = 2;
+    private static final int DUST = 0, LEAF = 1, EMBER = 2, SPRAY = 3;
     private static final int LIMIT = 24;
     private static final boolean ENABLED = !Boolean.getBoolean("orion.disableAmbientParticles");
     private static final class Mote {
@@ -45,12 +45,34 @@ public final class AmbientParticles {
     private static long tick = Long.MIN_VALUE;
     private static int count, limit, sparks, frame;
     private static float windX,windZ;
+    private static final int[] falls = new int[8 * 3];
+    private static int fallCount;
+    private static long fallTick;
+
+    public static void beginFalls(ClientLevel level) {
+        fallCount = 0;
+        fallTick = level.getGameTime();
+    }
+
+    public static void addFall(int x, int y, int z) {
+        if (!ENABLED || fallCount >= falls.length) return;
+        falls[fallCount++] = x;
+        falls[fallCount++] = y;
+        falls[fallCount++] = z;
+    }
+
+    private static void spray(double x, double y, double z) {
+        Mote drop = spawn(SPRAY,x,y,z,9+rng.nextInt(5),0xffc6ecff,0,0.026f+rng.nextFloat()*0.028f);
+        drop.vx = (rng.nextFloat()-0.5f)*0.14f;
+        drop.vz = (rng.nextFloat()-0.5f)*0.14f;
+        drop.vy = 0.065f+rng.nextFloat()*0.095f;
+    }
     static {
         for (int i=0; i<LIMIT; ++i) pool[i] = new Mote();
     }
 
     static void reset() {
-        count = limit = sparks = 0;
+        count = limit = sparks = fallCount = 0;
         tick = Long.MIN_VALUE;
         java.util.Arrays.fill(sprites,null);
     }
@@ -77,10 +99,16 @@ public final class AmbientParticles {
         if (!ENABLED || sparks >= 2 || count >= limit) return;
         boolean soul = type == ParticleTypes.SOUL_FIRE_FLAME;
         boolean fire = type == ParticleTypes.CAMPFIRE_COSY_SMOKE || type == ParticleTypes.CAMPFIRE_SIGNAL_SMOKE;
-        if (!fire && !soul && type != ParticleTypes.FLAME && type != ParticleTypes.SMALL_FLAME) return;
+        boolean splash = type == ParticleTypes.SPLASH;
+        if (!splash && !fire && !soul && type != ParticleTypes.FLAME && type != ParticleTypes.SMALL_FLAME) return;
         var mc = Minecraft.getInstance();
         if (mc.level == null || mc.level != world.get() || !mc.isSameThread()
                 || mc.gameRenderer.mainCamera().position().distanceToSqr(x,y,z) > 100.0) return;
+        if (splash) {
+            ++sparks;
+            spray(x,y+0.08,z);
+            return;
+        }
         if (!fire && rng.nextInt(3) != 0) return;
         ++sparks;
         Mote m = spawn(EMBER,x,y,z,10+rng.nextInt(12),soul ? 0xff47dfff : 0xffff781e,4,0.022f+rng.nextFloat()*0.018f);
@@ -111,6 +139,10 @@ public final class AmbientParticles {
                 pool[count] = m;
                 continue;
             }
+            if (m.kind == SPRAY) {
+                m.vy -= 0.025f*elapsed;
+                continue;
+            }
             float wave = (float)Math.sin(m.phase + m.age*0.19f);
             if (m.kind == LEAF) {
                 m.vx = 0.028f*windX + wave*0.032f;
@@ -127,6 +159,17 @@ public final class AmbientParticles {
             }
         }
         if (count >= limit || level.dimension() != Level.OVERWORLD) return;
+        // One candidate every other tick. Spawn just outside the falling column.
+        if (fallCount > 0 && tick >= fallTick && tick-fallTick <= 25 && (tick & 1L) == 0) {
+            int i = 3*rng.nextInt(fallCount/3);
+            int side = rng.nextInt(4);
+            double x = falls[i]+0.5+(side == 0 ? 0.61 : side == 1 ? -0.61 : 0);
+            double y = falls[i+1]+0.04;
+            double z = falls[i+2]+0.5+(side == 2 ? 0.61 : side == 3 ? -0.61 : 0);
+            probe.set(x,y,z);
+            if (eye.distanceToSqr(x,y,z)<100 && level.isEmptyBlock(probe)) spray(x,y,z);
+            if (count >= limit) return;
+        }
         // Sample a handful of canopy positions, never a cube or a height map.
         if ((tick & 1L) == 0) for (int i=0; i<10; ++i) {
             probe.set(eye.x+rng.nextDouble(-5,5),eye.y+rng.nextDouble(0.5,6.5),eye.z+rng.nextDouble(-5,5));
@@ -186,7 +229,7 @@ public final class AmbientParticles {
             if (sprite == null) sprites[m.sprite] = sprite = atlas.getSprite(ids[m.sprite]);
             if (sprite == atlas.missingSprite()) continue;
             float age = m.age+partial;
-            float fade = Math.min(1,Math.min(age,m.life-age)*(m.kind == EMBER ? 0.55f : 0.14f));
+            float fade = Math.min(1,Math.min(age,m.life-age)*(m.kind >= EMBER ? 0.55f : 0.14f));
             fade *= Math.min(1,(1-d2/(range*range))*4);
             if (fade < 0.08f) continue;
             rotation.set(camera.rotation());

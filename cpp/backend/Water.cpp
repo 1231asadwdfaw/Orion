@@ -12,6 +12,46 @@ namespace {
 // Caustics and simulation retain their original 2D view of layer 0.
 VkImageView s_waterFftRayView = VK_NULL_HANDLE;
 std::vector<uint8_t> s_waterSimMaskHostStaging;
+struct PlayerWakeState {
+  float x = 0, z = 0, stride = 0, phase = 0;
+  bool valid = false;
+};
+PlayerWakeState s_playerWake;
+
+// Reuse the impulse lanes between entry/exit events. One centre per dispatch.
+void updatePlayerWake(const CameraUBO &cam, float elapsed, WaterSimPushConstants &push) {
+  auto &wake = s_playerWake;
+  if (!push.playerInWater || push.hasImpulse || elapsed > 0.25f)
+    wake = {};
+  if (!push.playerInWater) return;
+  const float dx = cam.playerX - wake.x, dz = cam.playerZ - wake.z;
+  const float distSq = dx * dx + dz * dz;
+  const bool contiguous = wake.valid && distSq <= 1.5f * 1.5f;
+  if (!contiguous) wake = {};
+  wake.x = cam.playerX;
+  wake.z = cam.playerZ;
+  wake.valid = true;
+  if (push.hasImpulse) return;
+
+  const float motion = std::clamp((cam.playerHorizontalSpeed * 20.0f - 0.1f) / 1.4f, 0.0f, 1.0f);
+  if (!(motion > 0.0f)) {
+    wake.stride = 0.0f;
+    push.playerInWater = 0u;
+    return;
+  }
+  // Smooth 20 Hz position ticks. Limit the cycle to 6-9 simulation steps.
+  wake.stride += 0.35f * ((contiguous ? std::sqrt(distSq) : 0.0f) - wake.stride);
+  const float rate = std::clamp(wake.stride / 0.58f, 1.0f / 9.0f, 1.0f / 6.0f);
+  const float next = wake.phase + rate;
+  const float wrapped = next >= 1.0f ? next - 1.0f : next;
+  // Average the signed stroke across partial half-cycle crossings.
+  const float stroke = (std::fabs(wake.phase - 0.5f) - std::fabs(wrapped - 0.5f)) / rate;
+  wake.phase = wrapped;
+  const float gain = 0.026f + 0.010f * (rate - 1.0f / 9.0f) * 18.0f;
+  push.impulseX = cam.playerX - (contiguous ? 0.5f * dx : 0.0f);
+  push.impulseZ = cam.playerZ - (contiguous ? 0.5f * dz : 0.0f);
+  push.impulseStrength = gain * motion * stroke;
+}
 VkBuffer g_waterCausticNeuralWeightsBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_waterCausticNeuralWeightsMemory = VK_NULL_HANDLE;
 }
@@ -797,10 +837,11 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
           : nullptr;
   const bool playerInWaterNow =
       waterFftUbo != nullptr && waterFftUbo->playerInWater > 0.5f;
-  if (kWATER_FFT_SKIP_WHEN_NO_WATER && g_waterFftLayoutReady &&
+  const bool noWaterInTlas =
       g_tlasWaterSectionCountValid.load(std::memory_order_relaxed) &&
-      g_tlasWaterSectionCount.load(std::memory_order_relaxed) == 0u &&
-      !playerInWaterNow) {
+      g_tlasWaterSectionCount.load(std::memory_order_relaxed) == 0u;
+  if (kWATER_FFT_SKIP_WHEN_NO_WATER && g_waterFftLayoutReady &&
+      !playerInWaterNow && (noWaterInTlas || g_sceneSkipWaterThisFrame)) {
     return;
   }
 
@@ -2356,7 +2397,7 @@ void recordWaterCausticMap(VkCommandBuffer cmd) {
   // 核心对齐）， Layer 1（反射焦散）着色端零读取 ⇒ 只对 Layer 0（折射焦散）执行
   // clear/splat/resolve/blit， 减半 1024² 焦散图算子与原子争用（barrier
   // 保持全层，布局一致）。回退改回 WATER_CAUSTIC_MAP_LAYERS。
-  constexpr uint32_t kActiveCausticLayers = WATER_CAUSTIC_MAP_LAYERS;
+  constexpr uint32_t kActiveCausticLayers = 1u;
 
   // ------------------------------------------------------------------
   // 2026-11-20 光子泼溅：清累加图 → 泼溅 → 解析（模糊/归一/压缩）
@@ -2469,23 +2510,24 @@ void recordWaterCausticMap(VkCommandBuffer cmd) {
                    g_waterCausticMapImage, VK_IMAGE_LAYOUT_GENERAL, 1u, &blit,
                    VK_FILTER_LINEAR);
 
-    VkImageMemoryBarrier midMip{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    midMip.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    midMip.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    midMip.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    midMip.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    midMip.image = g_waterCausticMapImage;
-    midMip.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    midMip.subresourceRange.baseMipLevel = level;
-    midMip.subresourceRange.levelCount = 1u;
-    midMip.subresourceRange.baseArrayLayer = 0u;
-    midMip.subresourceRange.layerCount = WATER_CAUSTIC_MAP_LAYERS;
-    midMip.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    midMip.dstAccessMask =
-        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u,
-                         nullptr, 1u, &midMip);
+    if (level + 1u < WATER_CAUSTIC_MAP_MIPS) {
+      VkImageMemoryBarrier midMip{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+      midMip.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+      midMip.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      midMip.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      midMip.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      midMip.image = g_waterCausticMapImage;
+      midMip.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      midMip.subresourceRange.baseMipLevel = level;
+      midMip.subresourceRange.levelCount = 1u;
+      midMip.subresourceRange.baseArrayLayer = 0u;
+      midMip.subresourceRange.layerCount = kActiveCausticLayers;
+      midMip.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      midMip.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u,
+                           nullptr, 1u, &midMip);
+    }
   }
 
   VkImageMemoryBarrier consumeBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -3351,20 +3393,13 @@ void createWaterSimulationResources() {
       VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
       VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
       VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-  VkFormat simFormat = VK_FORMAT_R16G16_SFLOAT;
+  // Must match water_sim.comp's storage image, including in comparison builds.
+  constexpr VkFormat simFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
   vkGetPhysicalDeviceFormatProperties(g_physicalDevice, simFormat,
                                       &formatProperties);
   if ((formatProperties.optimalTilingFeatures & requiredFeatures) !=
       requiredFeatures) {
-    simFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-    vkGetPhysicalDeviceFormatProperties(g_physicalDevice, simFormat,
-                                        &formatProperties);
-    if ((formatProperties.optimalTilingFeatures & requiredFeatures) !=
-        requiredFeatures) {
-      throw std::runtime_error(
-          "Neither R16G16_SFLOAT nor R16G16B16A16_SFLOAT can be sampled and "
-          "stored for water simulation");
-    }
+    throw std::runtime_error("Water simulation requires filterable RGBA16F storage");
   }
 
   VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -3407,8 +3442,7 @@ void createWaterSimulationResources() {
         "water simulation create image view failed");
   RTLog(std::string("[WATER SIM] state image created ") +
         std::to_string(WATER_SIM_RESOLUTION) + "x" +
-        std::to_string(WATER_SIM_RESOLUTION) + "x2 format=" +
-        (simFormat == VK_FORMAT_R16G16_SFLOAT ? "RG16F" : "RGBA16F"));
+        std::to_string(WATER_SIM_RESOLUTION) + "x2 format=RGBA16F");
 
   VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
   samplerInfo.magFilter = VK_FILTER_LINEAR;
@@ -3832,8 +3866,13 @@ void recordWaterSimulation(VkCommandBuffer cmd) {
         std::max(0.0f, g_waterSimKeepAliveSeconds - deltaSeconds);
   }
 
-  const float nextOriginX = ubo->playerX - 0.5f * WATER_SIM_WORLD_SIZE;
-  const float nextOriginZ = ubo->playerZ - 0.5f * WATER_SIM_WORLD_SIZE;
+  // Keep sub-texel camera movement out of the world-space simulation.
+  const auto gridOrigin = [](float position) {
+    return std::round((position - 0.5f * WATER_SIM_WORLD_SIZE) /
+                      WATER_SIM_TEXEL_WORLD_SIZE) * WATER_SIM_TEXEL_WORLD_SIZE;
+  };
+  const float nextOriginX = gridOrigin(ubo->playerX);
+  const float nextOriginZ = gridOrigin(ubo->playerZ);
   int32_t scrollX = 0;
   int32_t scrollZ = 0;
   if (!g_waterSimOriginValid) {
@@ -3892,6 +3931,7 @@ void recordWaterSimulation(VkCommandBuffer cmd) {
   }
 
   if (g_waterSimNeedsClear) {
+    s_playerWake = {};
     VkClearColorValue clearValue{};
     VkImageSubresourceRange range{};
     range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -3961,6 +4001,7 @@ void recordWaterSimulation(VkCommandBuffer cmd) {
     push.impulseX = g_waterSimPendingImpulseX;
     push.impulseZ = g_waterSimPendingImpulseZ;
     push.impulseStrength = g_waterSimPendingImpulseStrength;
+    updatePlayerWake(*ubo, elapsed, push);
     push.scrollX = (substep == 0u) ? scrollX : 0;
     push.scrollZ = (substep == 0u) ? scrollZ : 0;
     push.simStepIndex = g_waterSimStepCounter++;
@@ -4084,11 +4125,9 @@ void recordWaterCaustics(VkCommandBuffer cmd) {
   }
 
   if (ubo->waterSimEnabled == 0u) {
-    g_waterSimOriginX = ubo->playerX - 0.5f * WATER_SIM_WORLD_SIZE;
-    g_waterSimOriginZ = ubo->playerZ - 0.5f * WATER_SIM_WORLD_SIZE;
-    g_waterSimOriginValid = true;
-    ubo->waterSimOriginX = g_waterSimOriginX;
-    ubo->waterSimOriginZ = g_waterSimOriginZ;
+    // Caustics alone must not move the retained simulation state.
+    ubo->waterSimOriginX = ubo->playerX - 0.5f * WATER_SIM_WORLD_SIZE;
+    ubo->waterSimOriginZ = ubo->playerZ - 0.5f * WATER_SIM_WORLD_SIZE;
     ubo->waterSimTexelWorldSize = WATER_SIM_TEXEL_WORLD_SIZE;
   }
 

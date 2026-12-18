@@ -1021,8 +1021,50 @@ bool SetCurrentPCLMarker(
 }
 
 
+void WaitForFGInputsCompletion()
+{
+    if(g_fgInputsCompletionSemaphore == VK_NULL_HANDLE ||
+       g_fgInputsCompletionValue == 0u ||
+       g_device == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    static VkDevice s_waitSemDevice = VK_NULL_HANDLE;
+    static PFN_vkWaitSemaphores s_vkWaitSemaphores = nullptr;
+    if(s_waitSemDevice != g_device)
+    {
+        s_waitSemDevice = g_device;
+        s_vkWaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(
+            vkGetDeviceProcAddr(g_device, "vkWaitSemaphores"));
+        if(!s_vkWaitSemaphores)
+        {
+            s_vkWaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(
+                vkGetDeviceProcAddr(g_device, "vkWaitSemaphoresKHR"));
+        }
+    }
+
+    const VkSemaphore sem = g_fgInputsCompletionSemaphore;
+    const uint64_t val = g_fgInputsCompletionValue;
+    g_fgInputsCompletionValue = 0u;
+
+    if(s_vkWaitSemaphores)
+    {
+        VkSemaphoreWaitInfo waitInfo{};
+        waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        waitInfo.semaphoreCount = 1u;
+        waitInfo.pSemaphores = &sem;
+        waitInfo.pValues = &val;
+        // Wait up to 2s so DLSS-G finishes reading previous frame's tagged inputs
+        s_vkWaitSemaphores(g_device, &waitInfo, 2000000000ULL);
+    }
+}
+
+
 bool MarkRenderSubmitStart()
 {
+    WaitForFGInputsCompletion();
+
     if(!g_currentSLFrameValid ||
        g_currentSLFrameToken == nullptr)
     {
@@ -1658,7 +1700,9 @@ if(!(x))\
     << "\n slDLSSSetOptions="
     << g_slDLSSSetOptions
     << "\n slEvaluateFeature="
-<< g_slGetNewFrameToken
+    << g_slEvaluateFeature
+    << "\n slGetNewFrameToken="
+    << g_slGetNewFrameToken
 << std::endl;
 
     fprintf(stderr,
@@ -2125,7 +2169,7 @@ fflush(stderr);
 
 
     if(dlssSupport == sl::Result::eOk &&
-       kRequestDlssSrFeature)
+       g_slDlssSrRequested)
     {
         dlssLoad =
             g_slSetFeatureLoaded(
@@ -3137,14 +3181,30 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_slQueuePresent(
     }
 
 
+    static uint64_t fg43SeenEpoch =
+        0u;
     static bool fg43Enabled =
         false;
     static bool fg43AppliedFrameSync =
         true;
+    static bool fg43AppliedRefreshCap =
+        false;
     static int fg43AppliedMultiplier =
         0;
     static uint32_t fg43AppliedGeneratedMax =
         0;
+
+    const uint64_t curFgOptionsEpoch =
+        g_fgOptionsEpoch.load(std::memory_order_relaxed);
+    if(fg43SeenEpoch != curFgOptionsEpoch)
+    {
+        fg43SeenEpoch = curFgOptionsEpoch;
+        fg43Enabled = false;
+        fg43AppliedFrameSync = true;
+        fg43AppliedRefreshCap = false;
+        fg43AppliedMultiplier = 0;
+        fg43AppliedGeneratedMax = 0;
+    }
 
     {
         uint32_t fgGateMask =
@@ -3279,9 +3339,13 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_slQueuePresent(
         g_fgForceOffFrames.fetch_sub(1u);
     }
 
+    const bool fgRefreshCapNow =
+        g_fgRefreshCapEnabled.load();
+
     if(
         (!fg43Enabled ||
          fg43AppliedFrameSync != g_fgFrameSyncEnabled ||
+         fg43AppliedRefreshCap != fgRefreshCapNow ||
          fg43AppliedMultiplier != fgMultiplierRequested ||
          fg43AppliedGeneratedMax != g_fgGeneratedMaxSeen.load()) &&
         fgDesiredOn &&
@@ -3359,11 +3423,10 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_slQueuePresent(
             options.enableUserInterfaceRecomposition =
                 sl::Boolean::eTrue;
 
-            if(g_fgFrameSyncEnabled)
-            {
-                options.queueParallelismMode =
-                    sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
-            }
+            options.queueParallelismMode =
+                g_fgFrameSyncEnabled
+                    ? sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue
+                    : sl::DLSSGQueueParallelismMode::eBlockNoClientQueues;
 
 
             sl::Result setResult =
@@ -3425,7 +3488,7 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_slQueuePresent(
                     << " requestedMultiplier=" << fgMultiplierRequested
                     << " uiRecomp=1"
                     << " frameSync=" << (g_fgFrameSyncEnabled ? 1 : 0)
-                    << " qp=blockPresenting"
+                    << " qp=" << (g_fgFrameSyncEnabled ? "blockPresenting" : "blockNoClientQueues")
                     << " baseLimitHz=" << g_fgBaseFrameLimitHz.load()
                     << " markersOpt=1";
 
@@ -3439,6 +3502,8 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_slQueuePresent(
                     true;
                 fg43AppliedFrameSync =
                     g_fgFrameSyncEnabled;
+                fg43AppliedRefreshCap =
+                    fgRefreshCapNow;
                 fg43AppliedMultiplier =
                     fgMultiplierRequested;
                 fg43AppliedGeneratedMax =
@@ -3538,6 +3603,23 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_slQueuePresent(
                 queue,
                 presentInfo
             );
+    if(result == VK_SUCCESS &&
+       fg43Enabled &&
+       !fg43AppliedFrameSync &&
+       g_dlssGReady &&
+       g_slDLSSGGetState)
+    {
+        sl::DLSSGState postState{};
+        if(g_slDLSSGGetState(g_dlssViewport, postState, nullptr) == sl::Result::eOk &&
+           postState.inputsProcessingCompletionFence != nullptr &&
+           postState.lastPresentInputsProcessingCompletionFenceValue > 0u)
+        {
+            g_fgInputsCompletionSemaphore = reinterpret_cast<VkSemaphore>(
+                postState.inputsProcessingCompletionFence);
+            g_fgInputsCompletionValue =
+                postState.lastPresentInputsProcessingCompletionFenceValue;
+        }
+    }
     static VkResult lastPresentResult = VK_SUCCESS;
     if(result != VK_SUCCESS && result != lastPresentResult)
     {
@@ -3755,8 +3837,18 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_pclLatencyPing(
 // =====================================================
 void MaybeReleaseFgResourcesOnIdle()
 {
+    static uint64_t s_seenSessionEpoch = 0u;
     static uint32_t consecutiveDisabledFrames = 0u;
     static bool resourcesReleased = false;
+
+    const uint64_t curSessionEpoch =
+        g_slSessionEpoch.load(std::memory_order_relaxed);
+    if(s_seenSessionEpoch != curSessionEpoch)
+    {
+        s_seenSessionEpoch = curSessionEpoch;
+        consecutiveDisabledFrames = 0u;
+        resourcesReleased = false;
+    }
 
     if(g_fgMultiplierRequested.load() >= 2)
     {
@@ -3783,6 +3875,8 @@ void MaybeReleaseFgResourcesOnIdle()
         return;
     }
 
+    WaitForFGInputsCompletion();
+
     sl::Result releaseResult =
         g_slFreeResources(sl::kFeatureDLSS_G, g_dlssViewport);
 
@@ -3807,6 +3901,7 @@ void MaybeReleaseFgResourcesOnIdle()
 
     resourcesReleased = true;
     consecutiveDisabledFrames = 0u;
+    g_fgOptionsEpoch.fetch_add(1u, std::memory_order_relaxed);
 
     if(!g_fgSnapshotsReleased &&
        (g_fgHudlessImage != VK_NULL_HANDLE ||
@@ -4579,6 +4674,16 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_initStreamlineEarly(
                 }
 
                 begin = comma + 1u;
+            }
+        }
+
+        g_slDlssSrRequested = false;
+        for(sl::Feature f : slSelectedFeatures)
+        {
+            if(f == sl::kFeatureDLSS)
+            {
+                g_slDlssSrRequested = true;
+                break;
             }
         }
 
@@ -5387,210 +5492,7 @@ else
     );
 
     fflush(stderr);
-
-sl::FeatureRequirements fgRequirements{};
-
-
-sl::Result fgRequirementsResult =
-    g_slGetFeatureRequirements(
-        sl::kFeatureDLSS_G,
-        fgRequirements
-    );
-
-
-fprintf(
-    stderr,
-    "[FG-2.1 REQ]"
-    " result=%d"
-    " flags=0x%llX"
-    " maxViewports=%u\n",
-
-    static_cast<int>(
-        fgRequirementsResult
-    ),
-
-    static_cast<unsigned long long>(
-        fgRequirements.flags
-    ),
-
-    fgRequirements.maxNumViewports
-);
-
-fflush(stderr);
-
-
-if(fgRequirementsResult == sl::Result::eOk)
-{
-
-    fprintf(
-        stderr,
-        "[FG-2.1 QUEUES]"
-        " graphics=%u"
-        " compute=%u"
-        " opticalFlow=%u\n",
-
-        fgRequirements.vkNumGraphicsQueuesRequired,
-        fgRequirements.vkNumComputeQueuesRequired,
-        fgRequirements.vkNumOpticalFlowQueuesRequired
-    );
-
-
-
-    fprintf(
-        stderr,
-        "[FG-2.1 INSTANCE EXT]"
-        " count=%u\n",
-
-        fgRequirements.vkNumInstanceExtensions
-    );
-
-
-    for(
-        uint32_t i = 0;
-        i < fgRequirements.vkNumInstanceExtensions;
-        ++i
-    )
-    {
-        const char* extensionName =
-            fgRequirements.vkInstanceExtensions
-                ? fgRequirements.vkInstanceExtensions[i]
-                : nullptr;
-
-
-        fprintf(
-            stderr,
-            "[FG-2.1 INSTANCE EXT %u] %s\n",
-
-            i,
-
-            extensionName
-                ? extensionName
-                : "<null>"
-        );
-    }
-
-
-
-    fprintf(
-        stderr,
-        "[FG-2.1 DEVICE EXT]"
-        " count=%u\n",
-
-        fgRequirements.vkNumDeviceExtensions
-    );
-
-
-    for(
-        uint32_t i = 0;
-        i < fgRequirements.vkNumDeviceExtensions;
-        ++i
-    )
-    {
-        const char* extensionName =
-            fgRequirements.vkDeviceExtensions
-                ? fgRequirements.vkDeviceExtensions[i]
-                : nullptr;
-
-
-        fprintf(
-            stderr,
-            "[FG-2.1 DEVICE EXT %u] %s\n",
-
-            i,
-
-            extensionName
-                ? extensionName
-                : "<null>"
-        );
-    }
-
-
-
-    fprintf(
-        stderr,
-        "[FG-2.1 VK12]"
-        " count=%u\n",
-
-        fgRequirements.vkNumFeatures12
-    );
-
-
-    for(
-        uint32_t i = 0;
-        i < fgRequirements.vkNumFeatures12;
-        ++i
-    )
-    {
-        const char* featureName =
-            fgRequirements.vkFeatures12
-                ? fgRequirements.vkFeatures12[i]
-                : nullptr;
-
-
-        fprintf(
-            stderr,
-            "[FG-2.1 VK12 %u] %s\n",
-
-            i,
-
-            featureName
-                ? featureName
-                : "<null>"
-        );
-    }
-
-
-
-    fprintf(
-        stderr,
-        "[FG-2.1 VK13]"
-        " count=%u\n",
-
-        fgRequirements.vkNumFeatures13
-    );
-
-
-    for(
-        uint32_t i = 0;
-        i < fgRequirements.vkNumFeatures13;
-        ++i
-    )
-    {
-        const char* featureName =
-            fgRequirements.vkFeatures13
-                ? fgRequirements.vkFeatures13[i]
-                : nullptr;
-
-
-        fprintf(
-            stderr,
-            "[FG-2.1 VK13 %u] %s\n",
-
-            i,
-
-            featureName
-                ? featureName
-                : "<null>"
-        );
-    }
-
-
-    fflush(stderr);
 }
-else
-{
-    fprintf(
-        stderr,
-        "[FG-2.1 REQ FAILED]"
-        " result=%d\n",
-
-        static_cast<int>(
-            fgRequirementsResult
-        )
-    );
-
-    fflush(stderr);
-}}
 
 }
 

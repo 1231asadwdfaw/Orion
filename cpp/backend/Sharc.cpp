@@ -180,6 +180,13 @@ bool sharcAbEnabled()
 //   3 = update + query
 //   4 = 只 update
 // ⚠ 清零之前绝不能进 2/3/4：Resolve 会把未初始化数据当成已有样本并进 resolved。
+// Both compact and direct dispatch must use the stride frozen in this frame's UBO.
+static uint32_t sharcFrameBlock(uint32_t width, uint32_t height)
+{
+    const uint32_t block = (g_cameraUboHost.sharcCacheParams[3] >> 8u) & 255u;
+    return block >= 2u && block <= 8u ? block : sharcUpdateBlockForResolution(width, height);
+}
+
 uint32_t sharcModeLane()
 {
     if(g_sharcProbeStage == 1u)
@@ -588,6 +595,8 @@ void createRRGBufferImages(
 
         g_rrSpecularMotionImage !=
             VK_NULL_HANDLE &&
+        g_rrPsrDepthImage != VK_NULL_HANDLE &&
+        g_rrPsrMotionImage != VK_NULL_HANDLE &&
 
         g_rrStableRadianceImage !=
             VK_NULL_HANDLE &&
@@ -623,6 +632,8 @@ void createRRGBufferImages(
 
         g_rrSpecularMotionImage !=
             VK_NULL_HANDLE ||
+        g_rrPsrDepthImage != VK_NULL_HANDLE ||
+        g_rrPsrMotionImage != VK_NULL_HANDLE ||
 
         g_rrStableRadianceImage !=
             VK_NULL_HANDLE ||
@@ -679,6 +690,18 @@ void createRRGBufferImages(
         g_rrSpecularMotionMemory,
         g_rrSpecularMotionView,
         g_rrSpecularMotionLayout
+    );
+    destroyHistoryImage(
+        g_rrPsrDepthImage,
+        g_rrPsrDepthMemory,
+        g_rrPsrDepthView,
+        g_rrPsrDepthLayout
+    );
+    destroyHistoryImage(
+        g_rrPsrMotionImage,
+        g_rrPsrMotionMemory,
+        g_rrPsrMotionView,
+        g_rrPsrMotionLayout
     );
 
 
@@ -750,6 +773,24 @@ void createRRGBufferImages(
         g_rrSpecularMotionMemory,
         g_rrSpecularMotionView,
         g_rrSpecularMotionLayout
+    );
+    createRRGuideImage(
+        width,
+        height,
+        VK_FORMAT_R32_SFLOAT,
+        g_rrPsrDepthImage,
+        g_rrPsrDepthMemory,
+        g_rrPsrDepthView,
+        g_rrPsrDepthLayout
+    );
+    createRRGuideImage(
+        width,
+        height,
+        VK_FORMAT_R16G16_SFLOAT,
+        g_rrPsrMotionImage,
+        g_rrPsrMotionMemory,
+        g_rrPsrMotionView,
+        g_rrPsrMotionLayout
     );
 
 
@@ -2109,7 +2150,7 @@ void recordSharcUpdateImpl(
     ensureK2iCompactResources(width, height);
 
     const uint32_t sharcUpdateBlock =
-        sharcUpdateBlockForResolution(width, height);
+        sharcFrameBlock(width, height);
     const uint32_t sharcUpdateWidth =
         std::max(1u, (width + sharcUpdateBlock - 1u) / sharcUpdateBlock);
     const uint32_t sharcUpdateHeight =
@@ -2958,6 +2999,50 @@ void ensureNeeVisCacheBuffer(uint32_t width, uint32_t height)
 namespace
 {
 VkDescriptorSet s_k2iCompactBoundSet = VK_NULL_HANDLE;
+// Two banks after the six compact coordinate lists. Each cell contains
+// a key, count, energy, directional moments and peak energy. See rgen_path_guiding.
+constexpr VkDeviceSize kGuideBankBytes = 16384ull * 8ull * sizeof(uint32_t);
+bool s_guideValid = false;
+bool s_guidePerformance = false;
+uint32_t s_guideFrame = 0;
+
+void preparePathGuide(VkCommandBuffer cmd)
+{
+    const auto frame = g_cameraUboHost.frameCount;
+    if(g_cameraUboHost.rtSampleParams[2] < 1.0f || !g_k2iCompactBuffer)
+    {
+        s_guideValid = false;
+        return;
+    }
+    const VkDeviceSize base = 6ull * sizeof(CompactSlotHeaderHost) +
+        6ull * g_k2iCompactCapacityPixels * sizeof(uint32_t);
+    // V4 stores the second moment in word 7 and uses a lower count cap.
+    // Never interpret a V3 history as a low-variance V4 estimate.
+    const bool performance = g_cameraUboHost.rtSampleParams[2] == 3.0f;
+    const bool reset = !s_guideValid || frame != s_guideFrame + 1u ||
+        g_cameraUboHost.historyValid == 0u || performance != s_guidePerformance;
+    s_guidePerformance = performance;
+    s_guideFrame = frame;
+    s_guideValid = true;
+
+    VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = g_k2iCompactBuffer;
+    barrier.offset = base;
+    barrier.size = 2 * kGuideBankBytes;
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+    constexpr auto rt = VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+    vkCmdPipelineBarrier(cmd, rt | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        rt | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+    vkCmdFillBuffer(cmd, barrier.buffer, base + (reset ? 0 : (frame & 1u) * kGuideBankBytes),
+        reset ? 2 * kGuideBankBytes : kGuideBankBytes, 0u);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, rt,
+        0, 0, nullptr, 1, &barrier, 0, nullptr);
+}
+
 bool s_k2iComposePipelineFailed = false;
 VkPipeline s_glassOpticsPipeline = VK_NULL_HANDLE;
 bool s_glassOpticsFailed = false;
@@ -2977,6 +3062,7 @@ void* s_visReadbackMapped = nullptr;
 uint64_t s_visReadbackSlotFrame[VIS_READBACK_SLOTS] = {0u, 0u, 0u, 0u};
 uint32_t s_visNoSkyStreak = 0u;
 uint32_t s_visNoSkyNoSunStreak = 0u;
+uint32_t s_visNoWaterStreak = 0u;
 bool s_visCamPrevValid = false;
 float s_visPrevCamPos[3] = {0.0f, 0.0f, 0.0f};
 float s_visPrevCamFwd[3] = {0.0f, 0.0f, -1.0f};
@@ -2989,6 +3075,7 @@ void updateSceneVisibilityCullBeforeFrame()
     g_sceneSkipLodThisFrame = false;
     g_sceneSkipCloudScreenThisFrame = false;
     g_sceneSkipCloudPrepassThisFrame = false;
+    g_sceneSkipWaterThisFrame = false;
 
     if(!kAUTO_INVISIBLE_SKY_LOD_CLOUD_CULL ||
        s_visReadbackMapped == nullptr ||
@@ -2996,6 +3083,7 @@ void updateSceneVisibilityCullBeforeFrame()
     {
         s_visNoSkyStreak = 0u;
         s_visNoSkyNoSunStreak = 0u;
+        s_visNoWaterStreak = 0u;
         s_visCamPrevValid = false;
         return;
     }
@@ -3047,6 +3135,7 @@ void updateSceneVisibilityCullBeforeFrame()
     {
         s_visNoSkyStreak = 0u;
         s_visNoSkyNoSunStreak = 0u;
+        s_visNoWaterStreak = 0u;
         return;
     }
 
@@ -3057,15 +3146,18 @@ void updateSceneVisibilityCullBeforeFrame()
     {
         s_visNoSkyStreak = 0u;
         s_visNoSkyNoSunStreak = 0u;
+        s_visNoWaterStreak = 0u;
         return;
     }
 
     const auto* hdrs = reinterpret_cast<const CompactSlotHeaderHost*>(
         static_cast<const uint8_t*>(s_visReadbackMapped) +
         static_cast<size_t>(slot) * static_cast<size_t>(VIS_READBACK_SLOT_BYTES));
-    const uint32_t skyMissCount = hdrs[1].pad0;
-    const uint32_t glassWaterCount = hdrs[1].pad1;
-    const uint32_t sunlitCount = hdrs[2].pad0;
+    // 2026-12-16 Batch 7: Collision-free slots (headers[1].pad0 & headers[4].pad0/1
+    // belong to aperture_scan.glsl).
+    const uint32_t skyMissCount = hdrs[3].pad0;
+    const uint32_t glassWaterCount = hdrs[3].pad1;
+    const uint32_t sunlitCount = hdrs[5].pad0;
 
     // 2026-12-16 Batch 6:
     // - LOD raster / neural LOD are only sampled on primary sky misses (including
@@ -3093,6 +3185,16 @@ void updateSceneVisibilityCullBeforeFrame()
         s_visNoSkyNoSunStreak = 0u;
     }
 
+    if(glassWaterCount == 0u && g_cameraUboHost.cameraInWater == 0u &&
+       g_cameraUboHost.playerInWater <= 0.5f)
+    {
+        if(s_visNoWaterStreak < 64u) ++s_visNoWaterStreak;
+    }
+    else
+    {
+        s_visNoWaterStreak = 0u;
+    }
+
     if(s_visNoSkyStreak >= 2u)
     {
         g_sceneSkipLodThisFrame = true;
@@ -3104,6 +3206,10 @@ void updateSceneVisibilityCullBeforeFrame()
     if(s_visNoSkyNoSunStreak >= 2u)
     {
         g_sceneSkipCloudPrepassThisFrame = true;
+    }
+    if(s_visNoWaterStreak >= 2u)
+    {
+        g_sceneSkipWaterThisFrame = true;
     }
 }
 
@@ -3307,7 +3413,8 @@ void ensureK2iCompactResources(uint32_t width, uint32_t height)
             g_k2iCompactCapacityPixels = 0u;
             const VkDeviceSize bytes =
                 6ull * sizeof(CompactSlotHeaderHost) +
-                6ull * static_cast<VkDeviceSize>(pixels) * 4ull;
+                6ull * static_cast<VkDeviceSize>(pixels) * 4ull + 2 * kGuideBankBytes;
+            s_guideValid = false;
             createBuffer(
                 g_device,
                 g_physicalDevice,
@@ -6423,6 +6530,7 @@ void recordK2iDispatch(
     if(!skipTrace && !giHalfActive)
     {
         ScopedVkDebugLabel k2iTraceLabel(cmd, "K2-I-Trace");
+        preparePathGuide(cmd);
         if(useCompact)
         {
             recordCompactIndirectTrace(
@@ -6458,6 +6566,62 @@ void recordK2iDispatch(
     recordK2iComposePass(cmd, width, height);
 }
 } // namespace
+
+// Complete all size-dependent descriptor writes before any RT leg can
+// bind the shared set. Keep the same SPP and capacity for the whole frame.
+bool prepareK1K2FrameResources(uint32_t width, uint32_t height)
+{
+    if(!k1k2SplitEnabled() || !g_rayTracingDescriptorSet || !width || !height)
+        return false;
+    const float spp = std::clamp(g_perfRtSpp.load(), 0.5f, 4.0f);
+    const uint32_t slots = (uint32_t)std::max(1, (int)(spp + 0.5f));
+    ensureK1LandingBuffer(width, height, slots);
+    if(g_k1LandingBuffer == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+    if(s_k1LandingBoundSet != g_rayTracingDescriptorSet)
+    {
+        writeK1LandingDescriptor();
+    }
+
+    ensureGlassHandoffBuffer(width, height, slots);
+    if(g_glassHandoffBuffer != VK_NULL_HANDLE &&
+       s_glassHandoffBoundSet != g_rayTracingDescriptorSet)
+    {
+        writeGlassHandoffDescriptor();
+    }
+
+    ensureMatReuseBuffer(width, height, slots);
+    if(g_matReuseBuffer != VK_NULL_HANDLE &&
+       s_matReuseBoundSet != g_rayTracingDescriptorSet)
+    {
+        writeMatReuseDescriptor();
+    }
+
+    ensureNeeVisCacheBuffer(width, height);
+    if(g_neeVisCacheBuffer != VK_NULL_HANDLE &&
+       s_neeVisCacheBoundSet != g_rayTracingDescriptorSet)
+    {
+        writeNeeVisCacheDescriptor();
+    }
+
+    if(k2DirectIndirectSplitEnabled())
+    {
+        createK2DirectImage(width, height);
+        ensureK2iCompactResources(width, height);
+        if(!g_k2DirectView || !g_k2GiTraceView || !g_k2iCompactBuffer ||
+           !g_k2iCompactBufferAddress ||
+           g_k2DirectWidth != width || g_k2DirectHeight != height ||
+           g_k2GiTraceWidth != width || g_k2GiTraceHeight != height ||
+           uint64_t(g_k2iCompactCapacityPixels) < uint64_t(width) * height)
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
 
 bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
 {
@@ -6502,43 +6666,10 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
         }
     }
 
-    const float spp = std::clamp(g_perfRtSpp.load(), 0.5f, 4.0f);
-    const uint32_t slots = (uint32_t)std::max(1, (int)(spp + 0.5f));
-    ensureK1LandingBuffer(width, height, slots);
-    if(g_k1LandingBuffer == VK_NULL_HANDLE)
-    {
+    const uint32_t slots = g_k1LandingSlots;
+    if(!g_k1LandingBuffer || g_k1LandingWidth != width ||
+       g_k1LandingHeight != height || !slots)
         return false;
-    }
-    if(s_k1LandingBoundSet != g_rayTracingDescriptorSet)
-    {
-        writeK1LandingDescriptor();
-    }
-
-    ensureGlassHandoffBuffer(width, height, slots);
-    if(g_glassHandoffBuffer != VK_NULL_HANDLE &&
-       s_glassHandoffBoundSet != g_rayTracingDescriptorSet)
-    {
-        writeGlassHandoffDescriptor();
-    }
-
-    ensureMatReuseBuffer(width, height, slots);
-    if(g_matReuseBuffer != VK_NULL_HANDLE &&
-       s_matReuseBoundSet != g_rayTracingDescriptorSet)
-    {
-        writeMatReuseDescriptor();
-    }
-
-    ensureNeeVisCacheBuffer(width, height);
-    if(g_neeVisCacheBuffer != VK_NULL_HANDLE &&
-       s_neeVisCacheBoundSet != g_rayTracingDescriptorSet)
-    {
-        writeNeeVisCacheDescriptor();
-    }
-
-    if(k2DirectIndirectSplitEnabled())
-    {
-        createK2DirectImage(width, height);
-    }
 
     auto trace = getCmdTraceRays();
     if(!trace)
@@ -6568,14 +6699,24 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
         trace(cmd, &g_k1RaygenRegion, &g_k1MissRegion,
               &g_k1HitRegion, &g_k1CallableRegion, width, height, 1u);
     }
+    // 2026-12-16 Batch 7: Launch deferred VLI-Irradiance & VPT-LightGrid-Build Compute
+    // immediately after K1-Primary with ZERO barrier between them -> 3-way RT+Compute overlap!
+    const bool vliOverlapped = recordDeferredVliAndLightGridCompute(cmd);
+    writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_K1P);
     {
         VkMemoryBarrier k1GlassBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        k1GlassBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        k1GlassBarrier.srcAccessMask =
+            VK_ACCESS_SHADER_WRITE_BIT |
+            (vliOverlapped ? VK_ACCESS_TRANSFER_WRITE_BIT : 0u);
         k1GlassBarrier.dstAccessMask =
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(
             cmd,
-            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                (vliOverlapped
+                     ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                        VK_PIPELINE_STAGE_TRANSFER_BIT)
+                     : 0u),
             VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0u, 1u, &k1GlassBarrier, 0u, nullptr, 0u, nullptr);
@@ -7118,6 +7259,7 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                     if(giBounces > 0u)
                     {
                         ScopedVkDebugLabel k2iTraceLabel(cmd, "K2-I-Trace");
+                        preparePathGuide(cmd);
                         vkCmdBindPipeline(
                             cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
                             g_k2iPipeline);
@@ -7181,6 +7323,7 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                     if(giBounces > 0u)
                     {
                         ScopedVkDebugLabel k2iTraceLabel(cmd, "K2-I-Trace");
+                        preparePathGuide(cmd);
                         vkCmdBindPipeline(
                             cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
                             g_k2iPipeline);
@@ -7210,6 +7353,7 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                         0u, 1u, &wave3ToCompose, 0u, nullptr, 0u, nullptr);
                 }
+                writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_K2IT);
                 recordK2iComposePass(cmd, width, height);
                 writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_K2I);
                 rtCheckpoint(cmd, "k1k2:post-k2i");
@@ -7280,19 +7424,13 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                     }
                 }
                 recordK2iDispatch(cmd, width, height, slots, trace, giBounces == 0u);
+                writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_K2IT);
                 writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_K2I);
                 rtCheckpoint(cmd, "k1k2:post-k2i");
                 if(logTrace) RTLog("[K1/K2] post trace-k2i");
             }
 
-            if(g_rayTracingPipeline != VK_NULL_HANDLE)
-            {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                              g_rayTracingPipeline);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                                    g_rayTracingPipelineLayout, 0u, 1u,
-                                    &g_rayTracingDescriptorSet, 0u, nullptr);
-            }
+            // (Removed redundant g_rayTracingPipeline bind after traceK1K2.)
             return true;
         }
 
@@ -7368,6 +7506,7 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height)
                 }
             }
             recordK2iDispatch(cmd, width, height, slots, trace, giBounces3 == 0u);
+            writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_K2IT);
             writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_K2I);
             rtCheckpoint(cmd, "k1k2:post-k2i");
             if(logTrace) RTLog("[K1/K2] post trace-k2i");
@@ -7585,8 +7724,8 @@ void sharcStatsTick()
         "hitRateRaw=%.1f%% hitRateElig=%.1f%% | lock0=%08X",
         g_sharcStatsFrameTick,
         g_perfGiBounces.load(),
-        sharcUpdateBlockForResolution(g_rtOutputWidth, g_rtOutputHeight),
-        sharcUpdateBlockForResolution(g_rtOutputWidth, g_rtOutputHeight),
+        sharcFrameBlock(g_rtOutputWidth, g_rtOutputHeight),
+        sharcFrameBlock(g_rtOutputWidth, g_rtOutputHeight),
         sharcUpdatesPerFrame,
         sharcFailsPerFrame,
         sharcHitsPerFrame,

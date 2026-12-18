@@ -217,6 +217,4 @@ cpp/_archive/
 /shaders/
 /nvngx_*.dll
 /nvngx_*
-/src/main/resources/shaders/uds/
-/src/main/resources/shaders/cloud_weather_nubis_512.rgba8
 /'

@@ -336,6 +336,7 @@
   "cloudBacklitSilverLining": 2.0,
   "cloudOnlineResidual": 1.0,
   "giRoulette": 1,
+  "pathGuiding": 0,
   "directLightMode": 0,
   "indirectMode": 1,
   "sparseRatePercent": 30,

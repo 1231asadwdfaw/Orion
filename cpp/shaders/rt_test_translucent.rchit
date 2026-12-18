@@ -12,6 +12,8 @@
 #extension GL_GOOGLE_include_directive : require
 #define GLASS_TINT_NO_DDA 1
 #include "glass_tint_common.glsl"
+#include "glass_atlas_uv.glsl"
+#include "glass_face_state.glsl"
 // LOD / 远场几何的角色表（binding 19）。DH 远场的识别由它回答，pad1 只再表示材质编号。
 #include "lod_coverage.glsl"
 
@@ -320,11 +322,13 @@ WaterWaveSurface evaluateWaterWaveSurface(vec2 worldXZ, float waterY)
         vec2 interactionGradient = vec2(
             heightRight - heightLeft,
             heightUp - heightDown
-        ) * (0.19 / max(worldTexel, 1.0e-4));
-        gradient += interactionGradient * simulationValid;
+        ) * (mix(0.19, 0.5, clamp(cam.waterWaveParams.x, 0.0, 1.0)) *
+             clamp(cam.waterWaveParams.y, 0.0, 2.0) / max(worldTexel, 1.0e-4));
+        gradient += interactionGradient * simulationValid *
+            (1.70 * inversesqrt(1.0 + 4.0 * dot(interactionGradient, interactionGradient)));
     }
 
-    // Rain reaches every visible water elevation while the persistent RG16F
+    // Rain reaches every visible water elevation while the persistent RGBA16F
     // simulation remains reserved for the player's entry, exit, and wake.
     gradient += rainImpactRippleGradient(worldXZ, cameraDistance);
 

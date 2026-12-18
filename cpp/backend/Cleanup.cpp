@@ -7,26 +7,20 @@
 
 extern "C"
 JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_cleanup(JNIEnv*,jclass){
-    // 2026-11-09：boot 后台编译线程还在跑（冷编最长 20 分钟/条）时不能销毁
-    // device/缓存（编译中的 vkCreateRayTracingPipelinesKHR 在用），join 也会
-    // 把关闭流程冻同样久。MC 关窗即进程退出，进程终止硬杀编译线程的后果与
-    // LLVM OOM abort 相同（已实证无持久损伤，见 [[rgen-split-state]]），
-    // 编好的管线缓存条目由"每管线成功即落盘"保住。
-    if(rtBootCompileInFlight())
-    {
-        RTLogFlushed(
-            "[RT BOOT] cleanup skipped: pipeline compile still running, "
-            "leaving state to process exit");
-
-        rtBootDetachCompileThread();
-
-        return;
-    }
-
+    RTLogFlushed("[RT shutdown] begin");
+    rtStopHangWatchdog();
+    // The owner destroys VkDevice immediately after this hook returns.
+    if(rtBootCompileInFlight()) RTLogFlushed("[RT shutdown] waiting for pipeline compilation");
+    rtBootJoinCompileThread();
     stopGeometryCaptureWorker();
 
     if(g_device){
         FGDeviceWaitIdle(g_device);
+        rtReleaseHangMarkers();
+        destroySSHybridResources();
+        destroyDhLodRasterResources();
+        destroyOrionLodResources();
+        releaseSharedPipelineCache();
 
         destroyPerfL10GpuTimestampPool();
 
@@ -96,6 +90,18 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_cleanup(JNIEnv*,jcla
             g_rrSpecularMotionMemory,
             g_rrSpecularMotionView,
             g_rrSpecularMotionLayout
+        );
+        destroyHistoryImage(
+            g_rrPsrDepthImage,
+            g_rrPsrDepthMemory,
+            g_rrPsrDepthView,
+            g_rrPsrDepthLayout
+        );
+        destroyHistoryImage(
+            g_rrPsrMotionImage,
+            g_rrPsrMotionMemory,
+            g_rrPsrMotionView,
+            g_rrPsrMotionLayout
         );
 
 
@@ -1039,10 +1045,16 @@ destroySharcUpdatePipeline();
     g_slSetTagForFrame =
     nullptr;
 
+    g_slFreeResources =
+        nullptr;
+
     g_slDLSSSetOptions =
         nullptr;
 
     g_slDLSSGetOptimalSettings =
+        nullptr;
+
+    g_slDLSSGetState =
         nullptr;
 
 
@@ -1050,6 +1062,9 @@ destroySharcUpdatePipeline();
         nullptr;
 
     g_slDLSSDGetOptimalSettings =
+        nullptr;
+
+    g_slDLSSDGetState =
         nullptr;
 
 
@@ -1061,6 +1076,18 @@ destroySharcUpdatePipeline();
     nullptr;
     g_slPCLSetMarker =
     nullptr;
+
+    g_slDlssSrRequested =
+        false;
+
+    g_fgInputsCompletionSemaphore =
+        VK_NULL_HANDLE;
+
+    g_fgInputsCompletionValue =
+        0u;
+
+    g_slSessionEpoch.fetch_add(1u, std::memory_order_relaxed);
+    g_fgOptionsEpoch.fetch_add(1u, std::memory_order_relaxed);
 
 
     g_currentSLFrameToken =
@@ -1145,16 +1172,6 @@ destroySharcUpdatePipeline();
     g_slVkDeviceWaitIdleProxy =
         nullptr;
 
-    // 2026-11-02 屏幕空间降级链（SSR + SSPT）资源
-    destroySSHybridResources();
-
-    // 2026-11-19 DH LOD「G-buffer 光栅」资源（rasterLod 开启时非空；
-    // 内部含等待空闲 + 全量重建，旗标关闭时同样是空操作）。
-    destroyDhLodRasterResources();
-    destroyOrionLodResources();
-
-    releaseSharedPipelineCache();
-
     g_instance =
         VK_NULL_HANDLE;
 
@@ -1163,4 +1180,5 @@ destroySharcUpdatePipeline();
 
     g_device =
         VK_NULL_HANDLE;
+    RTLogFlushed("[RT shutdown] complete");
 }

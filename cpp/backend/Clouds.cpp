@@ -5942,35 +5942,49 @@ void recordFogFroxelPasses(VkCommandBuffer cmd) {
                 (FOG_FROXEL_DEPTH + 3u) / 4u);
 
   {
-    VkMemoryBarrier densityToLight{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    VkImageMemoryBarrier densityToLight{
+        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    densityToLight.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    densityToLight.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    densityToLight.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    densityToLight.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     densityToLight.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    densityToLight.dstAccessMask =
-        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    densityToLight.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    densityToLight.image = g_fogFroxelDensityImage;
+    densityToLight.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u,
+                                       1u};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u,
-                         &densityToLight, 0u, nullptr, 0u, nullptr);
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr,
+                         0u, nullptr, 1u, &densityToLight);
   }
 
   // Pass 1b: Online Fog Residual Calibration (16x8x16 sparse RT probes)
+  // 2026-12-16 Batch 7: Skip solar online residual calibration & froxel solar rays
+  // when completely enclosed indoors with 0 sky, 0 glass/water, and 0 sunlit pixels.
   void recordFogOnlineResidual(VkCommandBuffer cmd, float maxDistance);
-  recordFogOnlineResidual(cmd, maxDistance);
+  if (!g_sceneSkipCloudPrepassThisFrame) {
+    recordFogOnlineResidual(cmd, maxDistance);
+  }
 
   // Pass 2: Volumetric lighting (exact RT ray query + cloud shadow + local
   // lights + 3D temporal EMA).
   const float cloudShadowValid =
-      (g_cloudEnabled.load() && g_cloudShadowLayoutReady &&
+      (g_cloudEnabled.load() && !g_sceneSkipCloudPrepassThisFrame &&
+       g_cloudShadowLayoutReady &&
        g_cloudShadowBoundSet == g_volumetricCloudRenderSet &&
        (!kCLOUD_DESCRIPTOR_GENERATION_GUARD ||
         g_cloudShadowBoundGen == g_volumetricCloudSetGeneration))
           ? 1.0f
           : 0.0f;
+  const float fogLightFlagsW =
+      cloudShadowValid + (g_sceneSkipCloudPrepassThisFrame ? 2.0f : 0.0f);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                     g_fogFroxelLightPipeline);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                           g_fogFroxelLightPipelineLayout, 0u, 1u,
                           &g_volumetricCloudRenderSet, 0u, nullptr);
   const float lightPush[4] = {float(FOG_FROXEL_DEPTH), maxDistance,
-                              historyValid ? 1.0f : 0.0f, cloudShadowValid};
+                              historyValid ? 1.0f : 0.0f, fogLightFlagsW};
   vkCmdPushConstants(cmd, g_fogFroxelLightPipelineLayout,
                      VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(lightPush),
                      lightPush);
@@ -6076,7 +6090,7 @@ void recordFogFroxelPasses(VkCommandBuffer cmd) {
 
 // Pass 4: Full RT-resolution exact-depth apply of the integrated 3D froxel
 // volume onto g_rtOutputImage.
-void recordFogScreenApply(VkCommandBuffer cmd) {
+static void recordFogScreenApplyImpl(VkCommandBuffer cmd, bool skipPreBarrier) {
   if (!airVolumetricFogOrGodRayActive()) {
     return;
   }
@@ -6091,7 +6105,7 @@ void recordFogScreenApply(VkCommandBuffer cmd) {
 
   syncFogRenderTargets();
 
-  {
+  if (!skipPreBarrier) {
     VkImageMemoryBarrier sceneBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     sceneBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
     sceneBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -6125,6 +6139,10 @@ void recordFogScreenApply(VkCommandBuffer cmd) {
                      applyPush);
   vkCmdDispatch(cmd, (g_rtOutputWidth + 7u) / 8u, (g_rtOutputHeight + 7u) / 8u,
                 1u);
+}
+
+void recordFogScreenApply(VkCommandBuffer cmd) {
+  recordFogScreenApplyImpl(cmd, false);
 }
 
 namespace {
@@ -9585,6 +9603,7 @@ void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten) {
     recordTerrainHeightMap(cmd);
   }
 
+  bool fogFroxelOverlapped = false;
   if (cloudActive) {
     recordSunVisibilityVolume(cmd);
     rtCheckpoint(cmd, "cloud:sunvis");
@@ -9765,6 +9784,77 @@ void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten) {
                            nullptr, 0u, nullptr, 2u, sceneBarriers);
     }
 
+    // 2026-12-17 Perf: Overlap Fog-Froxel (Density / Light / Copy+Composite)
+    // with Clouds-March / Clouds-Resolve / Clouds-Composite, merging 3 full
+    // compute WFI barriers with zero quality change.
+    bool fogOverlapHistoryValid = true;
+    const uint32_t fogFroxelW = g_fogFroxelWidth;
+    const uint32_t fogFroxelH = g_fogFroxelHeight;
+    const float fogMaxDist = effectiveFogFroxelMaxDistance();
+    if (fogActive && airVolumetricFogOrGodRayActive() &&
+        g_fogFroxelDensityPipeline != VK_NULL_HANDLE &&
+        g_fogFroxelLightPipeline != VK_NULL_HANDLE &&
+        g_fogFroxelCompositePipeline != VK_NULL_HANDLE &&
+        g_fogFroxelDensityPipelineLayout != VK_NULL_HANDLE &&
+        g_fogFroxelLightPipelineLayout != VK_NULL_HANDLE &&
+        g_fogFroxelCompositePipelineLayout != VK_NULL_HANDLE &&
+        g_fogFroxelDensityView != VK_NULL_HANDLE &&
+        g_fogFroxelShadowView != VK_NULL_HANDLE &&
+        g_fogFroxelLightHistoryView != VK_NULL_HANDLE &&
+        g_fogFroxelIntegratedView != VK_NULL_HANDLE && fogFroxelW > 0u &&
+        fogFroxelH > 0u && g_volumetricCloudRenderSet != VK_NULL_HANDLE) {
+      fogProbeLog();
+      if (kCLOUD_DESCRIPTOR_GENERATION_GUARD) {
+        syncFogRenderTargets();
+      }
+      if (g_fogFroxelHistoryNeedsClear.exchange(false)) {
+        fogOverlapHistoryValid = false;
+        VkImageMemoryBarrier histClearBarrier{
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        histClearBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        histClearBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        histClearBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        histClearBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        histClearBarrier.srcAccessMask = 0u;
+        histClearBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        histClearBarrier.image = g_fogFroxelLightHistoryImage;
+        histClearBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                                             0u, 1u};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr,
+                             0u, nullptr, 1u, &histClearBarrier);
+        const VkClearColorValue zeroVal{{0.0f, 0.0f, 0.0f, 0.0f}};
+        vkCmdClearColorImage(cmd, g_fogFroxelLightHistoryImage,
+                             VK_IMAGE_LAYOUT_GENERAL, &zeroVal, 1u,
+                             &histClearBarrier.subresourceRange);
+        histClearBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        histClearBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        histClearBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u,
+                             nullptr, 0u, nullptr, 1u, &histClearBarrier);
+      }
+      VkImageMemoryBarrier fogTargets[3]{};
+      for (uint32_t i = 0u; i < 3u; ++i) {
+        fogTargets[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        fogTargets[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        fogTargets[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        fogTargets[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        fogTargets[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        fogTargets[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u,
+                                          1u};
+        fogTargets[i].srcAccessMask = 0u;
+        fogTargets[i].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      }
+      fogTargets[0].image = g_fogFroxelDensityImage;
+      fogTargets[1].image = g_fogFroxelShadowImage;
+      fogTargets[2].image = g_fogFroxelIntegratedImage;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u,
+                           nullptr, 0u, nullptr, 3u, fogTargets);
+      fogFroxelOverlapped = true;
+    }
+
     {
       ScopedVkDebugLabel cloudMarchLabel(cmd, "Clouds-March");
       const VkPipeline cloudRenderPipeline = g_volumetricCloudRenderPipelineV3;
@@ -9783,10 +9873,27 @@ void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten) {
       vkCmdDispatch(cmd, (marchWidth + 7u) / 8u, (marchHeight + 7u) / 8u, 1u);
     }
 
+    if (fogFroxelOverlapped) {
+      ScopedVkDebugLabel fogDenLabel(cmd, "Fog-Froxel-Density");
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        g_fogFroxelDensityPipeline);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              g_fogFroxelDensityPipelineLayout, 0u, 1u,
+                              &g_volumetricCloudRenderSet, 0u, nullptr);
+      const float densityPush[4] = {float(FOG_FROXEL_DEPTH), fogMaxDist, 0.0f,
+                                    0.0f};
+      vkCmdPushConstants(cmd, g_fogFroxelDensityPipelineLayout,
+                         VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(densityPush),
+                         densityPush);
+      vkCmdDispatch(cmd, (fogFroxelW + 3u) / 4u, (fogFroxelH + 3u) / 4u,
+                    (FOG_FROXEL_DEPTH + 3u) / 4u);
+    }
+
     rtCheckpoint(cmd, "cloud:march");
     writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_CLOUD_MARCH);
 
-    VkImageMemoryBarrier resolveBarriers[2]{};
+    VkImageMemoryBarrier resolveBarriers[3]{};
+    uint32_t resolveBarrierCount = 2u;
     resolveBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     resolveBarriers[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
     resolveBarriers[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -9800,9 +9907,14 @@ void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten) {
     resolveBarriers[0].subresourceRange.layerCount = 1u;
     resolveBarriers[1] = resolveBarriers[0];
     resolveBarriers[1].image = g_volumetricCloudDepthImage;
+    if (fogFroxelOverlapped) {
+      resolveBarriers[2] = resolveBarriers[0];
+      resolveBarriers[2].image = g_fogFroxelDensityImage;
+      resolveBarrierCount = 3u;
+    }
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr,
-                         0u, nullptr, 2u, resolveBarriers);
+                         0u, nullptr, resolveBarrierCount, resolveBarriers);
 
     {
       ScopedVkDebugLabel cloudResolveLabel(cmd, "Clouds-Resolve");
@@ -9818,13 +9930,45 @@ void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten) {
                     (g_volumetricCloudHeight + 7u) / 8u, 1u);
     }
 
+    if (fogFroxelOverlapped) {
+      ScopedVkDebugLabel fogLitLabel(cmd, "Fog-Froxel-Light");
+      void recordFogOnlineResidual(VkCommandBuffer cmd, float maxDistance);
+      if (!g_sceneSkipCloudPrepassThisFrame) {
+        recordFogOnlineResidual(cmd, fogMaxDist);
+      }
+      const float cloudShadowValid =
+          (g_cloudEnabled.load() && !g_sceneSkipCloudPrepassThisFrame &&
+           g_cloudShadowLayoutReady &&
+           g_cloudShadowBoundSet == g_volumetricCloudRenderSet &&
+           (!kCLOUD_DESCRIPTOR_GENERATION_GUARD ||
+            g_cloudShadowBoundGen == g_volumetricCloudSetGeneration))
+              ? 1.0f
+              : 0.0f;
+      const float fogLightFlagsW =
+          cloudShadowValid + (g_sceneSkipCloudPrepassThisFrame ? 2.0f : 0.0f);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        g_fogFroxelLightPipeline);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              g_fogFroxelLightPipelineLayout, 0u, 1u,
+                              &g_volumetricCloudRenderSet, 0u, nullptr);
+      const float lightPush[4] = {float(FOG_FROXEL_DEPTH), fogMaxDist,
+                                  fogOverlapHistoryValid ? 1.0f : 0.0f,
+                                  fogLightFlagsW};
+      vkCmdPushConstants(cmd, g_fogFroxelLightPipelineLayout,
+                         VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(lightPush),
+                         lightPush);
+      vkCmdDispatch(cmd, (fogFroxelW + 3u) / 4u, (fogFroxelH + 3u) / 4u,
+                    (FOG_FROXEL_DEPTH + 3u) / 4u);
+    }
+
     rtCheckpoint(cmd, "cloud:resolve");
     writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_CLOUD_RESOLVE);
 
     // 2026-12-11 Perf Round 3 #2: Ping-Pong 消除每帧 ~40 MB 双图 vkCmdCopyImage；
-    // 仅发单次 SHADER_WRITE -> SHADER_READ 屏障（并入 AE state 同步）交给 Composite / 下游消费。
+    // 仅发单次 SHADER_WRITE -> SHADER_READ 屏障（并入 AE state 与 Fog Froxel preCopy 同步）。
     {
-      VkImageMemoryBarrier resolvedReadBars[2]{};
+      VkImageMemoryBarrier resolvedReadBars[4]{};
+      uint32_t resolvedReadCount = 2u;
       for (uint32_t i = 0u; i < 2u; ++i) {
         resolvedReadBars[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         resolvedReadBars[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -9837,6 +9981,19 @@ void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten) {
         resolvedReadBars[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u,
                                                 1u, 0u, 1u};
       }
+      VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      if (fogFroxelOverlapped) {
+        resolvedReadBars[2] = resolvedReadBars[0];
+        resolvedReadBars[2].dstAccessMask =
+            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        resolvedReadBars[2].image = g_fogFroxelShadowImage;
+        resolvedReadBars[3] = resolvedReadBars[0];
+        resolvedReadBars[3].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        resolvedReadBars[3].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        resolvedReadBars[3].image = g_fogFroxelLightHistoryImage;
+        resolvedReadCount = 4u;
+        dstStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+      }
       VkBufferMemoryBarrier aeStateBarrier{};
       aeStateBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
       aeStateBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -9847,11 +10004,33 @@ void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten) {
       aeStateBarrier.offset = 0u;
       aeStateBarrier.size = VK_WHOLE_SIZE;
       const uint32_t bufBarCnt = (g_aeStateBuffer != VK_NULL_HANDLE) ? 1u : 0u;
-      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u,
-                           nullptr, bufBarCnt,
-                           bufBarCnt ? &aeStateBarrier : nullptr, 2u,
-                           resolvedReadBars);
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dstStage,
+                           0u, 0u, nullptr, bufBarCnt,
+                           bufBarCnt ? &aeStateBarrier : nullptr,
+                           resolvedReadCount, resolvedReadBars);
+    }
+
+    if (fogFroxelOverlapped) {
+      ScopedVkDebugLabel fogCmpLabel(cmd, "Fog-Froxel-Composite");
+      VkImageCopy copyRegion{};
+      copyRegion.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+      copyRegion.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+      copyRegion.extent = {fogFroxelW, fogFroxelH, FOG_FROXEL_DEPTH};
+      vkCmdCopyImage(cmd, g_fogFroxelShadowImage, VK_IMAGE_LAYOUT_GENERAL,
+                     g_fogFroxelLightHistoryImage, VK_IMAGE_LAYOUT_GENERAL, 1u,
+                     &copyRegion);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        g_fogFroxelCompositePipeline);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              g_fogFroxelCompositePipelineLayout, 0u, 1u,
+                              &g_volumetricCloudRenderSet, 0u, nullptr);
+      const float compositePush[4] = {float(FOG_FROXEL_DEPTH), fogMaxDist, 0.0f,
+                                      0.0f};
+      vkCmdPushConstants(cmd, g_fogFroxelCompositePipelineLayout,
+                         VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(compositePush),
+                         compositePush);
+      vkCmdDispatch(cmd, (fogFroxelW + 7u) / 8u, (fogFroxelH + 7u) / 8u, 1u);
+      g_fogFroxelFrameSerial = g_perfL10FrameSerial;
     }
 
     // 2026-11-13：pre-RR 云合成成为唯一路径（"远云脱离RR"开关已退役）。
@@ -9893,6 +10072,35 @@ void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten) {
       rtCheckpoint(cmd, "cloud:composite");
     }
     writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_CLOUD_COMPOSITE);
+
+    if (fogFroxelOverlapped) {
+      VkImageMemoryBarrier postFogCloudBars[3]{};
+      for (uint32_t i = 0u; i < 3u; ++i) {
+        postFogCloudBars[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        postFogCloudBars[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        postFogCloudBars[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        postFogCloudBars[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        postFogCloudBars[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        postFogCloudBars[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u,
+                                                1u, 0u, 1u};
+      }
+      postFogCloudBars[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      postFogCloudBars[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      postFogCloudBars[0].image = g_fogFroxelIntegratedImage;
+      postFogCloudBars[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      postFogCloudBars[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      postFogCloudBars[1].image = g_fogFroxelLightHistoryImage;
+      postFogCloudBars[2].srcAccessMask =
+          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+      postFogCloudBars[2].dstAccessMask =
+          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+      postFogCloudBars[2].image = g_rtOutputImage;
+      vkCmdPipelineBarrier(cmd,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                               VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u,
+                           nullptr, 0u, nullptr, 3u, postFogCloudBars);
+    }
   } // if(cloudActive)
 
 after_clouds:
@@ -9901,9 +10109,11 @@ after_clouds:
   // at full RT resolution with exact per-pixel sceneDepth, identically whether
   // volumetric clouds are ON or OFF.
   if (fogActive) {
-    recordFogFroxelPasses(cmd);
+    if (!fogFroxelOverlapped) {
+      recordFogFroxelPasses(cmd);
+    }
     rtCheckpoint(cmd, "cloud:fogfroxel");
-    recordFogScreenApply(cmd);
+    recordFogScreenApplyImpl(cmd, fogFroxelOverlapped);
     rtCheckpoint(cmd, "cloud:fogapply");
   }
 

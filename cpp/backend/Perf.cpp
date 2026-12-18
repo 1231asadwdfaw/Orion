@@ -651,11 +651,11 @@ namespace
             s_geomGpuWindow.sumTlasMs += tlasMs;
             s_geomGpuWindow.maxTlasMs = std::max(s_geomGpuWindow.maxTlasMs, tlasMs);
 
-            if(blasMs >= 1.5)
+            if(blasMs >= 0.45 || ommMs >= 0.20)
             {
                 static uint64_t s_lastGblasSlowFrame = 0u;
                 if(s_lastGblasSlowFrame == 0u ||
-                   slot.frameSerial >= s_lastGblasSlowFrame + 120u)
+                   slot.frameSerial >= s_lastGblasSlowFrame + 180u)
                 {
                     s_lastGblasSlowFrame = slot.frameSerial;
                     std::ostringstream oss;
@@ -1240,7 +1240,7 @@ void writePerfL10GpuBoundary(
             static_cast<uint32_t>(boundary)
     );
 
-    g_perfL10BoundaryMask |= (1u << static_cast<uint32_t>(boundary));
+    g_perfL10BoundaryMask |= (1ull << static_cast<uint32_t>(boundary));
 }
 
 
@@ -1272,7 +1272,7 @@ void beginPerfL10GpuFrame(
 )
 {
     g_perfL10GpuActiveSlot = -1;
-    g_perfL10BoundaryMask = 0u;
+    g_perfL10BoundaryMask = 0ull;
 
     if(!perfTimestampsEnabled())
     {
@@ -1335,7 +1335,7 @@ void endPerfL10GpuFrame(
 
         for(uint32_t index = 0u; index < PERF_L10_GPU_BOUNDARY_COUNT; ++index)
         {
-            if((g_perfL10BoundaryMask & (1u << index)) != 0u)
+            if((g_perfL10BoundaryMask & (1ull << index)) != 0ull)
             {
                 highestWritten = static_cast<int32_t>(index);
             }
@@ -1348,7 +1348,7 @@ void endPerfL10GpuFrame(
                 continue;
             }
 
-            if((g_perfL10BoundaryMask & (1u << index)) == 0u &&
+            if((g_perfL10BoundaryMask & (1ull << index)) == 0ull &&
                static_cast<int32_t>(index) > highestWritten)
             {
                 writePerfL10GpuBoundary(
@@ -1362,8 +1362,8 @@ void endPerfL10GpuFrame(
     writePerfL10GpuBoundary(commandBuffer, PERF_L10_GPU_B_TAIL);
 
     {
-        const uint32_t wanted =
-            (1u << static_cast<uint32_t>(PERF_L10_GPU_BOUNDARY_COUNT)) - 1u;
+        const uint64_t wanted =
+            (1ull << static_cast<uint32_t>(PERF_L10_GPU_BOUNDARY_COUNT)) - 1ull;
 
         if((g_perfL10BoundaryMask & wanted) != wanted)
         {
@@ -1377,7 +1377,7 @@ void endPerfL10GpuFrame(
 
                 for(uint32_t index = 0u; index < PERF_L10_GPU_BOUNDARY_COUNT; ++index)
                 {
-                    if((g_perfL10BoundaryMask & (1u << index)) == 0u)
+                    if((g_perfL10BoundaryMask & (1ull << index)) == 0ull)
                     {
                         missing += (missing.empty() ? "" : ",");
                         missing += std::to_string(index);

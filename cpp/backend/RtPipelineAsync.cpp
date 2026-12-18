@@ -794,10 +794,10 @@ bool rtBootCompileInFlight()
     return g_rtBootCompile.inFlight.load(std::memory_order_acquire);
 }
 
-void rtBootDetachCompileThread()
+void rtBootJoinCompileThread()
 {
     if(g_rtBootCompile.thread.joinable())
     {
-        g_rtBootCompile.thread.detach();
+        g_rtBootCompile.thread.join();
     }
 }

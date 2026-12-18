@@ -1,4 +1,5 @@
 #version 460
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_GOOGLE_include_directive : require
 
 // Self-trained neural cloud CS_ReconstructRaymarch equivalent:
@@ -67,7 +68,10 @@ shared float s_resSpeedDamped;
 // 2026-12-11 Perf Round 3 #1: 8x8 工作组在 temporalMode==2 (1/4像素) 下覆盖 4x4 稀疏格，
 // 3x3 邻域统计共访问 6x6=36 个唯一追踪采样点。协作预载进 shared tile 将全局纹理读降 16x。
 shared vec4 s_qCloud[36];
+shared vec4 s_qYcc[36];
 shared vec2 s_qDepth[36];
+// One flag per subgroup on 32/64-lane GPUs. Smaller subgroups keep the cell path.
+shared uint s_tileBusy[2];
 
 // One statistic set per sparse cell. Spatial weights and reprojection stay per pixel.
 struct CloudCellStats
@@ -302,12 +306,26 @@ void main()
     if(temporalMode == 2)
     {
         uint li = gl_LocalInvocationIndex;
+        bool needsResolve = false;
         if(li < 36u)
         {
             ivec2 qCoord = clamp(qWgOrigin + ivec2(int(li % 6u), int(li / 6u)), ivec2(0), qMax);
             ivec2 sp = min(qCoord * 2 + bayerOff, size - ivec2(1));
-            s_qCloud[li] = texelFetch(cloudCurrent, sp, 0);
-            s_qDepth[li] = texelFetch(cloudCurrentDepth, sp, 0).xy;
+            vec4 sc = texelFetch(cloudCurrent, sp, 0);
+            s_qCloud[li] = sc;
+            // Convert once per tile entry before the existing barrier.
+            s_qYcc[li] = vec4(rgbToYCoCg(max(sc.rgb, vec3(0.0))), sc.a);
+            vec2 depths = texelFetch(cloudCurrentDepth, sp, 0).xy;
+            s_qDepth[li] = depths;
+            // Match emptyCell exactly, including NaN and missing reprojection depth.
+            needsResolve = !(depths.x >= CLOUD_DEPTH_EMPTY) ||
+                           (depths.y > 0.0 && depths.y < CLOUD_DEPTH_EMPTY);
+        }
+        if(gl_NumSubgroups <= 2u)
+        {
+            uvec4 votes = subgroupBallot(needsResolve);
+            if(subgroupElect())
+                s_tileBusy[gl_SubgroupID] = subgroupBallotBitCount(votes);
         }
 #if CLOUD_RESOLVE_WG_SHARED_OPT
         if(li == 0u)
@@ -339,6 +357,14 @@ void main()
         }
 #endif
         barrier();
+        // The 16 overlapping neighborhoods cover exactly the loaded 6x6 tile.
+        // All lanes agree before bypassing the later cell-statistics barrier.
+        if(gl_NumSubgroups <= 2u && s_tileBusy[0] == 0u &&
+           (gl_NumSubgroups == 1u || s_tileBusy[1] == 0u))
+        {
+            if(all(lessThan(pixel, size))) storeEmptyResolved(pixel);
+            return;
+        }
     }
 #if CLOUD_RESOLVE_WG_SHARED_OPT
     else
@@ -406,23 +432,29 @@ void main()
     if(temporalMode == 2)
     {
         // The 16 producers read the same clamped 6x6 tile in the original row order.
-        // Even partial edge groups must reach both barriers before any lane exits.
+        // Partial edge groups that reach this point must all reach the next barrier.
         int cell = int(gl_LocalInvocationIndex);
         if(cell < 16)
         {
             int center = 7 + cell % 4 + 6 * (cell / 4);
+            vec4 lo = vec4(1.0e20), hi = vec4(-1.0e20);
+            vec4 sum = vec4(0.0), sumSq = vec4(0.0);
             bool noCurrentDepth = true;
             for(int oy = -1; oy <= 1; ++oy)
             for(int ox = -1; ox <= 1; ++ox)
             {
                 int sIdx = center + oy * 6 + ox;
                 noCurrentDepth = noCurrentDepth && (s_qDepth[sIdx].x >= CLOUD_DEPTH_EMPTY);
-                accumCloudStatSample(s_qCloud[sIdx], s_qDepth[sIdx].y,
-                    minYcc, maxYcc, m1Ycc, m2Ycc, minA, maxA, sumA, sumSqA,
-                    statsCount, minNeighborDist, spatialAccum, spatialW, CLOUD_DEPTH_EMPTY, 0.0);
+                float sd = s_qDepth[sIdx].y;
+                if(sd > 0.0 && sd < CLOUD_DEPTH_EMPTY)
+                    minNeighborDist = min(minNeighborDist, sd);
+                vec4 v = s_qYcc[sIdx];
+                lo = min(lo, v);
+                hi = max(hi, v);
+                sum += v;
+                sumSq += v * v;
             }
-            s_cellStats[cell] = CloudCellStats(vec4(minYcc, minA), vec4(maxYcc, maxA),
-                vec4(m1Ycc, sumA), vec4(m2Ycc, sumSqA), minNeighborDist,
+            s_cellStats[cell] = CloudCellStats(lo, hi, sum, sumSq, minNeighborDist,
                 noCurrentDepth && minNeighborDist >= CLOUD_DEPTH_EMPTY);
         }
         barrier();

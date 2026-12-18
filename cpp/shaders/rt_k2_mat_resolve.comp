@@ -121,7 +121,6 @@ void main()
     if(gl_LocalInvocationIndex == 0u)
     {
         s_wgWaterCount = 0u;
-        s_wgWaterBase = 0u;
     }
     barrier();
 
@@ -146,28 +145,33 @@ void main()
             bool isGlassHandoff = false;
             if(ptLandingLoadWithGlassFlag(linearIdx, dbgMotion, isGlassHandoff))
             {
-                const vec2 frameJitter = getDLSSFrameJitter(cam.frameCount);
-                const vec2 pixelCenter = vec2(pixelCoord) + vec2(0.5) + frameJitter;
-                const vec2 inUV = pixelCenter / vec2(size);
-                vec2 d = inUV * 2.0 - 1.0;
-                d.y = -d.y;
-
-                const vec4 origin = cam.viewInverse * vec4(0.0, 0.0, 0.0, 1.0);
-                const vec4 target = cam.projInverse * vec4(d.x, d.y, 1.0, 1.0);
-                const vec3 viewTarget = abs(target.w) > 1.0e-6 ? (target.xyz / target.w) : target.xyz;
-                const float viewTargetLengthSquared = dot(viewTarget, viewTarget);
-                const vec3 rayDir = viewTargetLengthSquared > 1.0e-12
-                    ? viewTarget * inversesqrt(viewTargetLengthSquared)
-                    : vec3(0.0, 0.0, -1.0);
-                const vec4 worldDir = cam.viewInverse * vec4(rayDir, 0.0);
-
-                vec3 resolveOrigin = origin.xyz;
-                vec3 resolveDir = worldDir.xyz;
+                // Handoff rays already contain the refracted origin and direction.
+                vec3 resolveOrigin;
+                vec3 resolveDir;
                 if(isGlassHandoff)
                 {
                     const GlassHandoffRecord gh = glassHandoffRecords[linearIdx];
                     resolveOrigin = gh.a.xyz;
                     resolveDir = gh.b.xyz;
+                }
+                else
+                {
+                    const vec2 frameJitter = getDLSSFrameJitter(cam.frameCount);
+                    const vec2 pixelCenter = vec2(pixelCoord) + vec2(0.5) + frameJitter;
+                    const vec2 inUV = pixelCenter / vec2(size);
+                    vec2 d = inUV * 2.0 - 1.0;
+                    d.y = -d.y;
+
+                    const vec4 origin = cam.viewInverse * vec4(0.0, 0.0, 0.0, 1.0);
+                    const vec4 target = cam.projInverse * vec4(d.x, d.y, 1.0, 1.0);
+                    const vec3 viewTarget = abs(target.w) > 1.0e-6 ? (target.xyz / target.w) : target.xyz;
+                    const float viewTargetLengthSquared = dot(viewTarget, viewTarget);
+                    const vec3 rayDir = viewTargetLengthSquared > 1.0e-12
+                        ? viewTarget * inversesqrt(viewTargetLengthSquared)
+                        : vec3(0.0, 0.0, -1.0);
+                    const vec4 worldDir = cam.viewInverse * vec4(rayDir, 0.0);
+                    resolveOrigin = origin.xyz;
+                    resolveDir = worldDir.xyz;
                 }
                 resolveHitMaterial(resolveOrigin, resolveDir);
                 if(g_hitVertexMaterialId > 0.2 && g_hitVertexMaterialId < 0.45)
@@ -216,7 +220,11 @@ void main()
     wgSgOff = subgroupBroadcastFirst(wgSgOff);
     barrier();
 
-    if(gl_LocalInvocationIndex == 0u && s_wgWaterCount > 0u)
+    // Uniform after the count barrier. All material writes are complete.
+    if(s_wgWaterCount == 0u)
+        return;
+
+    if(gl_LocalInvocationIndex == 0u)
     {
         s_wgWaterBase = atomicAdd(k2iCompact.headers[0].activeCount, s_wgWaterCount);
         const uint endCount = s_wgWaterBase + s_wgWaterCount;

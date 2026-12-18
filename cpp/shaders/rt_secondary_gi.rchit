@@ -432,7 +432,7 @@ void main()
         float entityF0 = 0.0;
         if(isEntityMaterial)
         {
-            const float entityMaterialClass = floor(fract(encodedTextureSlot) * 32.0 + 0.5);
+            const float entityMaterialClass = floor((encodedTextureSlot - float(entityTextureSlot)) * 32.0 + 0.5);
             if(entityMaterialClass > 0.5)
             {
                 if(entityMaterialClass < 1.5)

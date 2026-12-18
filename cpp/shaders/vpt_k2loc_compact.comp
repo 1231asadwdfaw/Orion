@@ -310,6 +310,7 @@ void main()
                                 }
                             }
 
+                            if(orionMirrorCandidate(f0MetalCode, roughness)) glossySampleLevel = 0;
                             needGlossy =
                                 (glossySampleLevel == 0) ||
                                 (glossySampleLevel == 1 && halfSample) ||

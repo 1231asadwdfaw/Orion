@@ -620,6 +620,13 @@ public final class NativeVulkan {
     public static native int getGiRoulette();
 
 
+    public static native boolean setPathGuiding(
+            int enabled
+    );
+
+    public static native int getPathGuiding();
+
+
     /** 直接光模式：0 = 传统 RIS（出厂）/ 1 = RTXDI 式时域 reservoir。 */
     public static native boolean setDirectLightMode(
             int mode
@@ -2446,6 +2453,11 @@ public final class NativeVulkan {
                 RTXSettingsConfig.getGiRoulette()
         )) {
             System.err.println("[RTX CONFIG] Failed to restore GI roulette");
+        }
+        if(!setPathGuiding(
+                RTXSettingsConfig.getPathGuiding()
+        )) {
+            System.err.println("[RTX CONFIG] Failed to restore path guiding");
         }
         if(!setSunMarchFarDistance(
                 RTXSettingsConfig.getSunMarchFarDistance()

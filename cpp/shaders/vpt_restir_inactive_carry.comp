@@ -16,6 +16,7 @@ layout(binding = 2, set = 0) uniform CameraProperties
 } cam;
 
 #include "local_light_profile.glsl"
+#include "local_bevel_sampling.glsl"
 
 const uint VLI_PAGE_TABLE_CAPACITY = 8192u;
 const uint VLI_PAGE_WORDS = 4096u;
@@ -31,7 +32,7 @@ const uint RT_STATE_GLASS_HANDOFF_BIT = 1u << 13u;
 
 layout(std430, binding = 22, set = 0) readonly buffer PageTable
 {
-    uint words[];
+    uvec4 slots[]; // 16-byte VLITableSlot
 } vliPageTableBuffer;
 
 layout(std430, binding = 23, set = 0) readonly buffer VLIPagesBuffer
@@ -201,18 +202,14 @@ bool vliLookupSectionPage(ivec3 sectionCoord, out uint pageIndex)
     uint slot = vliHash32(sectionCoord) & (VLI_PAGE_TABLE_CAPACITY - 1u);
     for(uint probe = 0u; probe < VLI_PAGE_TABLE_CAPACITY; ++probe)
     {
-        uint base = slot * 4u;
-        uint pagePlusOne = vliPageTableBuffer.words[base + 3u];
+        uvec4 entry = vliPageTableBuffer.slots[slot];
+        uint pagePlusOne = entry.w;
         if(pagePlusOne == 0u)
         {
             pageIndex = 0u;
             return false;
         }
-        if(
-            int(vliPageTableBuffer.words[base + 0u]) == sectionCoord.x &&
-            int(vliPageTableBuffer.words[base + 1u]) == sectionCoord.y &&
-            int(vliPageTableBuffer.words[base + 2u]) == sectionCoord.z
-        )
+        if(all(equal(ivec3(entry.xyz), sectionCoord)))
         {
             pageIndex = pagePlusOne - 1u;
             return true;
@@ -535,6 +532,8 @@ void main()
                 if(probe.hitPositionAndValid.w >= 1.5 && probe.hitPositionAndValid.y >= 0.5)
                 {
                     float posEps = vptJitterCompensatedPositionEpsilon(hitPos, float(height));
+                    if(geomKnown && localRoughMetalBevel(metallic, roughness, N, receiverNormal))
+                        posEps = min(posEps, LOCAL_BEVEL_REUSE_RADIUS);
                     float planeEps = clamp(0.015 * camDist, 0.05, 0.25);
                     vec3 delta = probe.normalAndPadding.xyz - hitPos;
                     vec3 rawHistN = probe.reservoirNormalAndPadding.xyz;

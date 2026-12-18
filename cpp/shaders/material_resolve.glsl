@@ -1496,7 +1496,10 @@ const float matTexAlbedoLod = min(max(max(matTexFarMipBias, giAlbedoMipBias), se
 vec2 spriteRawSpan = max(spriteMax - spriteMin, vec2(0.0));
 bool hasSpriteBounds = (spriteRawSpan.x > 0.0) && (spriteRawSpan.y > 0.0);
 float pbrMipScale = exp2(ceil(max(pbrLod, 0.0)));
-vec2 pbrInset = min(0.5 * pbrMipScale * atlasTexel, spriteRawSpan * 0.499);
+// Normal and specular share a resolution that can be lower than blockAtlas.
+// Keep the linear filter footprint inside the sprite at the coarser mip.
+vec2 pbrAtlasTexel = 1.0 / vec2(textureSize(normalAtlas, 0));
+vec2 pbrInset = min(0.5 * pbrMipScale * pbrAtlasTexel, spriteRawSpan * 0.499);
 vec2 pbrSafeMin = min(spriteMin + pbrInset, spriteCenter);
 vec2 pbrSafeMax = max(spriteMax - pbrInset, spriteCenter);
 float albedoMipScale = exp2(ceil(max(matTexAlbedoLod, 0.0)));

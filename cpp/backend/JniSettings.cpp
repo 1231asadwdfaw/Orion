@@ -1780,6 +1780,24 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getGiRoulette(
 }
 
 extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setPathGuiding(
+    JNIEnv*,
+    jclass,
+    jint enabled)
+{
+    g_pathGuiding.store(enabled >= 0 && enabled <= 3 ? static_cast<uint32_t>(enabled) : 0u);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getPathGuiding(
+    JNIEnv*,
+    jclass)
+{
+    return static_cast<jint>(g_pathGuiding.load());
+}
+
+extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setMotionDebugView(
     JNIEnv*,
     jclass,

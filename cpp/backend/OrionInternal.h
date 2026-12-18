@@ -240,11 +240,13 @@ enum PerfL10GpuBoundary : uint32_t
     // 五个之和即原 trace 段。两腿/单腿档不写这些边界 ⇒ 整槽丢弃，不报半截数。
     // 2026-11-22 ⑤ 拆腿：四腿档下 K2SUN 再分 SUNA/SUNB 两发（scope k2suna /
     // k2sunb），三腿/两腿/单腿档不写这两个边界 ⇒ 整槽丢弃（同上语义）。
+    PERF_L10_GPU_B_K1P,
     PERF_L10_GPU_B_K1,
     PERF_L10_GPU_B_K2SUN,
     PERF_L10_GPU_B_K2SUNA,
     PERF_L10_GPU_B_K2SUNB,
     PERF_L10_GPU_B_K2LOC,
+    PERF_L10_GPU_B_K2IT,
     PERF_L10_GPU_B_K2I,
     PERF_L10_GPU_B_TRACE,
     PERF_L10_GPU_B_RT,
@@ -261,7 +263,7 @@ enum PerfL10GpuBoundary : uint32_t
     PERF_L10_GPU_B_TAIL,
     PERF_L10_GPU_BOUNDARY_COUNT
 };
-static_assert(PERF_L10_GPU_BOUNDARY_COUNT < 32u, "Widen the timestamp boundary mask and its shifts");
+static_assert(PERF_L10_GPU_BOUNDARY_COUNT < 64u, "Widen the timestamp boundary mask and its shifts");
 inline constexpr uint32_t PERF_L10_GPU_SCOPE_COUNT =
     PERF_L10_GPU_BOUNDARY_COUNT - 1u;
 inline constexpr const char* PERF_L10_GPU_SCOPE_NAMES[PERF_L10_GPU_SCOPE_COUNT] =
@@ -277,12 +279,14 @@ inline constexpr const char* PERF_L10_GPU_SCOPE_NAMES[PERF_L10_GPU_SCOPE_COUNT] 
     "sharcup",
     "sky",
     "gi",
-    "k1",
+    "k1p",
+    "k1g",
     "k2sun",
     "k2suna",
     "k2sunb",
     "k2loc",
-    "k2i",
+    "k2it",
+    "k2ic",
     "trace",
     "rt",    "snear",
     "height",
@@ -4128,7 +4132,7 @@ void appendVliUpload(
     std::vector<VliUploadRef>& refs,
     uint32_t pageIndex,
     const std::vector<uint32_t>& words);
-void recordVLIUpdates(VkCommandBuffer cmd);
+void recordVLIUpdates(VkCommandBuffer cmd, bool deferComputeSolve = false);
 VkFormat nrdFormatToVkFormat(nrd::Format format);
 void nrdDestroyImage(
     VkImage& image,
@@ -4205,7 +4209,9 @@ void destroyVLIResources();
 void createVPTLightGridResources();
 void destroyVPTLightGridResources();
 void updateVPTLightGridDescriptor();
-void recordVPTLightGridBuild(VkCommandBuffer cmd);
+void recordVPTLightGridBuild(VkCommandBuffer cmd, bool deferComputeBuild = false);
+bool recordDeferredVliAndLightGridCompute(VkCommandBuffer cmd);
+void resetDeferredVliAndLightGridCompute();
 void recordVPTRestirSpatialPass(VkCommandBuffer cmd, uint32_t width, uint32_t height,
                                 bool skipLeadingBarrier = false,
                                 bool skipTrailingBarrier = false);
@@ -4279,7 +4285,7 @@ void recordSunShadowFarMap(VkCommandBuffer cmd);
 void destroySunShadowFarResources();
 void createTerrainHeightResources();
 void createRRGuideRelaxResources();
-void recordRRGuideRelax(VkCommandBuffer cmd);
+bool recordRRGuideRelax(VkCommandBuffer cmd);
 void destroyRRGuideRelaxResources();
 void recordTerrainHeightMap(VkCommandBuffer cmd);
 void destroyTerrainHeightResources();
@@ -4369,6 +4375,8 @@ struct ScopedVkDebugLabel
 // 全部只读/只记录，不改变任何渲染行为。
 // =====================================================
 void rtHangHeartbeatTick();
+void rtStopHangWatchdog();
+void rtReleaseHangMarkers();
 
 // 2026-11-14：当前帧录制的阶段（卡死看门狗打印它）。
 //   0=帧外  1=进入 recordFrameCommand  2=几何重建前  3=几何重建后
@@ -4484,7 +4492,7 @@ void pollAsyncRtPipelineRebuild();
 void startRtBootPipelineCompile(VkShaderModule (&mods)[6]);
 bool rtBootPipelinesReady();
 bool rtBootCompileInFlight();
-void rtBootDetachCompileThread();
+void rtBootJoinCompileThread();
 jobjectArray
 FGMakeJavaStringArray(
     JNIEnv* env,
@@ -4778,7 +4786,7 @@ extern std::atomic<float> g_perfL10GiMaxForLog;
 extern std::atomic<float> g_perfL10PomForLog;
 
 
-extern uint32_t g_perfL10BoundaryMask;
+extern uint64_t g_perfL10BoundaryMask;
 extern uint64_t g_perfL10NextTexturePublishFrame;
 extern PerfL10CpuPhaseWindow g_perfL10CpuPhaseWindow;
 extern uint32_t g_perfL10CpuPhaseCursor;
@@ -5531,6 +5539,14 @@ extern VkImage g_rrSpecularMotionImage;
 extern VkDeviceMemory g_rrSpecularMotionMemory;
 extern VkImageView g_rrSpecularMotionView;
 extern VkImageLayout g_rrSpecularMotionLayout;
+extern VkImage g_rrPsrDepthImage;
+extern VkDeviceMemory g_rrPsrDepthMemory;
+extern VkImageView g_rrPsrDepthView;
+extern VkImageLayout g_rrPsrDepthLayout;
+extern VkImage g_rrPsrMotionImage;
+extern VkDeviceMemory g_rrPsrMotionMemory;
+extern VkImageView g_rrPsrMotionView;
+extern VkImageLayout g_rrPsrMotionLayout;
 
 
 extern VkImage g_dlssExposureImage;
@@ -6217,6 +6233,7 @@ extern std::atomic<float> g_perfRtSpp;
 
 
 extern std::atomic<uint32_t> g_giRoulette;
+extern std::atomic<uint32_t> g_pathGuiding;
 extern std::atomic<uint32_t> g_motionDebugView;
 extern std::atomic<uint32_t> g_motionVectorsEnabled;
 extern std::atomic<uint32_t> g_sunMarchFarDistance;
@@ -6283,6 +6300,12 @@ extern PFN_slSetTagForFrame
 extern PFN_slFreeResources g_slFreeResources;
 extern PFN_slDLSSGetState g_slDLSSGetState;
 extern PFN_slDLSSDGetState g_slDLSSDGetState;
+extern std::atomic<uint64_t> g_slSessionEpoch;
+extern std::atomic<uint64_t> g_fgOptionsEpoch;
+extern bool g_slDlssSrRequested;
+extern VkSemaphore g_fgInputsCompletionSemaphore;
+extern uint64_t g_fgInputsCompletionValue;
+void WaitForFGInputsCompletion();
 extern std::atomic<uint64_t> g_slVramDlssBytes;
 extern std::atomic<uint64_t> g_slVramDlssdBytes;
 extern std::atomic<uint64_t> g_slVramDlssgBytes;
@@ -6760,6 +6783,7 @@ extern bool g_vptRestirSpatialActiveFrame;
 extern bool g_sceneSkipLodThisFrame;
 extern bool g_sceneSkipCloudScreenThisFrame;
 extern bool g_sceneSkipCloudPrepassThisFrame;
+extern bool g_sceneSkipWaterThisFrame;
 extern std::mutex g_vliMutex;
 extern std::unordered_map<uint64_t, VLISectionCpuPage> g_vliSections;
 extern std::unordered_map<uint64_t, std::vector<uint64_t>> g_vliChunkSectionIndex;
@@ -7067,6 +7091,7 @@ bool localNeeVisCacheEnabled();
 // lane 6（reservedLane6）额外打印开关（默认关）：ORION_RT_STAGE_CNT_LANE6=1 才多打一行
 bool rtStageCntLane6PrintEnabled();
 // 返回 true 表示 K1/K2 多发已录完；false 表示腿不可用（主管线 2026-11-16 退役，无 fallback，整局无 RT）
+bool prepareK1K2FrameResources(uint32_t width, uint32_t height);
 bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height);
 
 

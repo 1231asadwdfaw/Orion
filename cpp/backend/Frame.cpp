@@ -791,9 +791,8 @@ Java_com_example_vulkan_NativeVulkan_updateCamera(
 
   g_perfL10SppForLog.store(ubo->rtSampleParams[0], std::memory_order_relaxed);
   ubo->rtSampleParams[1] = g_giRoulette.load() != 0u ? 1.0f : 0.0f;
-  // 2026-11-27: 太阳透射距离钳制已彻底移除（空气侧走单次
-  // RT_PURPOSE_GLASS_VISIBILITY）。
-  ubo->rtSampleParams[2] = 0.0f;
+  // First-bounce guiding uses the split full-resolution GI trace only.
+  ubo->rtSampleParams[2] = ubo->giHalfParams[0] == 0.0f ? static_cast<float>(g_pathGuiding.load()) : 0.0f;
   ubo->rtSampleParams[3] =
       waterAdaptiveEnabled() ? static_cast<float>(smoothedGpuFrameMs()) : 0.0f;
 
@@ -1024,7 +1023,40 @@ Java_com_example_vulkan_NativeVulkan_updateCamera(
         g_sharcBuffersReady ? g_sharcEntryCountResolved : 0u;
     ubo->sharcCacheParams[2] =
         g_sharcBuffersReady ? sharcRadianceScaleBits : 0u;
-    ubo->sharcCacheParams[3] = sharcModeLane();
+    uint32_t lane = sharcModeLane();
+    static const bool adaptive = [] {
+      const char* value = std::getenv("ORION_SHARC_ADAPTIVE");
+      return !value || value[0] != '0';
+    }();
+    static uint32_t stableFrames = 0, lastFrame = 0, lastLane = 0;
+    static uint64_t lastTerrain = 0;
+    static float lastSun = 0, lastRain = 0, lastThunder = 0, lastDimension = 0;
+    const uint32_t base = (lane >> 8u) & 255u;
+    if (adaptive && base >= 2u && base < 8u && (lane & 255u) >= 3u) {
+      bool stable = ubo->historyValid && lastFrame + 1u == ubo->frameCount &&
+          lane == lastLane && lastTerrain == g_terrainBlasMutationSerial &&
+          std::fabs(ubo->historyParamsPadding1 - lastSun) < 0.0005f &&
+          std::fabs(ubo->weatherParams[0] - lastRain) < 0.001f &&
+          std::fabs(ubo->weatherParams[1] - lastThunder) < 0.001f &&
+          ubo->weatherParams[2] == lastDimension &&
+          std::fabs(ubo->projInverse[5] - ubo->prevProjInverse[5]) < 0.0001f;
+      for (int i = 0; i < 15 && stable; ++i)
+        stable = std::fabs(ubo->viewInverse[i] - ubo->prevViewInverse[i]) <
+                 (i < 12 ? 0.0001f : 0.0005f);
+      stableFrames = stable ? std::min(60u, stableFrames + 1u) : 0u;
+      lastFrame = ubo->frameCount;
+      lastLane = lane;
+      lastTerrain = g_terrainBlasMutationSerial;
+      lastSun = ubo->historyParamsPadding1;
+      lastRain = ubo->weatherParams[0];
+      lastThunder = ubo->weatherParams[1];
+      lastDimension = ubo->weatherParams[2];
+      const uint32_t extra = stableFrames >= 60u ? 2u : stableFrames >= 20u ? 1u : 0u;
+      lane = (lane & ~0xff00u) | (std::min(8u, base + extra) << 8u);
+    } else {
+      stableFrames = lastLane = 0u;
+    }
+    ubo->sharcCacheParams[3] = lane;
   }
   populateWaterWaveParams(ubo->waterWaveParams);
   populateWaterWaveShapeParams(ubo->waterWaveShapeParams);
@@ -2705,6 +2737,15 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
           g_tlasWaterSectionCount.load(std::memory_order_relaxed) > 0u;
       g_cameraUboHost.fogMoodParams[3] = hasWaterSectionsNow ? 1.0f : 0.0f;
     }
+    // The camera upload is recorded BEFORE sizing. Never reproject into
+    // newly allocated history on the first F11 frame (including height-only
+    // changes). Clearing the CPU flag in createRTOutputImage is too late.
+    if (width > 0 && height > 0 &&
+        (g_dlssOutputWidth != static_cast<uint32_t>(width) ||
+         g_dlssOutputHeight != static_cast<uint32_t>(height))) {
+      g_cameraUboHost.historyValid = 0u;
+      g_cameraUboHost.sparseParams[3] = 0.0f;
+    }
     vkCmdUpdateBuffer(cmd, g_cameraUboBuffer, 0u, sizeof(CameraUBO),
                       &g_cameraUboHost);
 
@@ -2776,8 +2817,14 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     ScopedVkDebugLabel vliLabel(cmd, "VLI-LightGrid");
     const auto rtxVliBegin = std::chrono::steady_clock::now();
 
-    recordVLIUpdates(cmd);
-    recordVPTLightGridBuild(cmd);
+    // 2026-12-16 Batch 7: Keep VLI CPU staging/uploads & descriptor updates here,
+    // defer GPU Compute dispatches into traceK1K2 right alongside K1-Primary RT.
+    static constexpr bool kVLI_OVERLAP_K1_PRIMARY_OPT = true;
+    const bool overlapVliWithK1 =
+        kVLI_OVERLAP_K1_PRIMARY_OPT && k2DirectIndirectSplitEnabled();
+    resetDeferredVliAndLightGridCompute();
+    recordVLIUpdates(cmd, overlapVliWithK1);
+    recordVPTLightGridBuild(cmd, overlapVliWithK1);
 
     const double rtxVliMs = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - rtxVliBegin)
@@ -3354,7 +3401,14 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       uint32_t renderW = 0u;
       uint32_t renderH = 0u;
     };
+    static uint64_t s_rrVramGuardEpoch = 0u;
     static RrVramGuardDecision s_rrVramGuard{};
+    const uint64_t curSlEpochForGuard =
+        g_slSessionEpoch.load(std::memory_order_relaxed);
+    if (s_rrVramGuardEpoch != curSlEpochForGuard) {
+      s_rrVramGuardEpoch = curSlEpochForGuard;
+      s_rrVramGuard = RrVramGuardDecision{};
+    }
 
     const bool guardKeyChanged =
         !s_rrVramGuard.valid || s_rrVramGuard.outW != outputWidth ||
@@ -3500,7 +3554,8 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 #define ORION_RR_FREE_ON_RESIZE 1
 #endif
 #if ORION_RR_FREE_ON_RESIZE
-  {
+  if (!rawNoDenoise && !nrdFullscreenActive && g_slInitialized) {
+    static uint64_t s_upscaleCfgEpoch = 0u;
     static bool s_upscaleCfgValid = false;
     static bool s_upscaleCfgSR = false;
     static int s_upscaleCfgMode = -1;
@@ -3508,6 +3563,13 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     static uint32_t s_upscaleCfgOutH = 0u;
     static uint32_t s_upscaleCfgRenderW = 0u;
     static uint32_t s_upscaleCfgRenderH = 0u;
+
+    const uint64_t curSlEpochForCfg =
+        g_slSessionEpoch.load(std::memory_order_relaxed);
+    if (s_upscaleCfgEpoch != curSlEpochForCfg) {
+      s_upscaleCfgEpoch = curSlEpochForCfg;
+      s_upscaleCfgValid = false;
+    }
 
     const int cfgModeNow =
         static_cast<int>(useSR ? srOptions.mode : rrOptions.mode);
@@ -3518,7 +3580,9 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
          s_upscaleCfgRenderW != renderWidth ||
          s_upscaleCfgRenderH != renderHeight);
 
-    if (cfgChanged && g_slFreeResources != nullptr) {
+    const bool prevFeatureReady =
+        s_upscaleCfgSR ? g_dlssReady : g_dlssRRReady;
+    if (cfgChanged && g_slFreeResources != nullptr && prevFeatureReady) {
       FGDeviceWaitIdle(g_device);
       const sl::Feature previousFeature =
           s_upscaleCfgSR ? sl::kFeatureDLSS : sl::kFeatureDLSS_RR;
@@ -3606,6 +3670,26 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
   if (g_rtOutputImage == VK_NULL_HANDLE || g_rtOutputWidth != renderWidth ||
       g_rtOutputHeight != renderHeight) {
+    // Internal sizing can also change independently of the window (RR/SR).
+    // Order the replacement upload after the earlier camera upload/VLI users.
+    if (g_cameraUboBuffer && (g_cameraUboHost.historyValid ||
+                             g_cameraUboHost.sparseParams[3] != 0.0f)) {
+      g_cameraUboHost.historyValid = 0u;
+      g_cameraUboHost.sparseParams[3] = 0.0f;
+      VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      before.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+      before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before,
+                           0, nullptr, 0, nullptr);
+      vkCmdUpdateBuffer(cmd, g_cameraUboBuffer, 0u, sizeof(CameraUBO), &g_cameraUboHost);
+      VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      after.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after,
+                           0, nullptr, 0, nullptr);
+    }
     createRTOutputImage(renderWidth, renderHeight);
   }
 
@@ -3618,6 +3702,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       g_rrSpecularHitDistanceImage == VK_NULL_HANDLE ||
 
       g_rrSpecularMotionImage == VK_NULL_HANDLE ||
+      g_rrPsrDepthImage == VK_NULL_HANDLE || g_rrPsrMotionImage == VK_NULL_HANDLE ||
 
       g_rrStableRadianceImage == VK_NULL_HANDLE ||
 
@@ -3825,25 +3910,28 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     }
   }
 
-  VkImageMemoryBarrier rrGuideBarriers[6]{};
+  // Replacing bindings 92/100 after K1 has bound the shared descriptor
+  // set invalidates the recorded commands. DeviceWaitIdle cannot protect
+  // commands still being recorded. Allocate before the first RT dispatch.
+  if (!prepareK1K2FrameResources(renderWidth, renderHeight)) {
+    logFrameSkip("resize", "K1/K2 resources do not match render extent");
+    return;
+  }
+
+  VkImageMemoryBarrier rrGuideBarriers[8]{};
 
   uint32_t rrGuideBarrierCount = 0;
 
   auto prepareRRGuideForRayGen = [&](VkImage image, VkImageLayout &layout) {
-    if (layout == VK_IMAGE_LAYOUT_GENERAL) {
-      {
-        logFrameSkip("ret@51535", "auto");
-        return;
-      }
-    }
+    if (layout == VK_IMAGE_LAYOUT_GENERAL) return;
 
     VkImageMemoryBarrier &b = rrGuideBarriers[rrGuideBarrierCount++];
 
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 
     b.oldLayout = layout;
-
-    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    layout = VK_IMAGE_LAYOUT_GENERAL;
+    b.newLayout = layout;
 
     b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 
@@ -3851,7 +3939,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
     b.srcAccessMask = 0;
 
-    b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 
     b.image = image;
 
@@ -3880,35 +3968,19 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
   prepareRRGuideForRayGen(g_rrStableRadianceImage, g_rrStableRadianceLayout);
 
+  if (k2DirectIndirectSplitEnabled()) {
+    prepareRRGuideForRayGen(g_k2DirectImage, g_k2DirectLayout);
+    prepareRRGuideForRayGen(g_k2GiTraceImage, g_k2GiTraceLayout);
+  }
   if (rrGuideBarrierCount > 0) {
-    vkCmdPipelineBarrier(cmd,
-
-                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-
-                         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-
-                         0,
-
-                         0, nullptr,
-
-                         0, nullptr,
-
-                         rrGuideBarrierCount, rrGuideBarriers);
-
-    g_rrDiffuseAlbedoLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-    g_rrSpecularAlbedoLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-    g_rrNormalRoughnessLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-    g_rrSpecularHitDistanceLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-    g_rrSpecularMotionLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-    g_rrStableRadianceLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-    std::cerr << "[RR GBUFFER LAYOUT]"
-              << " GENERAL before trace" << std::endl;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, rrGuideBarrierCount, rrGuideBarriers);
+    RTLog("[RT RESIZE] prepared " + std::to_string(renderWidth) + "x" +
+          std::to_string(renderHeight) + " before K1, transitions=" +
+          std::to_string(rrGuideBarrierCount) + " history=" +
+          std::to_string(g_cameraUboHost.historyValid));
   }
 
   VkImageMemoryBarrier barrier{};
@@ -3996,6 +4068,10 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_SETUP);
 
   perfL10CpuPhaseAdvance(PERF_L10_CPU_P_WATER);
+
+  // 2026-12-17: Evaluate zero-stall async visibility readback before water
+  // passes so g_sceneSkipWaterThisFrame can gate FFT/caustics on the same frame.
+  updateSceneVisibilityCullBeforeFrame();
 
   recordWaterSimulation(cmd);
 
@@ -4088,9 +4164,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   createSkyAtmospherePipeline();
   rtSpikeSkyPipe = rtMark();
 
-  // 2026-12-16 Batch 6: Evaluate zero-stall async sky/glass/sun visibility readback
-  // before cloud prepass & LOD rasterization (wakes up instantly on fast turn/move).
-  updateSceneVisibilityCullBeforeFrame();
+  // (updateSceneVisibilityCullBeforeFrame already evaluated before water passes above.)
 
   {
     ScopedVkDebugLabel cloudPrepassLabel(cmd, "Clouds-Prepass-RT");
@@ -4126,15 +4200,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
   writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_SHARCUP);
 
-  // 懒编局 main 不存在；这些绑定只服务主管线 dispatch（trace fallback 等），
-  // K1/K2 路径各腿内部会自行绑定管线与描述符集。
-  if (g_rayTracingPipeline != VK_NULL_HANDLE) {
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                      g_rayTracingPipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                            g_rayTracingPipelineLayout, 0, 1,
-                            &g_rayTracingDescriptorSet, 0, nullptr);
-  }
+  // K1/K2 multi-dispatch is the sole RT path and binds its own pipelines/sets.
   rtSpikeBind = rtMark();
 
   auto trace = getCmdTraceRays();
@@ -4157,26 +4223,18 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
   writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_SKY);
 
-  rtCheckpoint(cmd, "frame:gi-half");
-  recordGiHalfPass(cmd, renderWidth, renderHeight);
-  writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_GI);
-
-  // 懒编局 main 不存在；这些绑定只服务主管线 dispatch（trace fallback 等），
-  // K1/K2 路径各腿内部会自行绑定管线与描述符集。
-  if (g_rayTracingPipeline != VK_NULL_HANDLE) {
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                      g_rayTracingPipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                            g_rayTracingPipelineLayout, 0, 1,
-                            &g_rayTracingDescriptorSet, 0, nullptr);
-  }
-
+  // Both passes can republish bindings on resize. Finish them before
+  // the optional half-resolution GI dispatch binds the same RT set.
   {
     ScopedVkDebugLabel sparseMaskLabel(cmd, "Sparse-Mask");
     recordSparseActiveMask(cmd, renderWidth, renderHeight);
   }
 
   recordGlassAlphaBlendPrepare(cmd);
+
+  rtCheckpoint(cmd, "frame:gi-half");
+  recordGiHalfPass(cmd, renderWidth, renderHeight);
+  writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_GI);
 
   // 2026-11-05 B：K1(主视线)→landing→K2(传输) 多发拆分管线 = 唯一 RT 路径
   // （2026-11-16 主管线退役定案：6-stage 主单体创建点全 #if 0，单发 fallback
@@ -4185,6 +4243,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   {
     ScopedVkDebugLabel rtK1K2Label(cmd, "RT-K1K2");
     if (!traceK1K2(cmd, renderWidth, renderHeight)) {
+      resetDeferredVliAndLightGridCompute();
     }
   }
   rtCheckpoint(cmd, "frame:trace-done");
@@ -4425,6 +4484,8 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
                          0u, 0u, nullptr, 0u, nullptr, 3u, srInputBarriers);
   }
 
+  const bool dlssOutputAlreadyGeneral =
+      (g_dlssOutputLayout == VK_IMAGE_LAYOUT_GENERAL);
   VkImageMemoryBarrier dlssLayoutBarriers[3]{};
   uint32_t dlssLayoutBarrierCount = 0;
 
@@ -4538,6 +4599,31 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     g_motionLayout = VK_IMAGE_LAYOUT_GENERAL;
   }
 
+  // Ensure previous frame's compute/transfer reads from g_dlssOutputImage
+  // complete before DLSS writes into it (WAR hazard protection).
+  if (dlssOutputAlreadyGeneral && !rawNoDenoise && !nrdFullscreenActive &&
+      g_dlssOutputImage != VK_NULL_HANDLE) {
+    VkImageMemoryBarrier dlssOutWarBarrier{};
+    dlssOutWarBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    dlssOutWarBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    dlssOutWarBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    dlssOutWarBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    dlssOutWarBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    dlssOutWarBarrier.srcAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    dlssOutWarBarrier.dstAccessMask =
+        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    dlssOutWarBarrier.image = g_dlssOutputImage;
+    dlssOutWarBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u,
+                                          1u};
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0u, 0u, nullptr, 0u, nullptr, 1u, &dlssOutWarBarrier);
+  }
+
   // =====================================================
   // 2026-12-05 未降噪直出（降噪器 = 关闭 / NRD，或 RR/SR 函数缺失）：
   // RT 已经把本帧原始 1-spp 颜色写进 g_rtOutputImage（渲染分辨率），上面
@@ -4634,8 +4720,9 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
     g_dlssOutputLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-    // 帧生成吃 RR 输出；本档没有 ⇒ 本帧没有「新鲜 SL 输出」。
+    // 帧生成吃 RR 输出；本档没有 ⇒ 本帧没有「新鲜 SL 输出」，且清空相机历史以便切回 RR 时强制 reset。
     g_slOutputFreshThisFrame.store(false, std::memory_order_relaxed);
+    g_hasPrevCameraMatrices = false;
 
     {
       static uint32_t lastRawW = 0u;
@@ -4667,7 +4754,14 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
     sl::FrameToken *frameToken = g_currentSLFrameToken;
 
+    static uint64_t lastDLSSFrameEpoch = 0u;
     static uint32_t lastDLSSFrameIndex = UINT32_MAX;
+    const uint64_t curSlEpochForFrame =
+        g_slSessionEpoch.load(std::memory_order_relaxed);
+    if (lastDLSSFrameEpoch != curSlEpochForFrame) {
+      lastDLSSFrameEpoch = curSlEpochForFrame;
+      lastDLSSFrameIndex = UINT32_MAX;
+    }
 
     if (lastDLSSFrameIndex == g_currentSLFrameIndex) {
       logFrameSkip("slFrameIndexFrozen",
@@ -4992,17 +5086,36 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
     constants.motionVectorsDilated = sl::Boolean::eFalse;
 
+    static uint64_t lastResetEpoch = 0u;
     static uint32_t lastResetOutputWidth = 0u;
     static uint32_t lastResetOutputHeight = 0u;
     static uint32_t lastResetRenderWidth = 0u;
     static uint32_t lastResetRenderHeight = 0u;
     static int lastResetUpscalerMode = -1;
-    static int lastResetRRMode = -1;
+    static int lastResetDenoiserMode = -1;
+    static int lastResetFeatureMode = -1;
     static int lastResetCustomUpscalePct = -1;
     static int lastResetMvOutput = -1;
 
+    const uint64_t curSlEpochForReset =
+        g_slSessionEpoch.load(std::memory_order_relaxed);
+    if (lastResetEpoch != curSlEpochForReset) {
+      lastResetEpoch = curSlEpochForReset;
+      lastResetOutputWidth = 0u;
+      lastResetOutputHeight = 0u;
+      lastResetRenderWidth = 0u;
+      lastResetRenderHeight = 0u;
+      lastResetUpscalerMode = -1;
+      lastResetDenoiserMode = -1;
+      lastResetFeatureMode = -1;
+      lastResetCustomUpscalePct = -1;
+      lastResetMvOutput = -1;
+    }
+
     const int resetUpscalerMode = g_upscalerMode.load();
-    const int resetRRMode = g_rrMode.load();
+    const int resetDenoiserMode = g_denoiserMode.load();
+    const int resetFeatureMode =
+        static_cast<int>(useSR ? srOptions.mode : rrOptions.mode);
     const int resetMvOutput = mvOutputEnabled ? 1 : 0;
 
     const bool resetByShapeChange =
@@ -5011,7 +5124,8 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
         lastResetRenderWidth != renderWidth ||
         lastResetRenderHeight != renderHeight ||
         lastResetUpscalerMode != resetUpscalerMode ||
-        lastResetRRMode != resetRRMode ||
+        lastResetDenoiserMode != resetDenoiserMode ||
+        lastResetFeatureMode != resetFeatureMode ||
         lastResetCustomUpscalePct != customUpscalePct ||
         lastResetMvOutput != resetMvOutput;
 
@@ -5020,7 +5134,8 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     lastResetRenderWidth = renderWidth;
     lastResetRenderHeight = renderHeight;
     lastResetUpscalerMode = resetUpscalerMode;
-    lastResetRRMode = resetRRMode;
+    lastResetDenoiserMode = resetDenoiserMode;
+    lastResetFeatureMode = resetFeatureMode;
     lastResetCustomUpscalePct = customUpscalePct;
     lastResetMvOutput = resetMvOutput;
 
@@ -5142,9 +5257,12 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-    sl::Resource dlssDepth(sl::ResourceType::eTex2d, (void *)g_dlssDepthImage,
-                           (void *)g_dlssDepthMemory, (void *)g_dlssDepthView,
-                           VK_IMAGE_LAYOUT_GENERAL);
+    const bool usePsrGuides = !useSR && recordRRGuideRelax(cmd);
+    sl::Resource dlssDepth(sl::ResourceType::eTex2d,
+        (void *)(usePsrGuides ? g_rrPsrDepthImage : g_dlssDepthImage),
+        (void *)(usePsrGuides ? g_rrPsrDepthMemory : g_dlssDepthMemory),
+        (void *)(usePsrGuides ? g_rrPsrDepthView : g_dlssDepthView),
+        VK_IMAGE_LAYOUT_GENERAL);
 
     dlssDepth.width = g_dlssDepthWidth;
 
@@ -5160,9 +5278,11 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-    sl::Resource dlssMotion(sl::ResourceType::eTex2d, (void *)g_motionImage,
-                            (void *)g_motionMemory, (void *)g_motionView,
-                            VK_IMAGE_LAYOUT_GENERAL);
+    sl::Resource dlssMotion(sl::ResourceType::eTex2d,
+        (void *)(usePsrGuides ? g_rrPsrMotionImage : g_motionImage),
+        (void *)(usePsrGuides ? g_rrPsrMotionMemory : g_motionMemory),
+        (void *)(usePsrGuides ? g_rrPsrMotionView : g_motionView),
+        VK_IMAGE_LAYOUT_GENERAL);
 
     dlssMotion.width = g_motionWidth;
 
@@ -5444,6 +5564,10 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     inputs[inputCount++] = &motionTag;
     if (useSR) {
       inputs[inputCount++] = &g_dlssViewport;
+      if (g_dlssExposureImage != VK_NULL_HANDLE &&
+          g_dlssExposureLayout == VK_IMAGE_LAYOUT_GENERAL) {
+        inputs[inputCount++] = &dlssExposureTag;
+      }
     } else {
       inputs[inputCount++] = &rrDiffuseAlbedoTag;
       inputs[inputCount++] = &rrSpecularAlbedoTag;
@@ -5495,9 +5619,6 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       }
     }
 
-    if (!useSR) {
-      recordRRGuideRelax(cmd);
-    }
 
     sl::Result dlssResult = sl::Result::eOk;
     {
@@ -5569,14 +5690,16 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       }
     }
 
-    // 2026-11-16：evaluate 走到了这一行 ⇒ 输出可信（eOk 才会继续往下）。
-    g_slOutputFreshThisFrame.store(true, std::memory_order_relaxed);
-
-    g_prevCameraViewToWorld = currentCameraViewToWorld;
-
-    g_prevCameraViewToClip = currentCameraViewToClip;
-
-    g_hasPrevCameraMatrices = true;
+    if (dlssResult == sl::Result::eOk) {
+      g_slOutputFreshThisFrame.store(true, std::memory_order_relaxed);
+      g_prevCameraViewToWorld = currentCameraViewToWorld;
+      g_prevCameraViewToClip = currentCameraViewToClip;
+      g_hasPrevCameraMatrices = true;
+    } else {
+      // eWarnOutOfVRAM：沿用上一帧输出，不标记本帧为新鲜 SL 输出，且下一帧强制 reset 历史
+      g_slOutputFreshThisFrame.store(false, std::memory_order_relaxed);
+      g_hasPrevCameraMatrices = false;
+    }
 
     rtCheckpoint(cmd, "frame:post-rr");
 
@@ -5704,6 +5827,35 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     rrDepthToAe.subresourceRange.baseArrayLayer = 0;
     rrDepthToAe.subresourceRange.layerCount = 1;
 
+    const bool aeActive = g_aeHistogramPipeline != VK_NULL_HANDLE &&
+                          g_aeAdaptPipeline != VK_NULL_HANDLE &&
+                          g_aeHistogramSet != VK_NULL_HANDLE &&
+                          g_aeAdaptSet != VK_NULL_HANDLE &&
+                          g_aeHistogramBuffer != VK_NULL_HANDLE &&
+                          g_aeStateBuffer != VK_NULL_HANDLE;
+
+    const bool aeEnabledNow = g_aeEnabled.load();
+    static constexpr bool kAE_SKIP_ADAPT_WHEN_OFF = true;
+    static bool s_aeOffNeutralized = false;
+    static bool s_aeOffLastHdr = false;
+    static VkBuffer s_aeOffLastBuf = VK_NULL_HANDLE;
+    const bool aeSkipSteadyOff =
+        kAE_SKIP_ADAPT_WHEN_OFF && !aeEnabledNow && s_aeOffNeutralized &&
+        (s_aeOffLastHdr == hdrPresentation) &&
+        (s_aeOffLastBuf == g_aeStateBuffer);
+    // 2026-12-11 Perf Round 3 #3: 稳态开启下隔帧更新 AE（偶数帧执行 Adapt + Histogram），
+    // g_aeLastTick 自动按 2 帧 dtSec 积分保持完全一致的适应速度，直接减半 AE GPU 耗时与 3 道屏障。
+    static bool s_aePrevEnabled = false;
+    static bool s_aePrevHdr = false;
+    const bool aeSkipAlternateFrame =
+        aeEnabledNow && g_aeHasLastTick && s_aePrevEnabled &&
+        (s_aePrevHdr == hdrPresentation) &&
+        ((g_perfL10FrameSerial & 1u) != 0u);
+    s_aePrevEnabled = aeEnabledNow;
+    s_aePrevHdr = hdrPresentation;
+    const bool aeWillRunThisFrame =
+        aeActive && !aeSkipSteadyOff && !aeSkipAlternateFrame;
+
     VkImageMemoryBarrier rrCloudResolvedToAe = rrDepthToAe;
     rrCloudResolvedToAe.image = currentCloudResolvedImage();
 
@@ -5721,7 +5873,8 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       preDisplayBarriers[preDisplayBarrierCount++] = rrDepthToAe;
     }
 
-    if (g_volumetricCloudResolvedImage != VK_NULL_HANDLE) {
+    // 2026-12-17: Only synchronize cloud resolved image for AE on frames where AE actually runs.
+    if (aeWillRunThisFrame && g_volumetricCloudResolvedImage != VK_NULL_HANDLE) {
       preDisplayBarriers[preDisplayBarrierCount++] = rrCloudResolvedToAe;
     }
 
@@ -5742,34 +5895,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
     {
       ScopedVkDebugLabel aeLabel(cmd, "AutoExposure");
-      const bool aeActive = g_aeHistogramPipeline != VK_NULL_HANDLE &&
-                            g_aeAdaptPipeline != VK_NULL_HANDLE &&
-                            g_aeHistogramSet != VK_NULL_HANDLE &&
-                            g_aeAdaptSet != VK_NULL_HANDLE &&
-                            g_aeHistogramBuffer != VK_NULL_HANDLE &&
-                            g_aeStateBuffer != VK_NULL_HANDLE;
-
-      const bool aeEnabledNow = g_aeEnabled.load();
-      static constexpr bool kAE_SKIP_ADAPT_WHEN_OFF = true;
-      static bool s_aeOffNeutralized = false;
-      static bool s_aeOffLastHdr = false;
-      static VkBuffer s_aeOffLastBuf = VK_NULL_HANDLE;
-      const bool aeSkipSteadyOff =
-          kAE_SKIP_ADAPT_WHEN_OFF && !aeEnabledNow && s_aeOffNeutralized &&
-          (s_aeOffLastHdr == hdrPresentation) &&
-          (s_aeOffLastBuf == g_aeStateBuffer);
-      // 2026-12-11 Perf Round 3 #3: 稳态开启下隔帧更新 AE（偶数帧执行 Adapt + Histogram），
-      // g_aeLastTick 自动按 2 帧 dtSec 积分保持完全一致的适应速度，直接减半 AE GPU 耗时与 3 道屏障。
-      static bool s_aePrevEnabled = false;
-      static bool s_aePrevHdr = false;
-      const bool aeSkipAlternateFrame =
-          aeEnabledNow && g_aeHasLastTick && s_aePrevEnabled &&
-          (s_aePrevHdr == hdrPresentation) &&
-          ((g_perfL10FrameSerial & 1u) != 0u);
-      s_aePrevEnabled = aeEnabledNow;
-      s_aePrevHdr = hdrPresentation;
-
-      if (aeActive && !aeSkipSteadyOff && !aeSkipAlternateFrame) {
+      if (aeWillRunThisFrame) {
         // 深度/云 resolve 的视图可能在本帧刚重建（窗口缩放、云资源重建），
         // 这里只在句柄变化时重写描述符。
         updateAeHistogramMeteringBindings();
@@ -6380,428 +6506,222 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       rr65PostPrinted = true;
     }
 
-    VkImageMemoryBarrier dlssToTransfer{};
-
-    dlssToTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-
-    dlssToTransfer.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-    dlssToTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-
-    dlssToTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-    dlssToTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-    dlssToTransfer.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-
-    dlssToTransfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-
-    dlssToTransfer.image = presentSrcImage;
-
-    dlssToTransfer.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-
-    dlssToTransfer.subresourceRange.baseMipLevel = 0;
-    dlssToTransfer.subresourceRange.levelCount = 1;
-
-    dlssToTransfer.subresourceRange.baseArrayLayer = 0;
-    dlssToTransfer.subresourceRange.layerCount = 1;
-
-    VkImageMemoryBarrier targetOverwriteBarrier{};
-
-    targetOverwriteBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    // 2026-12-17 Perf: Direct presentSrcImage -> g_fgHudlessImage (no double Y-flip,
+    // no RAW stall on target) and merge 5 barriers into 2 (pre-blit + post-blit).
+    const bool recordFgHudless =
+        targetIsMain && g_currentSLFrameValid &&
+        (g_fgMultiplierRequested.load() >= 2 || !g_fgSnapshotsReleased) &&
+        ensureFGUIResources(outputWidth, outputHeight);
 
     const VkImageLayout targetLayout =
         targetIsMain ? VK_IMAGE_LAYOUT_GENERAL
                      : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
-    targetOverwriteBarrier.oldLayout = targetLayout;
+    VkImageMemoryBarrier preBlitBarriers[3]{};
+    uint32_t preBlitBarrierCount = 0u;
 
-    targetOverwriteBarrier.newLayout = targetLayout;
+    preBlitBarriers[preBlitBarrierCount].sType =
+        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    preBlitBarriers[preBlitBarrierCount].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    preBlitBarriers[preBlitBarrierCount].newLayout =
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    preBlitBarriers[preBlitBarrierCount].srcQueueFamilyIndex =
+        VK_QUEUE_FAMILY_IGNORED;
+    preBlitBarriers[preBlitBarrierCount].dstQueueFamilyIndex =
+        VK_QUEUE_FAMILY_IGNORED;
+    preBlitBarriers[preBlitBarrierCount].srcAccessMask =
+        VK_ACCESS_MEMORY_WRITE_BIT;
+    preBlitBarriers[preBlitBarrierCount].dstAccessMask =
+        VK_ACCESS_TRANSFER_READ_BIT;
+    preBlitBarriers[preBlitBarrierCount].image = presentSrcImage;
+    preBlitBarriers[preBlitBarrierCount].subresourceRange = {
+        VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    ++preBlitBarrierCount;
 
-    targetOverwriteBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-    targetOverwriteBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-    targetOverwriteBarrier.srcAccessMask =
+    preBlitBarriers[preBlitBarrierCount].sType =
+        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    preBlitBarriers[preBlitBarrierCount].oldLayout = targetLayout;
+    preBlitBarriers[preBlitBarrierCount].newLayout = targetLayout;
+    preBlitBarriers[preBlitBarrierCount].srcQueueFamilyIndex =
+        VK_QUEUE_FAMILY_IGNORED;
+    preBlitBarriers[preBlitBarrierCount].dstQueueFamilyIndex =
+        VK_QUEUE_FAMILY_IGNORED;
+    preBlitBarriers[preBlitBarrierCount].srcAccessMask =
         targetIsMain
             ? (VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT)
             : VK_ACCESS_TRANSFER_WRITE_BIT;
+    preBlitBarriers[preBlitBarrierCount].dstAccessMask =
+        VK_ACCESS_TRANSFER_WRITE_BIT;
+    preBlitBarriers[preBlitBarrierCount].image = target;
+    preBlitBarriers[preBlitBarrierCount].subresourceRange = {
+        VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    ++preBlitBarrierCount;
 
-    targetOverwriteBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-
-    targetOverwriteBarrier.image = target;
-
-    targetOverwriteBarrier.subresourceRange.aspectMask =
-        VK_IMAGE_ASPECT_COLOR_BIT;
-
-    targetOverwriteBarrier.subresourceRange.baseMipLevel = 0;
-
-    targetOverwriteBarrier.subresourceRange.levelCount = 1;
-
-    targetOverwriteBarrier.subresourceRange.baseArrayLayer = 0;
-
-    targetOverwriteBarrier.subresourceRange.layerCount = 1;
-
-    VkImageMemoryBarrier dlssPresentBarriers[2] = {dlssToTransfer,
-                                                   targetOverwriteBarrier};
+    if (recordFgHudless) {
+      preBlitBarriers[preBlitBarrierCount].sType =
+          VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      preBlitBarriers[preBlitBarrierCount].oldLayout = g_fgHudlessLayout;
+      preBlitBarriers[preBlitBarrierCount].newLayout =
+          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      preBlitBarriers[preBlitBarrierCount].srcQueueFamilyIndex =
+          VK_QUEUE_FAMILY_IGNORED;
+      preBlitBarriers[preBlitBarrierCount].dstQueueFamilyIndex =
+          VK_QUEUE_FAMILY_IGNORED;
+      preBlitBarriers[preBlitBarrierCount].srcAccessMask =
+          g_fgHudlessLayout == VK_IMAGE_LAYOUT_UNDEFINED
+              ? 0u
+              : VK_ACCESS_SHADER_READ_BIT;
+      preBlitBarriers[preBlitBarrierCount].dstAccessMask =
+          VK_ACCESS_TRANSFER_WRITE_BIT;
+      preBlitBarriers[preBlitBarrierCount].image = g_fgHudlessImage;
+      preBlitBarriers[preBlitBarrierCount].subresourceRange = {
+          VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+      ++preBlitBarrierCount;
+    }
 
     vkCmdPipelineBarrier(cmd,
-
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                              VK_PIPELINE_STAGE_TRANSFER_BIT |
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-
-                         0,
-
-                         0, nullptr,
-
-                         0, nullptr,
-
-                         2, dlssPresentBarriers);
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, preBlitBarrierCount, preBlitBarriers);
 
     if (rcasActive) {
       g_rcasOutputLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     } else {
       g_dlssOutputLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     }
+    if (recordFgHudless) {
+      g_fgHudlessLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    }
 
     VkImageBlit blit{};
-
-    blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-
-    blit.srcSubresource.mipLevel = 0;
-    blit.srcSubresource.baseArrayLayer = 0;
-    blit.srcSubresource.layerCount = 1;
-
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
     blit.srcOffsets[0] = {0, 0, 0};
-
     blit.srcOffsets[1] = {static_cast<int32_t>(g_dlssOutputWidth),
                           static_cast<int32_t>(g_dlssOutputHeight), 1};
-
-    blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-
-    blit.dstSubresource.mipLevel = 0;
-    blit.dstSubresource.baseArrayLayer = 0;
-    blit.dstSubresource.layerCount = 1;
-
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
     if (targetIsMain) {
-
       blit.dstOffsets[0] = {0, static_cast<int32_t>(outputHeight), 0};
-
       blit.dstOffsets[1] = {static_cast<int32_t>(outputWidth), 0, 1};
     } else {
-
       blit.dstOffsets[0] = {0, 0, 0};
-
       blit.dstOffsets[1] = {static_cast<int32_t>(outputWidth),
                             static_cast<int32_t>(outputHeight), 1};
     }
     {
       ScopedVkDebugLabel blitLabel(cmd, "Blit-Present");
-      vkCmdBlitImage(cmd,
-
-                     presentSrcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-
-                     target, targetLayout,
-
-                     1, &blit,
-
-                     VK_FILTER_NEAREST);
+      vkCmdBlitImage(cmd, presentSrcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     target, targetLayout, 1, &blit, VK_FILTER_NEAREST);
     }
 
     writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_BLIT);
 
-    if (targetIsMain &&
-
-        g_currentSLFrameValid &&
-
-        (g_fgMultiplierRequested.load() >= 2 || !g_fgSnapshotsReleased) &&
-
-        ensureFGUIResources(outputWidth, outputHeight)) {
+    if (recordFgHudless) {
       ScopedVkDebugLabel fgLabel(cmd, "DLSS-FG");
-      VkImageMemoryBarrier hudlessBarriers[2]{};
-
-      hudlessBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-
-      hudlessBarriers[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-      hudlessBarriers[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-      hudlessBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-      hudlessBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-      hudlessBarriers[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-
-      hudlessBarriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-
-      hudlessBarriers[0].image = target;
-
-      hudlessBarriers[0].subresourceRange.aspectMask =
-          VK_IMAGE_ASPECT_COLOR_BIT;
-
-      hudlessBarriers[0].subresourceRange.baseMipLevel = 0;
-
-      hudlessBarriers[0].subresourceRange.levelCount = 1;
-
-      hudlessBarriers[0].subresourceRange.baseArrayLayer = 0;
-
-      hudlessBarriers[0].subresourceRange.layerCount = 1;
-
-      hudlessBarriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-
-      hudlessBarriers[1].oldLayout = g_fgHudlessLayout;
-
-      hudlessBarriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-
-      hudlessBarriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-      hudlessBarriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-      hudlessBarriers[1].srcAccessMask =
-          g_fgHudlessLayout == VK_IMAGE_LAYOUT_UNDEFINED
-              ? 0
-              : VK_ACCESS_SHADER_READ_BIT;
-
-      hudlessBarriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-
-      hudlessBarriers[1].image = g_fgHudlessImage;
-
-      hudlessBarriers[1].subresourceRange.aspectMask =
-          VK_IMAGE_ASPECT_COLOR_BIT;
-
-      hudlessBarriers[1].subresourceRange.baseMipLevel = 0;
-
-      hudlessBarriers[1].subresourceRange.levelCount = 1;
-
-      hudlessBarriers[1].subresourceRange.baseArrayLayer = 0;
-
-      hudlessBarriers[1].subresourceRange.layerCount = 1;
-
-      vkCmdPipelineBarrier(cmd,
-
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                               VK_PIPELINE_STAGE_TRANSFER_BIT |
-                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                           VK_PIPELINE_STAGE_TRANSFER_BIT,
-
-                           0,
-
-                           0, nullptr,
-
-                           0, nullptr,
-
-                           2, hudlessBarriers);
-
-      g_fgHudlessLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-
+      // Blit directly from presentSrcImage (already right-side-up in
+      // TRANSFER_SRC_OPTIMAL) to g_fgHudlessImage: zero barrier after
+      // Blit-Present, zero Y-flip, and no intermediate target quantization.
       VkImageBlit hudlessBlit{};
-
-      hudlessBlit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-
-      hudlessBlit.srcSubresource.mipLevel = 0;
-
-      hudlessBlit.srcSubresource.baseArrayLayer = 0;
-
-      hudlessBlit.srcSubresource.layerCount = 1;
-
+      hudlessBlit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
       hudlessBlit.srcOffsets[0] = {0, 0, 0};
-
-      hudlessBlit.srcOffsets[1] = {static_cast<int32_t>(outputWidth),
-
-                                   static_cast<int32_t>(outputHeight),
-
-                                   1};
-
-      hudlessBlit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-
-      hudlessBlit.dstSubresource.mipLevel = 0;
-
-      hudlessBlit.dstSubresource.baseArrayLayer = 0;
-
-      hudlessBlit.dstSubresource.layerCount = 1;
-
-      hudlessBlit.dstOffsets[0] = {0,
-
-                                   static_cast<int32_t>(outputHeight),
-
-                                   0};
-
+      hudlessBlit.srcOffsets[1] = {static_cast<int32_t>(g_dlssOutputWidth),
+                                   static_cast<int32_t>(g_dlssOutputHeight), 1};
+      hudlessBlit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+      hudlessBlit.dstOffsets[0] = {0, 0, 0};
       hudlessBlit.dstOffsets[1] = {static_cast<int32_t>(outputWidth),
-
-                                   0,
-
-                                   1};
-
-      vkCmdBlitImage(cmd,
-
-                     target, VK_IMAGE_LAYOUT_GENERAL,
-
-                     g_fgHudlessImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-
-                     1, &hudlessBlit,
-
-                     VK_FILTER_NEAREST);
+                                   static_cast<int32_t>(outputHeight), 1};
+      vkCmdBlitImage(cmd, presentSrcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     g_fgHudlessImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                     &hudlessBlit, VK_FILTER_NEAREST);
 
       writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_FG);
-
-      VkImageMemoryBarrier hudlessToSample{};
-
-      hudlessToSample.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-
-      hudlessToSample.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-
-      hudlessToSample.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-      hudlessToSample.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-      hudlessToSample.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-      hudlessToSample.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-
-      hudlessToSample.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-
-      hudlessToSample.image = g_fgHudlessImage;
-
-      hudlessToSample.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-
-      hudlessToSample.subresourceRange.baseMipLevel = 0;
-
-      hudlessToSample.subresourceRange.levelCount = 1;
-
-      hudlessToSample.subresourceRange.baseArrayLayer = 0;
-
-      hudlessToSample.subresourceRange.layerCount = 1;
-
-      vkCmdPipelineBarrier(cmd,
-
-                           VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-
-                           0,
-
-                           0, nullptr,
-
-                           0, nullptr,
-
-                           1, &hudlessToSample);
-
-      g_fgHudlessLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
       g_fgHudlessFrameIndex = g_currentSLFrameIndex;
 
       static uint32_t lastHudlessWidth = 0;
-
       static uint32_t lastHudlessHeight = 0;
-
       if (lastHudlessWidth != outputWidth ||
-
           lastHudlessHeight != outputHeight) {
-        fprintf(stderr,
-                "[FG-4.1 HUDLESS]"
-                " frame=%u"
-                " size=%ux%u\n",
-
-                g_currentSLFrameIndex,
-
-                outputWidth, outputHeight);
-
+        fprintf(stderr, "[FG-4.1 HUDLESS] frame=%u size=%ux%u\n",
+                g_currentSLFrameIndex, outputWidth, outputHeight);
         fflush(stderr);
-
         lastHudlessWidth = outputWidth;
-
         lastHudlessHeight = outputHeight;
       }
     }
 
-    VkImageMemoryBarrier dlssBack{};
+    VkImageMemoryBarrier postBlitBarriers[3]{};
+    uint32_t postBlitBarrierCount = 0u;
 
-    dlssBack.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-
-    dlssBack.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-
-    dlssBack.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-    dlssBack.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-    dlssBack.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-    dlssBack.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-
-    dlssBack.dstAccessMask =
+    postBlitBarriers[postBlitBarrierCount].sType =
+        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    postBlitBarriers[postBlitBarrierCount].oldLayout =
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    postBlitBarriers[postBlitBarrierCount].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    postBlitBarriers[postBlitBarrierCount].srcQueueFamilyIndex =
+        VK_QUEUE_FAMILY_IGNORED;
+    postBlitBarriers[postBlitBarrierCount].dstQueueFamilyIndex =
+        VK_QUEUE_FAMILY_IGNORED;
+    postBlitBarriers[postBlitBarrierCount].srcAccessMask =
+        VK_ACCESS_TRANSFER_READ_BIT;
+    postBlitBarriers[postBlitBarrierCount].dstAccessMask =
         VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    postBlitBarriers[postBlitBarrierCount].image = presentSrcImage;
+    postBlitBarriers[postBlitBarrierCount].subresourceRange = {
+        VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    ++postBlitBarrierCount;
 
-    dlssBack.image = presentSrcImage;
-
-    dlssBack.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-
-    dlssBack.subresourceRange.baseMipLevel = 0;
-    dlssBack.subresourceRange.levelCount = 1;
-
-    dlssBack.subresourceRange.baseArrayLayer = 0;
-    dlssBack.subresourceRange.layerCount = 1;
-
-    vkCmdPipelineBarrier(cmd,
-
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-
-                         0,
-
-                         0, nullptr,
-
-                         0, nullptr,
-
-                         1, &dlssBack);
-
-    if (targetIsMain) {
-      VkImageMemoryBarrier targetToGui{};
-
-      targetToGui.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-
-      targetToGui.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-      targetToGui.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-      targetToGui.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-      targetToGui.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-
-      targetToGui.srcAccessMask =
-          VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-
-      targetToGui.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-
-      targetToGui.image = target;
-
-      targetToGui.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-
-      targetToGui.subresourceRange.baseMipLevel = 0;
-
-      targetToGui.subresourceRange.levelCount = 1;
-
-      targetToGui.subresourceRange.baseArrayLayer = 0;
-
-      targetToGui.subresourceRange.layerCount = 1;
-
-      vkCmdPipelineBarrier(cmd,
-
-                           VK_PIPELINE_STAGE_TRANSFER_BIT,
-
-                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-
-                           0,
-
-                           0, nullptr,
-
-                           0, nullptr,
-
-                           1, &targetToGui);
+    if (recordFgHudless) {
+      postBlitBarriers[postBlitBarrierCount].sType =
+          VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      postBlitBarriers[postBlitBarrierCount].oldLayout =
+          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      postBlitBarriers[postBlitBarrierCount].newLayout =
+          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      postBlitBarriers[postBlitBarrierCount].srcQueueFamilyIndex =
+          VK_QUEUE_FAMILY_IGNORED;
+      postBlitBarriers[postBlitBarrierCount].dstQueueFamilyIndex =
+          VK_QUEUE_FAMILY_IGNORED;
+      postBlitBarriers[postBlitBarrierCount].srcAccessMask =
+          VK_ACCESS_TRANSFER_WRITE_BIT;
+      postBlitBarriers[postBlitBarrierCount].dstAccessMask =
+          VK_ACCESS_SHADER_READ_BIT;
+      postBlitBarriers[postBlitBarrierCount].image = g_fgHudlessImage;
+      postBlitBarriers[postBlitBarrierCount].subresourceRange = {
+          VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+      ++postBlitBarrierCount;
+      g_fgHudlessLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
+
+    VkPipelineStageFlags postBlitDstStage =
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (targetIsMain) {
+      postBlitBarriers[postBlitBarrierCount].sType =
+          VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      postBlitBarriers[postBlitBarrierCount].oldLayout =
+          VK_IMAGE_LAYOUT_GENERAL;
+      postBlitBarriers[postBlitBarrierCount].newLayout =
+          VK_IMAGE_LAYOUT_GENERAL;
+      postBlitBarriers[postBlitBarrierCount].srcQueueFamilyIndex =
+          VK_QUEUE_FAMILY_IGNORED;
+      postBlitBarriers[postBlitBarrierCount].dstQueueFamilyIndex =
+          VK_QUEUE_FAMILY_IGNORED;
+      postBlitBarriers[postBlitBarrierCount].srcAccessMask =
+          VK_ACCESS_TRANSFER_WRITE_BIT;
+      postBlitBarriers[postBlitBarrierCount].dstAccessMask =
+          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      postBlitBarriers[postBlitBarrierCount].image = target;
+      postBlitBarriers[postBlitBarrierCount].subresourceRange = {
+          VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+      ++postBlitBarrierCount;
+      postBlitDstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    }
+
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, postBlitDstStage,
+                         0, 0, nullptr, 0, nullptr, postBlitBarrierCount,
+                         postBlitBarriers);
 
     if (rcasActive) {
       g_rcasOutputLayout = VK_IMAGE_LAYOUT_GENERAL;

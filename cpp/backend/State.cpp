@@ -143,7 +143,7 @@ std::atomic<float> g_perfL10GiMaxForLog{0.0f};
 std::atomic<float> g_perfL10PomForLog{0.05f};
 
 
-uint32_t g_perfL10BoundaryMask = 0u;
+uint64_t g_perfL10BoundaryMask = 0ull;
 uint64_t g_perfL10NextTexturePublishFrame = 0u;
 PerfL10CpuPhaseWindow g_perfL10CpuPhaseWindow{};
 uint32_t g_perfL10CpuPhaseCursor = PERF_L10_CPU_PHASE_COUNT;
@@ -1176,6 +1176,16 @@ VkDeviceMemory g_rrSpecularMotionMemory = VK_NULL_HANDLE;
 VkImageView g_rrSpecularMotionView = VK_NULL_HANDLE;
 VkImageLayout g_rrSpecularMotionLayout =
     VK_IMAGE_LAYOUT_UNDEFINED;
+VkImage g_rrPsrDepthImage = VK_NULL_HANDLE;
+VkDeviceMemory g_rrPsrDepthMemory = VK_NULL_HANDLE;
+VkImageView g_rrPsrDepthView = VK_NULL_HANDLE;
+VkImageLayout g_rrPsrDepthLayout =
+    VK_IMAGE_LAYOUT_UNDEFINED;
+VkImage g_rrPsrMotionImage = VK_NULL_HANDLE;
+VkDeviceMemory g_rrPsrMotionMemory = VK_NULL_HANDLE;
+VkImageView g_rrPsrMotionView = VK_NULL_HANDLE;
+VkImageLayout g_rrPsrMotionLayout =
+    VK_IMAGE_LAYOUT_UNDEFINED;
 
 
 VkImage g_dlssExposureImage = VK_NULL_HANDLE;
@@ -1427,7 +1437,7 @@ std::atomic<uint32_t> g_fgForceOffFrames{0};
 bool g_fgSnapshotsReleased = false;
 bool g_dlssGFeatureInitialized = false;
 sl::Result g_dlssGLoadResult = sl::Result::eErrorFeatureNotSupported;
-bool g_fgFrameSyncEnabled = true;
+bool g_fgFrameSyncEnabled = false;
 std::atomic<int> g_fgMultiplierRequested{0};
 std::atomic<uint32_t> g_fgGeneratedMaxSeen{1};
 int g_fgBaseFrameLimitRequest = -1;
@@ -1869,6 +1879,7 @@ std::atomic<float> g_perfRtSpp{1.0f};
 
 
 std::atomic<uint32_t> g_giRoulette{1u};
+std::atomic<uint32_t> g_pathGuiding{0u};
 std::atomic<uint32_t> g_motionDebugView{0u};
 std::atomic<uint32_t> g_motionVectorsEnabled{1u};
 std::atomic<uint32_t> g_sunMarchFarDistance{128u};
@@ -1935,6 +1946,11 @@ PFN_slSetTagForFrame
 PFN_slFreeResources g_slFreeResources = nullptr;
 PFN_slDLSSGetState g_slDLSSGetState = nullptr;
 PFN_slDLSSDGetState g_slDLSSDGetState = nullptr;
+std::atomic<uint64_t> g_slSessionEpoch{1};
+std::atomic<uint64_t> g_fgOptionsEpoch{1};
+bool g_slDlssSrRequested = false;
+VkSemaphore g_fgInputsCompletionSemaphore = VK_NULL_HANDLE;
+uint64_t g_fgInputsCompletionValue = 0u;
 std::atomic<uint64_t> g_slVramDlssBytes{0};
 std::atomic<uint64_t> g_slVramDlssdBytes{0};
 std::atomic<uint64_t> g_slVramDlssgBytes{0};
@@ -2331,6 +2347,7 @@ bool g_vptRestirSpatialActiveFrame = false;
 bool g_sceneSkipLodThisFrame = false;
 bool g_sceneSkipCloudScreenThisFrame = false;
 bool g_sceneSkipCloudPrepassThisFrame = false;
+bool g_sceneSkipWaterThisFrame = false;
 std::mutex g_vliMutex;
 std::unordered_map<uint64_t, VLISectionCpuPage> g_vliSections;
 std::unordered_map<uint64_t, std::vector<uint64_t>> g_vliChunkSectionIndex;

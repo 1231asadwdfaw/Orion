@@ -733,6 +733,14 @@ if(payload.hitDistance < 0.0)
     if(reflectionLobe)
     {
         transmissionInfo.waterPathLength = 65504.0;
+        // A missed internal reflection never crossed an exit interface.
+        // Treat it like the exhausted underwater walker, not unattenuated
+        // sky. Air reflections and the refracted Snell window stay intact.
+        if(insideWater && cam.waterSimState.w != 0u)
+        {
+            return accumulatedWaterScattering +
+                throughput * WATER_SCATTER_COLOR * getSurfaceAmbientRadiance() * 0.6;
+        }
         return accumulatedWaterScattering +
             throughput * unpackAlbedoUnorm(payload.albedoPacked);
     }

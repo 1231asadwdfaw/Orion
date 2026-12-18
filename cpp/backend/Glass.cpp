@@ -138,9 +138,25 @@ void createGlassBlueNoiseBuffer()
         }
     }
 
+    // Binding 76 is shared read-only data. Preserve all existing noise offsets
+    // and append the static Crest texture once, without another descriptor.
+    constexpr size_t foamBytes = 450u * 450u;
+    try
+    {
+        const auto foam = loadBinaryFile("shaders/crest_foam.r8");
+        if(foam.size() == foamBytes)
+            data.insert(data.end(), foam.begin(), foam.end());
+        else
+            RTLog("[WATER] Invalid crest_foam.r8 size, using uniform foam");
+    }
+    catch(const std::exception& error)
+    {
+        RTLog(std::string("[WATER] Uniform foam fallback: ") + error.what());
+    }
+    data.resize(kBlueNoiseBytes + foamBytes, 160u);
     uploadDeviceLocalBufferOnce(
         data.data(),
-        static_cast<VkDeviceSize>(kBlueNoiseBytes),
+        static_cast<VkDeviceSize>(data.size()),
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         g_glassBlueNoiseBuffer,
         g_glassBlueNoiseMemory);

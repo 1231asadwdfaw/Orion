@@ -91,11 +91,19 @@ vec3 tracePrimaryGlossyReflectionRadiance(
     vec3 sunDirection,
     float primarySurfaceRoughness,
     inout uint state,
-    out float firstSpecularHitDistance
+    out float firstSpecularHitDistance,
+    bool trackMirror, vec3 primaryNormal,
+    out vec4 psrNormalRough, out vec4 psrDiffuseDistance, out vec3 psrSpecular
 )
 {
     firstSpecularHitDistance =
         65504.0;
+    psrNormalRough = vec4(0.0);
+    psrDiffuseDistance = vec4(0.0);
+    psrSpecular = vec3(0.0);
+    // Unfold world-space normals across the mirror planes in reverse bounce order.
+    mat3 unfold = mat3(1.0) - 2.0 * outerProduct(primaryNormal, primaryNormal);
+    float mirrorTravel = 0.0;
 
     // 2026-10-29 消融档 25/26：反射射线的距离上限。
     // 动机见档 24（noLabPbrMath）的同局实测：只把 roughness 换成常量 0.5，
@@ -227,8 +235,10 @@ int mirrorBounceLimit =
 // 首次命中后按粗糙度/距离收紧的**有效**层数（见下方 pathStep==0 段）。
 uint orionGlossyRrState = orionGlossyRrSeed();
 int orionGlossyBounceLimit = mirrorBounceLimit;
+// PSR regression notes: docs/decisions/mirror-psr.md. Never infer delta from the floored BRDF alone.
 float glossyConeSpread =
-    (primarySurfaceRoughness < 0.05)
+    // The BRDF floor is 0.05 even for a perfect mirror. Its ray has zero spread.
+    (trackMirror || primarySurfaceRoughness < 0.05)
         ? 0.0
         : clamp(primarySurfaceRoughness * 0.35, 0.0, 0.35);
 
@@ -281,7 +291,7 @@ for(
         // 回退：ORION_GLOSSY_RR=0 整块不执行；或 -DGLOSSY_RR_DEPTH_RAMP=0 只留亮度项；
         //       -DGLOSSY_RR_SURVIVAL_FLOOR=1.0 回到"只抽签不减预算"的极端保守档。
         // ================================================================
-        if(orionGlossyRrEnabled() && pathStep > 0)
+        if(!trackMirror && orionGlossyRrEnabled() && pathStep > 0)
         {
             const float orionQ =
                 clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.0, 1.0);
@@ -388,7 +398,7 @@ for(
         }
 
         // 层数 LOD：首次命中后按表面粗糙度与命中距离收紧镜面弹射层数。
-        if(pathStep == 0 && orionGlossyStepLodEnabled())
+        if(!trackMirror && pathStep == 0 && orionGlossyStepLodEnabled())
         {
             const float orionGlossyRough =
                 clamp(payload.roughness, 0.0, 1.0);
@@ -500,6 +510,10 @@ for(
         // Opaque hit
         // =============================================
 
+    // A transmission or a non-opaque hit ends the planar PSR chain.
+    trackMirror = trackMirror && hitMaterialId <= 0.5 &&
+        getHitClass(payload.state) == RT_HIT_OPAQUE &&
+        (payload.state & RT_STATE_PARTICLE_BIT) == 0u;
 if(hitMaterialId <= 0.5)
 {
     const bool hitIsPureMirror =
@@ -507,7 +521,7 @@ if(hitMaterialId <= 0.5)
         hitRoughness < 0.05;
 
 #if GLOSSY_SHARC_CONTINUATION
-    if(!hitIsPureMirror && glossySharcEnabled)
+    if(!trackMirror && !hitIsPureMirror && glossySharcEnabled)
     {
         SharcParameters glossySharcParams = sharcBuildParameters();
         const uint glossySharcLevel = HashGridGetLevel(
@@ -553,6 +567,27 @@ if(hitMaterialId <= 0.5)
     //   · 走确定性镜像续弹（reflect 方向，吞吐 × Fresnel，无随机采样）
     //   · 层数到顶 → 退化为普通墙面观感（拿它自己的 direct/自发光兜底）并返回
     // 非镜面命中走原有随机续弹（上限与行为都不变）。
+    if(trackMirror)
+    {
+        mirrorTravel += hitDistance;
+        if(hitIsPureMirror)
+        {
+            unfold = unfold * (mat3(1.0) - 2.0 * outerProduct(hitNormal, hitNormal));
+        }
+        else if(mirrorTravel > 0.0 && mirrorTravel < 50000.0)
+        {
+            // Lock the first non-delta surface. Later GI must not replace its guides.
+            trackMirror = false;
+            int code = decodeF0MetalCode(hitF0Metal);
+            float r = clamp(hitRoughness, 0.0, 1.0);
+            psrNormalRough = vec4(normalize(unfold * hitNormal), r);
+            psrDiffuseDistance = vec4(throughput * hitAlbedo *
+                (1.0 - decodeMetallicFromCode(code)), mirrorTravel);
+            psrSpecular = throughput * rrEnvBRDFApprox2(decodeBaseF0(code, hitAlbedo),
+                r * r, abs(dot(hitNormal, currentDirection)));
+        }
+    }
+
     if(hitIsPureMirror)
     {
         if(mirrorBounceCount >= orionGlossyBounceLimit)
