@@ -52,7 +52,8 @@ C++ recordFrameCommand()      ▼
  ⑥ SHaRC update (RT)
  ⑦ 天空 LUT (C) · 体积 ReSTIR (C) · GI 半分辨率 (C) · 稀疏掩码 / 玻璃准备 (C) · 地面雨雾场 (C)
  ⑧ K1 主射线 (RT) → rchit 材质求值 → K1 玻璃腿 (RT)
-    K2 SunA / SunB / Loc-NEE / Loc-Glossy / I-trace (RT)
+    K2 SunA / SunB / Loc-NEE（含 ReSTIR DI 时域 reservoir tail）/ Loc-Glossy / I-trace (RT)
+    ReSTIR DI 空间复用 / 非活跃像素 carry (C，仅 directLightMode=1)
  ⑨ 半透明焦散（解析式 / 硬核神经 SMS）(C) · K2-I compose (C)
     玻璃 alpha 混合 / 玻璃光学合成 (C) · SHaRC resolve (C)
  ⑩ 体积云 raymarch + resolve/composite (C) · 体积雾屏幕合成 (C)
@@ -104,6 +105,7 @@ Java：MC GUI / HUD 光栅叠加
 | 水下光柱（UI 名「体积光柱（介质散射）」） | 开（仅入水时记录） | 天气与雾 | JSON `godRayEnabled` |
 | 雨墙 | 开 | 天气与雾（雨页） | JSON `rainWallEnabled` |
 | 体积 ReSTIR | 开（`volumetricRestir=1`） | 性能与超分 | JSON `volumetricRestir` |
+| 直接光 ReSTIR DI（RTXDI 复用） | 关（`directLightMode=0` = 单帧 RIS；1 = 时域 reservoir + 空间复用 + 非活跃 carry） | 性能与超分：直接光采样（RTXDI 复用） | JSON `directLightMode`；`Settings.cpp`；`vpt_restir_spatial.comp`；`vpt_restir_inactive_carry.comp` |
 | 水面 FFT 涌浪 | 开 | 水面与材质 | JSON `waterFftEnabled` |
 | 交互波 / 雨滴涟漪 | 常开，强度 1.5 | 水面与材质 | JSON `waterSimRainRippleScale` |
 | 焦散 | 开（强度 1.15） | 水面与材质 | JSON `waterStyleCausticStrength` |
@@ -145,7 +147,7 @@ Java：MC GUI / HUD 光栅叠加
 
 ### 高含金量技术
 
-只列真正在默认路径上跑的（每个都能对上代码）：
+只列真正在跑的技术（默认关闭的开关项会注明；每个都能对上代码）：
 
 | 技术 | 做法 | 代码位置 |
 |---|---|---|
@@ -162,11 +164,12 @@ Java：MC GUI / HUD 光栅叠加
 | 熔岩流场 | 整数格周期梯度流（6 层八度、解析导数、无采样偏移）烘焙成流场贴图，世界坐标平流顶面与侧面 | `lava_flow.comp`、`lava.glsl`、`LavaFlow.cpp` |
 | 4-state OMM | 草 / 灌木 / 树叶按 26/255 alpha cutoff 分类成不透明/透明微图，替代逐像素 any-hit；树叶拆镂空 + 实体双实例 | `As.cpp`；`OmmCutoutClassifier.java`；`WorldGeometry.cpp` |
 | BC7 双 mode 图集 | 不透明块 Mode 1（无损 alpha），含混合 alpha 的高光块 Mode 5（独立 8-bit alpha 端点） | `Textures.cpp` |
-| FFT 波面 + 坡度焦散 | 512² Phillips 涌浪 + 512² 浅水波动方程交互场（30 Hz）；焦散由 1024²/8 mip 坡度图派生；波面混合模式 + 风向细波 + 校准/强度/长度/方向/波峰锐度等旋钮 | `water_fft_common.glsl`；`water_sim.comp`；`water_wave_field.glsl` |
+| FFT 波面 + 坡度焦散 | 512² Phillips 涌浪 + 512² 浅水波动方程交互场（30 Hz）；焦散由 1024²/8 mip 坡度图派生；4 档波面模式（经典·原版 / HPWater·液态 / 物理·海谱 / 丝绸·流动，`waterFftWaveShape=0`）+ 波面混合 + 风向细波 + 校准/强度/长度/方向/波峰锐度 | `water_fft_common.glsl`；`water_sim.comp`；`water_wave_field.glsl` |
 | SHaRC | NVIDIA Spatially Hashed Radiance Cache v1.8.3，44 B/元素的哈希辐照度缓存，update / query / resolve 三段 | `Sharc.cpp` |
 | Froxel 体积散射 | 128–384 × 72–216 × 64 froxel、4× 降采样；太阳/月亮 ray-query 可见性 + Light Grid 邻域注入 | `fog_froxel_density.comp`、`fog_froxel_light.comp`、`Clouds.cpp` |
 | FP16 微型 MLP | 612–6,212 参数、1.2–12.4 KB 打包 FP16（QAT），展开 `vec4` 推断，权重在设备本地 UBO；共 11 个网络 | `*_Weights.h`；`*_mlp_common.glsl` |
 | VolReSTIR 零溢出 | 纯标量单趟加权蓄水池采样（WRS），消除 9 处 Local Memory Spill（`fnArr` 7/2 → 0/0），精确保留期望权重与选灯分布 | `vol_restir.comp`、`vol_restir_spatial.comp` |
+| ReSTIR DI（直接光 · 可开） | RTXDI 式时域 reservoir：单帧 RIS/WRS 初始候选 → 重投影 + 灯身份验证 + 历史长度 4 的 WRS 合并 + 1 条可见性射线；`vpt_restir_spatial.comp` 做单趟流式 Pairwise MIS 空间复用（10 处局部数组清零 `funcArr` 10 → 0、稀疏活跃掩码提前退出、section page memo、20/14 px RR 友好盘 + 粗糙度/金属度兼容守卫、精确 Smith-GGX 相关可见性与标量 x⁵ Fresnel）；`vpt_restir_inactive_carry.comp` 零射线 carry 与只跑约 30% 活跃像素的 K2-Loc-NEE 并发（约 3.3× 更少 RT 线程）。`directLightMode=1` 开启，0 = 单帧 RIS | `rt_test.rgen`（`evaluateVPTDirectLightReservoirTail`）；`vpt_restir_spatial.comp`；`vpt_restir_inactive_carry.comp`；`Settings.cpp` |
 | 显示后处理单趟融合 | SDR / HDR 共用 `rr_display_post.comp`：7 档 tonemap + 白平衡 CAT + 色域压缩 + 三角抖动 + RCAS + 曝光/调色帧缓存 | `rr_display_post.comp`、`post_display_common.glsl` |
 | 镜头效果 pass | 景深、运动模糊、色差、热浪、雨镜、镜头光晕/污渍、胶片颗粒（8 条滑条，0 = 整趟跳过） | `rr_camera_fx.comp` |
 | 神经自动曝光 | 对数亮度直方图 + 1×1 适应帧 + 16→16→16→4 残差 MLP；曝光强度进 AE 闭环 | `rr_ae_adapt.comp`、`ae_neural_mlp_common.glsl` |
@@ -182,10 +185,10 @@ Java：MC GUI / HUD 光栅叠加
 
 - **几何与加速结构**：段尺寸 16³；顶点两种格式（通用 48 B / 紧凑 32 B）；每段一个 BLAS、TLAS 内每 BLAS 一个实例，树叶拆「镂空 + 实体」双实例。镂空草/灌木/树叶用 4-state OMM（alpha cutoff 26/255）替代逐像素 any-hit；史莱姆半透明外壳走独立动态层与 alpha 命中记录；模组灯具按烘焙模型写入 1–15 号发光包围盒；熔岩与末地表面有独立材质标记。静态地形/水/alpha 段启用 BLAS compaction，动态实体/玩家/粒子/手部保留 refit。
 - **材质**：diffuse / normal / specular 三张 BC7 图集（不透明块 Mode 1；含混合 alpha 的高光块 Mode 5，独立 8-bit alpha），LabPBR 1.3 的 `_n` / `_s` 通道，POM 32–96 步 + 自阴影，自发光、Smith-GGX 高光与 Lagarde 镜面遮蔽；玻璃有独立蓝噪声缓冲、compute 混合链、粗糙折射 Frost filter 与体积散射；精确导体 Fresnel、水膜/清漆（smoothness > 0.78、F0 < 0.08、非多孔）、LabPBR `_s.B` 孔隙度与雨天双层水膜；SSS 色散（`pow(albedo, vec3(0.25,0.40,0.55))`）。
-- **水**：512² FFT Phillips 涌浪 + 512² 浅水交互场（HPWater 风格单波心、玩家定向尾流、实体/船尾流、贴岸回波、雨滴涟漪，30 Hz），48×48 群系水色/掩码；波面混合模式 + 风向细波法线 + 校准/强度/长度/方向/波峰锐度等旋钮 + 不规则水洼；焦散为 1024² FFT 坡度派生图（旧的波前面积分 pass 已在编译期移除）；透射按距离 4/3/1 步分档，含假 TIR 保护、水下散射、水体体积 LUT 与神经多重散射。
+- **水**：512² FFT Phillips 涌浪 + 512² 浅水交互场（HPWater 风格单波心、玩家定向尾流、实体/船尾流、贴岸回波、雨滴涟漪，30 Hz），48×48 群系水色/掩码；4 档波面模式（经典原版 / HPWater 液态 / 物理海谱 / 丝绸流动）+ 波面混合 + 风向细波法线 + 校准/强度/长度/方向/波峰锐度等旋钮 + 不规则水洼；焦散为 1024² FFT 坡度派生图（旧的波前面积分 pass 已在编译期移除）；透射按距离 4/3/1 步分档，含假 TIR 保护、水下散射、水体体积 LUT 与神经多重散射。
 - **云**：512² 天气图、256² 云阴影图，v5 双速自适应 march（上限 64/82/104 步）、默认 0.5× 显示分辨率、3D 历史帧重投影，再经神经光场 / resolve / 超分合成；`dynamicSkyCloudMode=1` 时走与 UE5 UDS 对齐的动态天空数据（形成 / 胞体 / 2D 打包 / 剖面 4 张 `.bin` 数据，双层云 + 高空卷云冰晶日晕 + 云隙光 / 雨幡）。
 - **雾与体积光**：froxel 网格 128–384 × 72–216 × 64（4× 降采样），太阳/月亮可见性走 ray-query，局部光从 Light Grid 邻域注入；空气 god-ray 独立 march 已退役，水下光柱保留；体积 ReSTIR 负责本地灯空气散射；雨天另有近景地面雨雾场（128² 双 bank）与远景解析雨雾。
-- **光照**：Light Grid 为 40×20×40 格 × 32 槽（格边长 4 方块，覆盖 ±80 水平 / ±40 垂直），VLI 把段内发光体素与模组灯具包围盒注入网格；体积 ReSTIR 出厂开启（`volumetricRestir=1`）；太阳阴影全部由 ray-query 计算成图（近场 256²、远场 1024²/384 格、地形高度 512²），不使用传统光栅 shadow map；天空为 Hillaire 2020 四 LUT 模型（Bruneton 预计算已移除）+ UDS 动态数据，含 UDS 太阳盘、月面连续月相、星图、银河带与极光。
+- **光照**：Light Grid 为 40×20×40 格 × 32 槽（格边长 4 方块，覆盖 ±80 水平 / ±40 垂直），VLI 把段内发光体素与模组灯具包围盒注入网格；体积 ReSTIR 出厂开启（`volumetricRestir=1`）；直接光另有时域 ReSTIR DI（`directLightMode=1`，同稀疏渲染联动）；太阳阴影全部由 ray-query 计算成图（近场 256²、远场 1024²/384 格、地形高度 512²），不使用传统光栅 shadow map；天空为 Hillaire 2020 四 LUT 模型（Bruneton 预计算已移除）+ UDS 动态数据，含 UDS 太阳盘、月面连续月相、星图、银河带与极光。
 - **天气与实体**：雨墙、雨檐滴水与间歇水线、方块侧面雨滴/短流痕、雪；生物、玩家、第一人称手部、史莱姆半透明外壳、粒子、掉落物/展示框/手持物、方块破坏裂纹覆盖层均有对应的光追表示与实例掩码。
 
 ### 远场 LOD
@@ -330,7 +333,8 @@ C++ recordFrameCommand()      ▼
  6 SHaRC update (RT)
  7 sky LUTs (C) · volumetric ReSTIR (C) · half-res GI (C) · sparse mask / glass prep (C) · rain-mist field (C)
  8 K1 primary (RT) → rchit material evaluation → K1 glass leg (RT)
-   K2 SunA / SunB / Loc-NEE / Loc-Glossy / I-trace (RT)
+   K2 SunA / SunB / Loc-NEE (with the ReSTIR DI temporal reservoir tail) / Loc-Glossy / I-trace (RT)
+   ReSTIR DI spatial reuse / inactive-pixel carry (C, only when directLightMode=1)
  9 translucent caustics (analytic / hardcore neural SMS) (C) · K2-I compose (C)
    glass alpha blend / glass optics composite (C) · SHaRC resolve (C)
 10 volumetric cloud raymarch + resolve/composite (C) · fog screen composite (C)
@@ -382,6 +386,7 @@ Defaults come from `src/main/resources/rtx-settings.default.json`; entry points 
 | Underwater god rays (UI: "volumetric light shafts") | on (recorded only while submerged) | Fog & weather | JSON `godRayEnabled` |
 | Rain wall | on | Fog & weather (rain page) | JSON `rainWallEnabled` |
 | Volumetric ReSTIR | on (`volumetricRestir=1`) | Performance & upscaling | JSON `volumetricRestir` |
+| Direct-light ReSTIR DI (RTXDI reuse) | off (`directLightMode=0` = single-frame RIS; 1 = temporal reservoir + spatial reuse + inactive carry) | Performance & upscaling: direct-light sampling (RTXDI reuse) | JSON `directLightMode`; `Settings.cpp`; `vpt_restir_spatial.comp`; `vpt_restir_inactive_carry.comp` |
 | Water FFT swell | on | Water & materials | JSON `waterFftEnabled` |
 | Interaction waves / rain ripples | always on, strength 1.5 | Water & materials | JSON `waterSimRainRippleScale` |
 | Caustics | on (strength 1.15) | Water & materials | JSON `waterStyleCausticStrength` |
@@ -423,7 +428,7 @@ Notes:
 
 ### Notable techniques
 
-Only what actually runs on the default path — every row maps to code:
+Only what actually runs (switchable items that ship off are marked; every row maps to code):
 
 | Technique | Approach | Where |
 |---|---|---|
@@ -440,11 +445,12 @@ Only what actually runs on the default path — every row maps to code:
 | Lava flow field | integer-lattice periodic gradient flow (6 octaves, analytic derivatives, no sampling offset) baked into a flow texture, advected in world space for top and side faces | `lava_flow.comp`, `lava.glsl`, `LavaFlow.cpp` |
 | 4-state OMM | grass / bushes / leaves classified at a 26/255 alpha cutoff into opaque/transparent micromaps instead of per-pixel any-hit; leaves get cutout + solid dual instances | `As.cpp`; `OmmCutoutClassifier.java`; `WorldGeometry.cpp` |
 | BC7 dual-mode atlases | opaque blocks in Mode 1 (lossless alpha), mixed-alpha specular blocks in Mode 5 (independent 8-bit alpha endpoint) | `Textures.cpp` |
-| FFT swell + slope caustics | 512² Phillips swell plus a 512² shallow-water interaction field (30 Hz); caustics derived from a 1024²/8-mip slope map; wave-blend mode + wind-aligned ripples + calibration / strength / length / direction / crest-sharpness knobs | `water_fft_common.glsl`; `water_sim.comp`; `water_wave_field.glsl` |
+| FFT swell + slope caustics | 512² Phillips swell plus a 512² shallow-water interaction field (30 Hz); caustics derived from a 1024²/8-mip slope map; 4 wave modes (Classic vanilla / HPWater liquid / Physical spectrum / Silk flow, `waterFftWaveShape=0`) + wave-blend + wind-aligned ripples + calibration / strength / length / direction / crest-sharpness knobs | `water_fft_common.glsl`; `water_sim.comp`; `water_wave_field.glsl` |
 | SHaRC | NVIDIA Spatially Hashed Radiance Cache v1.8.3, 44 B/element, update / query / resolve | `Sharc.cpp` |
 | Froxel volumetric scattering | 128–384 × 72–216 × 64 froxels at 4× downscale; ray-query sun/moon visibility plus Light Grid neighbour injection | `fog_froxel_density.comp`, `fog_froxel_light.comp`, `Clouds.cpp` |
 | FP16 micro-MLPs | 612–6,212 params, 1.2–12.4 KB packed FP16 (QAT), fully unrolled `vec4` inference from a device-local UBO; 11 networks in total | `*_Weights.h`; `*_mlp_common.glsl` |
 | VolReSTIR zero-spill | scalar single-pass weighted-reservoir sampling (WRS) removes all 9 local-memory spills (`fnArr` 7/2 → 0/0) while preserving expected weights and light selection exactly | `vol_restir.comp`, `vol_restir_spatial.comp` |
+| ReSTIR DI (direct light, optional) | RTXDI-style temporal reservoir: single-frame RIS/WRS initial candidate → reprojection + light identity validation + history-length-4 WRS merge + one visibility ray; `vpt_restir_spatial.comp` performs one-pass streaming Pairwise MIS spatial reuse (10 local spill arrays removed, `funcArr` 10 → 0; sparse-active-mask early exit; one-entry section page memo; 20/14 px RR-friendly disc with roughness/metallic compatibility guard; exact Smith-GGX correlated visibility and scalar x⁵ Fresnel); `vpt_restir_inactive_carry.comp` runs a zero-ray carry concurrently with K2-Loc-NEE, which now launches only the ~30% active sparse pixels (~3.3× fewer RT threads). Enabled with `directLightMode=1`; 0 = single-frame RIS | `rt_test.rgen` (`evaluateVPTDirectLightReservoirTail`); `vpt_restir_spatial.comp`; `vpt_restir_inactive_carry.comp`; `Settings.cpp` |
 | Single-pass display post | SDR / HDR share `rr_display_post.comp`: 7 tonemap curves + white-balance CAT + gamut compression + triangular dither + RCAS + exposure/grading frame cache | `rr_display_post.comp`, `post_display_common.glsl` |
 | Camera FX pass | depth of field, motion blur, chromatic aberration, heat haze, wet lens, lens flare/dirt, film grain (8 sliders, 0 = whole pass skipped) | `rr_camera_fx.comp` |
 | Neural auto-exposure | log-luminance histogram + 1×1 adaptation frame + 16→16→16→4 residual MLP; exposure strength enters the AE feedback loop | `rr_ae_adapt.comp`, `ae_neural_mlp_common.glsl` |
@@ -460,10 +466,10 @@ Only what actually runs on the default path — every row maps to code:
 
 - **Geometry and acceleration structures**: 16³ sections; vertices are either generic 48 B or packed 32 B; one BLAS per section with one TLAS instance each, and leaves are split into cutout + solid instances. Cutout grass, bushes and leaves use 4-state OMMs (26/255 alpha cutoff) instead of per-pixel any-hit; the translucent slime shell uses its own dynamic layer and alpha hit record; mod lamps write emitter boxes 1–15 from baked models; lava and End surfaces carry their own material tags. Static terrain/water/alpha sections allow BLAS compaction; dynamic entity, player, particle and hand BLASes keep refit.
 - **Materials**: three BC7 atlases (diffuse / normal / specular; opaque blocks in Mode 1, mixed-alpha specular blocks in Mode 5 with an independent 8-bit alpha endpoint), LabPBR 1.3 `_n`/`_s` channels, POM at 32–96 steps with self-shadowing, emissive, Smith-GGX specular and Lagarde specular occlusion; glass has its own blue-noise buffer, compute blend chain, rough-refraction Frost filter and volume scattering; exact conductor Fresnel, clearcoat water film (smoothness > 0.78, F0 < 0.08, non-porous), LabPBR `_s.B` porosity and a rainy double water film; SSS dispersion (`pow(albedo, vec3(0.25,0.40,0.55))`).
-- **Water**: a 512² FFT Phillips swell plus a 512² shallow-water interaction field (HPWater-style single wave centre, player directional wake, entity/boat wakes, shore reflection, rain ripples; 30 Hz), with a 48×48 biome water-color/mask texture; wave-blend mode + wind-aligned ripple normals + calibration / strength / length / direction / crest-sharpness knobs + irregular puddles; caustics are a 1024² FFT-slope-derived map (the legacy wavefront caustic pass is compiled out); transmission steps are distance-tiered 4/3/1 with false-TIR protection, underwater scattering, a water-volume LUT and neural multiple scattering.
+- **Water**: a 512² FFT Phillips swell plus a 512² shallow-water interaction field (HPWater-style single wave centre, player directional wake, entity/boat wakes, shore reflection, rain ripples; 30 Hz), with a 48×48 biome water-color/mask texture; 4 wave modes (Classic vanilla / HPWater liquid / Physical spectrum / Silk flow) + wave-blend + wind-aligned ripple normals + calibration / strength / length / direction / crest-sharpness knobs + irregular puddles; caustics are a 1024² FFT-slope-derived map (the legacy wavefront caustic pass is compiled out); transmission steps are distance-tiered 4/3/1 with false-TIR protection, underwater scattering, a water-volume LUT and neural multiple scattering.
 - **Clouds**: a 512² weather map and 256² cloud shadow map; v5 dual-speed adaptive marching (up to 64/82/104 steps) at 0.5× display resolution with 3D history reprojection, then neural light-field / resolve / super-resolution; with `dynamicSkyCloudMode=1` it runs on the UE5-UDS-aligned dynamic sky data (formation / cell / 2D pack / profile `.bin` files; two cloud tiers + high-altitude cirrus ice halo + crepuscular rays / virga).
 - **Fog and volumetric light**: froxel grid 128–384 × 72–216 × 64 (4× downscaled), sun/moon visibility by ray query, local lights injected from the Light Grid; the standalone air god-ray march is retired, while underwater shafts remain; Volumetric ReSTIR handles local-light air scattering; rainy weather adds the near-ground rain-mist field (128² double-bank) plus far analytic mist.
-- **Lighting**: the Light Grid holds 40×20×40 cells × 32 slots (4-block cells, ±80 horizontal / ±40 vertical) and VLI voxelizes section emitters and mod-lamp boxes into it; Volumetric ReSTIR ships **on** (`volumetricRestir=1`); sun shadows are fully ray-query computed maps (256² near, 1024² far over a 384-block extent, 512² terrain height) rather than raster shadow maps; the sky uses the Hillaire 2020 four-LUT model (the Bruneton precomputed LUT was removed) plus UDS dynamic data, with a UDS sun disk, continuous lunar surface phases, star map, Milky Way band and aurora.
+- **Lighting**: the Light Grid holds 40×20×40 cells × 32 slots (4-block cells, ±80 horizontal / ±40 vertical) and VLI voxelizes section emitters and mod-lamp boxes into it; Volumetric ReSTIR ships **on** (`volumetricRestir=1`); direct light has an optional temporal ReSTIR DI (`directLightMode=1`, coupled with sparse rendering); sun shadows are fully ray-query computed maps (256² near, 1024² far over a 384-block extent, 512² terrain height) rather than raster shadow maps; the sky uses the Hillaire 2020 four-LUT model (the Bruneton precomputed LUT was removed) plus UDS dynamic data, with a UDS sun disk, continuous lunar surface phases, star map, Milky Way band and aurora.
 - **Weather and entities**: rain wall, eave drips and intermittent water streams, block-side droplets / short streaks, snow; mobs, players, first-person hands, the translucent slime shell, particles, dropped items/item frames/held items and block-break overlays all have ray-traced representations with their own instance masks.
 
 ### Far-field LOD
