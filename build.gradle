@@ -206,6 +206,7 @@ jar {
 	}
 
 	from("THIRD_PARTY_NOTICES.md")
+	from("SOURCE_GAPS.md")
 	// 2026-10-23 开源合规：NVIDIA RTX SDKs 等要求许可文本随机分发，
 	// 因此 licenses/ 必须进包（licenses/NVIDIA-RTX-SDKs-License.txt 等）。
 	from("licenses") {

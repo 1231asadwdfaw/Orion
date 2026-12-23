@@ -286,6 +286,8 @@ ci/                 着色器一致性校验脚本
 
 ### 许可证
 
+[来源与授权待核清单](SOURCE_GAPS.md) 单列尚未确认的素材。海浪着色器改编自 Alexander Alekseev (TDM) 的 Seascape，采用 [CC BY-NC-SA 3.0](https://creativecommons.org/licenses/by-nc-sa/3.0/)。音效、纹理、算法和随包许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。
+
 Orion 自有代码与资产采用 **MIT License**，见 [LICENSE](LICENSE)。
 
 随包分发的第三方组件保留各自许可，全文在 [`licenses/`](licenses)，摘要见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：NVIDIA RTX SDK 二进制（DLSS / DLSS-RR / DLSS-G / DeepDVC / Reflex / Streamline）、NRD 与 OMM（构建期自备）、Distant Horizons（LGPL-3.0，可选、不打包）、Dear ImGui（MIT）、SHaRC（NVIDIA）、tyndall-clouds（MIT）、psrdnoise2（MIT）、Lorc 雪花图标（CC BY 3.0）、ACES 2.0 CTL 数值表（Apache-2.0）、行星与天空贴图（Solar System Scope，CC BY 4.0）；月面素材来自 NASA SVS CGI Moon Kit（LROC / LOLA），星图与类地行星外行星图集来自 NASA SVS（NASA 媒体使用准则），行星轨道采用 JPL 近似星历。
@@ -566,6 +568,8 @@ ci/                 shader parity check script
 > The mod id is `orion`; the Java packages still use the template namespace `com.example`.
 
 ### License
+
+See [open provenance questions](SOURCE_GAPS.md) and [third-party notices](THIRD_PARTY_NOTICES.md). Orion's wave shader adapts Seascape by Alexander Alekseev (TDM) under [CC BY-NC-SA 3.0](https://creativecommons.org/licenses/by-nc-sa/3.0/).
 
 Orion's own code and assets are released under the **MIT License** — see [LICENSE](LICENSE).
 

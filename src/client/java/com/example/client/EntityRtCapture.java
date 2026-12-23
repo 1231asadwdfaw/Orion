@@ -50,6 +50,7 @@ public final class EntityRtCapture {
     private static final int BYTES_PER_VERTEX = 12 * Float.BYTES;
     private static final Identifier EXPERIENCE_ORB_TEXTURE =
             Identifier.withDefaultNamespace("textures/entity/experience/experience_orb.png");
+    // lightnings by hdst (CC0), https://opengameart.org/content/lightnings
     private static final Identifier LIGHTNING_TEXTURE =
             Identifier.fromNamespaceAndPath("orion", "textures/rt_lightning.png");
     private static final Identifier[] frameTextureSlots = new Identifier[MAX_TEXTURE_SLOTS];

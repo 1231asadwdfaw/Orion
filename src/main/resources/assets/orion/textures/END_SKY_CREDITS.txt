@@ -1,3 +1,22 @@
+当前版本的制作记录 / Current production records
+
+rt_end_atlas.png
+BakeEndNebula.java identifies Deep Star Maps 2020 by Ernie Wright, NASA Scientific
+Visualization Studio, as the stellar input. Orion synthesizes nebula colors and
+preserves the packed alpha channel. BakeIceGiant.java also identifies a NASA SVS
+star atlas as input to its procedural planet material.
+https://svs.gsfc.nasa.gov/4851/
+
+rt_star_map.png
+BakeLunarAtlas.java packs lunar data from CGI Moon Kit by Ernie Wright, NASA SVS.
+LROC WAC (NASA/GSFC/Arizona State University) and LOLA (NASA/GSFC).
+https://svs.gsfc.nasa.gov/4720/
+Inputs: lroc_color_2k.jpg and ldem_4_uint.tif.
+https://www.nasa.gov/nasa-brand-center/images-and-media/
+
+以下为历史地球图集的署名记录。现版已经重新合成，旧象限表仅供追溯。
+Historical Earth atlas credits follow. The quadrant map describes an earlier build.
+
 末地维度天空（天空即月球视角：太空背景 + 地球 + 远处太阳）
 =========================================================
 
