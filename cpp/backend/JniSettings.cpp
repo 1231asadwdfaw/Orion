@@ -665,8 +665,12 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setSunVisualSett
     JNIEnv*,
     jclass,
     jfloat diskLuminance,
-    jfloat angularDiameterDegrees)
+    jfloat angularDiameterDegrees,
+    jint hemisphere,
+    jfloat diffuseStrength)
 {
+    if (!std::isfinite(diffuseStrength) || diffuseStrength < 0.0f || diffuseStrength > 4.0f) return JNI_FALSE;
+    if (hemisphere < -1 || hemisphere > 1) return JNI_FALSE;
     const float requestedDiskLuminance = static_cast<float>(diskLuminance);
     const float requestedAngularDiameterDegrees = static_cast<float>(angularDiameterDegrees);
     if(!std::isfinite(requestedDiskLuminance) || !std::isfinite(requestedAngularDiameterDegrees) ||
@@ -677,6 +681,8 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setSunVisualSett
     }
     g_sunDiskLuminance.store(requestedDiskLuminance);
     g_sunAngularDiameterDegrees.store(requestedAngularDiameterDegrees);
+    g_solarHemisphere.store(hemisphere);
+    g_sunDiffuseStrength.store(diffuseStrength);
     return JNI_TRUE;
 }
 
@@ -867,20 +873,6 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setAuroraFlowSpe
     return JNI_TRUE;
 }
 
-extern "C"
-JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setBiomeColdFactor(
-    JNIEnv*,
-    jclass,
-    jfloat value)
-{
-    const float requested = static_cast<float>(value);
-    if(!std::isfinite(requested))
-    {
-        return JNI_FALSE;
-    }
-    g_biomeColdFactor.store(std::clamp(requested, 0.0f, 1.0f));
-    return JNI_TRUE;
-}
 
 // 2026-12-06 原版视觉效果：环境雾（FogRenderer.setupFog 的产物，见 OrionInternal.h）。
 extern "C"
@@ -1289,28 +1281,7 @@ JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getFogNeuralMsStre
     return static_cast<jfloat>(g_fogNeuralMsStrength.load());
 }
 
-extern "C"
-JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCirrusHaloStrength(
-    JNIEnv*,
-    jclass,
-    jfloat value)
-{
-    const float requested = static_cast<float>(value);
-    if(!std::isfinite(requested) || requested < 0.0f || requested > 2.0f)
-    {
-        return JNI_FALSE;
-    }
-    g_cirrusHaloStrength.store(requested);
-    return JNI_TRUE;
-}
 
-extern "C"
-JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCirrusHaloStrength(
-    JNIEnv*,
-    jclass)
-{
-    return static_cast<jfloat>(g_cirrusHaloStrength.load());
-}
 
 extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudVirgaStrength(
@@ -1404,19 +1375,6 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getCloudMorphMode(
     return static_cast<jint>(g_cloudMorphMode.load());
 }
 
-extern "C"
-JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setUdwWeatherParams(
-    JNIEnv*,
-    jclass,
-    jint preset,
-    jfloat transitionSeconds)
-{
-    const int p = std::clamp(static_cast<int>(preset), 0, 13);
-    const float t = std::clamp(static_cast<float>(transitionSeconds), 0.5f, 120.0f);
-    g_udwWeatherPreset.store(p);
-    g_udwTransitionSeconds.store(t);
-    return JNI_TRUE;
-}
 
 extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setDynamicSkyCloudMode(
@@ -1630,28 +1588,7 @@ JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudConvection
     return static_cast<jfloat>(g_cloudConvectionSpeed.load());
 }
 
-extern "C"
-JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCirrusMorphMix(
-    JNIEnv*,
-    jclass,
-    jfloat value)
-{
-    const float requested = static_cast<float>(value);
-    if(!std::isfinite(requested) || requested < 0.0f || requested > 1.0f)
-    {
-        return JNI_FALSE;
-    }
-    g_cirrusMorphMix.store(requested);
-    return JNI_TRUE;
-}
 
-extern "C"
-JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCirrusMorphMix(
-    JNIEnv*,
-    jclass)
-{
-    return static_cast<jfloat>(g_cirrusMorphMix.load());
-}
 
 extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudTemporalMode(
@@ -1712,23 +1649,6 @@ JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_getCloudCurvature(
     return static_cast<jfloat>(g_cloudCurvature.load());
 }
 
-extern "C"
-JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudLayer2Params(
-    JNIEnv*,
-    jclass,
-    jfloat coverage,
-    jfloat density,
-    jfloat startH,
-    jfloat scale)
-{
-    g_cloudLayer2Coverage.store(std::isfinite(coverage) ? std::clamp(static_cast<float>(coverage), 0.0f, 1.5f) : 0.65f);
-    g_cloudLayer2Density.store(std::isfinite(density) ? std::clamp(static_cast<float>(density), 0.10f, 2.0f) : 0.85f);
-    g_cloudLayer2StartH.store(std::isfinite(startH) ? std::clamp(static_cast<float>(startH), 0.55f, 0.85f) : 0.72f);
-    g_cloudLayer2Scale.store(std::isfinite(scale) ? std::clamp(static_cast<float>(scale), 0.40f, 2.50f) : 1.00f);
-    g_volumetricCloudHistoryNeedsClear.store(true);
-    g_cloudMsCacheNeedsFullRebuild.store(true);
-    return JNI_TRUE;
-}
 
 extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudBacklitSilverLining(
@@ -2115,30 +2035,6 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setWaterParams(
 }
 
 
-extern "C"
-JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setPlaneCloudParams(
-    JNIEnv* env, jclass, jfloatArray params)
-{
-    if(params == nullptr || env->GetArrayLength(params) < 9) return JNI_FALSE;
-    jfloat values[9];
-    env->GetFloatArrayRegion(params, 0, 9, values);
-    for(int i = 0; i < 9; ++i)
-    {
-        if(!std::isfinite(static_cast<float>(values[i]))) return JNI_FALSE;
-    }
-    g_planeCloudEnabled.store(values[0] >= 0.5f ? 1.0f : 0.0f);
-    g_planeCloudHeightOffset.store(values[1]);
-    g_planeCloudScale.store(std::max(values[2], 0.01f));
-    g_planeCloudSpeed.store(std::max(values[3], 0.0f));
-    g_planeCloudDensity.store(std::max(values[4], 0.0f));
-    g_planeCloudCoverage.store(std::min(std::max(values[5], 0.0f), 1.0f));
-    g_planeCloudOctaves.store(std::min(std::max(values[6], 1.0f), 8.0f));
-    g_planeCloudFadeDistance.store(std::max(values[7], 1.0f));
-    g_planeCloudBrightness.store(std::max(values[8], 0.0f));
-
-    g_volumetricCloudHistoryNeedsClear.store(true);
-    return JNI_TRUE;
-}
 
 extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setCloudMsParams(

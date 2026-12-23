@@ -9,6 +9,13 @@
 #ifndef ORION_GLOSSY_LOD_R10
 #define ORION_GLOSSY_LOD_R10 1
 #endif
+// 2026-12-22 (§126): 干燥电介质半光滑面（0.14<=rough<0.30，F0≈0.04 宽 GGX 瓣）降为 Level 1
+// (50% 棋盘 + 严格无偏 2x 权重)，0.48<=rough<0.65 降为 Level 2 (25% + 4x 权重)；
+// 全部金属 (f0MetalCode>=230)、锐利镜面 (<0.14) 与雨天/湿面 100% 保持 Level 0 全分辨率。
+// 解决现代 PBR 包室内/高楼 glLvl0 飙至 50.7 万 (80% 全屏) 拖爆 k2sunb 的失衡。回退：置 0。
+#ifndef ORION_GLOSSY_LOD_V2
+#define ORION_GLOSSY_LOD_V2 1
+#endif
 
 // Metals have almost no diffuse lobe. Keep the existing quarter-rate
 // reflection for them beyond the ordinary ten-chunk glossy cutoff.
@@ -73,6 +80,15 @@ int orionComputeGlossySampleLevel(
             {
                 glossySampleLevel = 3;
             }
+#if ORION_GLOSSY_LOD_V2
+            else if(f0MetalCode < 230 && roughness >= 0.48)
+            {
+                glossySampleLevel = max(glossySampleLevel, 2);
+            }
+            else if(f0MetalCode < 230 && roughness >= 0.08)
+            {
+                glossySampleLevel = max(glossySampleLevel, 1);
+            }
             else if(roughness >= 0.65)
             {
                 glossySampleLevel = max(glossySampleLevel, 2);
@@ -81,6 +97,16 @@ int orionComputeGlossySampleLevel(
             {
                 glossySampleLevel = max(glossySampleLevel, 1);
             }
+#else
+            else if(roughness >= 0.65)
+            {
+                glossySampleLevel = max(glossySampleLevel, 2);
+            }
+            else if(roughness >= 0.30)
+            {
+                glossySampleLevel = max(glossySampleLevel, 1);
+            }
+#endif
         }
     }
 

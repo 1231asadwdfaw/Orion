@@ -1,0 +1,151 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// ============================================================================
+// Orion Night-NRC Pass 2: Sparse Adam Optimizer + EMA Inference Weight Sync
+//
+// Updates 1,112 MLP weights + 24,576 3-Level Hash Grid entries (101 groups).
+// Maintains smooth EMA inference weights so online training NEVER flickers!
+// ZERO local arrays (fnArr=0, prArr=0).
+// ============================================================================
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 9) buffer NightNrcWeights
+{
+    float w[];
+} nightWeights;
+
+layout(std430, set = 0, binding = 10) buffer NightNrcInferWeights
+{
+    float w[];
+} nightInferWeights;
+
+layout(std430, set = 0, binding = 11) buffer NightNrcAdam
+{
+    vec2 mv[];
+} nightAdam;
+
+layout(std430, set = 0, binding = 12) buffer NightNrcGrads
+{
+    int g[];
+} nightGrads;
+
+layout(std430, set = 0, binding = 13) buffer NightNrcMeta
+{
+    uint trainStep;
+    uint validSamples;
+    int lossSumFix;
+    uint lastValidSamples;
+    float lastMeanLoss;
+    uint validNear;
+    uint validFar;
+    uint pad0;
+} nightMeta;
+
+#include "lod_night_nrc_common.glsl"
+
+void main()
+{
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= NIGHT_NRC_TOTAL_PARAMS)
+    {
+        return;
+    }
+
+    uint valid = nightMeta.validSamples;
+    uint step = nightMeta.trainStep + 1u;
+
+    int gFix = nightGrads.g[idx];
+    if (gFix != 0)
+    {
+        nightGrads.g[idx] = 0;
+    }
+
+    if (valid >= 24u)
+    {
+        float wInfer = nightInferWeights.w[idx];
+        if (isnan(wInfer) || isinf(wInfer))
+        {
+            wInfer = nightWeights.w[idx];
+        }
+
+        // Faster EMA during initial 40-step warmup (~0.7s), silky smooth 0.08 afterwards
+        float emaRate = (step < 40u) ? 0.22 : 0.08;
+
+        if (idx >= NIGHT_NRC_MLP_PARAMS)
+        {
+            vec2 mv = nightAdam.mv[idx];
+            float w = nightWeights.w[idx];
+            if (gFix == 0 && abs(mv.x) < 1.0e-6)
+            {
+                if (abs(w) < 1.0e-5 && abs(wInfer) < 1.0e-5)
+                {
+                    return;
+                }
+                w *= 0.9992;
+                nightWeights.w[idx] = w;
+                float ema = mix(wInfer, w, emaRate);
+                nightInferWeights.w[idx] = (isnan(ema) || isinf(ema)) ? 0.0 : clamp(ema, -1.5, 1.5);
+                return;
+            }
+            float grad = (float(gFix) / NIGHT_NRC_GRAD_SCALE) / float(valid);
+            mv.x = 0.90 * mv.x + 0.10 * grad;
+            mv.y = 0.99 * mv.y + 0.01 * grad * grad;
+            float s = float(min(step, 200u));
+            float mHat = mv.x / max(1.0 - pow(0.90, s), 1.0e-4);
+            float vHat = mv.y / max(1.0 - pow(0.99, s), 1.0e-4);
+            float lr = 0.012;
+            float wd = 2.0e-3;
+            w = w * (1.0 - lr * wd) - lr * mHat / (sqrt(max(vHat, 0.0)) + 1.0e-5);
+            if (isnan(w) || isinf(w))
+            {
+                w = 0.0;
+                mv = vec2(0.0);
+            }
+            w = clamp(w, -1.5, 1.5);
+            nightWeights.w[idx] = w;
+            nightAdam.mv[idx] = mv;
+            float ema = mix(wInfer, w, emaRate);
+            nightInferWeights.w[idx] = (isnan(ema) || isinf(ema)) ? 0.0 : clamp(ema, -1.5, 1.5);
+            return;
+        }
+
+        float grad = (float(gFix) / NIGHT_NRC_GRAD_SCALE) / float(valid);
+        vec2 mv = nightAdam.mv[idx];
+        mv.x = 0.90 * mv.x + 0.10 * grad;
+        mv.y = 0.99 * mv.y + 0.01 * grad * grad;
+        float s = float(min(step, 200u));
+        float mHat = mv.x / max(1.0 - pow(0.90, s), 1.0e-4);
+        float vHat = mv.y / max(1.0 - pow(0.99, s), 1.0e-4);
+
+        float lr = 0.004;
+        float wd = 1.0e-4;
+        float w = nightWeights.w[idx];
+        w = w * (1.0 - lr * wd) - lr * mHat / (sqrt(max(vHat, 0.0)) + 1.0e-5);
+        if (isnan(w) || isinf(w))
+        {
+            w = 0.0;
+            mv = vec2(0.0);
+        }
+        w = clamp(w, -4.5, 4.5);
+        nightWeights.w[idx] = w;
+        nightAdam.mv[idx] = mv;
+        float ema = mix(wInfer, w, emaRate);
+        nightInferWeights.w[idx] = (isnan(ema) || isinf(ema)) ? 0.0 : clamp(ema, -4.5, 4.5);
+    }
+
+    if (idx == 0u)
+    {
+        if (valid >= 24u)
+        {
+            nightMeta.trainStep = step;
+            nightMeta.lastValidSamples = valid;
+            nightMeta.lastMeanLoss = max(0.0, (float(nightMeta.lossSumFix) / NIGHT_NRC_GRAD_SCALE) / float(valid));
+        }
+        nightMeta.validSamples = 0u;
+        nightMeta.lossSumFix = 0;
+        nightMeta.validNear = 0u;
+        nightMeta.validFar = 0u;
+    }
+}

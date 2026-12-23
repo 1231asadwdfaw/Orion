@@ -62,6 +62,7 @@ set(SOURCES
         backend/Lod.cpp
         backend/Memory.cpp
         backend/NativeLod.cpp
+        backend/FarVoxelRt.cpp
         backend/Nrd.cpp
         backend/Particles.cpp
         backend/Perf.cpp
@@ -87,6 +88,7 @@ set(SOURCES
         backend/Tracking.cpp
         backend/Vli.cpp
         backend/VolRestir.cpp
+        backend/LavaFlow.cpp
         backend/Water.cpp
         backend/WorldGeometry.cpp
         # 2026-10-29：BC7 编码器（独立 TU；backend/Textures.cpp 只 include 它的头）。

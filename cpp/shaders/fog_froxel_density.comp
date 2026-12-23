@@ -25,7 +25,7 @@ layout(rgba16f, set = 0, binding = 18) uniform writeonly image3D fogFroxelDensit
 
 layout(push_constant) uniform FogFroxelPush
 {
-    vec4 params; // x = layers, y = maxDistance, z = unused, w = unused
+    vec4 params; // x = layers, y = maxDistance, z = one-based rain bank or 0
 } pc;
 
 #include "fog_froxel_common.glsl"
@@ -35,7 +35,6 @@ layout(push_constant) uniform FogFroxelPush
 
 #define TERRAIN_HEIGHT_CONSUMER 1
 #include "terrain_height.glsl"
-
 // Calibrated so near-field stays crystal clear except inside 3D clumps, rain mist, or sunbeams.
 const float FOG_CLUMP_EXTINCTION_UNIT   = 0.0040;
 const float FOG_RAIN_MIST_UNIT          = 0.0048;
@@ -67,6 +66,30 @@ shared vec2  sTileSolidCentroid[4][4];
 #define FOG_DENSITY_R11_OPT 1
 #endif
 
+// Gather the four height texels explicitly: filtering the empty sentinel
+// as a height creates deep pits. Filter openness per tap so a tall roof
+// cannot turn an entire street dark when it enters the footprint.
+vec3 fogTerrainTap(vec3 pos, float allowance, out float centerOpen)
+{
+    vec2 uv = terrainHeightUv(pos.xz);
+    vec2 border = min(uv, 1.0 - uv) * (2.0 * TERRAIN_HEIGHT_EXTENT_XY);
+    float fade = smoothstep(0.0, TERRAIN_HEIGHT_OUTSIDE_FADE_BLOCKS, min(border.x, border.y));
+    centerOpen = 1.0;
+    if(fade <= 0.0) return vec3(0.0);
+    vec2 f = fract(uv * float(TERRAIN_HEIGHT_RESOLUTION) - 0.5);
+    // textureGather offsets: (0,1), (1,1), (1,0), (0,0).
+    vec4 h = textureGather(terrainHeightMap, uv, 0);
+    vec4 w = vec4(1.0-f.x, f.x, f.x, 1.0-f.x) * vec4(f.y, f.y, 1.0-f.y, 1.0-f.y);
+    bvec4 valid = greaterThan(h, vec4(TERRAIN_HEIGHT_EMPTY * 0.5));
+    w = mix(vec4(0.0), w, valid);
+    h = mix(vec4(0.0), h, valid);
+    float coverage = dot(w, vec4(1.0));
+    vec4 dy = pos.y - h;
+    centerOpen = 1.0 - dot(w, 1.0 - smoothstep(-3.5, 1.0, dy));
+    vec4 openSky = smoothstep(-4.0, allowance > 0.0 ? 3.5 : 2.0, dy + allowance);
+    return vec3(dot(w, h), dot(w, openSky), coverage) * fade;
+}
+
 void fogSampleHemisphereTerrain(
     vec3 worldPos,
     out float smoothGroundY,
@@ -74,99 +97,35 @@ void fogSampleHemisphereTerrain(
     out float groundValidWeight,
     out float hemiSkyOpenness)
 {
-    float centerOut = 0.0;
-    const float centerH = terrainGroundHeight(worldPos.xz, centerOut);
-    const bool centerValid =
-        centerOut <= TERRAIN_HEIGHT_OUTSIDE_FADE_BLOCKS &&
-        centerH > TERRAIN_HEIGHT_EMPTY * 0.5;
-
-    rawGroundY = centerH;
-    groundValidWeight = centerValid
-        ? (1.0 - smoothstep(0.0, TERRAIN_HEIGHT_OUTSIDE_FADE_BLOCKS, centerOut))
-        : 0.0;
-
-    float groundSum = 0.0;
-    float openSum = 0.0;
-    float wSum = 0.0;
-    float centerOpen = 1.0;
-
-    if(centerValid)
-    {
-        const float cw = (FOG_DENSITY_R11_OPT != 0) ? 0.24 : 0.16;
-        groundSum += centerH * cw;
-        openSum += smoothstep(-4.0, 2.0, worldPos.y - centerH) * cw;
-        wSum += cw;
-        centerOpen = smoothstep(-3.5, 1.0, worldPos.y - centerH);
-    }
-
+    float centerOpen;
+    vec3 center = fogTerrainTap(worldPos, 0.0, centerOpen);
+    vec3 sum = center * ((FOG_DENSITY_R11_OPT != 0) ? 0.24 : 0.16);
 #if FOG_DENSITY_R11_OPT
-    for(int i = 0; i < 4; ++i)
-    {
-        vec2 tapOffset =
-            (i == 0) ? vec2( 12.0,  12.0) :
-            (i == 1) ? vec2(-12.0,  12.0) :
-            (i == 2) ? vec2( 12.0, -12.0) :
-                       vec2(-12.0, -12.0);
-        const float tapWeight = 0.19;
-        const float tapAllowance = 5.0;
-        float tapOut = 0.0;
-        const float h = terrainGroundHeight(worldPos.xz + tapOffset, tapOut);
-        if(tapOut <= TERRAIN_HEIGHT_OUTSIDE_FADE_BLOCKS && h > TERRAIN_HEIGHT_EMPTY * 0.5)
-        {
-            const float tapFade = 1.0 - smoothstep(0.0, TERRAIN_HEIGHT_OUTSIDE_FADE_BLOCKS, tapOut);
-            const float w = tapWeight * tapFade;
-            groundSum += h * w;
-            openSum += smoothstep(-4.0, 3.5, worldPos.y - (h - tapAllowance)) * w;
-            wSum += w;
-        }
-    }
+    const int count = 4;
 #else
-    for(int i = 0; i < 8; ++i)
-    {
-        vec2 tapOffset =
-            (i == 0) ? vec2( 6.0,  6.0) :
-            (i == 1) ? vec2(-6.0,  6.0) :
-            (i == 2) ? vec2( 6.0, -6.0) :
-            (i == 3) ? vec2(-6.0, -6.0) :
-            (i == 4) ? vec2(20.0,  0.0) :
-            (i == 5) ? vec2(-20.0, 0.0) :
-            (i == 6) ? vec2( 0.0, 20.0) :
-                       vec2( 0.0,-20.0);
-        float tapWeight = (i < 4) ? 0.11 : 0.10;
-        float tapAllowance = (i < 4) ? 3.0 : 7.0;
-        float tapOut = 0.0;
-        const float h = terrainGroundHeight(worldPos.xz + tapOffset, tapOut);
-        if(tapOut <= TERRAIN_HEIGHT_OUTSIDE_FADE_BLOCKS && h > TERRAIN_HEIGHT_EMPTY * 0.5)
-        {
-            const float tapFade = 1.0 - smoothstep(0.0, TERRAIN_HEIGHT_OUTSIDE_FADE_BLOCKS, tapOut);
-            const float w = tapWeight * tapFade;
-            groundSum += h * w;
-            openSum += smoothstep(-4.0, 3.5, worldPos.y - (h - tapAllowance)) * w;
-            wSum += w;
-        }
-    }
+    const int count = 8;
 #endif
-
-    if(wSum > 1.0e-4)
+    for(int i = 0; i < count; ++i)
     {
-        smoothGroundY = groundSum / wSum;
-        if(!centerValid)
-        {
-            rawGroundY = smoothGroundY;
-            groundValidWeight = clamp(wSum, 0.0, 1.0);
-        }
-        float rawOpen = openSum / wSum;
-        if(centerValid)
-        {
-            rawOpen = min(rawOpen, mix(0.22, 1.0, centerOpen));
-        }
-        hemiSkyOpenness = mix(1.0, rawOpen, groundValidWeight);
+        vec2 delta = vec2((i & 1) == 0 ? 1.0 : -1.0, (i & 2) == 0 ? 1.0 : -1.0);
+#if FOG_DENSITY_R11_OPT
+        delta *= 12.0;
+        float weight = 0.19;
+        float allowance = 5.0;
+#else
+        delta = i < 4 ? delta * 6.0 :
+            (i < 6 ? vec2(delta.x * 20.0, 0.0) : vec2(0.0, delta.x * 20.0));
+        float weight = i < 4 ? 0.11 : 0.10;
+        float allowance = i < 4 ? 3.0 : 7.0;
+#endif
+        float unused;
+        sum += weight * fogTerrainTap(worldPos + vec3(delta.x, 0.0, delta.y), allowance, unused);
     }
-    else
-    {
-        smoothGroundY = TERRAIN_HEIGHT_EMPTY;
-        hemiSkyOpenness = 1.0;
-    }
+    groundValidWeight = sum.z > 1.0e-4 ? clamp(sum.z, 0.0, 1.0) : 0.0;
+    smoothGroundY = sum.z > 1.0e-4 ? sum.x / sum.z : TERRAIN_HEIGHT_EMPTY;
+    rawGroundY = center.z > 1.0e-4 ? center.x / center.z : smoothGroundY;
+    float openSky = min(sum.y / max(sum.z, 1.0e-4), mix(0.22, 1.0, centerOpen));
+    hemiSkyOpenness = mix(1.0, openSky, groundValidWeight);
 }
 
 void main()
@@ -385,7 +344,7 @@ void main()
     const bool fogOn = cam.cloudParams7.x >= 0.5;
     const bool godRayOn = (cam.godRayParams0.x >= 0.5) && (cam.godRayParams0.w > 0.001);
 
-    // Last Z slice (layers - 1) stores tile depth metadata (minDist, maxDist, hasSky, 1.0).
+    // Metadata alpha: 0 invalid, 1 valid, 2/3 valid with active rain bank 0/1.
     if(coord.z == segmentCount)
     {
         if(fogOn && cam.waterSimState.w == 0u)
@@ -394,7 +353,7 @@ void main()
                 sTileMinDist[gl_LocalInvocationID.x][gl_LocalInvocationID.y],
                 sTileMaxDist[gl_LocalInvocationID.x][gl_LocalInvocationID.y],
                 float(sTileHasSky[gl_LocalInvocationID.x][gl_LocalInvocationID.y]),
-                1.0));
+                1.0 + pc.params.z));
         }
         else
         {
@@ -423,13 +382,12 @@ void main()
         (d1 >= tileMinDist - 0.25) && ((tileMaxDist - tileMinDist) > 1.0);
     const bool surfaceClippedSlice =
         (tileMaxDist < maxDistance - 0.5) && (d1 > tileMaxDist - 0.05);
-    const bool allowJitter = useJitter && !silhouetteSlice && !surfaceClippedSlice;
-    const vec3 jitter = allowJitter
-        ? fogTemporalJitter3D(coord, cam.frameCount)
-        : vec3(0.5);
-
-    const vec2 xyOffset = mix(vec2(0.5), jitter.xy, allowJitter ? 0.75 : 0.0);
-    const float zOffset = mix(0.5, jitter.z, allowJitter ? 0.85 : 0.0);
+    const float stableRain = fogRainStability(d0,cam.weatherParams.xyz);
+    const bool allowJitter = useJitter && !silhouetteSlice && !surfaceClippedSlice && stableRain < 1.0;
+    const vec3 offset = fogCellOffset(coord, cam.frameCount, d0, d1,
+        allowJitter ? cam.fogExtrasParams.w * (1.0 - stableRain) : 0.0);
+    const vec2 xyOffset = offset.xy;
+    const float zOffset = offset.z;
 
     vec2 uv = (vec2(coord.xy) + xyOffset) / vec2(size.xy);
     float segEnd = d1;
@@ -471,7 +429,8 @@ void main()
     if(isOverworld)
     {
         fogSampleHemisphereTerrain(
-            fogPos, smoothGroundY, rawGroundY, groundValidWeight, hemiSkyOpenness);
+            cameraPos + worldDir * (0.5 * (d0 + segEnd)),
+            smoothGroundY, rawGroundY, groundValidWeight, hemiSkyOpenness);
     }
 
     const vec2 wDir = windDirXZ();
@@ -611,6 +570,7 @@ void main()
         // 2) Dedicated Rain Mist (雨雾: wind-swept rain sheets + ground rain vapor, sheltered indoors)
         if(rain > 0.001)
         {
+            // The thin ground layer is integrated at pixel depth in fog_screen_apply.
             // Outdoor rain fills the first integrated slice. Path length already
             // limits close-up opacity; keep the old fade only under shelter.
             const float exposedMist = 0.75 * smoothstep(0.25, 0.85, hemiSkyOpenness);
@@ -686,8 +646,41 @@ void main()
     else if(isNether)
     {
         const float shapeMod = clamp(1.0 + (fbmMacro - 0.5) * (0.95 * shapeStrength), 0.30, 1.95);
-        clumpAndRainSigmaT = effectiveDensity * 0.0038 * shapeMod;
-        skyOpenness = 1.0;
+        // Nether has no sky. Pass plume strength in medium.b to the light pass.
+        uint packedFog = uint(pc.params.w);
+        // VulkanCameraMixin: low nibble is biome density, high nibble encodes
+        // a local roof or a valley floor. Reuse macro noise, no extra rays.
+        float biomeDensity = 1.0 + float((packedFog >> 16u)&15u)*0.1;
+        uint layer = packedFog >> 20u;
+        float boundary = 0.0;
+        if(layer != 0u && dist < 20.0)
+        {
+            bool ground = layer>8u;
+            float surface = floor(cameraPos.y) + (ground ? 9.0-float(layer) : 2.0*float(layer)-0.5);
+            float gap = ground ? fogPos.y-surface : surface-fogPos.y;
+            boundary = (1.0-smoothstep(7.0,20.0,dist)) * smoothstep(-0.7,0.2,gap)
+                     * (1.0-smoothstep(0.0,ground ? 1.8 : 4.5,gap)) * (ground ? 2.0 : 1.25);
+        }
+        float plume = 0.0;
+        float height = fogPos.y - 31.9;
+        if(height > -0.1 && height < 16.0 && (packedFog & 65535u) != 0u)
+        {
+            vec2 grid = fogPos.xz / 8.0 - floor(cameraPos.xz / 8.0) + 0.5;
+            ivec2 base = clamp(ivec2(floor(grid)),ivec2(0),ivec2(2));
+            uint cells = packedFog >> uint(base.x + 4 * base.y);
+            vec2 f = smoothstep(vec2(0),vec2(1),grid-vec2(base));
+            float sea = mix(mix(float(cells&1u),float((cells>>1u)&1u),f.x),
+                            mix(float((cells>>4u)&1u),float((cells>>5u)&1u),f.x),f.y);
+            sea *= 1.0 - smoothstep(6.0,12.0,length(fogPos.xz-cameraPos.xz));
+            if(sea > 0.0)
+            {
+                float billow = fogFbm3D((fogPos - vec3(0.13,0.74,0.09)*timeSec) * vec3(0.28,0.16,0.28));
+                plume = sea * smoothstep(-0.1,0.6,height) * (1.0-smoothstep(0.0,16.0,height))
+                      * exp(-height*0.19) * smoothstep(0.16,0.76,billow);
+            }
+        }
+        clumpAndRainSigmaT = effectiveDensity * (0.0038 * shapeMod * (biomeDensity + boundary) + 0.038 * plume);
+        skyOpenness = plume;
     }
     else if(isEnd)
     {

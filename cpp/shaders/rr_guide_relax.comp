@@ -440,7 +440,7 @@ void main()
                     const float timeSec = max(uintBitsToFloat(cam.padding), 0.0);
                     const vec3 camPos = cam.viewInverse[3].xyz;
 
-                    const float sunElevEst = 0.81915204429 * sin(cam.historyParams.w * 6.28318530718);
+                    const float sunElevEst = SOLAR_LATITUDE_COS * sin(cam.historyParams.w * 6.28318530718);
                     float farDistTau = 0.0;
                     float farClumpTau = 0.0;
                     float farClumpDist = evalDistRaw;

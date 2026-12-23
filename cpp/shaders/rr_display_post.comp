@@ -73,7 +73,21 @@ void main()
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     const float sharpness = clamp(display.sharpness, 0.0, 1.0);
 
+#if POST_FRAME_CACHE_OPT
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        postInitSharedFrameCache(size);
 #if POST_FUSED_LENS_FLARE_SHARED_R10
+        s_flareSunTintEnergy = (post.wbColumn2.w > 1.0e-4)
+            ? postEvalFusedLensFlareSun(size)
+            : vec4(0.0);
+#endif
+    }
+    barrier();
+#if POST_FUSED_LENS_FLARE_SHARED_R10
+    const vec4 flareSun = s_flareSunTintEnergy;
+#endif
+#elif POST_FUSED_LENS_FLARE_SHARED_R10
     vec4 flareSun = vec4(0.0);
     if(post.wbColumn2.w > 1.0e-4)
     {

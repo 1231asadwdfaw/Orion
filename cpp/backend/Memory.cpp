@@ -484,7 +484,7 @@ extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setRayTracingCullParams(
     JNIEnv*, jclass, jint mirrorBounceCount, jint tlasCullDistance, jint tlasFrustumCullMargin)
 {
-    g_mirrorBounceCount.store(std::min(std::max(static_cast<int>(mirrorBounceCount), 1), 8));
+    g_mirrorBounceCount.store(std::min(std::max(static_cast<int>(mirrorBounceCount), 1), 32));
     g_tlasCullDistance.store(std::min(std::max(static_cast<int>(tlasCullDistance), 0), 512));
     g_tlasFrustumCullMargin.store(std::min(std::max(static_cast<int>(tlasFrustumCullMargin), 0), 256));
     return JNI_TRUE;
@@ -729,7 +729,8 @@ void createCameraUBO() {
     populateGroundMistParams(ubo->godRayParams + 4);
     populateRainWallParams(ubo->rainWallParams);
     populateWaterStyleParams(ubo->waterStyleParams);
-    populateHighCloudParams(ubo->highCloudParams);
+    std::fill_n(ubo->highCloudParams, 16, 0.0f);
+    std::fill_n(ubo->surfacePrecipitation, 4, 0.0f);
     populateCloudMsParams(ubo->cloudMsParams);
     populateCloudMarchParams(ubo->cloudMarchParams);
     populateWaterParams(ubo->waterParams);

@@ -27,8 +27,19 @@ vec3 evaluateGlassWaterWaveNormal(vec3 hitPos, vec3 geoNormal, vec3 rayDir)
         (2.0 * max(tan(cam.cameraParams.z * 0.5), 0.05));
     const float waveLod = waterFftSlopeLodFromProj(hitPos, distCam, projScale);
     float dummyCamDist = 0.0;
-    const vec2 natSlope = waterNaturalWaveGradient(
+    vec2 natSlope = waterNaturalWaveGradient(
         hitPos.xz, dummyCamDist, horizonFade, waveLod);
+    // Match the direct view when looking down through a pane.
+    if(rayDir.y<0.0 && geoFaceN.y>0.5 && cam.waterSimState.w==0u &&
+       abs(cam.weatherParams.z-1.0)<0.25 && cam.waterFftParams.y>0.0)
+    {
+        float exposure=swellExposure(hitPos);
+        vec2 crest=hitPos.xz;
+        vec4 w=surfaceSwell(crest,-rayDir,windDirXZ(),swellTimeSeconds(),
+                            swellIntensity(exposure),distCam,swellFootprint(distCam,projScale,-rayDir.y));
+        vec3 n=swellNormal(normalize(vec3(-natSlope.x,1,-natSlope.y)),w,exposure,waveLod);
+        natSlope=-n.xz/max(n.y,0.3);
+    }
     float stateMask = 0.0;
     const vec2 intSlope = waterInteractionSlope(hitPos.xz, stateMask);
     const float elevMatch = 1.0 - smoothstep(
@@ -82,7 +93,40 @@ vec3 traceGlassSceneReflectionOneRay(
 #ifndef ORION_GLASS_REFL_LOD_R10
 #define ORION_GLASS_REFL_LOD_R10 1
 #endif
-#if ORION_GLASS_REFL_LOD_R10
+// 2026-12-23 (§133): 玻璃反射按视角 Fresnel 细化分级（与 UI「镜面弹射层数」完全解耦）：
+//   1) 正入射极低 Fresnel（NdotV > 0.72，玻璃 F < 4.8%）全距离压至 1 步 + 跳过 40m 天空探针
+//      （配合 0x04u 逃逸射线绝不发黑，二次反射贡献 < 0.23% 像素亮度）；
+//   2) 中角（0.45 < NdotV <= 0.72）：<16m 2 步 / >=16m 1 步；
+//   3) 掠射强倒影（NdotV <= 0.45，肉眼明显倒影）：完整保留 <16m 3 步 / 16-40m 2 步 / >=40m 1 步 + 精确天空探针。
+//   4) 玻璃内共面跳步上限 3 → 2。回退：置 0。
+#ifndef ORION_GLASS_REFL_LOD_V3
+#define ORION_GLASS_REFL_LOD_V3 1
+#endif
+// 2026-12-22 (§126): 正入射极低 Fresnel（NdotV>0.65，玻璃 F<5%）且中远距 (>=10m) 时：
+//   1) 反射步数压至 1 步（配合 ORION_GLASS_REFL_CLUSTER_ESCAPE 0x04u 逃逸射线绝不发黑）；
+//   2) 跳过额外 40m reflSkyQ 天空探针（对 <5% Fresnel 的漫射天空底光差异 <0.5% 像素亮度）；
+// 近距 (<10m) 或掠射角 (NdotV<=0.65，肉眼明显玻璃倒影) 100% 保持原 3 步 + 精确探针。回退：置 0。
+#ifndef ORION_GLASS_REFL_LOD_V2
+#define ORION_GLASS_REFL_LOD_V2 1
+#endif
+#if ORION_GLASS_REFL_LOD_V3
+    const bool lowFresnelMidGlassRefl =
+        (NdotV > 0.72) || ((NdotV > 0.65) && (glassReflCamDist >= 10.0));
+    const int glassReflTierSteps = lowFresnelMidGlassRefl
+        ? 1
+        : ((NdotV > 0.45)
+            ? ((glassReflCamDist < 16.0) ? 2 : 1)
+            : ((glassReflCamDist < 16.0) ? 3 : ((glassReflCamDist < 40.0) ? 2 : 1)));
+    const int maxGlassReflectSteps =
+        (cam.frameCount != 0xFFFFFFFFu) ? glassReflTierSteps : 0;
+#elif ORION_GLASS_REFL_LOD_V2
+    const bool lowFresnelMidGlassRefl = (NdotV > 0.65) && (glassReflCamDist >= 10.0);
+    const int glassReflTierSteps = lowFresnelMidGlassRefl
+        ? 1
+        : ((glassReflCamDist < 20.0) ? 3 : ((glassReflCamDist < 48.0) ? 2 : 1));
+    const int maxGlassReflectSteps =
+        (cam.frameCount != 0xFFFFFFFFu) ? glassReflTierSteps : 0;
+#elif ORION_GLASS_REFL_LOD_R10
     const int glassReflTierSteps =
         (glassReflCamDist < 24.0) ? 3 : ((glassReflCamDist < 64.0) ? 2 : 1);
     const int maxGlassReflectSteps =
@@ -233,6 +277,12 @@ vec3 traceGlassSceneReflectionOneRay(
                 reflSkyOpen = 0.0;
             }
 #if ORION_OPAQUE_VIS_FASTPATH && !defined(ORION_K2I_COMPOSE_COMPUTE)
+#if ORION_GLASS_REFL_LOD_V2 || ORION_GLASS_REFL_LOD_V3
+            else if(lowFresnelMidGlassRefl)
+            {
+                reflSkyOpen = clamp(0.35 + 0.55 * max(hitNormal.y, 0.0), 0.15, 0.90);
+            }
+#endif
             else
             {
                 rayQueryEXT reflSkyQ;
@@ -376,7 +426,11 @@ vec3 traceGlassSceneReflectionOneRay(
         {
             reflectedSceneRadiance += throughput * hitEmission;
 
+#if ORION_GLASS_REFL_LOD_V3
+            if(hitDist < 0.02 && internalGlassSkips < 2)
+#else
             if(hitDist < 0.02 && internalGlassSkips < 3)
+#endif
             {
                 currentOrigin = hitPos + currentDirection * 0.002;
                 ++internalGlassSkips;

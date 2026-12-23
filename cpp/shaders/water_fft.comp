@@ -278,6 +278,43 @@ void waterFftSilkyFlowFinalizePass(uvec2 index)
     storeWaveMoments(index, baseH, baseSlope);
 }
 
+// Approximate horizontal displacement toward crests from the two slope
+// fields. Limit the displacement before differencing to bound sharp spikes.
+vec4 foamDisplacement(ivec2 p)
+{
+    vec4 s = imageLoad(waterFftSlope, ivec3(p & int(WATER_FFT_N - 1u), 0));
+    vec2 invLen = inversesqrt(1.0 + vec2(dot(s.xy,s.xy), dot(s.zw,s.zw)));
+    return s * invLen.xxyy * clamp(fftPush.choppiness / 3.0, 0.0, 1.25)
+           * vec4(0.24, 0.24, 0.075, 0.075);
+}
+
+float foamSource(vec2 dx, vec2 dz, bool detail)
+{
+    float J = (1.0 + dx.x) * (1.0 + dz.y) - dx.y * dz.x;
+    // The analytic silky mode has a much narrower curvature distribution.
+    vec2 limits = fftPush.waveShape == 3 ? vec2(0.125,0.235) : vec2(0.34,0.75);
+    if(detail && fftPush.waveShape == 0) limits = vec2(0.068,0.165);
+    return smoothstep(limits.x,limits.y,1.0-J) * smoothstep(0.0,2.5,fftPush.windSpeed);
+}
+
+void updateWaveFoam(ivec2 p)
+{
+    ivec2 x = ivec2(2,0), z = x.yx;
+    vec4 scale = 0.25 / max(vec2(fftPush.texelWorldSize, fftPush.detailTexelWorldSize).xxyy, vec4(1e-5));
+    vec4 dx = (foamDisplacement(p+x) - foamDisplacement(p-x)) * scale;
+    vec4 dz = (foamDisplacement(p+z) - foamDisplacement(p-z)) * scale;
+    vec2 source = vec2(foamSource(dx.xy,dz.xy,false), foamSource(dx.zw,dz.zw,true));
+    // History lives in each spectrum's moving coordinates. A lane only reads
+    // its own previous texel. No neighbour reads from the layer being written.
+    float dt = fftPush.timeSeconds;
+    vec2 history = vec2(0);
+    if(dt >= 0.0) history = imageLoad(waterFftSlope, ivec3(p,2)).rb;
+    dt = dt < 0.0 ? 0.033 : dt;
+    vec2 remnant = history * exp(-dt * vec2(1.55, 3.2));
+    vec2 foam = mix(remnant, vec2(1), 1.0 - exp(-source * dt * vec2(6.0, 4.0)));
+    imageStore(waterFftSlope, ivec3(p,2), vec4(foam.x,source.x,foam.y,source.y));
+}
+
 void main()
 {
     uvec2 index = gl_GlobalInvocationID.xy;
@@ -286,7 +323,9 @@ void main()
         return;
     }
 
-    if(fftPush.mode == WATER_FFT_MODE_SPECTRUM)
+    if(fftPush.mode == 4)
+        updateWaveFoam(ivec2(index));
+    else if(fftPush.mode == WATER_FFT_MODE_SPECTRUM)
     {
         waterFftSpectrumPass(index);
     }

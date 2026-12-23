@@ -277,8 +277,6 @@ const float VPT_LOCAL_MAX_DISTANCE = 30.0;
 const float VPT_LOCAL_FADE_START_FRACTION = 0.40;
 const uint TC_LOCAL_COLLECT_MAX = 64u;
 
-const float SOLAR_LATITUDE_35_SIN = 0.57357643635;
-const float SOLAR_LATITUDE_35_COS = 0.81915204429;
 const float TIME_DRIVEN_SUN_NOON_SCALE = 1.22077458876;
 const float SUN_CELL_SIZE = 1.5;
 
@@ -435,8 +433,8 @@ vec3 getTimeDrivenSunDirection3D()
     const float dayAngle = fract(cam.historyParams.w) * TWO_PI;
     return normalize(vec3(
         cos(dayAngle),
-        SOLAR_LATITUDE_35_COS * sin(dayAngle),
-        SOLAR_LATITUDE_35_SIN * sin(dayAngle)
+        SOLAR_LATITUDE_COS * sin(dayAngle),
+        SOLAR_LATITUDE_SIN * sin(dayAngle)
     ));
 }
 
@@ -548,7 +546,12 @@ bool loadRayQueryTriangleFast(
     outUv = clamp(rawUv, min(smin + inset, ctr), max(smax - inset, ctr));
 
     outInterpCol = c0 * bary.x + c1 * bary.y + c2 * bary.z;
-    outMatId = m0 * bary.x + m1 * bary.y + m2 * bary.z;
+    // Match material_resolve_glass: keep a uniform ID exact before fract().
+    outMatId = m0;
+    if(m1 != m0 || m2 != m0)
+    {
+        outMatId = m0 * bary.x + m1 * bary.y + m2 * bary.z;
+    }
     return hitT > 0.0;
 }
 

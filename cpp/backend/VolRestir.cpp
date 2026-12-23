@@ -226,7 +226,10 @@ namespace
     // 但计数是单调累加的，窗口平均值不受影响。
     void pollVolNeeProbe()
     {
-        if(s_volNeeProbeMapped == nullptr)
+        // 2026-12-20 Lossless Perf Opt: Gate probe readback/RTLogFlushed on
+        // volNeeProbeEnabled() so normal runs avoid per-frame mapped-page writes
+        // and synchronous disk flushes every 120 frames.
+        if(!volNeeProbeEnabled() || s_volNeeProbeMapped == nullptr)
         {
             return;
         }

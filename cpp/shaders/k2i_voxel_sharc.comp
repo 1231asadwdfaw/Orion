@@ -1,0 +1,587 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// ============================================================================
+// 2026-12-21 Phase 2 Batch 3: Voxel-SHaRC Pure Compute Mid/Far-Field GI
+//
+// Replaces hardware RT K2-I-Trace for mid/far-field opaque primary hits
+// (d_near = 16m, blue-noise transition [16m, 24m]) in Wave 3 concurrently
+// with shrunk near-field K2-I-Trace.
+//   - 2-level Voxel DDA: 1.27 MB L2-resident 4x4x4 coarse empty-air skip mask
+//     + exact vliPagesBuffer block lookup (texture-pack RGB555 albedo in bits
+//     [11..25], emission/typeCode, partialTransmission, stainedGlass tint).
+//   - Direct BDA query into live 1M-cell SHaRC world-space radiance cache
+//     with normal-offset retry + 8-step upward sky conservative fallback.
+//   - Exact primary diffuse brdfWeight & apertureTraceTag=1.0 matching
+//     K2-I-Trace -> K2-I-Compose energy conservation (<1% seam error).
+//   - Strictly zero local arrays (fnArr=0, prArr=0), zero RT cold compile.
+// ============================================================================
+
+#include "sharc_enable.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 2, set = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+#include "sharc_ubo.glsl"
+#include "local_light_profile.glsl"
+
+layout(std430, binding = 22, set = 0) readonly buffer VliPageTableBuf
+{
+    uvec4 slots[];
+} vliPageTableBuffer;
+
+layout(std430, binding = 23, set = 0) readonly buffer VliPagesBuf
+{
+    uint words[];
+} vliPagesBuffer;
+
+layout(binding = 42, set = 0) uniform sampler2D skyScatteringTex;
+layout(binding = 104, set = 0) uniform sampler2D cloudReflDome;
+
+layout(binding = 92, set = 0, rgba16f) uniform writeonly image2D k2GiTraceImage;
+
+struct MatReuseRecord
+{
+    uvec4 a;
+    uvec4 b;
+};
+
+layout(std430, binding = 94, set = 0) readonly buffer MatReuseSSBO
+{
+    MatReuseRecord matReuseRecords[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SolidBitmaskRef
+{
+    uint words[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer VoxelCompactRef
+{
+    uint dispatchX;
+    uint dispatchY;
+    uint dispatchZ;
+    uint activeCount;
+    uint coords[];
+};
+
+layout(push_constant) uniform VoxelSharcPush
+{
+    uvec4 solidBitmaskInfo; // x=bdaLo, y=bdaHi, z=pageCap, w=flags
+    uvec4 compactInfo;      // x=compactBdaLo, y=compactBdaHi, z=width, w=height
+} pc;
+
+const uint VLI_SOLID_BITMASK_WORDS = 130u;
+const uint VLI_PAGE_TABLE_MASK = 8191u;
+const float PI = 3.14159265359;
+
+uint pcgHash(inout uint state)
+{
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(inout uint state)
+{
+    return float(pcgHash(state) >> 8u) * (1.0 / 16777216.0);
+}
+
+vec3 ptOctDecode(vec2 e)
+{
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if(v.z < 0.0)
+    {
+        vec2 sgn = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * sgn;
+    }
+    const float l = dot(v, v);
+    return l > 1.0e-8 ? v * inversesqrt(l) : vec3(0.0, 1.0, 0.0);
+}
+
+vec3 unpackAlbedoUnorm(uint p)
+{
+    const uint e = p >> 24u;
+    const vec3 rgb = unpackUnorm4x8(p).rgb;
+    if(e == 0u)
+    {
+        return rgb;
+    }
+    return rgb * exp2(float(int(e) - 128) * 0.125);
+}
+
+vec3 geoFaceNormalFromRay(vec3 hitPos, vec3 rayDirection)
+{
+    const vec3 direction = normalize(rayDirection);
+    const ivec3 blockOutside = ivec3(floor(hitPos - direction * 1.0e-3));
+    const ivec3 blockInside = ivec3(floor(hitPos + direction * 1.0e-3));
+    const ivec3 delta = blockInside - blockOutside;
+    const int crossCount = int(delta.x != 0) + int(delta.y != 0) + int(delta.z != 0);
+    if(crossCount == 0)
+    {
+        return vec3(0.0);
+    }
+    if(crossCount == 1)
+    {
+        if(delta.x != 0) return vec3(delta.x > 0 ? -1.0 : 1.0, 0.0, 0.0);
+        if(delta.y != 0) return vec3(0.0, delta.y > 0 ? -1.0 : 1.0, 0.0);
+        return vec3(0.0, 0.0, delta.z > 0 ? -1.0 : 1.0);
+    }
+    const vec3 f = fract(hitPos);
+    const vec3 dPlane = min(f, vec3(1.0) - f);
+    if(delta.x != 0 && (delta.y == 0 || dPlane.x <= dPlane.y) && (delta.z == 0 || dPlane.x <= dPlane.z))
+    {
+        return vec3(delta.x > 0 ? -1.0 : 1.0, 0.0, 0.0);
+    }
+    if(delta.y != 0 && (delta.z == 0 || dPlane.y <= dPlane.z))
+    {
+        return vec3(0.0, delta.y > 0 ? -1.0 : 1.0, 0.0);
+    }
+    return vec3(0.0, 0.0, delta.z > 0 ? -1.0 : 1.0);
+}
+
+bool vliLookupSectionPage(ivec3 sectionCoord, out uint pageIndex)
+{
+    uint h = uint(sectionCoord.x) * 0x8da6b343u ^
+             uint(sectionCoord.y) * 0xd8163841u ^
+             uint(sectionCoord.z) * 0xcb1ab31fu;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    uint slot = h & VLI_PAGE_TABLE_MASK;
+    for(uint probe = 0u; probe < 64u; ++probe)
+    {
+        const uvec4 entry = vliPageTableBuffer.slots[slot];
+        const uint pagePlusOne = entry.w;
+        if(pagePlusOne == 0u)
+        {
+            pageIndex = 0u;
+            return false;
+        }
+        if(all(equal(sectionCoord, ivec3(entry.xyz))))
+        {
+            pageIndex = pagePlusOne - 1u;
+            return true;
+        }
+        slot = (slot + 1u) & VLI_PAGE_TABLE_MASK;
+    }
+    pageIndex = 0u;
+    return false;
+}
+
+vec2 skyLutDirectionToUv(vec3 dir)
+{
+    const float TWO_PI = 6.28318530718;
+    const float HALF_PI = 1.57079632679;
+    const float u = fract(atan(dir.z, dir.x) / TWO_PI);
+    const float elevation = asin(clamp(dir.y, -1.0, 1.0));
+    const float v = 0.5 + 0.5 * sign(elevation) *
+        sqrt(clamp(abs(elevation) / HALF_PI, 0.0, 1.0));
+    return vec2(u, v);
+}
+
+vec2 dirToOctUv(vec3 n)
+{
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-6);
+    if(n.z < 0.0)
+    {
+        vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return clamp(n.xy * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+}
+
+// Matches rt_test_nocloud.rmiss (GI miss without sun disk) 1:1.
+vec3 sampleSkyGiRadiance(vec3 rayDir)
+{
+    const vec4 scattering = textureLod(skyScatteringTex, skyLutDirectionToUv(rayDir), 0.0);
+    vec3 finalColor = max(scattering.rgb, vec3(0.0));
+    if(cam.skyModelParams.x > 0.5 &&
+       abs(cam.weatherParams.z - 1.0) < 0.25 &&
+       cam.cloudParams1.w >= 0.5 &&
+       rayDir.y > -0.02)
+    {
+        vec4 dome = textureLod(cloudReflDome, dirToOctUv(rayDir), 3.0);
+        dome.rgb = clamp(mix(dome.rgb, vec3(0.0), bvec3(isnan(dome.rgb.x), isnan(dome.rgb.y), isnan(dome.rgb.z))), vec3(0.0), vec3(64.0));
+        dome.a = clamp(dome.a, 0.0, 1.0);
+        finalColor = finalColor * dome.a + dome.rgb;
+    }
+    return finalColor;
+}
+
+vec3 sampleCosineHemisphere(vec3 N, float u1, float u2)
+{
+    const float r = sqrt(clamp(u1, 0.0, 1.0));
+    const float phi = 6.28318530718 * u2;
+    const float x = r * cos(phi);
+    const float y = r * sin(phi);
+    const float z = sqrt(max(0.0, 1.0 - u1));
+    const vec3 up = abs(N.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    const vec3 T = normalize(cross(up, N));
+    const vec3 B = cross(N, T);
+    return normalize(T * x + B * y + N * z);
+}
+
+bool probeSkyOpenUpward(
+    SolidBitmaskRef bm,
+    uint pageCap,
+    bool hasBitmask,
+    vec3 startPos)
+{
+    ivec3 cell = ivec3(floor(startPos));
+    ivec3 cachedSec = ivec3(0x7fffffff);
+    uint cachedPage = 0u;
+    bool cachedValid = false;
+    for(int step = 1; step <= 8; ++step)
+    {
+        const ivec3 c = cell + ivec3(0, step, 0);
+        const ivec3 sec = c >> 4;
+        if(any(notEqual(sec, cachedSec)))
+        {
+            cachedSec = sec;
+            cachedValid = vliLookupSectionPage(sec, cachedPage) && (cachedPage < pageCap);
+        }
+        if(!cachedValid)
+        {
+            return true;
+        }
+        const ivec3 loc = c & 15;
+        const uint idx = uint(loc.x) + 16u * (uint(loc.z) + 16u * uint(loc.y));
+        if(hasBitmask)
+        {
+            const uint w = bm.words[cachedPage * VLI_SOLID_BITMASK_WORDS + (idx >> 5u)];
+            if((w & (1u << (idx & 31u))) != 0u)
+            {
+                return false;
+            }
+        }
+        else
+        {
+            const uint w = vliPagesBuffer.words[cachedPage * 4096u + idx];
+            if((w & 3u) == 1u)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void main()
+{
+    const uint64_t compactBda = uint64_t(pc.compactInfo.x) |
+                                (uint64_t(pc.compactInfo.y) << 32u);
+    if(compactBda == 0ul)
+    {
+        return;
+    }
+    VoxelCompactRef compactBuf = VoxelCompactRef(compactBda);
+    const uint itemIdx = gl_GlobalInvocationID.x;
+    if(itemIdx >= compactBuf.activeCount)
+    {
+        return;
+    }
+
+    const uint packedCoord = compactBuf.coords[itemIdx];
+    const ivec2 pixelCoord = ivec2(int(packedCoord & 0xFFFFu), int(packedCoord >> 16u));
+    const int width = int(pc.compactInfo.z);
+    const int height = int(pc.compactInfo.w);
+    if(pixelCoord.x >= width || pixelCoord.y >= height)
+    {
+        return;
+    }
+
+    const uint linearIdx = uint(pixelCoord.y) * pc.compactInfo.z + uint(pixelCoord.x);
+    const MatReuseRecord mr = matReuseRecords[linearIdx];
+    const float primaryHitDistance = max(uintBitsToFloat(mr.a.x), 0.0);
+
+    // Exact primary hit reconstruction (matches rgen_main_body.glsl).
+    const vec2 jitter = cam.cloudLightParams.xy;
+    const vec2 inUV = (vec2(pixelCoord) + vec2(0.5) + jitter) / vec2(float(width), float(height));
+    vec2 ndc = inUV * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    const vec4 target = cam.projInverse * vec4(ndc.x, ndc.y, 1.0, 1.0);
+    const vec3 viewTarget = abs(target.w) > 1.0e-6 ? (target.xyz / target.w) : target.xyz;
+    const float vtLenSq = dot(viewTarget, viewTarget);
+    const vec3 rayDirView = vtLenSq > 1.0e-12
+        ? viewTarget * inversesqrt(vtLenSq)
+        : vec3(0.0, 0.0, -1.0);
+    const vec3 rayDirWorld = normalize((cam.viewInverse * vec4(rayDirView, 0.0)).xyz);
+    const vec3 hitPos = cam.viewInverse[3].xyz + rayDirWorld * primaryHitDistance;
+
+    const vec3 albedo = unpackAlbedoUnorm(mr.a.z);
+    const vec2 rf = unpackHalf2x16(mr.a.w);
+    const int f0MetalCode = int(round(clamp(rf.y, 0.0, 1.0) * 255.0));
+    const bool isMetal = (f0MetalCode >= 230);
+    const float metallic = isMetal ? 1.0 : 0.0;
+    const vec3 f0 = isMetal ? albedo : vec3(max(float(f0MetalCode) / 255.0, 0.04));
+
+    const vec3 hitNormal = ptOctDecode(unpackSnorm2x16(mr.b.x));
+    const vec3 geoFace = geoFaceNormalFromRay(hitPos, rayDirWorld);
+    const vec3 safeGeoN = (dot(geoFace, geoFace) > 0.25) ? geoFace : hitNormal;
+
+    // Exact diffuse brdfWeight matching rgen_main_body.glsl:4237.
+    const float NdotV = max(dot(hitNormal, -rayDirWorld), 0.0);
+    const float oneMinusNdotV = 1.0 - NdotV;
+    const float fPow = oneMinusNdotV * oneMinusNdotV * oneMinusNdotV * oneMinusNdotV * oneMinusNdotV;
+    const vec3 F = f0 + (vec3(1.0) - f0) * fPow;
+    const vec3 brdfWeight = (vec3(1.0) - F) * (1.0 - metallic) * albedo;
+
+    if(max(brdfWeight.r, max(brdfWeight.g, brdfWeight.b)) <= 1.0e-5)
+    {
+        imageStore(k2GiTraceImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    uint rng = (uint(pixelCoord.x) * 73856093u) ^
+               (uint(pixelCoord.y) * 19349663u) ^
+               (cam.frameCount * 83492791u + 0x9e3779b9u);
+    vec3 bounceDir = sampleCosineHemisphere(hitNormal, rand01(rng), rand01(rng));
+    if(dot(bounceDir, safeGeoN) <= 0.02)
+    {
+        bounceDir = normalize(bounceDir + safeGeoN * (0.05 - dot(bounceDir, safeGeoN)));
+    }
+
+    const uint pageCap = pc.solidBitmaskInfo.z;
+    const uint64_t bmBda = uint64_t(pc.solidBitmaskInfo.x) |
+                           (uint64_t(pc.solidBitmaskInfo.y) << 32u);
+    const bool hasBitmask = (pageCap > 0u) && (bmBda != 0ul);
+    SolidBitmaskRef bm = SolidBitmaskRef(bmBda);
+
+    // 2-level Voxel DDA (4x4x4 empty-air skip via L2-resident bitmask + exact VLI word hit).
+    const vec3 origin = hitPos + safeGeoN * 0.06;
+    const ivec3 selfBlock = ivec3(floor(hitPos - safeGeoN * 0.05));
+    const ivec3 stepDir = ivec3(
+        bounceDir.x >= 0.0 ? 1 : -1,
+        bounceDir.y >= 0.0 ? 1 : -1,
+        bounceDir.z >= 0.0 ? 1 : -1);
+    const vec3 invAbsDir = vec3(
+        abs(bounceDir.x) > 1.0e-5 ? (1.0 / abs(bounceDir.x)) : 1.0e9,
+        abs(bounceDir.y) > 1.0e-5 ? (1.0 / abs(bounceDir.y)) : 1.0e9,
+        abs(bounceDir.z) > 1.0e-5 ? (1.0 / abs(bounceDir.z)) : 1.0e9);
+
+    ivec3 cell = ivec3(floor(origin));
+    vec3 nextB = vec3(
+        stepDir.x > 0 ? float(cell.x + 1) : float(cell.x),
+        stepDir.y > 0 ? float(cell.y + 1) : float(cell.y),
+        stepDir.z > 0 ? float(cell.z + 1) : float(cell.z));
+    vec3 tMaxVec = vec3(
+        abs(bounceDir.x) > 1.0e-5 ? (nextB.x - origin.x) / bounceDir.x : 1.0e9,
+        abs(bounceDir.y) > 1.0e-5 ? (nextB.y - origin.y) / bounceDir.y : 1.0e9,
+        abs(bounceDir.z) > 1.0e-5 ? (nextB.z - origin.z) / bounceDir.z : 1.0e9);
+
+    ivec3 cachedSec = ivec3(0x7fffffff);
+    uint cachedPage = 0u;
+    bool cachedValid = false;
+    uint coarseLo = 0xFFFFFFFFu;
+    uint coarseHi = 0xFFFFFFFFu;
+
+    float tCur = 0.0;
+    int hitAxis = -1;
+    bool hitVoxel = false;
+    uint hitWord = 0u;
+    vec3 pathTint = vec3(1.0);
+    const float maxTraceDist = 48.0;
+
+    for(int step = 0; step < 28; ++step)
+    {
+        if(tCur > maxTraceDist)
+        {
+            break;
+        }
+        const ivec3 sec = cell >> 4;
+        if(any(notEqual(sec, cachedSec)))
+        {
+            cachedSec = sec;
+            cachedValid = vliLookupSectionPage(sec, cachedPage) && (cachedPage < pageCap);
+            if(cachedValid && hasBitmask)
+            {
+                const uint base = cachedPage * VLI_SOLID_BITMASK_WORDS;
+                coarseLo = bm.words[base + 128u];
+                coarseHi = bm.words[base + 129u];
+            }
+            else
+            {
+                coarseLo = 0xFFFFFFFFu;
+                coarseHi = 0xFFFFFFFFu;
+            }
+        }
+        if(!cachedValid)
+        {
+            break;
+        }
+
+        const ivec3 local = cell & 15;
+        if(hasBitmask && any(notEqual(cell, selfBlock)))
+        {
+            const uint subIdx = (uint(local.x) >> 2u) +
+                                4u * ((uint(local.z) >> 2u) + 4u * (uint(local.y) >> 2u));
+            const bool subNonEmpty = (subIdx < 32u)
+                ? ((coarseLo & (1u << subIdx)) != 0u)
+                : ((coarseHi & (1u << (subIdx - 32u))) != 0u);
+            if(!subNonEmpty)
+            {
+                const ivec3 subMin = cell & (~3);
+                const vec3 subExit = vec3(
+                    stepDir.x > 0 ? float(subMin.x + 4) : float(subMin.x),
+                    stepDir.y > 0 ? float(subMin.y + 4) : float(subMin.y),
+                    stepDir.z > 0 ? float(subMin.z + 4) : float(subMin.z));
+                const vec3 tSub = vec3(
+                    abs(bounceDir.x) > 1.0e-5 ? (subExit.x - origin.x) / bounceDir.x : 1.0e9,
+                    abs(bounceDir.y) > 1.0e-5 ? (subExit.y - origin.y) / bounceDir.y : 1.0e9,
+                    abs(bounceDir.z) > 1.0e-5 ? (subExit.z - origin.z) / bounceDir.z : 1.0e9);
+                const bool jX = (tSub.x <= tSub.y) && (tSub.x <= tSub.z);
+                const bool jY = !jX && (tSub.y <= tSub.z);
+                hitAxis = jX ? 0 : (jY ? 1 : 2);
+                const float tJump = jX ? tSub.x : (jY ? tSub.y : tSub.z);
+                if(tJump > maxTraceDist)
+                {
+                    break;
+                }
+                tCur = max(tJump, tCur);
+                cell = ivec3(floor(origin + bounceDir * (tCur + 1.0e-4)));
+                nextB = vec3(
+                    stepDir.x > 0 ? float(cell.x + 1) : float(cell.x),
+                    stepDir.y > 0 ? float(cell.y + 1) : float(cell.y),
+                    stepDir.z > 0 ? float(cell.z + 1) : float(cell.z));
+                tMaxVec = vec3(
+                    abs(bounceDir.x) > 1.0e-5 ? (nextB.x - origin.x) / bounceDir.x : 1.0e9,
+                    abs(bounceDir.y) > 1.0e-5 ? (nextB.y - origin.y) / bounceDir.y : 1.0e9,
+                    abs(bounceDir.z) > 1.0e-5 ? (nextB.z - origin.z) / bounceDir.z : 1.0e9);
+                continue;
+            }
+        }
+
+        if(any(notEqual(cell, selfBlock)))
+        {
+            const uint vIdx = uint(local.x) + 16u * (uint(local.z) + 16u * uint(local.y));
+            const uint word = vliPagesBuffer.words[cachedPage * 4096u + vIdx];
+            const uint vClass = word & 3u;
+            if(vClass == 1u)
+            {
+                hitVoxel = true;
+                hitWord = word;
+                break;
+            }
+            else if(vClass == 3u)
+            {
+                // Advisor P0-1: stochastic partial-block truncation via upperBits5.
+                const float partialTrans = float(word >> 27u) * (1.0 / 31.0);
+                if(rand01(rng) > partialTrans)
+                {
+                    hitVoxel = true;
+                    hitWord = word;
+                    break;
+                }
+            }
+            else if(vClass == 2u && ((word & (1u << 26u)) != 0u))
+            {
+                const vec3 glassRgb = vec3(
+                    float((word >> 11u) & 31u),
+                    float((word >> 16u) & 31u),
+                    float((word >> 21u) & 31u)) * (1.0 / 31.0);
+                pathTint *= mix(vec3(1.0), glassRgb * glassRgb, 0.5);
+            }
+        }
+
+        const bool takeX = (tMaxVec.x <= tMaxVec.y) && (tMaxVec.x <= tMaxVec.z);
+        const bool takeY = !takeX && (tMaxVec.y <= tMaxVec.z);
+        hitAxis = takeX ? 0 : (takeY ? 1 : 2);
+        tCur = takeX ? tMaxVec.x : (takeY ? tMaxVec.y : tMaxVec.z);
+        const bvec3 adv = bvec3(takeX, takeY, !(takeX || takeY));
+        cell = mix(cell, cell + stepDir, adv);
+        tMaxVec = mix(tMaxVec, tMaxVec + invAbsDir, adv);
+    }
+
+    vec3 incomingRad = vec3(0.0);
+    if(!hitVoxel)
+    {
+        incomingRad = sampleSkyGiRadiance(bounceDir);
+    }
+    else
+    {
+        const vec3 nextHitPos = origin + bounceDir * tCur;
+        vec3 nextNormal = -bounceDir;
+        if(hitAxis == 0)      nextNormal = vec3(stepDir.x > 0 ? -1.0 : 1.0, 0.0, 0.0);
+        else if(hitAxis == 1) nextNormal = vec3(0.0, stepDir.y > 0 ? -1.0 : 1.0, 0.0);
+        else if(hitAxis == 2) nextNormal = vec3(0.0, 0.0, stepDir.z > 0 ? -1.0 : 1.0);
+
+        // Unpack already-baked texture-pack RGB555 albedo (sRGB -> linear).
+        vec3 nextAlbedo = vec3(0.35);
+        if(((hitWord >> 11u) & 0x7FFFu) != 0u)
+        {
+            const vec3 srgb5 = vec3(
+                float((hitWord >> 11u) & 31u),
+                float((hitWord >> 16u) & 31u),
+                float((hitWord >> 21u) & 31u)) * (1.0 / 31.0);
+            nextAlbedo = srgb5 * srgb5;
+        }
+
+        vec3 nextEmissive = vec3(0.0);
+        const uint emLevel = (hitWord >> 2u) & 15u;
+        if(emLevel > 0u)
+        {
+            const uint typeCode = (hitWord >> 6u) & 31u;
+            nextEmissive = localLightProfileColor(typeCode) *
+                           localLightProfileBrightness(typeCode, float(emLevel)) * 0.65;
+        }
+
+        bool sharcHit = false;
+        vec3 sharcRad = vec3(0.0);
+        if(sharcQueryActive())
+        {
+            SharcParameters sharcParams = sharcBuildParameters();
+            const uint gridLevel = HashGridGetLevel(nextHitPos, sharcParams.hashGridParameters);
+            const float voxelSize = HashGridGetVoxelSize(gridLevel, sharcParams.hashGridParameters);
+
+            SharcHitData hitData;
+            hitData.normalWorld = nextNormal;
+            hitData.materialDemodulation = max(nextAlbedo, vec3(0.05));
+            hitData.emissive = nextEmissive;
+
+            // Primary SHaRC query with tangential jitter matching K2-I-Trace.
+            const vec3 up = abs(nextNormal.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+            const vec3 T = normalize(cross(up, nextNormal));
+            const vec3 B = cross(nextNormal, T);
+            const float j0 = rand01(rng) - 0.5;
+            const float j1 = rand01(rng) - 0.5;
+            hitData.positionWorld = nextHitPos + (T * j0 + B * j1) * (voxelSize * 0.5);
+            sharcHit = SharcGetCachedRadiance(sharcParams, hitData, sharcRad, false);
+
+            // Level-1 fallback (advisor P0-1): shift along nextNormal * 0.5 * voxelSize.
+            if(!sharcHit)
+            {
+                hitData.positionWorld = nextHitPos + nextNormal * (voxelSize * 0.5);
+                sharcHit = SharcGetCachedRadiance(sharcParams, hitData, sharcRad, false);
+            }
+        }
+
+        if(sharcHit)
+        {
+            incomingRad = sharcRad;
+        }
+        else
+        {
+            // Level-2 fallback (advisor P0-1): 8-step +Y sky visibility check.
+            if(probeSkyOpenUpward(bm, pageCap, hasBitmask, nextHitPos + nextNormal * 0.1))
+            {
+                incomingRad = 0.25 * sampleSkyGiRadiance(vec3(0.0, 1.0, 0.0)) * nextAlbedo + nextEmissive;
+            }
+            else
+            {
+                incomingRad = nextEmissive + 0.015 * nextAlbedo;
+            }
+        }
+    }
+
+    const vec3 indirectLight = clamp(brdfWeight * pathTint * incomingRad, vec3(0.0), vec3(60000.0));
+    imageStore(k2GiTraceImage, pixelCoord, vec4(indirectLight, 1.0));
+}

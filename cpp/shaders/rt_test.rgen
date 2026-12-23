@@ -10,6 +10,47 @@
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #define gl_LaunchIDEXT gl_GlobalInvocationID
 #define gl_LaunchSizeEXT uvec3(imageSize(image), 1u)
+#elif defined(ORION_K2_SUNB_COMPUTE)
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_opacity_micromap : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#define gl_LaunchIDEXT gl_GlobalInvocationID
+#define gl_LaunchSizeEXT uvec3(imageSize(image), 1u)
+layout(push_constant) uniform SunBInlinePush {
+    uvec4 sunBInputInfo; // x=bdaLo, y=bdaHi, z=0, w=0
+} sunBInlinePush;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SunBCompactInputRef {
+    uint dispatchX;
+    uint dispatchY;
+    uint dispatchZ;
+    uint activeCount;
+    uint coords[];
+};
+ivec2 g_sunBInlinePixelCoord = ivec2(0);
+#elif defined(ORION_K2_LOC_NEE_COMPUTE)
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_opacity_micromap : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#define gl_LaunchIDEXT gl_GlobalInvocationID
+#define gl_LaunchSizeEXT uvec3(imageSize(image), 1u)
+layout(push_constant) uniform NeeInlinePush {
+    uvec4 neeInputInfo; // x=bdaLo, y=bdaHi, z=0, w=0
+} neeInlinePush;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer NeeCompactInputRef {
+    uint dispatchX;
+    uint dispatchY;
+    uint dispatchZ;
+    uint activeCount;
+    uint coords[];
+};
+ivec2 g_neeInlinePixelCoord = ivec2(0);
+bool g_neeNeedsFallback = false;
 #else
 #extension GL_EXT_ray_tracing : require
 // 2026-11-16：purpose==3 可见性点位的 inline ray query 可选臂（rgen_main_body /
@@ -365,7 +406,7 @@ struct CompactSlotHeader
 };
 
 layout(std430, binding = 100, set = 0)
-#ifndef ORION_K2_INDIRECT_TRACE_ONLY
+#if !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !defined(ORION_K2_SUNB_COMPUTE) && !defined(ORION_K2_LOC_NEE_COMPUTE)
 readonly
 #endif
 buffer K2iSparseCompactSSBO
@@ -2362,6 +2403,8 @@ bool vliReadEmitterCell(ivec3 cell, out uint word)
     return false;
 }
 
+#include "mod_lamp.glsl"
+
 bool vliEmitterAtReceiver(ivec3 block)
 {
     uint source;
@@ -2411,7 +2454,7 @@ vec3 evaluateVLIEmitterRadianceAtHit(
         {
             uint atSource = 0u;
             if(vliReadEmitterCell(cellAt, atSource) &&
-               ((atSource & 3u) == 2u) &&
+               ((atSource & 3u) == 2u || modLampPose(atSource) != 0u) &&
                (((atSource >> 2u) & 15u) > 0u))
             {
                 sourceBlock = cellAt;
@@ -2471,13 +2514,25 @@ vec3 evaluateVLIEmitterRadianceAtHit(
     vliReadEmitterCell(sourceBlock, source);
 #endif
     uint emission = (source >> 2u) & 15u;
-    if(emission == 0u)
+    // Lava owns its HDR emission in resolveLava. A second, cell-dependent
+    // glow breaks continuity between sloped surfaces and source blocks.
+    // Keep the voxel in the light grid for illumination of other surfaces.
+    if(emission == 0u || ((source >> 6u) & 31u) == 11u)
     {
         return vec3(0.0);
     }
 
     // 诊断（B 通道）：唯一**既无玻璃过滤、也无可见性射线/遮挡**的本地光
     // 贡献——它直接把命中面背后那个发光方块的发射色当光叠加。
+    uint lampPose = modLampPose(source);
+    if(lampPose != 0u)
+    {
+        vec3 center, radius;
+        modLampBox(lampPose, center, radius);
+        // Only gate the voxel contribution. Material LabPBR emission stays independent.
+        if(any(greaterThan(abs(hitPos - vec3(sourceBlock) - center), radius + vec3(0.002))))
+            return vec3(0.0);
+    }
     vec3 safeAlbedo = max(hitAlbedo, vec3(0.0));
     vec3 emitterTerm = vliDecodeEmitterColor((source >> 6u) & 31u) * guideFilter(source) *
         3.2 *
@@ -3820,6 +3875,17 @@ vec3 vptSampleLocalEmitterPoint(
 {
     faceAxis = -1;
     const vec3 bMin = vec3(emitterBlock);
+    if(typeCode == 0u)
+    {
+        uint word;
+        if(vliReadEmitterCell(emitterBlock, word) && modLampPose(word) != 0u)
+        {
+            vec3 center, radius;
+            modLampBox(modLampPose(word), center, radius);
+            vec3 jitter = vec3(rand(rngState), rand(rngState), rand(rngState)) * 2.0 - 1.0;
+            return bMin + center + jitter * radius * 0.8;
+        }
+    }
 #if VPT_LOCAL_EMITTER_SHAPE_SHADOW
     const bool useShapeShadowSample =
         vptLocalEmitterShapeShadowEnabled() &&
@@ -3987,7 +4053,7 @@ float vptLocalEmitterAngularWeight(
     vec3 lightDirToEmitter
 )
 {
-    if(localLightProfilePointLike(typeCode))
+    if(localLightProfilePointLike(typeCode) || (typeCode == 0u && modLampAt(emitterBlock)))
     {
         return 1.0;
     }
@@ -4201,7 +4267,11 @@ vec3 evaluateVPTDirectLightReservoirTail(
 
 uvec2 rtLogicalPixelCoord()
 {
-#if (defined(ORION_K2_INDIRECT_STAGE) || defined(ORION_K2_DIRECT_LOCAL_STAGE) || defined(ORION_K2_DIRECT_SUN_STAGE_B) || defined(ORION_K1_GLASS_ONLY) || defined(ORION_K2_WATER_COMPACT) || SHARC_UPDATE) && !defined(ORION_K2_INDIRECT_COMPOSE_ONLY)
+#ifdef ORION_K2_SUNB_COMPUTE
+    return uvec2(g_sunBInlinePixelCoord);
+#elif defined(ORION_K2_LOC_NEE_COMPUTE)
+    return uvec2(g_neeInlinePixelCoord);
+#elif (defined(ORION_K2_INDIRECT_STAGE) || defined(ORION_K2_DIRECT_LOCAL_STAGE) || defined(ORION_K2_DIRECT_SUN_STAGE_B) || defined(ORION_K1_GLASS_ONLY) || defined(ORION_K2_WATER_COMPACT) || SHARC_UPDATE) && !defined(ORION_K2_INDIRECT_COMPOSE_ONLY)
     if(k2iSparseCompact.headers[K2_COMPACT_SLOT].mode != 0u)
     {
         const uint compactIdx = gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x;
@@ -4794,9 +4864,15 @@ vec3 evaluateVPTRISDirectLightingSingle(
                 vptReadSourceVoxel(ivec3(floor(hitPos - axisVector * 0.5)), negativeSource) &&
                 vptVoxelOccupied(negativeSource);
 
+            // A cutout door face is pushed out by 0.002, beyond the ray's
+            // 0.001 crossing test. A noOcclusion door and the air in front
+            // are both unoccupied. Keep the grid axis, but take its sign
+            // from the visible normal instead of assuming the positive side.
+            bool thinFaceNegative = !positiveSolid && !negativeSolid &&
+                                    dot(N, axisVector) < 0.0;
             geometricFaceRecovered = vec3(0.0);
             geometricFaceRecovered[faceAxis] =
-                (positiveSolid && !negativeSolid) ? -1.0 : 1.0;
+                ((positiveSolid && !negativeSolid) || thinFaceNegative) ? -1.0 : 1.0;
             geometricFaceKnown = true;
         }
     }
@@ -6603,12 +6679,10 @@ vec3 evaluateVPTPrimaryIndirect(vec3 hitPos, vec3 hitNormal, vec3 hitAlbedo,
 }
 
 
-// Fixed northern-latitude equinox path. Minecraft +X is east and +Z is south:
-// 0.0 = due-east sunrise, 0.25 = due-south noon at 55 degrees altitude,
+// Selected equinox path. Minecraft +X is east and +Z is south:
+// 0.0 = due-east sunrise, 0.25 = noon at the selected latitude,
 // 0.5 = due-west sunset, 0.75 = midnight. Seasonal declination is deliberately
 // not introduced here; it will be added as a separate, explicit stage.
-const float SOLAR_LATITUDE_35_SIN = 0.57357643635;
-const float SOLAR_LATITUDE_35_COS = 0.81915204429;
 
 // 2026-10-07 末地光源球开关（定义见 sky_model_common.glsl，本文件在其
 // include 之前就用，这里提前兜底；重复定义同值合法）。
@@ -6623,43 +6697,21 @@ vec3 getTimeDrivenSunDirection()
         fract(cam.historyParams.w) * TWO_PI;
 
 #if END_ORB_ENABLE
-    // 2026-10-18 末地光源球：直射方向 = 固定天顶（只自转、不公转）
-    // （endOrbDirection，见 sky_model_common.glsl；此处内联字面量是因为
-    // 那个头在本函数之后才 include）。影子/高光/GI 全部跟着这根向量走，
-    // 与 rmiss 里的可见球同一几何。非末地逐位不变。
-    // ⚠ 六个方向副本必须同一向量，否则可见球与直射光方向分家。
-    if(abs(cam.weatherParams.z - 3.0) < 0.25)
-    {
-        // 2026-10-18：光源球固定在末地天顶（只自转、不公转）。
-        return vec3(0.0, 1.0, 0.0);
-    }
+    if(abs(cam.weatherParams.z - 3.0) < 0.25) return cam.endSun.xyz;
 #endif
 
     return vec3(
         cos(dayAngle),
-        SOLAR_LATITUDE_35_COS * sin(dayAngle),
-        SOLAR_LATITUDE_35_SIN * sin(dayAngle)
+        SOLAR_LATITUDE_COS * sin(dayAngle),
+        SOLAR_LATITUDE_SIN * sin(dayAngle)
     );
 }
 
-// Preserve the former 3.2 clear-noon irradiance on a horizontal surface
-// while keeping the confirmed 55-degree solar altitude.  At noon NdotL on
-// flat ground is SOLAR_LATITUDE_35_COS, so 1/cos(35deg) exactly compensates
-// the geometric incidence loss instead of raising the historical ground-energy
-// baseline.  This restores a clear, hard sun without deliberately overdriving
-// bright terrain.  Moonlight remains independently controlled below.
+// Preserve the historical light normalization used by cloud and fog passes.
 const float TIME_DRIVEN_SUN_NOON_SCALE = 1.22077458876;
 // 0.05 was the prior selected midnight value.  Reduce it by 40% without
 // changing the day-light BRDF path or the noon sun energy.
 const float TIME_DRIVEN_MOON_NOON_SCALE = 0.03;
-// 2026-10-09 末地光源球：用户报"天上玻璃球提供的亮度太高了、有点过曝，暗一点"，
-// 并且明确只压**它给末地打的直射光**（球体本身在天空里的观感不动，那部分在
-// rt_test.rmiss）。末地的直射方向就是光源球方向（getTimeDrivenSunDirection 的
-// 末地分支）。2026-10-18 球移到天顶：lightScale 里的 elevation 项从 0.866 升到
-// 1.0（×1.155），水平面 NdotL 也从 0.866 升到 1.0（×1.155），地面照度合计
-// ×1.333 ⇒ 0.8 / 1.333 = 0.6 把它拉回用户调好的"压暗一档"档位。
-// 想更暗继续往下调，0 = 末地没有直射光（只剩星空环境光，见 END_GALAXY_AMBIENT_LIFT）。
-const float END_ORB_SUN_LIGHT_SCALE = 0.6;
 
 // Atmosphere C1 keeps the reference pack's weather response deliberately
 // compact: sky 20%, direct sunlight 10%, and fog density 1 + 3 * rain^2 at
@@ -6673,14 +6725,10 @@ float getTimeDrivenSunElevation()
 {
     const float TWO_PI = 6.28318530718;
 #if END_ORB_ENABLE
-    // 末地光源球固定天顶 ⇒ 末地恒"白天"：昼夜翻转 / 暮色染色 /
-    // 月光档都不再参与末地（与 rmiss 同一份判据）。
-    if(abs(cam.weatherParams.z - 3.0) < 0.25)
-    {
-        return 1.0;
-    }
+    // Select solar lighting even below the island. No lunar fallback in vacuum.
+    if(abs(cam.weatherParams.z - 3.0) < 0.25) return 1.0;
 #endif
-    return SOLAR_LATITUDE_35_COS *
+    return SOLAR_LATITUDE_COS *
         sin(fract(cam.historyParams.w) * TWO_PI);
 }
 
@@ -6705,7 +6753,7 @@ float getTimeDrivenMoonElevation()
 #endif
     float moonAngle = fract(
         fract(cam.historyParams.w) + cam.sssParams.z + 0.5) * TWO_PI;
-    return SOLAR_LATITUDE_35_COS * sin(moonAngle);
+    return SOLAR_LATITUDE_COS * sin(moonAngle);
 }
 
 vec3 getTimeDrivenMoonDirection()
@@ -6719,8 +6767,8 @@ vec3 getTimeDrivenMoonDirection()
 #endif
     float moonAngle = fract(
         fract(cam.historyParams.w) + cam.sssParams.z + 0.5) * TWO_PI;
-    return normalize(vec3(cos(moonAngle), SOLAR_LATITUDE_35_COS * sin(moonAngle),
-        SOLAR_LATITUDE_35_SIN * sin(moonAngle)));
+    return normalize(vec3(cos(moonAngle), SOLAR_LATITUDE_COS * sin(moonAngle),
+        SOLAR_LATITUDE_SIN * sin(moonAngle)));
 }
 
 float getOverworldRainStrength()
@@ -7122,7 +7170,7 @@ void rainFilmSurface(vec2 xz, float distanceToEye, float wet, float porosity,
     N = normalize(mix(N,vec3(0,1,0),film*0.985));
     if(film > 0.01 && distanceToEye < 32.0)
     {
-        vec2 slope = rainWavePacket(xz,getOverworldRainStrength(),
+        vec2 slope = rainWavePacket(xz,cam.surfacePrecipitation.x,
             cam.godRayParams2.w,uintBitsToFloat(cam.padding),true);
         slope *= 0.185 * film * (1.0-smoothstep(10.0,32.0,distanceToEye));
         N = normalize(N-vec3(slope.x,0,slope.y));
@@ -7326,7 +7374,7 @@ float getClearTimeDrivenSkyLightRadianceScale()
     }
     const float TWO_PI = 6.28318530718;
     float moonLightFraction = clamp(
-        getTimeDrivenMoonElevation() / SOLAR_LATITUDE_35_COS, 0.0, 1.0);
+        getTimeDrivenMoonElevation() / SOLAR_LATITUDE_COS, 0.0, 1.0);
     float moonIllumination = 0.5 + 0.5 * cos(
         TWO_PI * clamp(cam.sssParams.z, 0.0, 1.0));
     float moonLight = clamp(moonLightFraction * moonIllumination, 0.0, 1.0);
@@ -7357,13 +7405,16 @@ float getTimeDrivenSkyLightRadianceScale()
         // attenuation from the older plane-cloud stage.
         ? clearScale * getWeatherSunRadianceFactor()
         : clearScale;
-    // 2026-10-09 末地：直射光只来自光源球 ⇒ 按用户要求整体压暗一档
-    // （见 END_ORB_SUN_LIGHT_SCALE 的注释）。非末地不乘 ⇒ 主世界/下界逐位不变。
+    // Outer-system exposure and eclipse fraction from EndBelt.
     if(abs(cam.weatherParams.z - 3.0) < 0.25)
-    {
-        lightScale *= END_ORB_SUN_LIGHT_SCALE;
-    }
+        lightScale = clearScale * cam.endSun.w;
     return lightScale;
+}
+
+// The direct BSDF is shared by sun and moon. Leave moonlight unchanged.
+float sunDiffuseStrength()
+{
+    return getTimeDrivenSunElevation() >= 0.0 ? cam.skyParams1.x : 1.0;
 }
 
 vec3 getTimeDrivenSkyLightDirection()
@@ -7424,6 +7475,7 @@ vec3 getTimeDrivenSkyLightColorRaw()
 // 非末地恒乘 1.0 ⇒ 主世界/下界逐位不变。
 vec3 getTimeDrivenSkyLightColor()
 {
+    if(abs(cam.weatherParams.z - 3.0) < 0.25) return vec3(1.0,0.969,0.925);
 #if END_ORB_ENABLE
     // 2026-10-07 地球退役 ⇒ 末地月食链移除（遮挡因子非末地本来恒 1.0）。
     vec3 color = getTimeDrivenSkyLightColorRaw();
@@ -7464,7 +7516,7 @@ float getSurfaceAmbientBase()
     float base = clamp(cam.cameraParams.w, 0.0, 1.0);
     float noonShadowContrast = smoothstep(
         0.35,
-        SOLAR_LATITUDE_35_COS,
+        SOLAR_LATITUDE_COS,
         max(getTimeDrivenSunElevation(), 0.0)
     );
     float ambient = base * mix(1.0, 0.55, noonShadowContrast);
@@ -7483,33 +7535,83 @@ float getSurfaceAmbientBase()
 }
 
 // =====================================================
-// 2026-10-09 末地星空的环境底光（"让星空也进入 LUT 贡献"）
-//
-// 与极光那次同一个事实：**天空 LUT 只有两个消费者**（可见天空 + 低菲涅尔玻璃的
-// 解析天空反射）⇒ 把星空写进 LUT **照不亮世界**。所以星空的照明贡献落在环境
-// 底光上：末地是真空、没有大气散射，用户的环境底光滑块（noDirectLightAmbient）
-// 默认只有 0.01，末地此前几乎只有光源球的直射光 ⇒ 阴影死黑、星空"太暗"。
-// 2026-10-18 银河视觉退役，这层底光保留（颜色/强度沿用银河时代，观感不变）。
-// 这边加的是**带颜色的**底光（银河色），于是阴影里能看见银河的味道。
-//
-// 非末地 lift = vec3(0)、getSurfaceAmbientRadiance() 逐位等于旧的标量底光
-// （vec3(base) 与 float base 在逐分量乘法下等价）⇒ 主世界/下界一分不变。
-// ⚠ 近场 / DH 远场必须共用 getSurfaceAmbientRadiance()（近远场公式漂移过会在
-//   地平线交接处留下亮度台阶，见 getSurfaceAmbientBase 上方的注释）。
-// =====================================================
+#include "end_storm_timing.glsl"
+
+// Approximate the nearby eyewall by a diffuse emitter. Use its actual
+// orientation on the planet, independent of camera yaw. No extra rays.
+vec3 endWallBounce(vec3 axis,vec3 surfN,float radius)
+{
+    const float pi=3.14159265359;
+    vec3 pole=cam.endPhoto[3].yzw;
+    vec3 prime=cam.endPhoto[4].yzw;
+    vec3 east=cross(pole,prime);
+    float lon=atan(dot(-axis,east),dot(-axis,prime));
+    float lat=asin(clamp(dot(-axis,pole),-1.,1.));
+    vec2 uv=vec2(fract(.5+lon/(2.*pi)-866./4096.),.5+lat/pi);
+    vec4 cell=iceSystem(uv*vec2(4096.,2048.));
+    vec2 q=iceLocal(uv,cell);
+    float proximity=1.-smoothstep(.45,1.75,length(q));
+    if(proximity<=0.) return vec3(0);
+    float t=mod(11.*cam.galaxyParams.y,4800.);
+    vec3 timing=iceBurstTiming(cell.x,t);
+    if(timing.z<=0.) return vec3(0);
+    // Integrate a broad envelope across the seven staggered discharges.
+    float age=timing.y-.095*iceSparkHash(timing.x+1.);
+    float energy=smoothstep(.0,.25,age)*(1.-smoothstep(.65,1.41,age));
+    float a=(cell.x+866.-2048.)*(pi/2048.);
+    float b=(cell.y-1024.)*(pi/2048.);
+    vec3 wall=(prime*cos(a)+east*sin(a))*cos(b)+pole*sin(b);
+    vec3 incoming=normalize(axis/radius+wall);
+    float facing=clamp(dot(surfN,incoming),-1.,1.);
+    float visible=smoothstep(radius,1.,dot(-axis,wall));
+    float wrap=max(0.,.36+.64*facing);
+    return vec3(.033,.045,.147)*(wrap*energy*timing.z*visible*proximity);
+}
+
+// Integrate the projected disk for the near and distant terrain alike.
+vec3 endPlanetLight(vec3 surfN)
+{
+    if(abs(cam.weatherParams.z-3.0)>=.25) return vec3(0);
+    vec3 axis=cam.endBody[6].xyz;
+    float radius=cam.endBody[6].w;
+    vec3 sun=cam.endSun.xyz;
+    float mu=dot(-axis,sun);
+    vec3 diskDir=normalize(axis+.27*(sun+axis*mu));
+    float x=clamp(dot(surfN,diskDir),-1.,1.);
+    float cap=max(x+radius,0.);
+    float cosine=x>radius ? x : cap*cap/(4.*radius);
+    float phase=smoothstep(-.38,.54,mu)*(.38+.62*max(mu,0.));
+    vec3 reflected=mix(vec3(.014,.062,.184),vec3(.068,.185,.39),phase);
+    vec3 burst=cam.endPhoto[6].xyz;
+    float power=length(burst);
+    vec3 source=axis/radius+burst/max(power,.00001);
+    float facing=max(0.,dot(surfN,normalize(source)));
+    vec3 flash=vec3(.088,.111,.325)*power*(.28+.72*facing);
+    flash+=endWallBounce(axis,surfN,radius);
+    return END_GALAXY_LIGHT_COLOR*END_GALAXY_AMBIENT_LIFT+flash
+        +reflected*((.24+.76*phase)*(.025+.975*cosine));
+}
+
 vec3 endGalaxyAmbientLift()
 {
-    if(abs(cam.weatherParams.z - 3.0) >= 0.25)
-    {
-        return vec3(0.0);
-    }
-    return END_GALAXY_LIGHT_COLOR * END_GALAXY_AMBIENT_LIFT;
+    return endPlanetLight(vec3(0,1,0));
+}
+
+vec3 getSurfaceAmbientRadiance(vec3 surfN)
+{
+    vec3 ambient=vec3(getSurfaceAmbientBase());
+    // Reduce the neutral wash on the dark side, retaining the user's
+    // ambient brightness control and the downstream AO multiplier.
+    if(abs(cam.weatherParams.z-3.)<.25)
+        ambient*=vec3(.51,.64,.86);
+    return ambient+endPlanetLight(surfN);
 }
 
 vec3 getSurfaceAmbientRadiance()
 {
-    return vec3(getSurfaceAmbientBase()) + endGalaxyAmbientLift();
+    return getSurfaceAmbientRadiance(vec3(0,1,0));
 }
+
 
 // -------------------------------------------------------------------------
 // Atmosphere A1: clear-sky aerial perspective
@@ -10073,10 +10175,14 @@ bool tryOpaqueSunVisibilityQuery(
 #else
 const float PI = 3.14159265358979323846;
 #endif
+#include "water_column_light.glsl"
 #include "rgen_pbr_eval.glsl"
 #include "rgen_sun_lighting.glsl"
 #if !defined(ORION_K2_DIRECT_SUN_STAGE_B)
 #include "rgen_local_lights.glsl"
+#endif
+#if !defined(ORION_K2I_COMPOSE_COMPUTE)
+#include "rgen_far_voxel_rt.glsl"
 #endif
 #if !defined(ORION_K2I_COMPOSE_COMPUTE) && !defined(ORION_K1_DEFER_GLASS) && !defined(ORION_K2_LOC_NEE_ONLY) && !defined(ORION_K2_LOC_GLOSSY_ONLY) && !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !defined(ORION_K1_GLASS_ONLY) && !SHARC_UPDATE
 #include "rgen_water_caustic_pattern.glsl"

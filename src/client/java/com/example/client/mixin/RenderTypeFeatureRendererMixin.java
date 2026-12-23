@@ -72,6 +72,7 @@ public class RenderTypeFeatureRendererMixin {
             List<?> submits,
             boolean strictlyOrdered,
             CallbackInfo ci) {
+        EntityRtCapture.beginCustomFeatureSource(this);
         if ((Object) this instanceof net.minecraft.client.renderer.feature.ItemFeatureRenderer) {
             com.example.client.LevelPhaseProbe.itemPrepHead();
         }
@@ -93,6 +94,7 @@ public class RenderTypeFeatureRendererMixin {
         final boolean probe = com.example.client.LevelPhaseProbe.probeEnabled();
         final long captureStart = probe ? System.nanoTime() : 0L;
         EntityRtCapture.endCustomGroup();
+        EntityRtCapture.endCustomFeatureSource();
         if (probe && captureStart != 0L) {
             com.example.client.LevelPhaseProbe.captureGenericAdd(System.nanoTime() - captureStart);
         }

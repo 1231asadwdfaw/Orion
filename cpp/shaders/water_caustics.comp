@@ -25,10 +25,7 @@ vec3 getTimeDrivenSunDirection()
 {
     const float TWO_PI = 6.28318530718;
 #if END_ORB_ENABLE
-    if(abs(cam.weatherParams.z - 3.0) < 0.25)
-    {
-        return vec3(0.0, 1.0, 0.0);
-    }
+    if(abs(cam.weatherParams.z - 3.0) < 0.25) return cam.endSun.xyz;
 #endif
     vec3 horizontalAzimuth = normalize(vec3(0.5, 0.0, 0.3));
     float dayAngle = fract(cam.historyParams.w) * TWO_PI;

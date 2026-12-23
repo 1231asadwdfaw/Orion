@@ -10,6 +10,7 @@
 namespace {
 // Binding 59 sees slopes (layer 0) and near-field height (layer 1).
 // Caustics and simulation retain their original 2D view of layer 0.
+constexpr uint32_t kWaterSurfaceLayers = 3u; // slopes, moments, foam
 VkImageView s_waterFftRayView = VK_NULL_HANDLE;
 std::vector<uint8_t> s_waterSimMaskHostStaging;
 struct PlayerWakeState {
@@ -630,7 +631,7 @@ void createWaterFftResources() {
     slopeInfo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
     slopeInfo.extent = {WATER_FFT_RESOLUTION, WATER_FFT_RESOLUTION, 1u};
     slopeInfo.mipLevels = WATER_FFT_SLOPE_MIPS;
-    slopeInfo.arrayLayers = 2u;
+    slopeInfo.arrayLayers = kWaterSurfaceLayers;
     slopeInfo.samples = VK_SAMPLE_COUNT_1_BIT;
     slopeInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     slopeInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -669,7 +670,7 @@ void createWaterFftResources() {
           "vkCreateImageView waterFftSlope");
 
     slopeViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-    slopeViewInfo.subresourceRange.layerCount = 2u;
+    slopeViewInfo.subresourceRange.layerCount = kWaterSurfaceLayers;
     check(vkCreateImageView(g_device, &slopeViewInfo, nullptr, &s_waterFftRayView),
           "vkCreateImageView waterFftRay");
 
@@ -682,7 +683,7 @@ void createWaterFftResources() {
         VK_IMAGE_ASPECT_COLOR_BIT;
     slopeStorageViewInfo.subresourceRange.baseMipLevel = 0u;
     slopeStorageViewInfo.subresourceRange.levelCount = 1u;
-    slopeStorageViewInfo.subresourceRange.layerCount = 2u;
+    slopeStorageViewInfo.subresourceRange.layerCount = kWaterSurfaceLayers;
     check(vkCreateImageView(g_device, &slopeStorageViewInfo, nullptr,
                             &g_waterFftSlopeStorageView),
           "vkCreateImageView waterFftSlope storage");
@@ -840,7 +841,10 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
   const bool noWaterInTlas =
       g_tlasWaterSectionCountValid.load(std::memory_order_relaxed) &&
       g_tlasWaterSectionCount.load(std::memory_order_relaxed) == 0u;
-  if (kWATER_FFT_SKIP_WHEN_NO_WATER && g_waterFftLayoutReady &&
+  // Mode 16 shades raster water outside the TLAS with this same field.
+  const bool farWaterPossible = waterFftUbo &&
+      static_cast<int>(waterFftUbo->dhFarFieldLight[0] + 0.5f) == 16;
+  if (kWATER_FFT_SKIP_WHEN_NO_WATER && g_waterFftLayoutReady && !farWaterPossible &&
       !playerInWaterNow && (noWaterInTlas || g_sceneSkipWaterThisFrame)) {
     return;
   }
@@ -888,6 +892,7 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
   g_waterFftTimeSeconds += std::min(elapsed, 0.1f) * fftTimeScale;
   g_waterFftUpdatedThisFrame = true;
 
+  const bool resetFoam = !g_waterFftLayoutReady || elapsed > 0.5f;
   if (!g_waterFftLayoutReady) {
     VkImageMemoryBarrier initial[2]{};
     initial[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -905,7 +910,7 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
     initial[1] = initial[0];
     initial[1].image = g_waterFftSlopeImage;
     initial[1].subresourceRange.levelCount = WATER_FFT_SLOPE_MIPS;
-    initial[1].subresourceRange.layerCount = 2u;
+    initial[1].subresourceRange.layerCount = kWaterSurfaceLayers;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr,
                          0u, nullptr, 2u, initial);
@@ -919,11 +924,12 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
     slopeBarrier.image = g_waterFftSlopeImage;
     slopeBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     slopeBarrier.subresourceRange.levelCount = WATER_FFT_SLOPE_MIPS;
-    slopeBarrier.subresourceRange.layerCount = 2u;
-    slopeBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    slopeBarrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    slopeBarrier.subresourceRange.layerCount = kWaterSurfaceLayers;
+    slopeBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    slopeBarrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
     vkCmdPipelineBarrier(cmd,
-                         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr,
                          0u, nullptr, 1u, &slopeBarrier);
@@ -1069,6 +1075,22 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
     g_waterFftWorkingLayer = finalBaseLayer;
   }
 
+  // All wave modes finish on the same pipeline. Integrate coverage before
+  // generating mips so filtering preserves the area of subpixel breakers.
+  waterFftPassBarrier(cmd);
+  WaterFftPushConstants foam{};
+  foam.mode = 4;
+  foam.waveShape = waveShape;
+  foam.timeSeconds = resetFoam ? -1.0f : std::min(elapsed, 0.25f);
+  foam.texelWorldSize = effectiveWaterTilePeriod() / float(WATER_FFT_RESOLUTION);
+  foam.detailTexelWorldSize = detailTexel;
+  foam.choppiness = g_waterFftChoppiness.load();
+  foam.windSpeed = g_waterFftWindSpeed.load();
+  vkCmdPushConstants(cmd, g_waterFftPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                     0u, sizeof(foam), &foam);
+  constexpr uint32_t groups = WATER_FFT_RESOLUTION / WATER_FFT_LOCAL_SIZE;
+  vkCmdDispatch(cmd, groups, groups, 1u);
+
   VkImageMemoryBarrier preMip{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
   preMip.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
   preMip.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1078,7 +1100,7 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
   preMip.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
   preMip.subresourceRange.baseMipLevel = 0u;
   preMip.subresourceRange.levelCount = WATER_FFT_SLOPE_MIPS;
-  preMip.subresourceRange.layerCount = 2u;
+  preMip.subresourceRange.layerCount = kWaterSurfaceLayers;
   preMip.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   preMip.dstAccessMask =
       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1093,13 +1115,13 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
     VkImageBlit blit{};
     blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     blit.srcSubresource.mipLevel = level - 1u;
-    blit.srcSubresource.layerCount = 2u;
+    blit.srcSubresource.layerCount = kWaterSurfaceLayers;
     blit.srcOffsets[0] = {0, 0, 0};
     blit.srcOffsets[1] = {static_cast<int32_t>(srcSize),
                           static_cast<int32_t>(srcSize), 1};
     blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     blit.dstSubresource.mipLevel = level;
-    blit.dstSubresource.layerCount = 2u;
+    blit.dstSubresource.layerCount = kWaterSurfaceLayers;
     blit.dstOffsets[0] = {0, 0, 0};
     blit.dstOffsets[1] = {static_cast<int32_t>(dstSize),
                           static_cast<int32_t>(dstSize), 1};
@@ -1116,7 +1138,7 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
     midMip.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     midMip.subresourceRange.baseMipLevel = level;
     midMip.subresourceRange.levelCount = 1u;
-    midMip.subresourceRange.layerCount = 2u;
+    midMip.subresourceRange.layerCount = kWaterSurfaceLayers;
     midMip.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     midMip.dstAccessMask =
         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1134,7 +1156,7 @@ void recordWaterFftUpdate(VkCommandBuffer cmd) {
   consumeBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
   consumeBarrier.subresourceRange.baseMipLevel = 0u;
   consumeBarrier.subresourceRange.levelCount = WATER_FFT_SLOPE_MIPS;
-  consumeBarrier.subresourceRange.layerCount = 2u;
+  consumeBarrier.subresourceRange.layerCount = kWaterSurfaceLayers;
   consumeBarrier.srcAccessMask =
       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
   consumeBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -2299,8 +2321,8 @@ void recordWaterCausticMap(VkCommandBuffer cmd) {
   const float sunPhase = ubo->historyParamsPadding1;
   const float sunAngle = (sunPhase - std::floor(sunPhase)) * 6.28318530718f;
   float sunX = std::cos(sunAngle);
-  float sunY = 0.81915204429f * std::sin(sunAngle);
-  float sunZ = 0.57357643635f * std::sin(sunAngle);
+  float sunY = solarLatitudeCos() * std::sin(sunAngle);
+  float sunZ = solarLatitudeSin() * std::sin(sunAngle);
   const float sunLength = std::sqrt(sunX * sunX + sunY * sunY + sunZ * sunZ);
   if (sunLength <= 1.0e-6f) {
     return;

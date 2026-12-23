@@ -29,7 +29,10 @@ layout(binding = 63, set = 0) uniform sampler2D entityNormalAtlases[128];
 layout(binding = 64, set = 0) uniform sampler2D entitySpecularAtlases[128];
 layout(binding = 37, set = 0) uniform sampler2D particleAtlases[3];
 layout(binding = 40, set = 0) uniform sampler2D rainStreakAtlas;
+#ifndef ORION_VOXY_LOD_ATLAS_DEFINED
+#define ORION_VOXY_LOD_ATLAS_DEFINED
 layout(binding = 45, set = 0) uniform sampler2D voxyLodAtlas;
+#endif
 // DH 自己的 blockRatioAtlas（= DH 着色器里的 uBlockAtlas），16px tile、256 个/行。
 // 图集没就绪时 C++ 会把它回落到原版方块图集，所以采样前必须确认顶点 tileId != 0
 // （Java 侧只在真句柄推送成功后才写 tileId）。

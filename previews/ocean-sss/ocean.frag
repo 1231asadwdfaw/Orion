@@ -1,0 +1,29 @@
+uniform vec3 iResolution;
+uniform float clockTime;
+uniform int enabled;
+layout(location=0) out vec4 color;
+vec3 L=normalize(vec3(.22,.32,-1.));
+vec3 sun=vec3(1.,.91,.80)*1.3;
+vec3 sky(vec3 r){
+ float a=max(dot(r,L),0.);
+ return mix(vec3(.57,.72,.82),vec3(.05,.19,.39),sqrt(max(0.,r.y)))
+    + sun*(.32*pow(a,18.)+9.*pow(a,1800.));
+}
+void main(){
+ vec2 uv=(2.*gl_FragCoord.xy-iResolution.xy)/iResolution.y;
+ vec3 ro=vec3(1.8,1.355,clockTime*1.6);
+ vec3 dir=normalize(vec3(uv.x,-uv.y-.52,-1.85));
+ vec3 c=sky(dir);
+ if(dir.y<-.001){
+    float d=ro.y/-dir.y;
+    vec2 p=ro.xz+dir.xz*d;
+    vec4 w=swellHit(p,-dir,vec2(1,0),clockTime,1.36,d,swellFootprint(d,iResolution.y*.925,-dir.y));
+    vec3 n=waterVisibleInterface(normalize(vec3(-w.y,1.,-w.z)),-dir);
+    float f=.02+.98*pow(clamp(1.+dot(n,dir),0.,1.),5.);
+    vec3 body=vec3(.003,.03,.068);
+    if(enabled==1)body+=oceanCrestScatter(w,-dir,L,L.y,vec3(.18,.055,.018),vec3(.05,.26,.29)*.34,vec4(1.,2.,.8,1.),2.)*smoothstep(0.,.22,w.x)*sun;
+    c=mix(body,sky(reflect(dir,n)),f);
+    c=mix(c,sky(dir),1.-exp(-d*.001));
+ }
+ color=vec4(pow(1.-exp(-1.5*c),vec3(1./2.2)),1.);
+}

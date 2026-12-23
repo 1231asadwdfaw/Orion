@@ -53,19 +53,12 @@ const float CAUSTIC_RESOLUTION_F = 1024.0f;
 
 const float DETAIL_TILE = 32.0f;
 
-// 细节层（.ba，32 格域）参与焦散的权重。
-// 它的波长细到 0.32 格，而本图一个桶 = 0.125 格 —— 原样参与会在桶一级
-// 欠采样，泼溅出来是"每桶一跳"的颗粒。0.35 + LOD 1.5 让它在焦散里只做
-// 低频调制（表面法线仍然吃全量细节，见 water_wave_field.glsl）。
-// 2026-12-06 水体焦散清晰网格升级：
-// 提高中高频短波曲率权重（0.35->0.72）并降低细节采样 LOD（1.5->0.4），
-// 让产生清脆蜂窝焦散网格的 0.5~3 格短波完整参与聚焦，配合下方 2x2 亚像素
-// 双线性定点泼溅消除离散颗粒，不再依赖 5x5 大糊核。
+// Filter short slopes before splatting so ripples do not dominate the swell.
 #ifndef WATER_CAUSTIC_SPLAT_DETAIL_WEIGHT
-#define WATER_CAUSTIC_SPLAT_DETAIL_WEIGHT 72   // 百分之一：72 = 0.72
+#define WATER_CAUSTIC_SPLAT_DETAIL_WEIGHT 46
 #endif
 #ifndef WATER_CAUSTIC_SPLAT_DETAIL_LOD
-#define WATER_CAUSTIC_SPLAT_DETAIL_LOD 4       // 十分之一：4 = 0.4
+#define WATER_CAUSTIC_SPLAT_DETAIL_LOD 11
 #endif
 
 const float kDetailWeight = float(WATER_CAUSTIC_SPLAT_DETAIL_WEIGHT) / 100.0;
@@ -83,7 +76,7 @@ const float kDetailLod = float(WATER_CAUSTIC_SPLAT_DETAIL_LOD) / 10.0;
 vec2 slopeAt(vec2 uv)
 {
     const vec2 baseSlope = textureLod(waterFftSlope, uv, 0.0).rg;
-    const float activeDetailTile = (pc.params.x >= 24.0) ? 16.0 : DETAIL_TILE;
+    const float activeDetailTile = pc.params.w > 0.5 ? 16.0 : DETAIL_TILE;
     if(pc.params.w > 0.5)
     {
         const vec2 detailSlope = textureLod(
@@ -93,11 +86,25 @@ vec2 slopeAt(vec2 uv)
         ).ba;
         return (baseSlope * 0.45 + detailSlope * 0.90) * 0.85;
     }
-    const vec2 detailSlope = textureLod(
-        waterFftSlope,
-        uv * (pc.params.x / activeDetailTile),
-        kDetailLod
-    ).ba;
+    // The 36-block map wraps before an integral number of 32-block detail
+    // tiles. Crossfade the wrapped copies only in the outer seam strip.
+    float repeats = pc.params.x / activeDetailTile;
+    vec2 p = uv * repeats;
+    vec2 detailSlope = textureLod(waterFftSlope, p, kDetailLod).ba;
+    if(abs(repeats - round(repeats)) > 1e-5)
+    {
+        vec2 w = smoothstep(vec2(0.875), vec2(1.0), uv);
+        if(w.x > 0.0)
+            detailSlope = mix(detailSlope, textureLod(waterFftSlope,
+                p - vec2(repeats, 0.0), kDetailLod).ba, w.x);
+        if(w.y > 0.0)
+        {
+            vec2 wrapped = textureLod(waterFftSlope, p - vec2(0.0, repeats), kDetailLod).ba;
+            if(w.x > 0.0)
+                wrapped = mix(wrapped, textureLod(waterFftSlope, p - repeats, kDetailLod).ba, w.x);
+            detailSlope = mix(detailSlope, wrapped, w.y);
+        }
+    }
     return baseSlope + detailSlope * kDetailWeight;
 }
 
@@ -136,7 +143,15 @@ vec2 projectToReceiver(
         valid = false;
         return sourceXZ;
     }
-    return sourceXZ + refracted.xz * (refHeight / -refracted.y);
+    // Express both spectra on the same one-block reference plane. Only
+    // wave-induced displacement depends on the chosen focusing depth.
+    vec2 landing = sourceXZ + refracted.xz * (refHeight / -refracted.y);
+    if(refHeight != 1.0)
+    {
+        vec3 flatRay = refract(incoming, vec3(0,1,0), 1.0 / ior);
+        landing += flatRay.xz * ((1.0 - refHeight) / max(-flatRay.y, 0.06));
+    }
+    return landing;
 }
 
 void main()
@@ -162,7 +177,7 @@ void main()
     bool valid = false;
 
     const vec2 receiverXZ = projectToReceiver(
-        sourceXZ, slope, refHeight, reflectLayer, 1.3335, valid);
+        sourceXZ, slope, refHeight, reflectLayer, 1.33, valid);
 
     if(!valid || any(isnan(receiverXZ)) || any(isinf(receiverXZ)))
     {

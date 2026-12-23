@@ -170,9 +170,10 @@ const uint VLI_SOURCE_WORDS = 4096u;
 const uint VPT_EMITTER_PAGE_WORDS = VPT_EMITTER_HEADER_WORDS + VLI_SOURCE_WORDS;
 const float VPT_LOCAL_MAX_DISTANCE = 30.0;
 const uint TC_LOCAL_COLLECT_MAX = 64u;
+// Stable static-light shortlist. Dynamic lights keep their reserved prefix.
+shared uint s_staticKey[TC_LOCAL_COLLECT_MAX];
+shared uint s_dynamicCount;
 
-const float SOLAR_LATITUDE_35_SIN = 0.57357643635;
-const float SOLAR_LATITUDE_35_COS = 0.81915204429;
 const float SUN_CELL_SIZE = 1.5;
 const float ICE_IOR_G = 1.309;
 
@@ -257,8 +258,8 @@ vec3 getTimeDrivenSunDirection3D()
     const float dayAngle = fract(cam.historyParams.w) * TWO_PI;
     return normalize(vec3(
         cos(dayAngle),
-        SOLAR_LATITUDE_35_COS * sin(dayAngle),
-        SOLAR_LATITUDE_35_SIN * sin(dayAngle)
+        SOLAR_LATITUDE_COS * sin(dayAngle),
+        SOLAR_LATITUDE_SIN * sin(dayAngle)
     ));
 }
 
@@ -884,6 +885,12 @@ void main()
             memoryBarrierBuffer();
             barrier();
 
+            if(gl_LocalInvocationIndex == 0u)
+                s_dynamicCount = min(causticLights.lightCount, TC_LOCAL_COLLECT_MAX);
+            if(gl_LocalInvocationIndex < TC_LOCAL_COLLECT_MAX)
+                s_staticKey[gl_LocalInvocationIndex] = 0xffffffffu;
+            barrier();
+            const uint capacity = TC_LOCAL_COLLECT_MAX - s_dynamicCount;
             const uint sections = ((pc.hasNormalAtlas & 1024u) != 0u) ? uint(side * side * side) : 0u;
             for(uint sIdx = gl_LocalInvocationIndex; sIdx < sections; sIdx += 256u)
             {
@@ -897,7 +904,6 @@ void main()
                     VLI_SOURCE_WORDS);
                 for(uint e = 0u; e < ec; ++e)
                 {
-                    if(causticLights.lightCount >= TC_LOCAL_COLLECT_MAX) break;
                     const uint packedEmitter = vptEmitterIndexPagesBuffer.words[
                         pageIndex * VPT_EMITTER_PAGE_WORDS + VPT_EMITTER_HEADER_WORDS + e];
                     const uint emission = (packedEmitter >> 12u) & 15u;
@@ -920,14 +926,44 @@ void main()
                     const float bright = localLightProfileBrightness(typeCode, float(emission)) * lIntensity;
                     const float luma = max(dot(lCol, vec3(0.2126, 0.7152, 0.0722)) * bright, 0.0);
                     if(luma <= 1.0e-4) continue;
-                    const uint dst = atomicAdd(causticLights.lightCount, 1u);
-                    if(dst < TC_LOCAL_COLLECT_MAX)
+                    // 13 bits for squared block distance, 7 for section, 12 for page entry.
+                    // Carry the larger key forward so thread arrival cannot choose winners.
+                    const ivec3 delta = emitterBlock - ivec3(floor(camPos));
+                    const uint d2 = uint(delta.x*delta.x + delta.y*delta.y + delta.z*delta.z);
+                    uint key = (d2 << 19u) | (sIdx << 12u) | e;
+                    for(uint slot = 0u; slot < capacity; ++slot)
                     {
-                        causticLights.lights[dst].posRange = vec4(lPos, lRange);
-                        causticLights.lights[dst].colorPower = vec4(lCol * bright, luma);
-                        causticLights.lights[dst].meta = uvec4(typeCode, emission, localLightProfilePointLike(typeCode) ? 1u : 0u, 0u);
-                        causticLights.lights[dst].dirMask = uvec4(0u);
+                        const uint prev = atomicMin(s_staticKey[slot], key);
+                        if(prev == 0xffffffffu) break;
+                        key = max(prev, key);
                     }
+                }
+            }
+            barrier();
+            const uint rank = gl_LocalInvocationIndex;
+            if(rank < capacity && s_staticKey[rank] != 0xffffffffu)
+            {
+                const uint key = s_staticKey[rank];
+                const int sec = int((key >> 12u) & 127u);
+                const ivec3 coord = camSec + ivec3(sec % side, sec / (side * side), (sec / side) % side) - ivec3(2);
+                uint page = 0u;
+                if(vliLookupSectionPage(coord, page))
+                {
+                    const uint word = vptEmitterIndexPagesBuffer.words[
+                        page * VPT_EMITTER_PAGE_WORDS + VPT_EMITTER_HEADER_WORDS + (key & 4095u)];
+                    const uint emission = (word >> 12u) & 15u;
+                    const uint typeCode = (word >> 16u) & 31u;
+                    const vec3 lPos = vec3(coord * 16 + ivec3(word & 15u, (word >> 4u) & 15u, (word >> 8u) & 15u)) + vec3(0.5);
+                    const float lRange = vptLocalLightRange(typeCode, float(emission));
+                    const vec3 lCol = localLightProfileColor(typeCode);
+                    const float bright = localLightProfileBrightness(typeCode, float(emission)) * lIntensity;
+                    const float luma = max(dot(lCol, vec3(0.2126, 0.7152, 0.0722)) * bright, 0.0);
+                    const uint dst = s_dynamicCount + rank;
+                    causticLights.lights[dst].posRange = vec4(lPos, lRange);
+                    causticLights.lights[dst].colorPower = vec4(lCol * bright, luma);
+                    causticLights.lights[dst].meta = uvec4(typeCode, emission, localLightProfilePointLike(typeCode) ? 1u : 0u, 0u);
+                    causticLights.lights[dst].dirMask = uvec4(0u);
+                    atomicAdd(causticLights.lightCount, 1u);
                 }
             }
         }

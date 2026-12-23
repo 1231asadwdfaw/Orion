@@ -72,7 +72,7 @@ layout(push_constant) uniform LodNeuralPush
     float jitterX;
     float jitterY;
     float strength;
-    float pad0;
+    float maxLodDist;
     mat4 lodSunViewProj;
     vec4 lodSunShadowParams;
 } pc;
@@ -114,13 +114,16 @@ vec3 lodSampleSkyAndCloudRefl(vec3 sampleDir, vec3 fallbackEnv, uint flags)
     vec3 skyRefl = ((flags & 1u) != 0u)
         ? max(textureLod(skyScatteringTex, skyLutDirectionToUv(sampleDir), 0.0).rgb, vec3(0.0))
         : fallbackEnv;
-    if((flags & 256u) != 0u && cam.cloudParams1.w >= 0.5 && sampleDir.y > -0.02)
+    // Smoothly fade cloudReflDome near the horizon (y < 0.10) to prevent octahedral bilinear leakage from the dark lower hemisphere!
+    float cloudHorW = smoothstep(0.025, 0.11, sampleDir.y);
+    if((flags & 256u) != 0u && cam.cloudParams1.w >= 0.5 && cloudHorW > 0.001)
     {
         vec4 dome = textureLod(cloudReflDome, lodDirToOctUv(sampleDir), 0.0);
         dome.rgb = mix(dome.rgb, vec3(0.0), bvec3(isnan(dome.rgb.x), isnan(dome.rgb.y), isnan(dome.rgb.z)));
         dome.rgb = clamp(dome.rgb, vec3(0.0), vec3(64.0));
         dome.a = isnan(dome.a) ? 1.0 : clamp(dome.a, 0.0, 1.0);
-        skyRefl = skyRefl * dome.a + dome.rgb;
+        vec3 withCloud = skyRefl * dome.a + dome.rgb;
+        skyRefl = mix(skyRefl, withCloud, cloudHorW);
     }
     return skyRefl;
 }
@@ -238,7 +241,7 @@ float lodComputeUrbanCanyonAo(ivec2 pixel, ivec2 extent, float lodDist, float ig
     float occRatio = (wSum > 1.0e-4) ? clamp(occSum / wSum, 0.0, 1.0) : 0.0;
     float distFade = 1.0 - smoothstep(320.0, 750.0, lodDist);
 #if ORION_LOD_NEAR_MATCH_R8
-    return mix(1.0, 0.78, occRatio * distFade);
+    return mix(1.0, 0.58, occRatio * distFade);
 #else
     return mix(1.0, 0.46, occRatio * distFade);
 #endif
@@ -307,6 +310,128 @@ vec3 lodNnLightFamilyColor(int fam)
     else if(fam == 6) col = vec3(0.46, 0.92, 0.56); // verdant_froglight / glow_lichen / sea_pickle
     float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
     return col * (0.72 / max(luma, 0.18));
+}
+
+float lodHashU32(ivec3 c)
+{
+    uint h = (uint(c.x) * 374761393u) ^ (uint(c.y) * 668265263u) ^ (uint(c.z) * 2147483647u);
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h ^= h >> 16u;
+    return float(h & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+vec3 lodNormalizeLightLuma(vec3 col, float targetLuma)
+{
+    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    return col * (targetLuma / max(luma, 0.18));
+}
+
+float lodSampleUrbanLightPixel(ivec2 sc, ivec2 extent)
+{
+    ivec2 c = clamp(sc, ivec2(0), extent - ivec2(1));
+    float d = imageLoad(orionLodDepthImage, c).r;
+    if(d <= 0.5)
+    {
+        return 0.0;
+    }
+    vec4 nm = imageLoad(orionLodNormalMatImage, c);
+    int mc = int(floor(nm.b * 4.0 + 0.5));
+    if(mc == 4)
+    {
+        return 1.0;
+    }
+    if(mc == 1 || nm.a <= 0.04)
+    {
+        return 0.0;
+    }
+    return (nm.a > 0.50) ? 1.0 : 0.45;
+}
+
+float lodEstimateUrbanDensity(ivec2 pixel, ivec2 extent, float selfWeight)
+{
+    float s = max(float(extent.y) * (1.0 / 1080.0), 0.5);
+    int r1 = max(int(round(12.0 * s)), 4);
+    int r2 = max(int(round(28.0 * s)), 10);
+    int r3 = max(int(round(64.0 * s)), 24);
+
+    float sum = selfWeight * 1.6;
+    sum += (lodSampleUrbanLightPixel(pixel + ivec2( r1,  0), extent)
+          + lodSampleUrbanLightPixel(pixel + ivec2(-r1,  0), extent)
+          + lodSampleUrbanLightPixel(pixel + ivec2(  0,  r1), extent)
+          + lodSampleUrbanLightPixel(pixel + ivec2(  0, -r1), extent)) * 1.3;
+    sum += (lodSampleUrbanLightPixel(pixel + ivec2( r2,  r2), extent)
+          + lodSampleUrbanLightPixel(pixel + ivec2(-r2,  r2), extent)
+          + lodSampleUrbanLightPixel(pixel + ivec2( r2, -r2), extent)
+          + lodSampleUrbanLightPixel(pixel + ivec2(-r2, -r2), extent)) * 1.0;
+    sum += (lodSampleUrbanLightPixel(pixel + ivec2( r3,  0), extent)
+          + lodSampleUrbanLightPixel(pixel + ivec2(-r3,  0), extent)
+          + lodSampleUrbanLightPixel(pixel + ivec2(  0,  r3), extent)
+          + lodSampleUrbanLightPixel(pixel + ivec2(  0, -r3), extent)) * 0.7;
+
+    // Total max weight = 1.6 + 4*1.3 + 4*1.0 + 4*0.7 = 13.6
+    float rawRatio = sum * (1.0 / 13.6);
+    return smoothstep(0.025, 0.36, rawRatio);
+}
+
+void lodApplyNightSkyGlow(ivec2 pixel, ivec2 extent, float nightGlobal)
+{
+    float clipD = imageLoad(depthImage, pixel).r;
+    if(clipD > 1.0e-5)
+    {
+        return;
+    }
+    if((pc.flags & 16u) != 0u)
+    {
+        uint slots = uint(max(1, int(clamp(cam.rtSampleParams.x, 0.5, 4.0) + 0.5)));
+        uint linearIdx = uint(pixel.y) * pc.width + uint(pixel.x);
+        if(ptLandingRecords[linearIdx * slots].a.x > 0.1)
+        {
+            return;
+        }
+    }
+
+    vec3 skyRay = lodNnRayDir(pixel, extent, vec2(pc.jitterX, pc.jitterY));
+    if(skyRay.y <= -0.02 || skyRay.y >= 0.34)
+    {
+        return;
+    }
+
+    float s = max(float(extent.y) * (1.0 / 1080.0), 0.5);
+    int dx1 = max(int(round(72.0 * s)), 24);
+    int dy1 = max(int(round(20.0 * s)), 8);
+    int dy2 = max(int(round(58.0 * s)), 20);
+    int dy3 = max(int(round(118.0 * s)), 40);
+    int dy4 = max(int(round(196.0 * s)), 64);
+
+    float fanSum = 0.0;
+    fanSum += (lodSampleUrbanLightPixel(pixel + ivec2(-dx1, dy1), extent)
+             + lodSampleUrbanLightPixel(pixel + ivec2(   0, dy1), extent)
+             + lodSampleUrbanLightPixel(pixel + ivec2( dx1, dy1), extent)) * 1.3;
+    fanSum += (lodSampleUrbanLightPixel(pixel + ivec2(-dx1, dy2), extent)
+             + lodSampleUrbanLightPixel(pixel + ivec2(   0, dy2), extent)
+             + lodSampleUrbanLightPixel(pixel + ivec2( dx1, dy2), extent)) * 1.1;
+    fanSum += (lodSampleUrbanLightPixel(pixel + ivec2(-dx1, dy3), extent)
+             + lodSampleUrbanLightPixel(pixel + ivec2(   0, dy3), extent)
+             + lodSampleUrbanLightPixel(pixel + ivec2( dx1, dy3), extent)) * 0.85;
+    fanSum += (lodSampleUrbanLightPixel(pixel + ivec2(-dx1, dy4), extent)
+             + lodSampleUrbanLightPixel(pixel + ivec2(   0, dy4), extent)
+             + lodSampleUrbanLightPixel(pixel + ivec2( dx1, dy4), extent)) * 0.65;
+
+    // Total max weight = 3*(1.3+1.1+0.85+0.65) = 11.7
+    float skyUrban = smoothstep(0.025, 0.32, fanSum * (1.0 / 11.7));
+    if(skyUrban <= 0.005)
+    {
+        return;
+    }
+
+    float elev = max(skyRay.y, 0.0);
+    float elevFalloff = exp(-elev * 11.5) * smoothstep(0.34, 0.02, skyRay.y);
+    vec3 domeGlow = vec3(0.024, 0.0125, 0.0058) * (skyUrban * elevFalloff * nightGlobal);
+    vec4 skyOut = imageLoad(rtOutputImage, pixel);
+    if(!any(isnan(skyOut)) && !any(isinf(skyOut)))
+    {
+        imageStore(rtOutputImage, pixel, vec4(skyOut.rgb + domeGlow, skyOut.a));
+    }
 }
 
 void main()
@@ -395,6 +520,15 @@ void main()
 
     if(s_anyLodPixel == 0u)
     {
+        if(pixel.x < extent.x && pixel.y < extent.y
+            && abs(cam.weatherParams.z - 1.0) < 0.25 && cam.waterSimState.w == 0u)
+        {
+            float nightG = 1.0 - smoothstep(-0.02, 0.14, sunDirection().y);
+            if(nightG > 0.01)
+            {
+                lodApplyNightSkyGlow(pixel, extent, nightG);
+            }
+        }
         return;
     }
 
@@ -410,6 +544,15 @@ void main()
 
     if(!isLodPixel)
     {
+        if(pixel.x < extent.x && pixel.y < extent.y
+            && abs(cam.weatherParams.z - 1.0) < 0.25 && cam.waterSimState.w == 0u)
+        {
+            float nightG = 1.0 - smoothstep(-0.02, 0.14, sunDirection().y);
+            if(nightG > 0.01)
+            {
+                lodApplyNightSkyGlow(pixel, extent, nightG);
+            }
+        }
         return;
     }
 
@@ -434,16 +577,49 @@ void main()
     float lodDayFactor = smoothstep(0.02, 0.25, lightDir.y);
     float realSunY = sunDirection().y;
     float realDayFactor = smoothstep(0.02, 0.25, realSunY);
+    bool isOverworld = abs(cam.weatherParams.z - 1.0) < 0.25;
+    float nightFactor = (isOverworld && cam.waterSimState.w == 0u)
+        ? (1.0 - smoothstep(-0.02, 0.14, realSunY))
+        : 0.0;
+    float urbanDensity = 0.0;
+    if(nightFactor > 0.01)
+    {
+        float selfUrban = (lodMatClass == 4)
+            ? 1.0
+            : ((lodMatClass != 1 && lodAux > 0.04) ? ((lodAux > 0.50) ? 1.0 : 0.45) : 0.0);
+        urbanDensity = lodEstimateUrbanDensity(pixel, extent, selfUrban);
+    }
 
-    // 0) Far water: neural environment reflection enhancement + DLSS-RR sky-reflection hitDist & aerial albedo
+    // 0) Far water: shallow shoreline turquoise透射 + neural env reflection + night city shimmer + 4km horizon dissolve
     if(lodMatClass == 1)
     {
         imageStore(specularHitDistanceImage, pixel, vec4(10000.0, 0.0, 0.0, 0.0));
         vec3 waterGuideAlb = mix(vec3(0.55), lodAlbedo, apT);
         imageStore(diffuseAlbedoImage, pixel, vec4(waterGuideAlb, diffAlbRaw.a));
+
+        vec3 waterN = normalize(nr.xyz);
+        float NdotV = clamp(dot(waterN, normalize(-rayDir)), 0.02, 1.0);
+        float f1 = 1.0 - NdotV;
+        float f2 = f1 * f1;
+        float fresnel = clamp(0.02 + 0.98 * f2 * f2 * f1, 0.02, 0.92);
+        vec3 L_surf_new = L_surf;
+        bool waterChanged = false;
+
+        // 浅滩岸线青绿透射（aux4=0..2 对应 1..4 格浅水），消除远景河岸死灰暗蓝与近场清澈浅滩的断层
+        if(lodDist < 750.0 && lodAux < 0.18 && realDayFactor > 0.05)
+        {
+            float shallowMask = (1.0 - smoothstep(0.02, 0.18, lodAux))
+                              * (1.0 - smoothstep(240.0, 750.0, lodDist))
+                              * (1.0 - fresnel) * realDayFactor;
+            vec3 sunRadW = lodNnDirectSunRadiance(skyTransmittanceTex, (pc.flags & 2u) != 0u);
+            float sunLumaW = clamp(dot(sunRadW, vec3(0.2126, 0.7152, 0.0722)) * cam.skyParams1.x, 0.0, 4.0);
+            vec3 shallowTarget = L_surf_new * vec3(1.06, 1.46, 1.30) + vec3(0.018, 0.052, 0.046) * sunLumaW;
+            L_surf_new = mix(L_surf_new, shallowTarget, shallowMask * 0.58);
+            waterChanged = true;
+        }
+
         if(nnActive)
         {
-            vec3 waterN = normalize(nr.xyz);
             vec3 reflDir = reflect(rayDir, waterN);
             reflDir.y = max(reflDir.y, 0.02);
             reflDir = normalize(reflDir);
@@ -461,18 +637,45 @@ void main()
             vec3 baseEnvW = lodSampleSkyAndCloudRefl(
                 reflDir, lodNnSkyEnvProxy(lightDir, skyScatteringTex, false), pc.flags);
             vec3 envPred = baseEnvW * exp(vec3(eLuma) + eChroma);
-            float NdotV = clamp(dot(waterN, normalize(-rayDir)), 0.02, 1.0);
-            float f1 = 1.0 - NdotV;
-            float f2 = f1 * f1;
-            float fresnel = clamp(0.02 + 0.98 * f2 * f2 * f1, 0.02, 0.92);
             float warmup = smoothstep(0.0, 24.0, float(nnMeta.trainStep));
             float blendW = clamp(pc.strength * warmup, 0.0, 1.0) * fresnel * 0.32;
-            vec3 L_surf_new = mix(L_surf, envPred, blendW);
-            vec3 L_out_new = L_surf_new * apT + apInscatter;
-            if(!any(isnan(L_out_new)) && !any(isinf(L_out_new)))
+            L_surf_new = mix(L_surf_new, envPred, blendW);
+            waterChanged = true;
+        }
+
+        if(nightFactor > 0.01 && urbanDensity > 0.01 && (pc.flags & 1024u) == 0u)
+        {
+            L_surf_new += vec3(0.036, 0.019, 0.0085) * (fresnel * urbanDensity * nightFactor);
+            waterChanged = true;
+        }
+
+        vec3 L_out_new = L_surf_new * apT + apInscatter;
+        if(nightFactor > 0.01 && urbanDensity > 0.01)
+        {
+            float wHazeDist = 1.0 - exp(-lodDist * 0.00058);
+            L_out_new += vec3(0.024, 0.0125, 0.0058) * (wHazeDist * urbanDensity * nightFactor);
+            waterChanged = true;
+        }
+        // 4km 远海地平线大气柔化消融，彻底去掉外圈深蓝截断硬边
+        float maxD = max(pc.maxLodDist, 512.0);
+        float horFadeW = smoothstep(maxD * 0.84, maxD * 0.99, lodDist);
+        if(horFadeW > 0.002)
+        {
+            vec3 horDirW = normalize(vec3(rayDir.x, max(rayDir.y, 0.012), rayDir.z));
+            vec3 horSkyW = lodSampleSkyAndCloudRefl(
+                horDirW, lodNnSkyEnvProxy(lightDir, skyScatteringTex, (pc.flags & 1u) != 0u), pc.flags);
+            if(nightFactor > 0.01 && urbanDensity > 0.01)
             {
-                imageStore(rtOutputImage, pixel, vec4(L_out_new, L_out.a));
+                horSkyW += vec3(0.024, 0.0125, 0.0058)
+                         * (urbanDensity * nightFactor * exp(-max(rayDir.y, 0.0) * 11.5));
             }
+            L_out_new = mix(L_out_new, horSkyW, horFadeW);
+            waterChanged = true;
+        }
+
+        if(waterChanged && !any(isnan(L_out_new)) && !any(isinf(L_out_new)))
+        {
+            imageStore(rtOutputImage, pixel, vec4(L_out_new, L_out.a));
         }
         return;
     }
@@ -489,10 +692,19 @@ void main()
         vec3 newEm = lodLinEmissive * (newEmScale * emNightMul);
         vec3 L_surf_new = max(L_surf + (newEm - oldEm), vec3(0.0));
         vec3 L_out_new = L_surf_new * apT + apInscatter;
+        if(nightFactor > 0.01 && urbanDensity > 0.01)
+        {
+            float emHazeDist = 1.0 - exp(-lodDist * 0.00058);
+            float emHazeAlt = smoothstep(320.0, 40.0, worldPos.y);
+            L_out_new += vec3(0.024, 0.0125, 0.0058) * (emHazeDist * emHazeAlt * urbanDensity * nightFactor);
+        }
         if(!any(isnan(L_out_new)) && !any(isinf(L_out_new)))
         {
             imageStore(rtOutputImage, pixel, vec4(L_out_new, L_out.a));
+            // M2 DLSS-RR demodulation spike guard: clamp diffuse albedo >= 0.5 on strong emissives
+            float maxEm = max(L_out_new.r, max(L_out_new.g, L_out_new.b));
             vec3 emGuideAlb = max(mix(vec3(0.55), lodAlbedo, apT), min(max(L_out_new, vec3(0.0)) * 0.25, vec3(0.85)));
+            if(maxEm > 0.5) emGuideAlb = max(emGuideAlb, vec3(0.5));
             imageStore(diffuseAlbedoImage, pixel, vec4(emGuideAlb, diffAlbRaw.a));
         }
         return;
@@ -548,7 +760,9 @@ void main()
             }
         }
 
-        vec3 worldPosStable = camPos + lodNnRayDir(pixel, extent, vec2(0.0)) * lodDist;
+        // Use true hit point nudged strictly inside the hit voxel along -lodN:
+        // guarantees wallD NEVER oscillates across 8m wallPlaneId boundaries under off-axis Halton jitter!
+        vec3 worldPosStable = worldPos - lodN * 0.08;
 
         int aux4 = int(floor(lodAux * 15.0 + 0.5));
         int fam = 0;
@@ -573,37 +787,248 @@ void main()
         if(newCityLight > 0.001 && newNightBoost > 0.001)
         {
             vec3 trueLightCol = lodNnLightFamilyColor(fam);
-            float floorBand = step(0.30, fract(worldPosStable.y * 0.333333));
-            float bayBand = step(0.24, fract((worldPosStable.x + worldPosStable.z) * 0.5));
-            vec3 officeId = floor(vec3((worldPosStable.x + worldPosStable.z) * 0.5, worldPosStable.y * 0.333333, (worldPosStable.x - worldPosStable.z) * 0.5));
-            float officeRand = fract(sin(dot(officeId, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+
+            // Architectural facade frame aligned to true wall tangent (avoids diagonal wrap & 2m confetti)
+            bool isXFace = abs(lodN.x) > abs(lodN.z);
+            float wallU = isXFace ? worldPosStable.z : worldPosStable.x;
+            float wallV = worldPosStable.y;
+            float wallD = isXFace ? worldPosStable.x : worldPosStable.z;
+
+            // 4m story height aligns cleanly with L0 (1m) and L1 (2m) bricks without Nyquist beating
+            float floorIdx = floor(wallV * 0.25);
+            float floorFrac = fract(wallV * 0.25);
+            ivec3 towerCell = ivec3(
+                int(floor(worldPosStable.x * 0.03125)),
+                0,
+                int(floor(worldPosStable.z * 0.03125)));
+            float towerTempBias = lodHashU32(towerCell ^ ivec3(17, 31, 53));
+            float towerBusyBias = mix(-0.08, 0.10, lodHashU32(towerCell ^ ivec3(97, 13, 71)));
+
+            int faceId = isXFace ? ((lodN.x > 0.0) ? 1 : 2) : ((lodN.z > 0.0) ? 3 : 4);
+            int wallPlaneId = int(floor(wallD * 0.125));
+            float floorHash = lodHashU32(ivec3(
+                wallPlaneId,
+                int(floorIdx),
+                faceId * 19 + towerCell.x * 7 + towerCell.z * 13));
+            bool trueNightRt = (pc.flags & 1024u) != 0u;
+            float suiteSpanM = trueNightRt ? 4.0 : 8.0;
+            float invSuiteSpanM = 1.0 / suiteSpanM;
+            float floorStagger = floor(floorHash * 4.0) * (trueNightRt ? 1.0 : 2.0);
+            float floorDarkGate = trueNightRt ? step(0.22, fract(floorHash * 7.13)) : 1.0;
+            float floorOccupancy = trueNightRt
+                ? (clamp(mix(0.18, 0.46, fract(floorHash * 3.71)) + towerBusyBias * 0.6, 0.12, 0.50) * mix(0.28, 1.0, floorDarkGate))
+                : clamp(mix(0.20, 0.62, fract(floorHash * 3.71)) + towerBusyBias, 0.12, 0.72);
+
+            // Coherent 4m (True Night RT) / 8m (legacy) office suites + 2m individual panes
+            float suiteIdx = floor((wallU + floorStagger) * invSuiteSpanM);
+            float paneIdx = floor(wallU * 0.5);
+            float suiteRand = lodHashU32(ivec3(int(suiteIdx), int(floorIdx), wallPlaneId * 11 + faceId));
+            float suiteTempRand = lodHashU32(ivec3(int(suiteIdx) * 3 + 7, int(floorIdx) * 5 + 11, wallPlaneId * 13 + faceId * 3));
+            float paneRand = lodHashU32(ivec3(int(paneIdx), int(floorIdx), wallPlaneId * 7 + faceId));
+
+            // Realistic per-suite architectural color temperature (3000K / 4100K / 5600K)
+            // Erases hard 16x16 chunk-seam orange/white vertical splits while keeping deliberate neon (fam >= 3)
+            float tempMix = clamp(suiteTempRand * 0.72 + towerTempBias * 0.28, 0.0, 1.0);
+            vec3 officeRawCol = (tempMix < 0.42)
+                ? vec3(1.00, 0.69, 0.36)
+                : ((tempMix < 0.80) ? vec3(1.00, 0.86, 0.66) : vec3(0.86, 0.93, 1.00));
+            vec3 officeCol = lodNormalizeLightLuma(officeRawCol, 0.72);
+            vec3 archGlassCol = (fam <= 2) ? mix(officeCol, trueLightCol, 0.24) : mix(officeCol, trueLightCol, 0.86);
+            vec3 archWallCol  = (fam <= 2) ? mix(officeCol, trueLightCol, 0.38) : mix(officeCol, trueLightCol, 0.86);
+
+            // Anisotropic pixel-footprint analytic anti-aliasing: accounts for oblique/screen-edge
+            // grazing foreshortening (1 / |dot(N, V)|) so peripheral skyscrapers NEVER strobe!
+            float tanHalfFov = max(tan(cam.cameraParams.z * 0.5), 0.15);
+            float cosIncWall = max(abs(dot(lodN, rayDir)), 0.18);
+            float pixelFootprintM = ((2.0 * lodDist * tanHalfFov) / max(float(extent.y), 360.0)) / cosIncWall;
+            float slabAa = clamp(pixelFootprintM * 0.28, 0.04, 0.40);
+            float mullionAa = clamp(pixelFootprintM * 0.55, 0.05, 0.45);
+            float slabFilterFade = smoothstep(0.9, 2.8, pixelFootprintM);
+            float mullionFilterFade = smoothstep(0.45, 1.5, pixelFootprintM);
+            float suiteFilterFade = smoothstep(trueNightRt ? 0.95 : 1.4, trueNightRt ? 2.9 : 4.2, pixelFootprintM) * 0.78;
+
+            float slabLo = trueNightRt ? 0.24 : 0.22;
+            float slabHi = trueNightRt ? 0.86 : 0.92;
+            float slabSmooth = smoothstep(slabLo - slabAa, slabLo + slabAa, floorFrac)
+                             * (1.0 - smoothstep(slabHi - slabAa, slabHi + slabAa, floorFrac));
+            float slabMask = mix(slabSmooth, trueNightRt ? 0.62 : 0.70, slabFilterFade);
+            float bayFrac = fract(wallU * 0.5);
+            float mullionSmooth = smoothstep(0.08 - mullionAa, 0.08 + mullionAa, bayFrac)
+                                * (1.0 - smoothstep(0.92 - mullionAa, 0.92 + mullionAa, bayFrac));
+            float mullionMask = mix(mullionSmooth, 0.84, mullionFilterFade);
+            float ceilingGrad = mix(0.72, 1.14, smoothstep(slabLo, slabHi, floorFrac));
 
             if(lodMatClass == 3)
             {
-                float glassBay = floorBand * bayBand;
-                float litThreshold = (aux4 >= 8) ? 0.52 : 0.72;
-                float litRoom = step(litThreshold, officeRand);
-                float litStrength = (aux4 >= 8)
-                    ? mix(0.18, mix(0.85, 1.35, officeRand), litRoom)
-                    : mix(0.08, mix(0.55, 1.05, officeRand), litRoom);
-                float glassWindowGlow = mix(0.06, litStrength, glassBay);
-                newCity = mix(lodLinAlb, trueLightCol, 0.78) * (newCityLight * 1.45 * glassWindowGlow * newNightBoost);
+                // Analytical Ray-Box 3D Parallax Interior Mapping (<420m) + AA Architectural Curtain Wall
+                float litOcc = trueNightRt
+                    ? clamp(floorOccupancy * ((aux4 >= 8) ? 1.12 : 0.72), 0.08, 0.48)
+                    : clamp(floorOccupancy + ((aux4 >= 8) ? 0.10 : -0.06), 0.10, 0.70);
+                // Smoothly blend discrete suite switches toward floor occupancy at large/oblique pixel footprints
+                float suiteOnHard = step(1.0 - litOcc, suiteRand);
+                float suiteOn = mix(suiteOnHard, litOcc, suiteFilterFade);
+                float dimBand = trueNightRt ? 0.14 : 0.18;
+                float dimSuiteHard = step(1.0 - min(litOcc + dimBand, 0.88), suiteRand) * (1.0 - suiteOnHard);
+                float dimSuite = mix(dimSuiteHard, clamp(min(litOcc + dimBand, 0.88) - litOcc, 0.0, 0.35), suiteFilterFade);
+                float paneVar = mix(mix(0.80, 1.10, paneRand), 0.95, mullionFilterFade);
+
+                // Default 2D facade shading (smooth band-limited beyond 420m)
+                float litVal2D = mix(0.68, 1.08, fract(suiteRand * 13.7)) * paneVar * ceilingGrad;
+
+                // True 3D Parallax Interior Ray-Box intersection inside office suite
+                float parallaxFade = (1.0 - smoothstep(180.0, 400.0, lodDist))
+                                   * (1.0 - smoothstep(0.35, 0.75, abs(lodN.y)))
+                                   * (1.0 - mullionFilterFade);
+                float interiorShade = litVal2D;
+                if(parallaxFade > 0.01 && (suiteOnHard > 0.5 || dimSuite > 0.5))
+                {
+                    float uRoom = fract((wallU + floorStagger) * invSuiteSpanM);
+                    float vRoom = clamp((floorFrac - slabLo) / max(slabHi - slabLo, 0.2), 0.02, 0.98);
+                    float rU = isXFace ? rayDir.z : rayDir.x;
+                    float rV = rayDir.y;
+                    float rD = -dot(rayDir, lodN); // positive into the room behind the glass
+                    float safeRU = (abs(rU) < 1.0e-4) ? 1.0e-4 : rU;
+                    float safeRV = (abs(rV) < 1.0e-4) ? 1.0e-4 : rV;
+                    float safeRD = max(rD, 0.08);
+
+                    float dU = safeRU * invSuiteSpanM;
+                    float dV = safeRV * (1.0 / 2.9);
+                    float dZ = safeRD * (1.0 / 6.0);
+
+                    float tWallU = ((dU > 0.0) ? (1.0 - uRoom) : (-uRoom)) / dU;
+                    float tWallV = ((dV > 0.0) ? (1.0 - vRoom) : (-vRoom)) / dV;
+                    float tBack  = 1.0 / dZ;
+                    float tHit3D = min(tBack, min(max(tWallU, 0.0), max(tWallV, 0.0)));
+
+                    float hitU = clamp(uRoom + dU * tHit3D, 0.0, 1.0);
+                    float hitV = clamp(vRoom + dV * tHit3D, 0.0, 1.0);
+                    float hitZ = clamp(dZ * tHit3D, 0.0, 1.0);
+
+                    float roomBri = 0.0;
+                    if(tHit3D == tWallV && dV > 0.0)
+                    {
+                        // Smooth-filtered recessed ceiling LED troffer panels (zero shimmer!)
+                        float pAa = clamp(pixelFootprintM * 0.45, 0.08, 0.35);
+                        float panelU = smoothstep(0.14 - pAa, 0.14 + pAa, fract(hitU * 3.0))
+                                     * (1.0 - smoothstep(0.86 - pAa, 0.86 + pAa, fract(hitU * 3.0)));
+                        float panelZ = smoothstep(0.18 - pAa, 0.18 + pAa, fract(hitZ * 2.0))
+                                     * (1.0 - smoothstep(0.82 - pAa, 0.82 + pAa, fract(hitZ * 2.0)));
+                        roomBri = mix(0.62, 1.32, panelU * panelZ) * mix(1.0, 0.68, hitZ);
+                    }
+                    else if(tHit3D == tWallV && dV <= 0.0)
+                    {
+                        roomBri = 0.36 * mix(1.0, 0.55, hitZ);
+                    }
+                    else if(tHit3D == tBack)
+                    {
+                        float colShade = mix(0.80, 1.0, smoothstep(0.06, 0.16, abs(hitU - 0.5)));
+                        roomBri = mix(0.45, 0.90, hitV) * colShade;
+                    }
+                    else
+                    {
+                        roomBri = mix(0.42, 0.84, hitV) * mix(1.0, 0.60, hitZ);
+                    }
+
+                    float suiteScale = mix(0.74, 1.12, fract(suiteRand * 13.7)) * paneVar;
+                    interiorShade = mix(litVal2D, roomBri * suiteScale, parallaxFade);
+                }
+
+                float darkGlassBase = trueNightRt ? 0.005 : 0.014;
+                float darkSlabBase = trueNightRt ? 0.003 : 0.012;
+                float dimSuiteBri = trueNightRt ? (0.11 * paneVar) : (0.13 * paneVar);
+                float windowInterior = mix(darkGlassBase, dimSuiteBri, dimSuite);
+                windowInterior = mix(windowInterior, interiorShade, suiteOn);
+                float glassWindowGlow = mix(darkSlabBase, windowInterior, slabMask * mullionMask);
+                float glassGain = trueNightRt
+                    ? ((aux4 >= 8) ? 0.64 : 0.36)
+                    : (((aux4 >= 8) ? 0.48 : 0.32) * 1.42);
+                newCity = mix(lodLinAlb * 0.50, archGlassCol, 0.88) * (glassGain * glassWindowGlow * newNightBoost);
             }
             else
             {
-                float newWallWeight = mix(1.0, 0.18, smoothstep(0.35, 0.75, abs(lodN.y)));
-                newCity = lodLinAlb * trueLightCol * (newCityLight * 0.38 * newWallWeight * newNightBoost);
+                // Diversify distant 1-4km urban sprawl street-light color temperatures (replaces uniform fam=0 orange)
+                vec3 streetCol = trueLightCol;
+                float sprawlGain = 1.0;
+                if(fam == 0 && lodDist > 200.0)
+                {
+                    float sprawlFade = smoothstep(200.0, 420.0, lodDist);
+                    ivec3 blkCell = ivec3(
+                        int(floor(worldPosStable.x * 0.0416667)),
+                        0,
+                        int(floor(worldPosStable.z * 0.0416667)));
+                    float blkTemp = lodHashU32(blkCell ^ ivec3(41, 7, 89));
+                    float subTemp = lodHashU32(ivec3(
+                        int(floor(worldPosStable.x * 0.1)),
+                        int(floor(worldPosStable.y * 0.25)),
+                        int(floor(worldPosStable.z * 0.1))));
+                    float tSprawl = mix(blkTemp, subTemp, 0.35);
+                    vec3 farPalRaw = (tSprawl < 0.56)
+                        ? vec3(1.00, 0.59, 0.22)
+                        : ((tSprawl < 0.86) ? vec3(1.00, 0.84, 0.58) : vec3(0.80, 0.92, 1.00));
+                    vec3 farPal = lodNormalizeLightLuma(farPalRaw, 0.72);
+                    streetCol = mix(trueLightCol, farPal, sprawlFade);
+                    float blkHier = mix(0.80, 1.28, lodHashU32(blkCell ^ ivec3(131, 19, 47)));
+                    sprawlGain = mix(1.0, blkHier, sprawlFade);
+                }
 
-                float newFarWinFade = smoothstep(110.0, 210.0, lodDist);
+                float newWallWeight = mix(1.0, 0.18, smoothstep(0.35, 0.75, abs(lodN.y)));
+                vec3 surfCol = (abs(lodN.y) < 0.5) ? mix(archWallCol, streetCol, smoothstep(260.0, 560.0, lodDist)) : streetCol;
+                // When True Night RT (pc.flags & 1024u) is active:
+                // - Solid walls/roads within BrickRadCache range rely on real 3D RT lights & shadows;
+                // - Beyond 480-1150m, render crisp anti-aliased urban light clusters (arterial street lights +
+                //   distant city sparkle) instead of either a flat orange carpet or a dead dark horizon.
+                float legacyWashKeep = 1.0;
+                vec3 farSparkleAdd = vec3(0.0);
+                if(trueNightRt)
+                {
+                    float farSprawlKeep = smoothstep(480.0, 1150.0, lodDist);
+                    ivec3 sprawlBlk = ivec3(
+                        int(floor(worldPosStable.x * 0.03125)),
+                        0,
+                        int(floor(worldPosStable.z * 0.03125)));
+                    float blkPop = lodHashU32(sprawlBlk ^ ivec3(29, 61, 107));
+                    vec2 roadCell = abs(fract(worldPosStable.xz * 0.03125) - vec2(0.5));
+                    float roadLine = max(
+                        1.0 - smoothstep(0.04, 0.18, roadCell.x),
+                        1.0 - smoothstep(0.04, 0.18, roadCell.y));
+                    float sprawlBreakup = mix(0.18, 1.0, clamp(blkPop * 0.55 + roadLine * 0.65, 0.0, 1.0));
+                    legacyWashKeep = (abs(lodN.y) >= 0.5)
+                        ? (farSprawlKeep * 0.42 * sprawlBreakup)
+                        : (farSprawlKeep * 0.24 * sprawlBreakup);
+
+                    if(farSprawlKeep > 0.01)
+                    {
+                        // 16m shimmer-free distant streetlight & intersection clusters (AA-filtered to mean beyond footprint > 10m)
+                        vec2 clPos = worldPosStable.xz * 0.0625;
+                        ivec2 clId = ivec2(floor(clPos));
+                        vec2 clFrac = fract(clPos) - vec2(0.5);
+                        float clRand = lodHashU32(ivec3(clId.x, 0, clId.y) ^ ivec3(19, 83, 151));
+                        float clActive = smoothstep(0.42, 0.88, clRand * 0.65 + roadLine * 0.45);
+                        float clDotHard = exp(-dot(clFrac, clFrac) * 14.0) * clActive;
+                        float clFilter = smoothstep(4.5, 16.0, pixelFootprintM);
+                        float clDot = mix(clDotHard, clActive * 0.34, clFilter);
+                        float sparkScale = (abs(lodN.y) >= 0.5) ? 0.28 : 0.16;
+                        farSparkleAdd = streetCol * (clDot * newCityLight * sparkScale * sprawlGain * farSprawlKeep * newNightBoost);
+                    }
+                }
+                newCity = lodLinAlb * surfCol * (newCityLight * 0.36 * sprawlGain * newWallWeight * legacyWashKeep * newNightBoost)
+                        + farSparkleAdd;
+
+                // Retire fake procedural 2D windows painted onto solid opaque walls in mid-range when True Night RT is active!
+                // Only keep ultra-subtle skyline hints beyond 550-1100m where L2/L3 bricks merge glass into solid walls.
+                float newFarWinFade = trueNightRt
+                    ? (smoothstep(550.0, 1100.0, lodDist) * 0.20)
+                    : smoothstep(110.0, 210.0, lodDist);
                 if(newFarWinFade > 0.01 && abs(lodN.y) < 0.5)
                 {
-                    float wallWinMask = step(0.42, fract(worldPosStable.y * 0.333333))
-                                      * step(0.38, fract((worldPosStable.x + worldPosStable.z) * 0.5));
-                    float wallLitThresh = (aux4 >= 8) ? 0.68 : 0.84;
-                    float wallWinOn = step(wallLitThresh, officeRand) * wallWinMask;
-                    float winBri = mix(0.72, 1.25, fract(officeRand * 7.13));
-                    float winGain = (aux4 >= 8) ? (1.35 * winBri) : (0.95 * winBri);
-                    newCity += trueLightCol * (wallWinOn * newCityLight * winGain * newFarWinFade * newNightBoost);
+                    float wallOcc = trueNightRt
+                        ? clamp(floorOccupancy * 0.65, 0.04, 0.22)
+                        : clamp(floorOccupancy * 0.72 + ((aux4 >= 8) ? 0.10 : -0.05), 0.08, 0.58);
+                    float wallSuite = mix(step(1.0 - wallOcc, suiteRand), wallOcc, suiteFilterFade);
+                    float wallWinOn = wallSuite * slabMask * mullionMask;
+                    float winBri = mix(mix(0.76, 1.16, paneRand), 0.96, mullionFilterFade) * ceilingGrad;
+                    float winGain = (aux4 >= 8) ? (0.98 * winBri) : (0.68 * winBri);
+                    newCity += archWallCol * (wallWinOn * newCityLight * winGain * newFarWinFade * newNightBoost);
                 }
             }
         }
@@ -614,7 +1039,6 @@ void main()
     }
 
     // 3) Online-trained 4-Head Neural Replacement + Daytime Urban Contrast, Shadows & Glass Reflections
-    bool isOverworld = abs(cam.weatherParams.z - 1.0) < 0.25;
     vec3 skyGi, ambBase, baseUnocc;
     lodNnAnalyticIndirect(lodN, lightDir, skyScatteringTex, (pc.flags & 1u) != 0u, skyGi, ambBase, baseUnocc);
 
@@ -686,24 +1110,41 @@ void main()
         float canyonAo = lodComputeUrbanCanyonAo(pixel, extent, lodDist, ign);
         float oldAoFactor = mix(mix(0.65, 1.0, lodSkyAo), mix(0.75, 1.0, lodSkyAo), blend);
 #if ORION_LOD_NEAR_MATCH_R8
-        float newSkyAo = mix(0.62, 1.0, lodSkyAo) * canyonAo;
+        // Restore sculpted mountain relief, crisp sky AO crevices, and cool sky-lit shadow faces
+        float newSkyAo = mix(0.38, 1.0, pow(lodSkyAo, 1.15)) * canyonAo;
         float aoRatio = mix(1.0, newSkyAo / max(oldAoFactor, 0.25), sunLitFactor);
 
         float rawSunDot = dot(lodN, sunDir0);
-        float backFaceW = smoothstep(0.20, -0.35, rawSunDot) * sunLitFactor;
-        float backDarken = mix(1.0, 0.92, backFaceW * (1.0 - 0.35 * max(lodN.y, 0.0)));
-        // 补偿 rgen_main_body 中垂直墙面 hemiLift=0.42 过暗，并去掉人为冷蓝染色
-        float wallIndirectLift = mix(1.0, mix(1.48, 1.0, clamp(lodN.y, 0.0, 1.0)), sunLitFactor);
-        L_indirect_cur *= aoRatio * backDarken * wallIndirectLift;
+        float backFaceW = smoothstep(0.22, -0.35, rawSunDot) * sunLitFactor;
+        float backDarken = mix(1.0, 0.64, backFaceW * (1.0 - 0.30 * max(lodN.y, 0.0)));
+        vec3 coolShadowTint = mix(vec3(1.0), vec3(0.82, 0.91, 1.16), backFaceW * 0.72);
+        // Keep vertical slope indirect mild (1.06 instead of 1.48) so steep faces never wash out
+        float wallIndirectLift = mix(1.0, mix(1.06, 1.0, clamp(lodN.y, 0.0, 1.0)), sunLitFactor);
+        L_indirect_cur *= aoRatio * backDarken * wallIndirectLift * coolShadowTint;
+
+        // 用真实云穹色温温和修正纯晴空瑞利蓝天间接光（权重收敛至 0.30，保留阴影冷蓝通透感）
+        if((pc.flags & 256u) != 0u && cam.cloudParams1.w >= 0.5)
+        {
+            vec3 upDir0 = normalize(mix(lodN, vec3(0.0, 1.0, 0.0), 0.70));
+            upDir0.y = max(upDir0.y, 0.25);
+            vec3 clearUp = ((pc.flags & 1u) != 0u)
+                ? max(textureLod(skyScatteringTex, skyLutDirectionToUv(upDir0), 0.0).rgb, vec3(0.01))
+                : max(skyGi, vec3(0.01));
+            vec3 cloudUp = lodSampleSkyAndCloudRefl(upDir0, clearUp, pc.flags);
+            float clearL = max(dot(clearUp, vec3(0.2126, 0.7152, 0.0722)), 0.01);
+            float cloudL = max(dot(cloudUp, vec3(0.2126, 0.7152, 0.0722)), 0.01);
+            vec3 cloudChromaRatio = clamp((cloudUp / cloudL) / max(clearUp / clearL, vec3(0.08)), vec3(0.75), vec3(1.25));
+            L_indirect_cur *= mix(vec3(1.0), cloudChromaRatio, sunLitFactor * 0.30);
+        }
 
         vec3 sunRad = lodNnDirectSunRadiance(skyTransmittanceTex, (pc.flags & 2u) != 0u);
         float sunNdotL = max(rawSunDot, 0.0);
-        vec3 directUnocc = lodAlbedo * (1.0 - f0) * sunRad * sunNdotL;
+        vec3 directUnocc = lodAlbedo * (1.0 - f0) * sunRad * sunNdotL * cam.skyParams1.x;
 
-        // 1-bounce 暖色阳光地面/街谷漫反射补光（对齐近场 RT 多跳 GI 的阴影暖度与亮度）
-        float bounceFacing = mix(0.88, 0.40, clamp(lodN.y, 0.0, 1.0));
-        vec3 warmGroundBounce = lodAlbedo * (1.0 - f0) * sunRad *
-            (max(sunDir0.y, 0.0) * 0.24 * bounceFacing * newSkyAo * sunLitFactor * mix(1.0, 0.58, blend));
+        // Subtle 1-bounce warm ground/valley fill (0.10 instead of 0.24 so shadow faces stay sculpted!)
+        float bounceFacing = mix(0.85, 0.35, clamp(lodN.y, 0.0, 1.0));
+        vec3 warmGroundBounce = lodAlbedo * (1.0 - f0) * sunRad * cam.skyParams1.x *
+            (max(sunDir0.y, 0.0) * 0.10 * bounceFacing * newSkyAo * sunLitFactor * mix(1.0, 0.58, blend));
         L_indirect_cur += warmGroundBounce;
 
         float ssSunVis = 1.0;
@@ -711,8 +1152,18 @@ void main()
         if(sunNdotL > 0.01)
         {
             float smCov = 0.0;
-            float smVis = lodSampleOrthoSunShadow(
-                worldPos, lodN, lodDist, sunDir0, ign, smCov);
+            float smVis = 1.0;
+            if((pc.flags & 512u) != 0u)
+            {
+                // Far-Field Voxel RT (Phase 1): 直接采样精确硬件光追太阳阴影图，零阴影贴图偏置/分辨率极限
+                smVis = clamp(texelFetch(lodSunShadowMap, pixel, 0).r, 0.0, 1.0);
+                smCov = 1.0;
+            }
+            else
+            {
+                smVis = lodSampleOrthoSunShadow(
+                    worldPos, lodN, lodDist, sunDir0, ign, smCov);
+            }
             float directCurLuma = dot(max(L_direct_cur, vec3(0.0)), lumaW);
             float directUnoccLuma = dot(max(directUnocc, vec3(0.0)), lumaW);
             // 正交阴影贴图覆盖区内，若 rgen 粗糙屏幕空间阴影把本应受光的屋顶/阳面误杀为 0，
@@ -743,7 +1194,33 @@ void main()
             if(ssSunVis < 0.99)
             {
                 float castShad = (1.0 - ssSunVis) * sunLitFactor;
-                L_indirect_cur *= mix(1.0, 0.94, castShad);
+                // 硬件 RT 投影区呈现自然冷蓝天光阴影，拉开明暗色温对比
+                L_indirect_cur *= mix(vec3(1.0), vec3(0.70, 0.76, 0.88), castShad);
+            }
+        }
+
+        // 实时云穹动态投影（Cloud Shadows）：强化头顶大片积云在远山与草原上投下的明暗光影节奏
+        if((pc.flags & 256u) != 0u && cam.cloudParams1.w >= 0.5 && sunDir0.y > 0.08)
+        {
+            float cloudMidY = max(cam.cloudParams0.x, 96.0) + max(cam.cloudParams0.y, 256.0) * 0.25;
+            if(worldPos.y < cloudMidY - 10.0)
+            {
+                float tCloud = (cloudMidY - worldPos.y) / max(sunDir0.y, 0.14);
+                vec3 cloudPos = worldPos + sunDir0 * min(tCloud, 4500.0);
+                vec3 camToCloud = normalize(cloudPos - camPos);
+                float elevW = smoothstep(0.03, 0.16, camToCloud.y)
+                            * (1.0 - smoothstep(2600.0, 3800.0, lodDist));
+                if(elevW > 0.005)
+                {
+                    float domeT = clamp(textureLod(cloudReflDome, lodDirToOctUv(camToCloud), 0.0).a, 0.0, 1.0);
+                    float cloudShad = mix(0.24, 1.0, smoothstep(0.14, 0.82, domeT));
+                    if(sunNdotL > 0.01)
+                    {
+                        L_direct_cur *= mix(1.0, cloudShad, elevW * sunLitFactor);
+                    }
+                    float cloudOcc = (1.0 - cloudShad) * elevW * sunLitFactor;
+                    L_indirect_cur *= mix(vec3(1.0), vec3(0.80, 0.84, 0.92), cloudOcc * 0.65);
+                }
             }
         }
 
@@ -751,8 +1228,24 @@ void main()
             ? clamp(dot(max(L_direct_cur, vec3(0.0)), lumaW) / max(dot(max(directUnocc, vec3(0.0)), lumaW), 0.012), 0.0, 1.0)
             : 0.0;
 
-        float sunKeyBoost = mix(1.0, 1.06, sunLitFactor * smoothstep(0.0, 0.35, sunNdotL));
+        float sunKeyBoost = mix(1.0, 1.24, sunLitFactor * smoothstep(0.0, 0.35, sunNdotL));
         L_direct_cur *= sunKeyBoost * mix(1.0, effPbrGain, sunLitFactor * smoothstep(0.0, 0.15, sunNdotL));
+
+        // Compensate UNORM sRGB lodAlbedo washout in daytime: restore rich linear foliage/grass/rock chroma
+        // and deep tonal anchor while keeping snow bright and seamlessly matching near-field RT!
+        float richFade = smoothstep(95.0, 220.0, lodDist) * sunLitFactor;
+        if(richFade > 0.005 && lodMatClass != 3)
+        {
+            vec3 albSafe = clamp(lodAlbedo, vec3(0.02), vec3(1.0));
+            vec3 albLin = pow(albSafe, vec3(1.55));
+            float lumaS = max(dot(albSafe, lumaW), 0.04);
+            float lumaL = max(dot(albLin, lumaW), 0.02);
+            vec3 richChroma = clamp((albLin / lumaL) / max(albSafe / lumaS, vec3(0.15)), vec3(0.72), vec3(1.42));
+            float darkAnchor = mix(0.76, 1.06, smoothstep(0.16, 0.86, lumaS));
+            vec3 toneRich = mix(vec3(1.0), richChroma * darkAnchor, richFade);
+            L_direct_cur *= toneRich;
+            L_indirect_cur *= toneRich;
+        }
 #else
         float newSkyAo = mix(0.30, 1.0, pow(lodSkyAo, 1.25)) * canyonAo;
         float aoRatio = mix(1.0, newSkyAo / max(oldAoFactor, 0.25), sunLitFactor);
@@ -791,7 +1284,7 @@ void main()
         }
 
         vec3 sunRad = lodNnDirectSunRadiance(skyTransmittanceTex, (pc.flags & 2u) != 0u);
-        vec3 directUnocc = lodAlbedo * 0.96 * sunRad * sunNdotL;
+        vec3 directUnocc = lodAlbedo * 0.96 * sunRad * sunNdotL * cam.skyParams1.x;
         float sunVisFinal = (sunNdotL > 0.01)
             ? clamp(dot(max(L_direct_cur, vec3(0.0)), lumaW) / max(dot(max(directUnocc, vec3(0.0)), lumaW), 0.012), 0.0, 1.0)
             : 0.0;
@@ -803,7 +1296,9 @@ void main()
         vec3 viewDir = normalize(-rayDir);
         float NdotV = max(dot(lodN, viewDir), 0.02);
 
-        if((lodMatClass == 0 || lodMatClass == 2) && sunNdotL > 0.01 && sunVisFinal > 0.02)
+        // Opaque terrain already includes lodBsdf.specular in rgen_main_body.
+        // Keep the additional grazing sheen only for foliage.
+        if(lodMatClass == 2 && sunNdotL > 0.01 && sunVisFinal > 0.02)
         {
             vec3 H = normalize(viewDir + sunDir0);
             float NdotH = clamp(dot(lodN, H), 0.0, 1.0);
@@ -922,7 +1417,7 @@ void main()
         if(sunNdotL > 0.01)
         {
             vec3 sunRad = lodNnDirectSunRadiance(skyTransmittanceTex, (pc.flags & 2u) != 0u);
-            vec3 directUnocc = lodAlbedo * 0.96 * sunRad * sunNdotL;
+            vec3 directUnocc = lodAlbedo * 0.96 * sunRad * sunNdotL * cam.skyParams1.x;
             float directUnoccLuma = dot(max(directUnocc, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
             float directEstLuma = dot(max(L_direct_est, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
             float sunVisEst = clamp(directEstLuma / max(directUnoccLuma, 0.015), 0.0, 1.0);
@@ -962,12 +1457,73 @@ void main()
         modified = true;
     }
 
+    // 3d) Fallback Nighttime Urban Ambient Bounce (ONLY when True Night RT pass is inactive;
+    // when (pc.flags & 1024u) != 0u, orion_lod_night_rt.comp supplies real ReSTIR DI + RT reflections!)
+    if(nightFactor > 0.01 && urbanDensity > 0.01 && (pc.flags & 1024u) == 0u)
+    {
+        float groundWeight = mix(0.70, 1.25, smoothstep(0.30, 0.80, abs(lodN.y)));
+        float altWeight = mix(0.45, 1.0, smoothstep(220.0, 75.0, worldPos.y));
+        vec3 urbanBounce = max(lodAlbedo, vec3(0.08)) * vec3(1.00, 0.62, 0.28)
+            * (0.018 * urbanDensity * nightFactor * groundWeight * altWeight * mix(0.45, 1.0, lodSkyAo));
+        L_surf_base += urbanBounce;
+        if(lodMatClass == 3)
+        {
+            float gNdotVNight = clamp(dot(lodN, normalize(-rayDir)), 0.02, 1.0);
+            float gf1N = 1.0 - gNdotVNight;
+            float gf2N = gf1N * gf1N;
+            float glassNightF = clamp(0.06 + 0.94 * gf2N * gf2N * gf1N, 0.06, 0.78);
+            L_surf_base += vec3(0.020, 0.013, 0.008) * (glassNightF * urbanDensity * nightFactor);
+        }
+        modified = true;
+    }
+
     L_surf = max(L_surf_base + pendingNewCity, vec3(0.0));
 
     vec3 finalOutRgb = L_out.rgb;
-    if(modified)
+    float maxDistHor = max(pc.maxLodDist, 512.0);
+    float horFade = smoothstep(maxDistHor * 0.72, maxDistHor * 0.99, lodDist);
+    bool addNightHaze = (nightFactor > 0.01 && urbanDensity > 0.01);
+    float dayBlueFade = (isOverworld && realSunY > 0.01 && lodDist > 260.0)
+        ? smoothstep(0.01, 0.12, realSunY)
+        : 0.0;
+    if(modified || horFade > 0.002 || addNightHaze || dayBlueFade > 0.005)
     {
-        vec3 L_out_new = L_surf * apT + apInscatter;
+        vec3 L_out_new = modified ? (L_surf * apT + apInscatter) : L_out.rgb;
+        if(dayBlueFade > 0.005)
+        {
+            // Crisp alpine Rayleigh blue aerial depth: separates near/mid/far ridges with clean sky scattering
+            // (valleys get softer mist, high snow peaks stay clearer, never muddy grey-white!)
+            vec3 skyDepthDir = normalize(vec3(rayDir.x, max(rayDir.y, 0.075), rayDir.z));
+            vec3 clearDepthSky = ((pc.flags & 1u) != 0u)
+                ? max(textureLod(skyScatteringTex, skyLutDirectionToUv(skyDepthDir), 0.0).rgb, vec3(0.02))
+                : lodNnSkyEnvProxy(lightDir, skyScatteringTex, false);
+            float skyL = max(dot(clearDepthSky, vec3(0.2126, 0.7152, 0.0722)), 0.04);
+            // Gently purify horizon scatter toward crisp sky-blue instead of washed grey
+            vec3 alpineScatter = mix(clearDepthSky, vec3(0.54, 0.76, 1.08) * skyL, 0.34);
+            float altDecay = exp(-max(worldPos.y - 64.0, 0.0) * 0.0045);
+            float blueHaze = (1.0 - exp(-max(lodDist - 260.0, 0.0) * (0.00028 * mix(0.55, 1.15, altDecay))))
+                           * 0.56 * dayBlueFade;
+            L_out_new = mix(L_out_new, alpineScatter, clamp(blueHaze, 0.0, 0.62));
+        }
+        if(addNightHaze)
+        {
+            float nightHazeDist = 1.0 - exp(-lodDist * 0.00058);
+            float nightHazeAlt = smoothstep(320.0, 40.0, worldPos.y);
+            L_out_new += vec3(0.024, 0.0125, 0.0058) * (nightHazeDist * nightHazeAlt * urbanDensity * nightFactor);
+        }
+        if(horFade > 0.002)
+        {
+            // Sample clean horizon scattering above the dark octahedral equator band to eliminate hard dark horizon stripe
+            vec3 horDir = normalize(vec3(rayDir.x, max(rayDir.y, 0.045), rayDir.z));
+            vec3 horSky = lodSampleSkyAndCloudRefl(
+                horDir, lodNnSkyEnvProxy(lightDir, skyScatteringTex, (pc.flags & 1u) != 0u), pc.flags);
+            if(addNightHaze)
+            {
+                horSky += vec3(0.024, 0.0125, 0.0058)
+                        * (urbanDensity * nightFactor * exp(-max(rayDir.y, 0.0) * 11.5));
+            }
+            L_out_new = mix(L_out_new, horSky, horFade);
+        }
         if(!any(isnan(L_out_new)) && !any(isinf(L_out_new)))
         {
             imageStore(rtOutputImage, pixel, vec4(L_out_new, L_out.a));
@@ -976,11 +1532,13 @@ void main()
     }
 
     // Purify DLSS-RR guides on LOD pixels: match aerial haze attenuation, lift emissive/lit-window albedo
-    // to prevent demodulation ghosting, and clamp glass roughness above rr_guide_relax virtual-MV cutoff.
+    // to prevent demodulation ghosting (M2 >= 0.5 clamp on bright outputs), and clamp glass roughness.
     vec3 guideAlb = mix(vec3(0.55), lodAlbedo, apT);
-    if(lodAux > 0.03)
+    float maxFinalL = max(finalOutRgb.r, max(finalOutRgb.g, finalOutRgb.b));
+    if(lodAux > 0.03 || maxFinalL > 0.5)
     {
         guideAlb = max(guideAlb, min(max(finalOutRgb, vec3(0.0)) * 0.25, vec3(0.85)));
+        if(maxFinalL > 0.5) guideAlb = max(guideAlb, vec3(0.5));
     }
     imageStore(diffuseAlbedoImage, pixel, vec4(guideAlb, diffAlbRaw.a));
 

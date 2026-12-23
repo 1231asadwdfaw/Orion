@@ -188,7 +188,7 @@ public final class RTXSettingsConfig {
         // Missing/invalid old-save key defaults to the endpoint-preserving curve.
         private static int postContrastCurve = 1;
 
-        public static final SunVisualSettings DEFAULT_SUN_VISUAL_SETTINGS = new SunVisualSettings(1.15f, 1.75f);
+        public static final SunVisualSettings DEFAULT_SUN_VISUAL_SETTINGS = new SunVisualSettings(1.15f, 1.75f, SolarPreset.EQUATOR, 1.0f);
 
         private static SunVisualSettings sunVisualSettings = DEFAULT_SUN_VISUAL_SETTINGS;
 
@@ -607,64 +607,6 @@ public final class RTXSettingsConfig {
         // 全是死的。C++ 侧对应 lane 已常量化写 0
         // （cpp/backend/Settings.cpp），atomic 与 JNI 写入已删。
         // 旧存档里的同名 key 会被 Gson 直接忽略（未知字段）。
-
-        // 平面云。9 个分量对应 CameraUBO.highCloudParams
-        // 的前 9 个 lane（偏移 944）与 high_cloud_field.glsl 末尾的 sampleHighCloud()。
-        // toParamArray() 是唯一下发入口（JNI setPlaneCloudParams）。
-        // 0 启用（0/1）
-        // 1 高度偏移（距体积云顶，格；可为负 —— 把平面云压进体积云里做 A/B）
-        // 2 尺度（云团大小倍率）
-        // 3 速度（风场速度倍率）
-        // 4 密度（不透明度曲线斜率）
-        // 5 覆盖率（0–1）
-        // 6 八度数（1–8）
-        // 7 淡出距离（格）
-        // 8 亮度
-        // 出厂值取自 CloudSettings.glsl 的出厂档（SCALE 1.0 / SPEED 1.0 /
-        // DENSITY 4.0 / AMOUNT 0.45 / OCTAVES 5 / FADE 100000），高度改成"距体积云顶
-        // +6000 格"以对齐绝对高度 10000。
-        // ⚠ 观感**没有在游戏里验证过** —— 移植后的首次出厂，请以实机为准。
-        public record PlaneCloudSettings(
-                        boolean enabled,
-                        float heightOffset,
-                        float scale,
-                        float speed,
-                        float density,
-                        float coverage,
-                        int octaves,
-                        float fadeDistance,
-                        float brightness) {
-                public PlaneCloudSettings {
-                        if (!Float.isFinite(heightOffset) || heightOffset < -20000 || heightOffset > 200000 ||
-                                        !Float.isFinite(scale) || scale < 0.01f || scale > 20 ||
-                                        !Float.isFinite(speed) || speed < 0 || speed > 20 ||
-                                        !Float.isFinite(density) || density < 0 || density > 100 ||
-                                        !Float.isFinite(coverage) || coverage < 0 || coverage > 1 ||
-                                        octaves < 1 || octaves > 8 ||
-                                        !Float.isFinite(fadeDistance) || fadeDistance < 1000 || fadeDistance > 300000 ||
-                                        !Float.isFinite(brightness) || brightness < 0 || brightness > 6)
-                                throw new IllegalArgumentException("Invalid plane cloud settings");
-                }
-
-                public float[] toParamArray() {
-                        return new float[] {
-                                        enabled ? 1.0f : 0.0f,
-                                        heightOffset, scale, speed, density, coverage,
-                                        octaves, fadeDistance, brightness };
-                }
-        }
-
-        private static PlaneCloudSettings planeCloudSettings = new PlaneCloudSettings(
-                        false, 6800.0f, 1.68f, 0.8f, 1.3000001f, 0.48f, 5, 85000.0f, 2.0f);
-
-        public static synchronized PlaneCloudSettings getPlaneCloudSettings() {
-                return planeCloudSettings;
-        }
-
-        public static synchronized void setPlaneCloudSettings(PlaneCloudSettings settings) {
-                planeCloudSettings = java.util.Objects.requireNonNull(settings);
-                markDirty();
-        }
 
         // 参考重构（2026-10-02）云底软化（形状）+ 两级步进阈值。与
         // HPVolumeCloud 的 _HP_BottomSmoothHeight / _HP_BottomSmoothPow 同义，
@@ -1577,7 +1519,7 @@ public final class RTXSettingsConfig {
                         // 宿主 FFT 时钟的推进速率、以及旧解析波路径的 waterStyleParams1.x，
                         // 三处共用同一个数才不会出现"纹理在动、波峰不动"的错位。
                         float windSpeed,
-                        // 2026-12-14「波面模式」：0=经典原版, 1=静湖微风, 2=物理海谱(JONSWAP/TMA), 3=丝绸流动
+                        // Reserved by the native FFT interface. Use the current spectrum (0).
                         int waveShape) {
                 public WaterFftSettings {
                         if (!Float.isFinite(amplitude) || amplitude < 0 || amplitude > 3 ||
@@ -1650,6 +1592,8 @@ public final class RTXSettingsConfig {
         // saturation 饱和度（出厂 1.08）
         // gamma 显示 gamma（出厂 2.2）
         // rrFarCloudDistance 远云 RR guide 补写距离（格 = 米；0 = 关闭，出厂 4000）
+        public static final int MAX_MIRROR_BOUNCES = 32;
+
         public record PostProcessingSettings(
                         int tonemapMode,
                         float exposureStrength,
@@ -1667,7 +1611,7 @@ public final class RTXSettingsConfig {
                                         !Float.isFinite(contrast) || contrast < 0.5f || contrast > 2 ||
                                         !Float.isFinite(saturation) || saturation < 0 || saturation > 2 ||
                                         !Float.isFinite(gamma) || gamma < 1.6f || gamma > 2.8f ||
-                                        mirrorBounceCount < 1 || mirrorBounceCount > 8 ||
+                                        mirrorBounceCount < 1 || mirrorBounceCount > MAX_MIRROR_BOUNCES ||
                                         tlasCullDistance < 0 || tlasCullDistance > 512 ||
                                         tlasFrustumCullMargin < 0 || tlasFrustumCullMargin > 256 ||
                                         rrFarCloudDistance < 0 || rrFarCloudDistance > 20000)
@@ -1739,49 +1683,21 @@ public final class RTXSettingsConfig {
                 markDirty();
         }
 
-        // 2026-10-15 **ROUTE C**（陡剖面波列 + 逐层黄金角方位旋转，唯一自然波后端）
-        // 波面后端（复用退役的 CameraUBO.waterWaveShapeParams，偏移 1248，closest-hit / rgen 读）。
-        // 实现见 cpp/shaders/water_wave_field.glsl 的 waterDirRotWaveSlopeCapped；
-        // 同日"退役旧后端"重构后，WATER_WAVES_{DIRROT,GUNNELL,FBM,AFL,NOISE,SEASCAPE}
-        // 的 #if 天梯已整体删除，只剩 ROUTE C 一条 ⇒ 本组旋钮直接驱动它。
-        // 四个字段名沿用 ROUTE A 时代（**改动的是语义不是名字**：改名会让"只换 jar 不换
-        // DLL"或反之在 JNI 解析符号时失败、整个模组启动即崩）。新语义：
-        // wavelength → 最长波长 λmax（格，2..8；波长在 [λmax/band, λmax] 上对数均匀随机）
-        // warp → 域扭曲 drag（0..1.5；把每根波的位置沿已有波推歪 = 消重复的主杠杆；
-        // 2026-10-15 下限 0.6→0，0 = 关掉域扭曲回到规则波列）
-        // octaves → 波数 count（1..12；彼此独立的波列根数 = 成本旋钮，每根 5 次 SFU）
-        // waves → 波长带宽 band（5..10；= λmax/λmin，越大频段越宽 = 越碎）
-        // 其余波形旋钮复用「海浪」一组：海浪强度（= 幅度，0 = 关）/ 浪速 / 海浪风向 /
-        // 波峰锐化（→ 整数 SteepSine 指数 S = 1..4）。
-        //
-        // 2026-10-20 死设置移除：2026-10-17 把可见水面定档 FFT 涌浪、ROUTE C
-        // （waterDirRotWaveSlopeCapped）整块 `#if 0` 屏蔽后，本组只剩「最长波长」「波数」
-        // 两项还有编译端读它 —— 走的是**无描述符消费者**（volumetric_light.comp 的水下
-        // 波闪）的解析细波层。另两项（域扭曲 drag / 波长带宽 band）只存在于
-        // 那段 `#if 0` 里 ⇒ GUI 拖了没有任何后果，按"死入口"删除（同 2026-10-17 删
-        // 「浪速/海浪风向/涌浪强度」）。
-        // ⚠ 删的是**入口与持久化**，不是 wire 契约：toParamArray() 仍发 4 个量，index 1/3
-        // 填 ROUTE C 的出厂常数（0.90 / 8.0）。这样宿主 setter 与 waterWaveShapeParams
-        // 的四个 lane 一字不用改，将来放开那段 `#if 0` 复活 ROUTE C 时也不会读到 0。
-        public record WaterWaveAflSettings(
-                        float wavelength,
-                        float octaves) {
+        // Keep the four-float JNI layout. Native lane W clamps to [1,12].
+        public record WaterWaveAflSettings(float spacing, float foam, float spray) {
                 public WaterWaveAflSettings {
-                        if (!Float.isFinite(wavelength) || wavelength < 2 || wavelength > 8 ||
-                                        !Float.isFinite(octaves) || octaves < 1 || octaves > 12)
-                                throw new IllegalArgumentException("Invalid water wave dirrot settings");
+                        if (!Float.isFinite(spacing) || spacing < 0.4f || spacing > 1.4f ||
+                                        !Float.isFinite(foam) || foam < 0 || foam > 1.5f ||
+                                        !Float.isFinite(spray) || spray < 0 || spray > 2)
+                                throw new IllegalArgumentException("Invalid surface wave settings");
                 }
 
                 public float[] toParamArray() {
-                        return new float[] { wavelength, kRETIRED_DRAG, octaves, kRETIRED_BAND };
+                        return new float[] { 5.7f * spacing, foam, 1.5f, 1.0f + 5.0f * spray };
                 }
-
-                public static final float kRETIRED_DRAG = 0.90f;
-                public static final float kRETIRED_BAND = 8.0f;
         }
 
-        private static WaterWaveAflSettings waterWaveAflSettings = new WaterWaveAflSettings(
-                        5.7000003f, 1.5f);
+        private static WaterWaveAflSettings waterWaveAflSettings = new WaterWaveAflSettings(1, 1, 1);
 
         public static synchronized WaterWaveAflSettings getWaterWaveAflSettings() {
                 return waterWaveAflSettings;
@@ -1947,7 +1863,6 @@ public final class RTXSettingsConfig {
 
         private static float fogNeuralMsStrength = 1.5f;
 
-        private static float cirrusHaloStrength = 0.9f;
 
         private static float cloudVirgaStrength = 2.0f;
 
@@ -1979,7 +1894,6 @@ public final class RTXSettingsConfig {
 
         private static float cloudConvectionSpeed = 1.6f;
 
-        private static float cirrusMorphMix = 1.0f;
 
         private static int cloudTemporalMode = 2;
 
@@ -1989,13 +1903,9 @@ public final class RTXSettingsConfig {
 
         private static float cloudCurvature = 10.0f;
 
-        private static float cloudLayer2Coverage = 0.0f;
 
-        private static float cloudLayer2Density = 0.45f;
 
-        private static float cloudLayer2StartH = 0.85f;
 
-        private static float cloudLayer2Scale = 1.05f;
 
         private static float cloudBacklitSilverLining = 2.0f;
 
@@ -2017,7 +1927,7 @@ public final class RTXSettingsConfig {
         private static int sunMarchFarDistance = 128;
 
         public static final PerformanceSettings DEFAULT_PERFORMANCE_SETTINGS = new PerformanceSettings(5, 0, 8, 1, 16, 1,
-                        1, 16, 8, 256, 1.0f, 1);
+                        1, 16, 1, 256, 1.0f, 1);
 
         private static PerformanceSettings performanceSettings = DEFAULT_PERFORMANCE_SETTINGS;
 
@@ -2284,20 +2194,6 @@ public final class RTXSettingsConfig {
                 }
         }
 
-        public static synchronized float getCirrusHaloStrength() {
-                return cirrusHaloStrength;
-        }
-
-        public static synchronized void setCirrusHaloStrength(float value) {
-                final float clamped = Float.isFinite(value)
-                                ? Math.max(0.0f, Math.min(2.0f, value))
-                                : 0.9f;
-                if (Float.compare(cirrusHaloStrength, clamped) != 0) {
-                        cirrusHaloStrength = clamped;
-                        markDirty();
-                }
-        }
-
         public static synchronized float getCloudVirgaStrength() {
                 return cloudVirgaStrength;
         }
@@ -2503,20 +2399,6 @@ public final class RTXSettingsConfig {
                 }
         }
 
-        public static synchronized float getCirrusMorphMix() {
-                return cirrusMorphMix;
-        }
-
-        public static synchronized void setCirrusMorphMix(float value) {
-                final float clamped = Float.isFinite(value)
-                                ? Math.max(0.0f, Math.min(1.0f, value))
-                                : 1.0f;
-                if (Float.compare(cirrusMorphMix, clamped) != 0) {
-                        cirrusMorphMix = clamped;
-                        markDirty();
-                }
-        }
-
         public static synchronized int getCloudTemporalMode() {
                 return cloudTemporalMode;
         }
@@ -2553,10 +2435,6 @@ public final class RTXSettingsConfig {
                 }
         }
 
-        public static synchronized float getCloudLayer2Coverage() {
-                return cloudLayer2Coverage;
-        }
-
         public static synchronized float getCloudBacklitSilverLining() {
                 return cloudBacklitSilverLining;
         }
@@ -2565,50 +2443,6 @@ public final class RTXSettingsConfig {
                 final float clamped = Math.max(0.0f, Math.min(2.0f, Float.isFinite(value) ? value : 2.0f));
                 if (Float.compare(cloudBacklitSilverLining, clamped) != 0) {
                         cloudBacklitSilverLining = clamped;
-                        markDirty();
-                }
-        }
-
-        public static synchronized void setCloudLayer2Coverage(float value) {
-                final float clamped = Math.max(0.0f, Math.min(1.5f, Float.isFinite(value) ? value : 0.0f));
-                if (Float.compare(cloudLayer2Coverage, clamped) != 0) {
-                        cloudLayer2Coverage = clamped;
-                        markDirty();
-                }
-        }
-
-        public static synchronized float getCloudLayer2Density() {
-                return cloudLayer2Density;
-        }
-
-        public static synchronized void setCloudLayer2Density(float value) {
-                final float clamped = Math.max(0.10f, Math.min(2.0f, Float.isFinite(value) ? value : 0.45f));
-                if (Float.compare(cloudLayer2Density, clamped) != 0) {
-                        cloudLayer2Density = clamped;
-                        markDirty();
-                }
-        }
-
-        public static synchronized float getCloudLayer2StartH() {
-                return cloudLayer2StartH;
-        }
-
-        public static synchronized void setCloudLayer2StartH(float value) {
-                final float clamped = Math.max(0.55f, Math.min(0.85f, Float.isFinite(value) ? value : 0.85f));
-                if (Float.compare(cloudLayer2StartH, clamped) != 0) {
-                        cloudLayer2StartH = clamped;
-                        markDirty();
-                }
-        }
-
-        public static synchronized float getCloudLayer2Scale() {
-                return cloudLayer2Scale;
-        }
-
-        public static synchronized void setCloudLayer2Scale(float value) {
-                final float clamped = Math.max(0.40f, Math.min(2.50f, Float.isFinite(value) ? value : 1.05f));
-                if (Float.compare(cloudLayer2Scale, clamped) != 0) {
-                        cloudLayer2Scale = clamped;
                         markDirty();
                 }
         }
@@ -4028,7 +3862,6 @@ public final class RTXSettingsConfig {
 
                                 fogNeuralMsStrength = 1.5f;
 
-                                cirrusHaloStrength = 0.9f;
 
                                 cloudVirgaStrength = 2.0f;
 
@@ -4060,7 +3893,6 @@ public final class RTXSettingsConfig {
 
                                 cloudConvectionSpeed = 1.6f;
 
-                                cirrusMorphMix = 1.0f;
 
                                 cloudTemporalMode = 2;
 
@@ -4070,13 +3902,9 @@ public final class RTXSettingsConfig {
 
                                 cloudCurvature = 10.0f;
 
-                                cloudLayer2Coverage = 0.0f;
 
-                                cloudLayer2Density = 0.45f;
 
-                                cloudLayer2StartH = 0.85f;
 
-                                cloudLayer2Scale = 1.05f;
 
                                 cloudBacklitSilverLining = 2.0f;
 
@@ -4336,7 +4164,10 @@ public final class RTXSettingsConfig {
                                                         DEFAULT_SUN_VISUAL_SETTINGS.diskLuminance(), 0.0f, 8.0f, 0.01f),
                                         validCloudSetting(data.sunAngularDiameterDegrees,
                                                         DEFAULT_SUN_VISUAL_SETTINGS.angularDiameterDegrees(), 0.10f,
-                                                        2.00f, 0.01f));
+                                                        2.00f, 0.01f),
+                                        data.solarPreset != null ? data.solarPreset : DEFAULT_SUN_VISUAL_SETTINGS.preset(),
+                                        validCloudSetting(data.sunDiffuseStrength,
+                                                        DEFAULT_SUN_VISUAL_SETTINGS.diffuseStrength(), 0.0f, 4.0f, 0.05f));
 
                         physicalAtmosphereSettings = new PhysicalAtmosphereSettings(
                                         validCloudSetting(data.atmoRayleighScale,
@@ -4402,18 +4233,6 @@ public final class RTXSettingsConfig {
                                         0.05f);
 
                         if (data.cloudModelVersion != null && data.cloudModelVersion == CLOUD_MODEL_VERSION) {
-                                planeCloudSettings = new PlaneCloudSettings(
-                                                data.planeCloudEnabled != null && data.planeCloudEnabled,
-                                                validCloudSetting(data.planeCloudHeightOffset, 6800.0f, -20000, 200000,
-                                                                100.0f),
-                                                validCloudSetting(data.planeCloudScale, 1.68f, 0.01f, 20, 0.01f),
-                                                validCloudSetting(data.planeCloudSpeed, 0.8f, 0, 20, 0.05f),
-                                                validCloudSetting(data.planeCloudDensity, 1.3000001f, 0, 100, 0.1f),
-                                                validCloudSetting(data.planeCloudCoverage, 0.48f, 0, 1, 0.01f),
-                                                Math.round(validCloudSetting(data.planeCloudOctaves, 5.0f, 1, 8, 1.0f)),
-                                                validCloudSetting(data.planeCloudFadeDistance, 85000.0f, 1000, 300000,
-                                                                1000.0f),
-                                                validCloudSetting(data.planeCloudBrightness, 2.0f, 0, 6, 0.05f));
                                 cloudHpSettings = CloudHpSettings.sanitized(data.cloudHp);
                                 colorGradeSettings = ColorGradeSettings.sanitized(data.colorGrade);
                                 cloudMsSettings = new CloudMsSettings(
@@ -4528,9 +4347,6 @@ public final class RTXSettingsConfig {
                                                                 cloudAerialSettings.groundAerialStrength(),
                                                                 cloudAerialSettings.groundAerialOcclusion());
                                         }
-                                        planeCloudSettings = new PlaneCloudSettings(
-                                                        false, 6800.0f, 1.68f, 0.8f, 1.3000001f, 0.48f, 5, 85000.0f,
-                                                        2.0f);
                                         if (ueCloud[0] < 3.0f) {
                                                 ueCloud[0] = 3.0f;
                                         }
@@ -4597,20 +4413,21 @@ public final class RTXSettingsConfig {
                                                 validCloudSetting(data.waterWaveCrestSharpness, 2.0f, 0, 2, 0.05f),
                                                 validCloudSetting(data.waterWaveWarpStrength, 2.0f, 0, 2, 0.05f));
                                 waterWaveAflSettings = new WaterWaveAflSettings(
-                                                validCloudSetting(data.waterWaveAflScale, 5.7000003f, 2, 8, 0.1f),
-                                                // 2026-11-13 审计 ③：默认 12 一直被 JNI 钳成 1.5，这里直接写真实语义值。
-                                                validCloudSetting(data.waterWaveAflLayers, 1.5f, 0.0f, 1.5f, 0.05f));
+                                                validCloudSetting(data.waterSwellSpacing, 1, 0.4f, 1.4f, 0.05f),
+                                                validCloudSetting(data.waterFoamAmount, 1, 0, 1.5f, 0.05f),
+                                                validCloudSetting(data.waterCrestSpray, 1, 0, 2, 0.05f));
+                                // Migrate a disabled legacy amplitude to the visible toggle.
+                                float oldAmplitude = validCloudSetting(data.waterFftAmplitude, 0.5f, 0, 3, 0.05f);
                                 waterFftSettings = new WaterFftSettings(
-                                                data.waterFftEnabled == null || data.waterFftEnabled,
-                                                validCloudSetting(data.waterFftAmplitude, 0.5f, 0, 3, 0.05f),
+                                                (data.waterFftEnabled == null || data.waterFftEnabled) && oldAmplitude > 0,
+                                                oldAmplitude > 0 ? oldAmplitude : 0.5f,
                                                 validCloudSetting(data.waterFftChoppiness, 3.0f, 0, 3, 0.05f),
                                                 validCloudSetting(data.waterFftTilePeriod, 36.0f, 2, 128, 1.0f),
                                                 validCloudSetting(data.waterFftDetail, 0.3f, 0, 3, 0.05f),
                                                 validCloudSetting(data.waterFftSwellWeight, 2.0f, 0.02f, 2.0f, 0.05f),
                                                 validCloudSetting(data.waterFftDetailWeight, 3.0f, 0.02f, 3.0f, 0.05f),
-                                                validCloudSetting(data.waterFftWindSpeed, 2.0f, 0.5f, 14.0f, 0.5f),
-                                                data.waterFftWaveShape == null ? 0
-                                                                : Math.max(0, Math.min(3, data.waterFftWaveShape)));
+                                                Math.min(3.2f, validCloudSetting(data.waterFftWindSpeed, 2.0f, 0.5f, 14.0f, 0.1f)),
+                                                0);
                                 windSettings = new WindSettings(
                                                 validCloudSetting(data.windAngleDeg, 30.5f, 0f, 360f, 0.5f),
                                                 validCloudSetting(data.windStrength, 1.0f, 0f, 2f, 0.05f),
@@ -4623,7 +4440,7 @@ public final class RTXSettingsConfig {
                                                 validCloudSetting(data.postSaturation, 1.0f, 0, 2, 0.05f),
                                                 validCloudSetting(data.postGamma, 2.2f, 1.6f, 2.8f, 0.02f),
                                                 data.postMirrorBounceCount == null ? 2
-                                                                : Math.max(1, Math.min(8, data.postMirrorBounceCount)),
+                                                                : Math.max(1, Math.min(MAX_MIRROR_BOUNCES, data.postMirrorBounceCount)),
                                                 data.postTlasCullDistance == null ? 0
                                                                 : Math.max(0, Math.min(512, data.postTlasCullDistance)),
                                                 data.postTlasFrustumCullMargin == null ? 64
@@ -4824,10 +4641,6 @@ public final class RTXSettingsConfig {
                                                         ? 1.5f
                                                         : Math.max(0.0f, Math.min(1.5f, data.fogNeuralMsStrength));
 
-                        cirrusHaloStrength = (data.cirrusHaloStrength == null ||
-                                        !Float.isFinite(data.cirrusHaloStrength))
-                                                        ? 0.9f
-                                                        : Math.max(0.0f, Math.min(2.0f, data.cirrusHaloStrength));
 
                         cloudVirgaStrength = (data.cloudVirgaStrength == null ||
                                         !Float.isFinite(data.cloudVirgaStrength))
@@ -4901,10 +4714,6 @@ public final class RTXSettingsConfig {
                                                         ? 1.6f
                                                         : Math.max(0.0f, Math.min(3.0f, data.cloudConvectionSpeed));
 
-                        cirrusMorphMix = (data.cirrusMorphMix == null ||
-                                        !Float.isFinite(data.cirrusMorphMix))
-                                                        ? 1.0f
-                                                        : Math.max(0.0f, Math.min(1.0f, data.cirrusMorphMix));
 
                         cloudTemporalMode = data.cloudTemporalMode == null
                                         ? 2
@@ -4925,30 +4734,14 @@ public final class RTXSettingsConfig {
                                                         ? 10.0f
                                                         : Math.max(1.0f, Math.min(12.0f, data.cloudCurvature));
 
-                        cloudLayer2Coverage = (data.cloudLayer2Coverage == null ||
-                                        !Float.isFinite(data.cloudLayer2Coverage))
-                                                        ? 0.0f
-                                                        : Math.max(0.0f, Math.min(1.5f, data.cloudLayer2Coverage));
 
                         cloudBacklitSilverLining = (data.cloudBacklitSilverLining == null ||
                                         !Float.isFinite(data.cloudBacklitSilverLining))
                                                         ? 2.0f
                                                         : Math.max(0.0f, Math.min(2.0f, data.cloudBacklitSilverLining));
 
-                        cloudLayer2Density = (data.cloudLayer2Density == null ||
-                                        !Float.isFinite(data.cloudLayer2Density))
-                                                        ? 0.45f
-                                                        : Math.max(0.10f, Math.min(2.0f, data.cloudLayer2Density));
 
-                        cloudLayer2StartH = (data.cloudLayer2StartH == null ||
-                                        !Float.isFinite(data.cloudLayer2StartH))
-                                                        ? 0.85f
-                                                        : Math.max(0.55f, Math.min(0.85f, data.cloudLayer2StartH));
 
-                        cloudLayer2Scale = (data.cloudLayer2Scale == null ||
-                                        !Float.isFinite(data.cloudLayer2Scale))
-                                                        ? 1.05f
-                                                        : Math.max(0.40f, Math.min(2.50f, data.cloudLayer2Scale));
 
                         cloudOnlineResidual = (data.cloudOnlineResidual == null ||
                                         !Float.isFinite(data.cloudOnlineResidual))
@@ -4995,7 +4788,7 @@ public final class RTXSettingsConfig {
                                         validSetting(data.localLightAreaSamples, 1, 1, 2),
                                         validSetting(data.waterReflectionInterval, 1, 0, 4),
                                         validSetting(data.glossyFullDistance, 16, 16, 96),
-                                        validSetting(data.dynamicRtasInterval, 8, 1, 8),
+                                        validSetting(data.dynamicRtasInterval, DEFAULT_PERFORMANCE_SETTINGS.dynamicRtasInterval(), 1, 8),
                                         validSetting(data.maxRtParticles, 256, 0, 256),
                                         validCloudSetting(data.rtSpp, 1.0f, 0.5f, 4.0f, 0.5f),
                                         validSetting(data.volumetricRestir, 1, 0, 1));
@@ -5141,7 +4934,6 @@ public final class RTXSettingsConfig {
 
                         fogNeuralMsStrength = 1.5f;
 
-                        cirrusHaloStrength = 0.9f;
 
                         cloudVirgaStrength = 2.0f;
 
@@ -5169,7 +4961,6 @@ public final class RTXSettingsConfig {
 
                         cloudConvectionSpeed = 1.6f;
 
-                        cirrusMorphMix = 1.0f;
 
                         cloudTemporalMode = 2;
 
@@ -5370,6 +5161,8 @@ public final class RTXSettingsConfig {
 
                         data.sunDiskLuminance = sunVisualSettings.diskLuminance();
                         data.sunAngularDiameterDegrees = sunVisualSettings.angularDiameterDegrees();
+                        data.solarPreset = sunVisualSettings.preset();
+                        data.sunDiffuseStrength = sunVisualSettings.diffuseStrength();
 
                         data.atmoRayleighScale = physicalAtmosphereSettings.rayleighScale();
                         data.atmoMieDensityScale = physicalAtmosphereSettings.mieDensityScale();
@@ -5397,15 +5190,6 @@ public final class RTXSettingsConfig {
                         data.cloudModelVersion = CLOUD_MODEL_VERSION;
                         data.waterWaveVersion = WATER_WAVE_VERSION;
                         data.exposureCalibrationVersion = EXPOSURE_CALIBRATION_VERSION;
-                        data.planeCloudEnabled = planeCloudSettings.enabled();
-                        data.planeCloudHeightOffset = planeCloudSettings.heightOffset();
-                        data.planeCloudScale = planeCloudSettings.scale();
-                        data.planeCloudSpeed = planeCloudSettings.speed();
-                        data.planeCloudDensity = planeCloudSettings.density();
-                        data.planeCloudCoverage = planeCloudSettings.coverage();
-                        data.planeCloudOctaves = (float) planeCloudSettings.octaves();
-                        data.planeCloudFadeDistance = planeCloudSettings.fadeDistance();
-                        data.planeCloudBrightness = planeCloudSettings.brightness();
                         data.cloudHp = cloudHpSettings.toParamArray();
                         data.colorGrade = colorGradeSettings.toParamArray();
                         data.cloudPhiIntensity = cloudMsSettings.phiIntensity();
@@ -5507,8 +5291,9 @@ public final class RTXSettingsConfig {
                         data.waterWaveDirection = waterWaveShapeSettings.directionDegrees();
                         data.waterWaveCrestSharpness = waterWaveShapeSettings.crestSharpness();
                         data.waterWaveWarpStrength = waterWaveShapeSettings.warpStrength();
-                        data.waterWaveAflScale = waterWaveAflSettings.wavelength();
-                        data.waterWaveAflLayers = waterWaveAflSettings.octaves();
+                        data.waterSwellSpacing = waterWaveAflSettings.spacing();
+                        data.waterFoamAmount = waterWaveAflSettings.foam();
+                        data.waterCrestSpray = waterWaveAflSettings.spray();
                         data.waterFftEnabled = waterFftSettings.enabled();
                         data.waterFftAmplitude = waterFftSettings.amplitude();
                         data.waterFftChoppiness = waterFftSettings.choppiness();
@@ -5517,7 +5302,6 @@ public final class RTXSettingsConfig {
                         data.waterFftSwellWeight = waterFftSettings.swellWeight();
                         data.waterFftDetailWeight = waterFftSettings.detailWeight();
                         data.waterFftWindSpeed = waterFftSettings.windSpeed();
-                        data.waterFftWaveShape = waterFftSettings.waveShape();
                         data.windAngleDeg = windSettings.angleDeg();
                         data.windStrength = windSettings.strength();
                         data.windGust = windSettings.gust();
@@ -5593,7 +5377,6 @@ public final class RTXSettingsConfig {
 
                         data.fogNeuralMsStrength = fogNeuralMsStrength;
 
-                        data.cirrusHaloStrength = cirrusHaloStrength;
 
                         data.cloudVirgaStrength = cloudVirgaStrength;
 
@@ -5625,7 +5408,6 @@ public final class RTXSettingsConfig {
 
                         data.cloudConvectionSpeed = cloudConvectionSpeed;
 
-                        data.cirrusMorphMix = cirrusMorphMix;
 
                         data.cloudTemporalMode = cloudTemporalMode;
 
@@ -5635,13 +5417,9 @@ public final class RTXSettingsConfig {
 
                         data.cloudCurvature = cloudCurvature;
 
-                        data.cloudLayer2Coverage = cloudLayer2Coverage;
 
-                        data.cloudLayer2Density = cloudLayer2Density;
 
-                        data.cloudLayer2StartH = cloudLayer2StartH;
 
-                        data.cloudLayer2Scale = cloudLayer2Scale;
 
                         data.cloudBacklitSilverLining = cloudBacklitSilverLining;
 
@@ -5834,6 +5612,8 @@ public final class RTXSettingsConfig {
 
                 Float sunDiskLuminance;
                 Float sunAngularDiameterDegrees;
+                SolarPreset solarPreset;
+                Float sunDiffuseStrength;
 
                 Float atmoRayleighScale;
                 Float atmoMieDensityScale;
@@ -5874,15 +5654,6 @@ public final class RTXSettingsConfig {
                 Float waterSssBoost;
                 Float waterSssPhaseG;
                 Float waterSssStrength;
-                Boolean planeCloudEnabled;
-                Float planeCloudHeightOffset;
-                Float planeCloudScale;
-                Float planeCloudSpeed;
-                Float planeCloudDensity;
-                Float planeCloudCoverage;
-                Float planeCloudOctaves;
-                Float planeCloudFadeDistance;
-                Float planeCloudBrightness;
                 Float cloudPhiIntensity;
                 Float cloudPhiDepthPow;
                 Float cloudPhiDepthBias;
@@ -5967,8 +5738,9 @@ public final class RTXSettingsConfig {
                 Float waterWaveDirection;
                 Float waterWaveCrestSharpness;
                 Float waterWaveWarpStrength;
-                Float waterWaveAflScale;
-                Float waterWaveAflLayers;
+                Float waterSwellSpacing;
+                Float waterFoamAmount;
+                Float waterCrestSpray;
                 Boolean waterFftEnabled;
                 Float waterFftAmplitude;
                 Float waterFftChoppiness;
@@ -5977,7 +5749,6 @@ public final class RTXSettingsConfig {
                 Float waterFftSwellWeight;
                 Float waterFftDetailWeight;
                 Float waterFftWindSpeed;
-                Integer waterFftWaveShape;
 
                 // 2026-11-22 统一风场（JSON 键 windAngleDeg / windStrength / windGust）
                 Float windAngleDeg;
@@ -6082,7 +5853,6 @@ public final class RTXSettingsConfig {
 
                 Float fogNeuralMsStrength = null;
 
-                Float cirrusHaloStrength = null;
 
                 Float cloudVirgaStrength = null;
 
@@ -6115,7 +5885,6 @@ public final class RTXSettingsConfig {
 
                 Float cloudConvectionSpeed = null;
 
-                Float cirrusMorphMix = null;
 
                 Integer cloudTemporalMode = null;
 
@@ -6125,13 +5894,9 @@ public final class RTXSettingsConfig {
 
                 Float cloudCurvature = null;
 
-                Float cloudLayer2Coverage = null;
 
-                Float cloudLayer2Density = null;
 
-                Float cloudLayer2StartH = null;
 
-                Float cloudLayer2Scale = null;
 
                 Float cloudBacklitSilverLining = null;
 
@@ -6457,11 +6222,25 @@ public final class RTXSettingsConfig {
                 }
         }
 
+        public enum SolarPreset {
+                TROPIC_OF_CANCER(1), EQUATOR(0), TROPIC_OF_CAPRICORN(-1);
+
+                public final int hemisphere;
+
+                SolarPreset(int hemisphere) {
+                        this.hemisphere = hemisphere;
+                }
+        }
+
         public record SunVisualSettings(
                         float diskLuminance,
-                        float angularDiameterDegrees) {
+                        float angularDiameterDegrees,
+                        SolarPreset preset,
+                        float diffuseStrength) {
                 public SunVisualSettings {
-                        if (!Float.isFinite(diskLuminance) ||
+                        java.util.Objects.requireNonNull(preset);
+                        if (!Float.isFinite(diffuseStrength) || diffuseStrength < 0.0f || diffuseStrength > 4.0f ||
+                                        !Float.isFinite(diskLuminance) ||
                                         !Float.isFinite(angularDiameterDegrees) ||
                                         diskLuminance < 0.0f || diskLuminance > 8.0f ||
                                         angularDiameterDegrees < 0.10f || angularDiameterDegrees > 2.00f) {

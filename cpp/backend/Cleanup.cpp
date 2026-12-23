@@ -3,6 +3,7 @@
 // 函数体保持逐字不变；共享声明见 OrionInternal.h。
 
 #include "OrionInternal.h"
+#include "LavaFlow.h"
 #include "TrackingHooks.h"
 
 extern "C"
@@ -438,6 +439,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_cleanup(JNIEnv*,jcla
         destroyEntityPbrFallbackResources();
         destroyWaterCausticResources();
         destroyWaterCausticMapResources();
+        LavaFlow::destroy();
         destroyWaterVolumeLutResources();
 #if 0
         destroyWaterFoamResources();
@@ -461,6 +463,8 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_cleanup(JNIEnv*,jcla
         auto fn = getDestroyAccelerationStructure();
         if(g_tlas&&fn) fn(g_device,g_tlas,nullptr);
         g_tlas = VK_NULL_HANDLE;
+
+        destroyAllRegionBLASes();
 
         for(auto& entry : g_sectionBLAS)
         {

@@ -44,6 +44,13 @@ float fogNormalizedToDistance(float u, float maxDistance)
     return maxDistance * (exp(FOG_EXP_K * uc) - 1.0) / FOG_EXP_SCALE;
 }
 
+// Keep density and lighting on the same ray for thin, near-camera rain.
+float fogRainStability(float sliceStart, vec3 weather)
+{
+    if(abs(weather.z-1.0) >= 0.25) return 0.0;
+    return smoothstep(0.0,0.15,weather.x)*(1.0-smoothstep(12.0,24.0,sliceStart));
+}
+
 float fogSliceBoundaryDistance(int boundaryIndex, int layers, float maxDistance)
 {
     const float segments = float(max(layers - 1, 1));
@@ -174,6 +181,17 @@ vec3 fogTemporalJitter3D(ivec3 coord, uint frame)
     ) * (1.0 / 1024.0);
     const float f = float(frame & 0x3FFu);
     return fract(base + f * vec3(0.7548776662, 0.5698402910, 0.4301597090));
+}
+
+// Keep both passes on the same sample. Exponential far slices span tens
+// of blocks; a constant fraction can jump from a roof to the street below.
+vec3 fogCellOffset(ivec3 coord, uint frame, float d0, float d1, float strength)
+{
+    if(strength <= 0.001) return vec3(0.5);
+    float lateral = 0.75 * (1.0 - smoothstep(12.0, 64.0, d0));
+    float depth = min(0.85, 0.75 / max(d1 - d0, 0.001));
+    return vec3(0.5) + (fogTemporalJitter3D(coord, frame) - 0.5)
+        * vec3(lateral, lateral, depth) * clamp(strength, 0.0, 1.0);
 }
 
 // Smooth 3D value noise in [0, 1].

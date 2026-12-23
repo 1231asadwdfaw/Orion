@@ -1,0 +1,95 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=0) uniform CameraProperties {
+    #include "camera_ubo.glsl"
+} cam;
+layout(set=0, binding=16) uniform accelerationStructureEXT sceneTlas;
+layout(push_constant) uniform Push { vec4 params; } pc;
+#define TERRAIN_HEIGHT_PRODUCER 1
+#define RAIN_GROUND_UPDATE 1
+#include "terrain_height.glsl"
+#include "wind_common.glsl"
+#include "rain_ground_common.glsl"
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int bank = int(pc.params.x), old = 1-bank;
+    float dt = pc.params.y;
+    vec3 feet = cam.playerPositionAndWater.xyz;
+    bool reset = pc.params.z > 0.5;
+    if (!reset) reset = distance(feet, rg.feet[old].xyz) > 5.0;
+    if (pc.params.w < 0.5) {
+        // First pass: only the top exposed surface can collect rain.
+        vec2 xz = floor(feet.xz) - 16.0 + vec2(p) + 0.5;
+        float top, range;
+        terrainHeightProbeRange(top, range);
+        float hit = terrainHeightTrace(vec3(xz.x, top, xz.y), vec3(0,-1,0), range);
+        float ground = hit < range ? top-hit : TERRAIN_HEIGHT_EMPTY;
+        rg.floorY[p.x + 32*p.y] = ground;
+        if (p == ivec2(16)) {
+            float vy = cam.playerVelocityAndSpeed.y;
+            rg.feet[bank] = vec4(feet, vy);
+            vec4 impact = vec4(feet, 2.0);
+            if (!reset) {
+                impact = rg.impact[old];
+                impact.w = min(impact.w + dt, 2.0);
+                if (rg.feet[old].w < -0.14 && vy > -0.11 && abs(feet.y-ground) < 0.35)
+                    impact = vec4(feet, 0.0);
+            }
+            rg.impact[bank] = impact;
+        }
+        return;
+    }
+
+    // Semi-Lagrangian advection on a moving, world-aligned quarter-block grid.
+    vec2 local = (vec2(p)+0.5)*0.25;
+    vec2 xz = rainOrigin(bank)+local;
+    float h = rainFloor(p/4);
+    float t = uintBitsToFloat(cam.padding);
+    vec2 wind = windDirXZ()*windStrength()*(0.42+0.14*windGust()*sin(t*1.8));
+    vec2 q = (xz-wind*t)*1.45;
+    vec2 curl = vec2(sin(q.y+t*0.79), cos(q.x-t*0.63));
+    vec2 drift = wind + 0.34*curl;
+    vec4 state = vec4(drift, 1.0, 0.0);
+    if (!reset) {
+        vec2 grid = vec2(p) + 4.0*(rainOrigin(bank)-rainOrigin(old));
+        vec2 back = grid - rainCell(old,ivec2(grid)).xy*(4.0*dt);
+        if (all(greaterThanEqual(back,vec2(0))) && all(lessThanEqual(back,vec2(127)))) {
+            state = rainSample(old,back);
+            if (abs(rainFloor(ivec2(floor(local-state.xy*dt)))-h)>0.6)
+                state = vec4(drift,1.0,0.0);
+        }
+    }
+    state.xy = mix(state.xy, drift, 1.0-exp(-dt*1.9));
+    state.z = mix(state.z, 1.0, 1.0-exp(-dt*0.94));
+    state.w *= exp(-dt*2.1);
+    // Sparse, world-anchored raindrop impulses.
+    float drop = fract(52.982 * fract(dot(floor(xz*4.0),vec2(0.06711,0.00584))+floor(t*12.0)*0.373));
+    state.w += dt*3.0*smoothstep(0.94,1.0,drop);
+    vec2 v = cam.playerVelocityAndSpeed.xz*20.0;
+    float speed = length(v);
+    vec2 dir = v/max(speed,0.001);
+    vec2 side = vec2(-dir.y,dir.x);
+    vec2 delta = xz-feet.xz;
+    float behind = -dot(delta,dir), across = dot(delta,side);
+    float wake = smoothstep(0.1,4.0,speed)*(1.0-smoothstep(0.25,1.2,abs(feet.y-h)));
+    float trail = wake*smoothstep(-0.65,0.0,behind)*(1.0-smoothstep(0.1,2.4,behind));
+    float width = 0.34+0.32*max(behind,0.0);
+    float core = trail*(1.0-smoothstep(0.0,width,abs(across)));
+    float rim = trail*(1.0-smoothstep(0.0,0.42,abs(abs(across)-width)));
+    state.xy += dt*(side*sign(across)*(core*19.0+rim*6.0) + dir*(core*5.0-rim*4.0));
+    state.z = state.z*exp(-dt*21.0*core) + dt*4.0*rim;
+    state.w += dt*8.0*rim;
+    vec4 impact = rg.impact[bank];
+    vec2 radial = xz-impact.xz;
+    float r = length(radial);
+    float wave = (1.0-smoothstep(0.0,0.52,abs(r-0.2-impact.w*4.0))) *
+                 (1.0-smoothstep(0.0,0.8,impact.w)) * (1.0-smoothstep(0.4,1.4,abs(h-impact.y)));
+    state.xy += dt*24.0*wave*radial/max(r,0.05);
+    state.z *= exp(-dt*11.0*wave);
+    state.w += dt*9.0*wave;
+    state = clamp(state,vec4(-4,-4,0,0),vec4(4,4,1.65,1));
+    rg.field[bank*16384+p.x+128*p.y] = uvec2(packHalf2x16(state.xy),packHalf2x16(state.zw));
+}

@@ -27,7 +27,6 @@ const int MAX_LIGHT_RAY_STEPS = 48;
 const int MAX_OCCLUSION_SAMPLES = 12;
 const float PI = 3.14159265359;
 const float MIN_TRANSMITTANCE = 0.02;
-const float SOLAR_LATITUDE_35_COS = 0.81915204429;
 
 
 
@@ -605,7 +604,7 @@ void main()
     // "月亮在天顶"给能量。白天这一项被 mix 成 1.0，逐位不变。
     // 2026-11-16 自查：原来的 elevationMagnitude 在这里已无读者，已删除。
     float moonElevation01 = clamp(
-        moonlightDirection.y / SOLAR_LATITUDE_35_COS, 0.0, 1.0);
+        moonlightDirection.y / SOLAR_LATITUDE_COS, 0.0, 1.0);
     // 2026-11-13：夜间色改调共享的 skyModelMoonColor（原来硬编码）。
     // 2026-11-16：参数改为月亮高度（该函数收"负仰角"）。
     // 2026-11-19：太阳侧用连续版（sunColor() 在 sun<0 处会提前变月蓝）。

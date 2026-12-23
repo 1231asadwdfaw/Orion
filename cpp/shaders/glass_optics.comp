@@ -47,6 +47,7 @@ void main()
     if(!(centre.w<=-1.0 && centre.w> -2.0)) return;
     uint f=floatBitsToUint(-centre.w);
     uint profile=(f>>1u)&7u;
+    bool gel=profile==3u || profile==4u;
     float rough=float((f>>4u)&31u)/31.0;
     float angle=float((f>>9u)&63u)*(6.2831853/64.0)-3.14159265;
     float oblique=float((f>>15u)&31u)/31.0;
@@ -55,10 +56,11 @@ void main()
     float blur=0.0, split=0.0, ghost=0.0;
 #if GLASS_FROST_FILTER
     blur=smoothstep(0.13,0.65,rough)*min(thickness,1.0);
+    if(gel) blur=max(blur,0.60*smoothstep(0.08,0.30,rough)*min(thickness,1.0));
 #endif
     float lateral=sqrt(max(0.0,oblique*(2.0-oblique)));
 #if GLASS_SPECTRAL_SHIFT
-    split=min(0.23,0.105*thickness*lateral)*(1.0-blur);
+    if(!gel) split=min(0.23,0.105*thickness*lateral)*(1.0-blur);
 #endif
 #if GLASS_INTERNAL_GHOST
     if(profile==0u) ghost=0.24*smoothstep(0.45,1.8,thickness)*lateral;
@@ -90,8 +92,10 @@ void main()
     // Ice: a rounded radius of 2 picks only even-parity neighbours
     // (+/-2,0), (0,+/-2), (+/-1,+/-1). Use a contiguous binomial
     // footprint in the active sample lattice instead.
-    bool ice=profile==2u;
-    float centreWeight=ice ? 4.0 : 2.0;
+    // Keep gel taps fixed as the refracted receiver moves between grass
+    // and sky. Rounding a gap-dependent radius changes the entire kernel.
+    bool contiguous=profile==2u || gel;
+    float centreWeight=contiguous ? 4.0 : 2.0;
     // Two axial dispersion taps, one offset reflection, eight disc taps.
     for(int i=0;i<11;++i)
     {
@@ -104,7 +108,7 @@ void main()
             float a=float(i-3)*0.78539816;
             delta=vec2(cos(a),sin(a))*radius*((i&1)==0 ? 0.68 : 1.0);
         }
-        if(ice && i>=3)
+        if(contiguous && i>=3)
         {
             vec2 d=round(vec2(cos(float(i-3)*0.78539816),sin(float(i-3)*0.78539816)));
             delta=cam.rtSampleParams.x<1.0 ? vec2(d.x-d.y,d.x+d.y) : d;
@@ -119,8 +123,11 @@ void main()
         uint other=floatBitsToUint(-tap.w);
         if(((other>>1u)&7u)!=profile) continue;
         float otherFront=gh[k].b.w-rec[k].a.y;
-        if(abs(front-otherFront)>0.15+0.035*front) continue;
-        if(distance(gh[k].d.rgb,gh[idx].d.rgb)>0.32) continue;
+        float frontLimit=0.15+0.035*front;
+        float depthDelta=abs(front-otherFront);
+        if(depthDelta>frontLimit) continue;
+        float tintDelta=distance(gh[k].d.rgb,gh[idx].d.rgb);
+        if(tintDelta>0.32) continue;
         if(i==0)
         {
 #if GLASS_OPTICS_SPARSE_CLAMP_OPT
@@ -160,7 +167,11 @@ void main()
         else if(i==2) secondary=gh[k].c.rgb;
         else
         {
-            float w=(ice && (i&1)==1) ? 2.0 : 1.0;
+            float w=(contiguous && (i&1)==1) ? 2.0 : 1.0;
+            if(gel) {
+                w*=1.0-smoothstep(frontLimit*0.5,frontLimit,depthDelta);
+                w*=1.0-smoothstep(0.16,0.32,tintDelta);
+            }
 #if GLASS_OPTICS_SPARSE_CLAMP_OPT
             vec3 tapRgb = tap.rgb;
             if(sparseActive)

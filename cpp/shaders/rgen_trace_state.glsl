@@ -1,5 +1,5 @@
 
-#ifdef ORION_K2I_COMPOSE_COMPUTE
+#if defined(ORION_K2I_COMPOSE_COMPUTE) || defined(ORION_K2_SUNB_COMPUTE) || defined(ORION_K2_LOC_NEE_COMPUTE)
 HitPayload payload;
 #else
 layout(location = 0) rayPayloadEXT HitPayload payload;
@@ -410,7 +410,7 @@ vec3 traceVptLocalLightVisibility(
     // [12] 本地光可见性射线（traceVptLocalLightVisibility 的真实发射点）。
     perfRayStatAdd(12u, 1u);
 
-    #ifndef ORION_K2I_COMPOSE_COMPUTE
+    #if !defined(ORION_K2I_COMPOSE_COMPUTE) && !defined(ORION_K2_SUNB_COMPUTE)
 #ifndef ORION_OPAQUE_VIS_FASTPATH
 #define ORION_OPAQUE_VIS_FASTPATH 1
 #endif
@@ -441,6 +441,10 @@ vec3 traceVptLocalLightVisibility(
     }
 #endif
 
+#ifdef ORION_K2_LOC_NEE_COMPUTE
+    g_neeNeedsFallback = true;
+    return vec3(0.0);
+#else
     hit.hitDistance = 1.0;
     hit.albedoPacked = packAlbedoUnorm(vec3(1.0));
     hit.parallaxRayTravel = 0.0;
@@ -471,6 +475,7 @@ vec3 traceVptLocalLightVisibility(
     }
 
     return clamp(unpackAlbedoUnorm(hit.albedoPacked), vec3(0.0), vec3(1.0));
+#endif
     #else
     return vec3(1.0);
     #endif

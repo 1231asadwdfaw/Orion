@@ -259,7 +259,7 @@ bool sunShadowSignatureChanged(
             const float probePhase = probe->historyParamsPadding1;
             const float probeWrapped = probePhase - std::floor(probePhase);
             const float probeSunHeight =
-                0.81915204429f * std::sin(probeWrapped * 6.28318530718f);
+                solarLatitudeCos() * std::sin(probeWrapped * 6.28318530718f);
             char sunElev[256];
             _snprintf_s(sunElev, sizeof(sunElev), _TRUNCATE,
                 "[SUN ELEV] phase=%.5f sunHeight=%.4f farFlag=%.1f "
@@ -288,7 +288,7 @@ bool sunShadowSignatureChanged(
     float phaseEps = SUN_SHADOW_PHASE_EPS;
     {
         const float wrapped = phase - std::floor(phase);
-        const float sunHeight = 0.81915204429f *
+        const float sunHeight = solarLatitudeCos() *
             std::sin(wrapped * 6.28318530718f);
         phaseEps = sunShadowPhaseEpsForHeight(sunHeight);
     }
@@ -399,8 +399,8 @@ namespace
             const float angle = (phase - std::floor(phase)) * 6.28318530718f;
             float sun[3] = {
                 std::cos(angle),
-                0.81915204429f * std::sin(angle),
-                0.57357643635f * std::sin(angle)
+                solarLatitudeCos() * std::sin(angle),
+                solarLatitudeSin() * std::sin(angle)
             };
             const float sunLength =
                 std::sqrt(sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]);
@@ -741,27 +741,16 @@ bool sunShadowFarEnabled()
     return enabled;
 }
 
-// 诊断旋钮（2026-10-01，B1）：本地光聚合缓冲（bindings 17/18）的每帧重建是否执行。
-//
-// 动机：recordFrameCommand 里那句注释断言 "The light list is not consumed yet
-// ... so this changes no pixels"，但 shader 侧 localLightBuffer / localLightGridBuffer
-// 的读取点分布在好几簇函数里，静态断定需要一条条追调用图。这里给一个运行期开关，
-// 让"跳过重建"这条臂能被实测比对，而不是只靠读代码。
-//
-// 静态追查的结论（供比对）：所有读取点都不可达 ——
-//   · evaluatePrimaryLocalLights(8773) / evaluateSecondaryDiffuseLocalLights(9697)
-//     / evaluateLocalEmitterRadianceAtHit(6384) / evaluateLocalEmitterSurfaceRadiance(6546)
-//     全文件无调用点；
-//   · g2b* 引导簇的入口被 !LL_P3_ENABLE_G2B_LOCAL_GUIDE 短路，而该常量 = false，
-//     编译期恒真 ⇒ 引导分支整段被 DCE；
-//   · rt_test.rchit / rt_test_translucent.rchit 只在 binding 17 上声明，从不读取。
-// 也就是说这个开关预期"开了等于没开"。若实测有像素差 ⇒ 上面哪条追错了。
-//
-// ORION_LOCAL_LIGHT_REBUILD=0 ⇒ 跳过每帧刷新（初始化那一次仍在 setup 里执行，
-// binding 不会悬空）。只读一次，改完必须重启客户端。
-// 未设或非 "0" = 照旧重建（默认）。
+// Both volume paths consume the block light list and its spatial grid.
+// Never gate their producer on the previous GPU count: it starts at zero.
+// Frame.cpp still requires a dirty light snapshot before doing any work.
 bool localLightRebuildEnabled()
 {
+    if(volRestirEnabled() != 0u || g_fogEnabled.load(std::memory_order_relaxed))
+    {
+        return true;
+    }
+    // Keep the legacy diagnostic opt-in when neither volume path is active.
     static const bool enabled = []() {
         const char* raw = std::getenv("ORION_LOCAL_LIGHT_REBUILD");
         if(raw == nullptr)

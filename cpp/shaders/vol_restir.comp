@@ -42,6 +42,14 @@ float volRestirLightWeight(
     return max(brightness * rangeFade * attenuation * energyScale, 0.0);
 }
 
+// 2026-12-20 Lossless Perf Opt: Streaming WRS directly over neighbor grid cells.
+// Eliminates all 7 SPIR-V Function array local-memory spills (fnArr: 7 -> 0) and
+// the 32-iter inner Monte Carlo loop while preserving exact expected weight/radiance.
+// Rollback: -DVOL_RESTIR_ZERO_SPILL_WRS=0.
+#ifndef VOL_RESTIR_ZERO_SPILL_WRS
+#define VOL_RESTIR_ZERO_SPILL_WRS 1
+#endif
+
 void main()
 {
     ivec3 restirCoord = ivec3(gl_GlobalInvocationID);
@@ -59,6 +67,119 @@ void main()
         restirCoord, restirSize, froxelExtent, restirDownscale,
         pc.volumeParams.x, pc.volumeParams.y);
 
+#if VOL_RESTIR_ZERO_SPILL_WRS
+    uint lightCount = fogLightBuffer.header.x;
+    if(lightCount == 0u || fogLightGrid.words[2] == 0u)
+    {
+        imageStore(volReservoirOut, restirCoord, uvec4(0u, 0u, 0u, 0u));
+        imageStore(volRadianceOut, restirCoord, vec4(0.0));
+        return;
+    }
+
+    ivec3 centerCell = localLightGridCellCoord(froxelCenter);
+    uint packedIndexBase = localLightGridPackedIndexBase();
+    int minCellX = localLightGridNeighborMinOffset(froxelCenter.x);
+    int maxCellX = localLightGridNeighborMaxOffset(froxelCenter.x);
+    int minCellY = localLightGridNeighborMinOffset(froxelCenter.y);
+    int maxCellY = localLightGridNeighborMaxOffset(froxelCenter.y);
+    int minCellZ = localLightGridNeighborMinOffset(froxelCenter.z);
+    int maxCellZ = localLightGridNeighborMaxOffset(froxelCenter.z);
+
+    float energyScale = LOCAL_LIGHT_ENERGY_SCALE * localLightIntensity();
+    uint randomState = volRestirSeed(restirCoord,
+        cam.frameCount + uint(pc.volumeParams.w));
+
+    int gathered = 0;
+    float weightTotal = 0.0;
+    float weightSqTotal = 0.0;
+    vec4 selectedPosEmission = vec4(0.0);
+    uint selectedType = 0u;
+    uint selectedGlobalIndex = 0u;
+    bool hasSelected = false;
+
+    for(int cellZ = minCellZ; cellZ <= maxCellZ && gathered < FOG_LIGHT_MAX; ++cellZ)
+    {
+        for(int cellY = minCellY; cellY <= maxCellY && gathered < FOG_LIGHT_MAX; ++cellY)
+        {
+            for(int cellX = minCellX; cellX <= maxCellX && gathered < FOG_LIGHT_MAX; ++cellX)
+            {
+                uint firstLightIndex = 0u;
+                uint cellLightCount = 0u;
+                if(!localLightGridLookupCell(
+                    centerCell + ivec3(cellX, cellY, cellZ),
+                    firstLightIndex,
+                    cellLightCount))
+                {
+                    continue;
+                }
+
+                for(uint candidateOffset = 0u;
+                    candidateOffset < cellLightCount && gathered < FOG_LIGHT_MAX;
+                    ++candidateOffset)
+                {
+                    uint lightIndex = fogLightGrid.words[
+                        packedIndexBase + firstLightIndex + candidateOffset];
+                    if(lightIndex >= lightCount)
+                    {
+                        continue;
+                    }
+                    LocalLightGPU candidate = fogLightBuffer.lights[lightIndex];
+                    ++gathered;
+
+                    float w = volRestirLightWeight(
+                        candidate.worldPosEmission.xyz,
+                        candidate.worldPosEmission.w,
+                        candidate.meta.x,
+                        froxelCenter,
+                        energyScale);
+                    if(w > 0.0)
+                    {
+                        float wSq = w * w;
+                        weightTotal += w;
+                        weightSqTotal += wSq;
+                        if(!hasSelected || volRestirRand(randomState) * weightSqTotal <= wSq)
+                        {
+                            selectedPosEmission = candidate.worldPosEmission;
+                            selectedType = candidate.meta.x;
+                            selectedGlobalIndex = lightIndex;
+                            hasSelected = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if(!hasSelected || weightTotal <= 1.0e-6)
+    {
+        imageStore(volReservoirOut, restirCoord, uvec4(0u, 0u, 0u, 0u));
+        imageStore(volRadianceOut, restirCoord, vec4(0.0));
+        return;
+    }
+
+    float meanWeight = weightSqTotal / max(weightTotal, 1.0e-6);
+    VolReservoir reservoir;
+    reservoir.lightIndex = selectedGlobalIndex + VOL_RESTIR_LIGHT_INDEX_BIAS;
+    reservoir.flags = 0u;
+    reservoir.age = 0u;
+    reservoir.weightSum = meanWeight * float(VOL_RESTIR_SAMPLE_COUNT);
+    reservoir.weight = meanWeight;
+    reservoir.sampleCount = uint(VOL_RESTIR_SAMPLE_COUNT);
+
+    imageStore(volReservoirOut, restirCoord, volRestirPack(reservoir));
+
+    float selectedDist = length(selectedPosEmission.xyz - froxelCenter);
+    float selectedAttenuation =
+        vptLocalLightDistanceAttenuation(selectedDist) *
+        vptLocalLightRangeFade(selectedDist, selectedType, selectedPosEmission.w);
+
+    vec3 radiance = decodeLocalLightColor(selectedType) *
+        flameIntensity(selectedType, ivec3(floor(selectedPosEmission.xyz))) *
+        localLightProfileBrightness(selectedType, selectedPosEmission.w) * 15.0 *
+        selectedAttenuation * energyScale;
+
+    imageStore(volRadianceOut, restirCoord, vec4(radiance, 1.0));
+#else
     vec4 candidatePosEmission[FOG_LIGHT_MAX];
     uint candidateType[FOG_LIGHT_MAX];
     uint candidateGlobalIndex[FOG_LIGHT_MAX];
@@ -152,4 +273,5 @@ void main()
         selectedAttenuation * energyScale;
 
     imageStore(volRadianceOut, restirCoord, vec4(radiance, 1.0));
+#endif
 }

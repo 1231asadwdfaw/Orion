@@ -785,7 +785,7 @@ FogResult evaluateAnalyticFog(
 
     // 2026-11-16 时段倍率（清晨最浓、正午蒸发）。太阳高度从相位直接算，
     // 不用 sunDirection()：本文件被多个 TU include，避免引入 include 顺序依赖。
-    const float fogSunHeight = 0.81915204429 *
+    const float fogSunHeight = SOLAR_LATITUDE_COS *
         sin(fract(cam.historyParams.w) * 6.28318530718);
     // 2026-11-18：密度标定改为**物理口径**（每格消光），不再除以视距。
     //
@@ -1099,8 +1099,8 @@ FogResult evaluateAnalyticFog(
     const float moonPhaseAngle =
         fract(fract(cam.historyParams.w) + cam.sssParams.z + 0.5) * 6.28318530718;
     const vec3 moonShadowDirection = normalize(vec3(
-        cos(moonPhaseAngle), 0.81915204429 * sin(moonPhaseAngle),
-        0.57357643635 * sin(moonPhaseAngle)));
+        cos(moonPhaseAngle), SOLAR_LATITUDE_COS * sin(moonPhaseAngle),
+        SOLAR_LATITUDE_SIN * sin(moonPhaseAngle)));
     const vec3 shadowSunDirection =
         sunDirection.y >= 0.0 ? sunDirection : moonShadowDirection;
 

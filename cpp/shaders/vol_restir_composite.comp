@@ -101,6 +101,17 @@ void main()
         return;
     }
 
+    // fogDensityAt includes a height term even with zero base density.
+    // Write the neutral composite to every covered texel, including after
+    // a dimension change. Water still has its own extinction.
+    if(abs(cam.weatherParams.z - 3.0) < 0.25 && cam.waterSimState.w == 0u)
+    {
+        for(int y = 0; y < downscale && pixel.y + y < size.y; ++y)
+            for(int x = 0; x < downscale && pixel.x + x < size.x; ++x)
+                imageStore(volCompositeOut, pixel + ivec2(x, y), vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
     ivec2 blockCenter = min(pixel + ivec2(downscale / 2), size - ivec2(1));
 
     vec2 uv = (vec2(blockCenter) + 0.5) / vec2(size);
@@ -247,6 +258,11 @@ void main()
     // （cloudOutput.a = 解析雾 T）⇒ ReSTIR 一开，场景被两层雾各衰减一次：
     // 整体变暗、雾看起来更厚，贴近雾区的物体会比远处更黑。这与 Remix 的
     // 做法（preintegratedRadiance + scene*T 一次性合成）也不一致。
+    // Scale only the integrated local-light RGB in air. Keep the water path,
+    // transmittance, surface lighting and shared radiance cache unchanged.
+    const float LOCAL_LIGHT_AIR_GAIN = 16.0;
+    if(!underwater)
+        accumulated *= LOCAL_LIGHT_AIR_GAIN;
     const float alpha = 1.0;
 
     // 2026-11-09 P1：把这一块的结果写给 2×2 全部分辨率像素（march 只做一次）。

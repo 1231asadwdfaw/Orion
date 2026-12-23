@@ -133,6 +133,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private int pendingBuiltinLodDistanceChunks;
         private int pendingBuiltinLodQuality;
         private int pendingBuiltinLodNeuralMode;
+        private RTXSettingsConfig.SolarPreset pendingSolarPreset;
+        private float pendingSunDiffuseStrength;
         private float pendingSunDiskLuminance;
         private float pendingSunAngularDiameterDegrees;
 
@@ -277,8 +279,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float waterWaveDirection;
         private float waterWaveCrestSharpness;
         private float waterWaveWarpStrength;
-        private float waterWaveAflScale;
-        private float waterWaveAflLayers;
+        private float waterWaveSpacing;
+        private float waterWaveFoam;
+        private float waterWaveSpray;
         private boolean waterFftEnabled;
         private float waterFftAmplitude;
         private float waterFftChoppiness;
@@ -287,7 +290,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float waterFftSwellWeight;
         private float waterFftDetailWeight;
         private float waterFftWindSpeed;
-        private int waterFftWaveShape;
         // 2026-11-22 统一风场（「风场」折叠组，CameraUBO.windParams）
         private float windAngleDeg;
         private float windStrength;
@@ -414,7 +416,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float pendingCloudFarBandSplitDistance;
         private float pendingCloudFogCoupling;
         private float pendingFogNeuralMsStrength;
-        private float pendingCirrusHaloStrength;
         private float pendingCloudVirgaStrength;
         private float pendingCloudAlpenglowContrast;
         private float pendingCloudDriftSpeedMul;
@@ -430,28 +431,14 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float pendingCloudOrographicStrength;
         private float pendingCloudTurbulenceBoil;
         private float pendingCloudConvectionSpeed;
-        private float pendingCirrusMorphMix;
         private int pendingCloudTemporalMode;
         private float pendingCloudClusterBreakup;
         private float pendingCloudCurvature;
-        private float pendingCloudLayer2Coverage;
         private float pendingCloudBacklitSilverLining;
-        private float pendingCloudLayer2Density;
-        private float pendingCloudLayer2StartH;
-        private float pendingCloudLayer2Scale;
         private float pendingCloudOnlineResidual;
         private float pendingCloudFarStepDensity;
         private float pendingCloudNeuralSrStrength;
 
-        private boolean pendingPlaneCloudEnabled;
-        private float pendingPlaneCloudHeightOffset;
-        private float pendingPlaneCloudScale;
-        private float pendingPlaneCloudSpeed;
-        private float pendingPlaneCloudDensity;
-        private float pendingPlaneCloudCoverage;
-        private float pendingPlaneCloudOctaves;
-        private float pendingPlaneCloudFadeDistance;
-        private float pendingPlaneCloudBrightness;
 
         private int pendingGiRoulette;
         private int pendingPathGuiding;
@@ -556,6 +543,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingBuiltinLodNeuralMode = RTXSettingsConfig.getBuiltinLodNeuralMode();
 
                 RTXSettingsConfig.SunVisualSettings sunVisuals = RTXSettingsConfig.getSunVisualSettings();
+                this.pendingSolarPreset = sunVisuals.preset();
+                this.pendingSunDiffuseStrength = sunVisuals.diffuseStrength();
                 this.pendingSunDiskLuminance = sunVisuals.diskLuminance();
                 this.pendingSunAngularDiameterDegrees = sunVisuals.angularDiameterDegrees();
 
@@ -721,22 +710,11 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingCloudFadeFollowsRrMode = RTXSettingsConfig.isCloudFadeFollowsRrMode();
                 this.pendingCloudDensityRandomEnabled = RTXSettingsConfig.isCloudDensityRandomEnabled();
                 this.pendingCloudDensityRandomMin = RTXSettingsConfig.getCloudDensityRandomMin();
-                RTXSettingsConfig.PlaneCloudSettings planeCloud = RTXSettingsConfig.getPlaneCloudSettings();
-                this.pendingPlaneCloudEnabled = planeCloud.enabled();
-                this.pendingPlaneCloudHeightOffset = planeCloud.heightOffset();
-                this.pendingPlaneCloudScale = planeCloud.scale();
-                this.pendingPlaneCloudSpeed = planeCloud.speed();
-                this.pendingPlaneCloudDensity = planeCloud.density();
-                this.pendingPlaneCloudCoverage = planeCloud.coverage();
-                this.pendingPlaneCloudOctaves = planeCloud.octaves();
-                this.pendingPlaneCloudFadeDistance = planeCloud.fadeDistance();
-                this.pendingPlaneCloudBrightness = planeCloud.brightness();
                 this.pendingCloudResFloorPercent = RTXSettingsConfig.getCloudResFloorPercent();
                 this.pendingCloudNeuralSrStrength = RTXSettingsConfig.getCloudNeuralSrStrength();
                 this.pendingCloudFarBandSplitDistance = RTXSettingsConfig.getCloudFarBandSplitDistance();
                 this.pendingCloudFogCoupling = RTXSettingsConfig.getCloudFogCoupling();
                 this.pendingFogNeuralMsStrength = RTXSettingsConfig.getFogNeuralMsStrength();
-                this.pendingCirrusHaloStrength = RTXSettingsConfig.getCirrusHaloStrength();
                 this.pendingCloudVirgaStrength = RTXSettingsConfig.getCloudVirgaStrength();
                 this.pendingCloudAlpenglowContrast = RTXSettingsConfig.getCloudAlpenglowContrast();
                 this.pendingCloudDriftSpeedMul = RTXSettingsConfig.getCloudDriftSpeedMul();
@@ -752,15 +730,10 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingCloudOrographicStrength = RTXSettingsConfig.getCloudOrographicStrength();
                 this.pendingCloudTurbulenceBoil = RTXSettingsConfig.getCloudTurbulenceBoil();
                 this.pendingCloudConvectionSpeed = RTXSettingsConfig.getCloudConvectionSpeed();
-                this.pendingCirrusMorphMix = RTXSettingsConfig.getCirrusMorphMix();
                 this.pendingCloudTemporalMode = RTXSettingsConfig.getCloudTemporalMode();
                 this.pendingCloudClusterBreakup = RTXSettingsConfig.getCloudClusterBreakup();
                 this.pendingCloudCurvature = RTXSettingsConfig.getCloudCurvature();
-                this.pendingCloudLayer2Coverage = RTXSettingsConfig.getCloudLayer2Coverage();
                 this.pendingCloudBacklitSilverLining = RTXSettingsConfig.getCloudBacklitSilverLining();
-                this.pendingCloudLayer2Density = RTXSettingsConfig.getCloudLayer2Density();
-                this.pendingCloudLayer2StartH = RTXSettingsConfig.getCloudLayer2StartH();
-                this.pendingCloudLayer2Scale = RTXSettingsConfig.getCloudLayer2Scale();
                 this.pendingCloudOnlineResidual = RTXSettingsConfig.getCloudOnlineResidual();
                 this.pendingCloudFarStepDensity = RTXSettingsConfig.getCloudFarStepDensity();
                 this.pendingGiRoulette = RTXSettingsConfig.getGiRoulette();
@@ -1331,6 +1304,16 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.section = PAGE_SKY;
 
                 this.group("");
+                this.addOptionRow(CycleButton.builder(
+                                (RTXSettingsConfig.SolarPreset preset) -> Component.literal(switch (preset) {
+                                        case TROPIC_OF_CANCER -> "北回归线（66.56°）";
+                                        case EQUATOR -> "赤道（90°）";
+                                        case TROPIC_OF_CAPRICORN -> "南回归线（66.56°）";
+                                }), pendingSolarPreset)
+                                .withValues(RTXSettingsConfig.SolarPreset.values())
+                                .create(Component.literal("正午太阳高度角"), (button, preset) -> pendingSolarPreset = preset));
+                this.addOptionRow(cloudSlider("太阳光漫反射强度", 0.0, 4.0, 0.05,
+                                pendingSunDiffuseStrength, "%.2f×", value -> pendingSunDiffuseStrength = (float) value));
                 this.addOptionRow(cloudSlider("太阳圆盘亮度", 0.0, 4.0, 0.05,
                                 pendingSunDiskLuminance, "%.2f", value -> pendingSunDiskLuminance = (float) value));
                 this.addOptionRow(cloudSlider("太阳角直径（度）", 0.20, 2.00, 0.01,
@@ -1368,42 +1351,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                                         this.scheduleRebuild();
                                                 }));
                 this.addPageLink(PAGE_ADV_CLOUD);
-                if (this.page == PAGE_ADV_CLOUD) {
-                        this.section = this.page;
-                        this.group("高空卷云");
-                        this.addOptionRow(this.presetCycle("卷云风格",
-                                        new String[] { "带状 · 现役", "关", "薄纱 · 晴空", "密集 · 变天" },
-                                        this::applyCirrusStylePreset, this.cirrusStyleIndex));
-                        this.addOptionRow(CycleButton.builder(
-                                        enabled -> Component.literal(enabled ? "开" : "关"),
-                                        this.pendingPlaneCloudEnabled)
-                                        .withValues(false, true)
-                                        .create(Component.literal("高空卷云"),
-                                                        (button, enabled) -> this.pendingPlaneCloudEnabled = enabled));
-                        this.addOptionRow(cloudSlider("卷云覆盖率", 0.00, 0.95, 0.01,
-                                        pendingPlaneCloudCoverage, "%.2f",
-                                        value -> pendingPlaneCloudCoverage = (float) value));
-                        this.addOptionRow(cloudSlider("卷云亮度", 0.20, 2.00, 0.05,
-                                        pendingPlaneCloudBrightness, "%.2f",
-                                        value -> pendingPlaneCloudBrightness = (float) value));
-                        this.addOptionRow(cloudSlider("卷云冰晶日晕强度", 0.00, 1.50, 0.05,
-                                        pendingCirrusHaloStrength, "%.2f",
-                                        value -> pendingCirrusHaloStrength = (float) value));
-                        this.addOptionRow(cloudSlider("卷云密度", 0.20, 2.00, 0.05,
-                                        pendingPlaneCloudDensity, "%.2f",
-                                        value -> pendingPlaneCloudDensity = (float) value));
-                        this.addOptionRow(cloudSlider("卷云高度偏移", 1500.0, 7000.0, 250.0,
-                                        pendingPlaneCloudHeightOffset, "%.0f 格",
-                                        value -> pendingPlaneCloudHeightOffset = (float) value));
-                        this.addOptionRow(cloudSlider("卷云形态（丝状 ↔ 鱼鳞）", 0.00, 1.00, 0.05,
-                                        pendingCirrusMorphMix, "%.2f",
-                                        value -> pendingCirrusMorphMix = (float) value));
-                        this.addOptionRow(cloudSlider("卷云飘移风速", 0.00, 2.50, 0.05,
-                                        pendingPlaneCloudSpeed, "%.2f",
-                                        value -> pendingPlaneCloudSpeed = (float) value));
-                        this.section = PAGE_CLOUD;
-                }
-
                 if (this.pendingDynamicSkyCloudMode == 1) {
 
                         this.addOptionRow(this.presetCycle("云天气预设",
@@ -1472,20 +1419,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                         pendingCloudThickness, "%.0f", value -> pendingCloudThickness = (float) value));
                         this.addOptionRow(cloudSlider("云层球面曲率", 1.00, 10.00, 0.25,
                                         pendingCloudCurvature, "%.2f 倍", value -> pendingCloudCurvature = (float) value));
-
-                        this.group("第二层云");
-                        this.addOptionRow(cloudSliderWithZero("二层云覆盖率", 0.00, 1.50, 0.05,
-                                        pendingCloudLayer2Coverage, "%.2f", "关闭 (单层)",
-                                        value -> pendingCloudLayer2Coverage = (float) value));
-                        this.addOptionRow(cloudSlider("二层云密度", 0.10, 2.00, 0.05,
-                                        pendingCloudLayer2Density, "%.2f 倍",
-                                        value -> pendingCloudLayer2Density = (float) value));
-                        this.addOptionRow(cloudSlider("二层云底高度比", 0.55, 0.85, 0.02,
-                                        pendingCloudLayer2StartH, "%.2f",
-                                        value -> pendingCloudLayer2StartH = (float) value));
-                        this.addOptionRow(cloudSlider("二层云尺度", 0.40, 2.50, 0.05,
-                                        pendingCloudLayer2Scale, "%.2f 倍",
-                                        value -> pendingCloudLayer2Scale = (float) value));
 
                         this.group("散射与光照");
                         this.addOptionRow(cloudSlider("多散射亮度贡献", 0.20, 1.50, 0.05,
@@ -1850,22 +1783,12 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                                 (button, preset) -> {
                                                         this.pendingUdwWeatherPreset = preset;
                                                         RTXSettingsConfig.setUdwWeatherPreset(preset);
-                                                        if (NativeVulkan.isLoaded()) {
-                                                                NativeVulkan.setUdwWeatherParams(
-                                                                                this.pendingUdwWeatherPreset,
-                                                                                this.pendingUdwTransitionSeconds);
-                                                        }
                                                 }));
                 this.addOptionRow(cloudSlider("天气过渡时长", 1.0, 60.0, 1.0,
                                 pendingUdwTransitionSeconds, "%.0f 秒",
                                 value -> {
                                         this.pendingUdwTransitionSeconds = (float) value;
                                         RTXSettingsConfig.setUdwTransitionSeconds(this.pendingUdwTransitionSeconds);
-                                        if (NativeVulkan.isLoaded()) {
-                                                NativeVulkan.setUdwWeatherParams(
-                                                                this.pendingUdwWeatherPreset,
-                                                                this.pendingUdwTransitionSeconds);
-                                        }
                                 }));
 
                 // 2026-11-21 精简批（顾问 §4.1 页 4「雾与天气」）：原「体积雾与体积光」
@@ -2071,36 +1994,20 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                 // 2026-11-21 精简批（顾问 §4.1 页 5「水面与材质」）：原「水面」+
                 // 「材质与画面」两页合并；主界面留高频项，FFT/交互波/SSS 微调进「高级选项」。
-                this.addOptionRow(this.presetCycle("水面风格",
-                                new String[] { "现役 · 清澈长涌", "热带 · 浅滩", "深海 · 风暴", "静谧 · 湖面" },
-                                this::applyWaterStylePreset, this.waterStyleIndex));
-                this.addOptionRow(CycleButton.<Integer>builder(
-                                shape -> Component.literal(switch (shape) {
-                                        case 0 -> "经典 · 原版";
-                                        case 1 -> "HPWater · 液态";
-                                        case 2 -> "物理 · 海谱";
-                                        case 3 -> "丝绸 · 流动";
-                                        default -> "HPWater · 液态";
-                                }),
-                                Math.max(0, Math.min(3, this.waterFftWaveShape)))
-                                .withValues(1, 2, 3, 0)
-                                .create(Component.literal("波面模式"),
-                                                (button, shape) -> {
-                                                        this.waterFftWaveShape = shape;
-                                                        RTXSettingsConfig.WaterFftSettings immediateFft = new RTXSettingsConfig.WaterFftSettings(
-                                                                        waterFftEnabled, waterFftAmplitude, waterFftChoppiness,
-                                                                        waterFftTilePeriod, waterFftDetail,
-                                                                        waterFftSwellWeight, waterFftDetailWeight, waterFftWindSpeed,
-                                                                        shape);
-                                                        if (!NativeVulkan.isLoaded() || NativeVulkan.setWaterFftParams(immediateFft.toParamArray())) {
-                                                                RTXSettingsConfig.setWaterFftSettings(immediateFft);
-                                                                RTXSettingsConfig.flush();
-                                                        }
-                                                }));
-
-                this.addOptionRow(cloudSlider("波浪强度", 0.0, 2.0, 0.05,
-                                pendingWaterStyleWaveScale, "%.2f 倍",
-                                value -> pendingWaterStyleWaveScale = (float) value));
+                this.addOptionRow(CycleButton.builder(
+                                enabled -> Component.literal(enabled ? "开" : "关"), waterFftEnabled)
+                                .withValues(false, true).create(Component.literal("自然波浪"),
+                                                (button, enabled) -> waterFftEnabled = enabled));
+                this.addOptionRow(cloudSlider("主浪高度", 0.0, 2.0, 0.05,
+                                pendingWaterStyleWaveScale, "%.2f", value -> pendingWaterStyleWaveScale = (float) value));
+                this.addOptionRow(cloudSlider("浪峰间距", 0.4, 1.4, 0.05,
+                                waterWaveSpacing, "%.2f 倍", value -> waterWaveSpacing = (float) value));
+                this.addOptionRow(cloudSlider("风浪速度", 0.25, 1.6, 0.05,
+                                waterFftWindSpeed * 0.5f, "%.2f 倍", value -> waterFftWindSpeed = (float) value * 2));
+                this.addOptionRow(cloudSlider("泡沫强度", 0.0, 1.5, 0.05,
+                                waterWaveFoam, "%.2f 倍", value -> waterWaveFoam = (float) value));
+                this.addOptionRow(cloudSlider("浪尖水花", 0.0, 2.0, 0.05,
+                                waterWaveSpray, "%.2f 倍", value -> waterWaveSpray = (float) value));
                 this.addOptionRow(cloudSlider("青绿水色", 0.0, 1.0, 0.01,
                                 pendingWaterStyleTintMix, "%.2f", value -> pendingWaterStyleTintMix = (float) value));
                 this.addOptionRow(cloudSlider("水体浓度", 0.25, 4.0, 0.05,
@@ -2124,25 +2031,17 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 if (this.page == PAGE_ADV_WATER) {
                         this.section = this.page;
 
-                        // 2026-11-20 审计 ⑤：删除四个**死控件**（波速 / 大涌起伏 / 细波纹理 /
-                        // 碎浪颗粒）。它们写 waterStyleParams1 的 x/y/z/w，全仓读取点只剩
-                        // rt_test_translucent.rchit:280（waterStyleParams1.x）与
-                        // water_noise_wave.glsl:19/29/39（.y/.z/.w 的噪声波幅度）
-                        // 而 rt_test_translucent 这个着色器**宿主从未加载**（cpp\backend 里
-                        // 找不到任何 "translucent" 字样，部署清单只校验 rt_test / rt_test_ser /
-                        // rt_test_sharc_update 三个 rgen）⇒ 主 FFT 水面走 water_wave_field.glsl，
-                        // 一个都不读。这三档起伏现在由「涌浪权重 / 短波权重」两级 cascade 接管。
-                        // 波速同理：真实时间推进读的是 cam.waterFftParams.w（speedMul），不是这里。
-                        // 存档字段保留（不改保存格式），只是不再暴露入口。
                         this.group("透光与焦散");
                         this.addOptionRow(cloudSlider("波峰透光强度", 0, 2, 0.05,
                                         wpCrestBacklit, "%.2f", value -> wpCrestBacklit = (float) value));
+                        this.addOptionRow(cloudSlider("焦散亮度", 0.0, 4.0, 0.05,
+                                        pendingWaterStyleCausticStrength, "%.2f",
+                                        value -> pendingWaterStyleCausticStrength = (float) value));
                         this.addOptionRow(cloudSlider("焦散色散", 0, 1, 0.01,
                                         wpCausticDispersion, "%.2f", value -> wpCausticDispersion = (float) value));
                         this.addOptionRow(cloudSlider("焦散水深弥散", 0, 1, 0.01,
                                         wpCausticDepthDiffusion, "%.2f",
                                         value -> wpCausticDepthDiffusion = (float) value));
-                        this.group("交互波");
                         this.addOptionRow(CycleButton.builder(
                                         enabled -> Component.literal(enabled ? "开" : "关"), wpPhysicalPhase)
                                         .withValues(false, true).create(Component.literal("水下物理相位"),
@@ -2153,9 +2052,10 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         // （WATER_REFLECT_CAUSTIC_ENABLED=false：Remix 的水面反射只吃场景辐亮度，
                         // 不采焦散图）。留个拨了没反应的滑条只会误导，入口移除，存档字段保留。
 
+                        this.group("交互波");
                         this.addOptionRow(cloudSlider("交互波标定", 0.0, 1.0, 0.05,
                                         waterWaveCalibration, "%.2f", value -> waterWaveCalibration = (float) value));
-                        this.addOptionRow(cloudSlider("波面混合", 0.0, 1.0, 0.05,
+                        this.addOptionRow(cloudSlider("交互波法线混合", 0.0, 1.0, 0.05,
                                         waterWaveBlend, "%.2f", value -> waterWaveBlend = (float) value));
                         this.addOptionRow(cloudSlider("波场海绵层", 0.0, 0.45, 0.01,
                                         waterSimSpongeWidth, "%.2f", value -> waterSimSpongeWidth = (float) value));
@@ -2175,60 +2075,18 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         // 统一走降雨页「雨波纹明显度」/「雨波纹大小」（RainRippleSettings）。
                         // waterSimRainRippleScale 字段与 JSON 键保留（存档兼容，只读往返）。
                         this.group("次表面散射");
-                        this.addOptionRow(cloudSlider("薄层SSS强度", 0.0, 2.0, 0.05,
+                        this.addOptionRow(cloudSlider("水体散射强度", 0.0, 2.0, 0.05,
                                         waterSssStrength, "%.2f 倍", value -> waterSssStrength = (float) value));
-                        this.addOptionRow(cloudSlider("SSS非线性光程", 0.0, 1.0, 0.05,
+                        this.addOptionRow(cloudSlider("散射光程", 0.0, 1.0, 0.05,
                                         waterSssNonlinear, "%.2f", value -> waterSssNonlinear = (float) value));
-                        // 2026-12-06 页面精简：删除「SSS能量补偿」。它与「薄层SSS强度」在
-                        // rgen_water_caustics.glsl 里乘进**同一个返回值**
-                        //（kSssBoost * strength * kSssStrength * 1.4）⇒ 两个滑条只调一个量。
-                        // 应用时把存档里的 boost 并进 strength（见 applyPending 里的合并），
-                        // boost 恒发 1.0；存档字段保留，旧档观感不变。
-                        this.addOptionRow(cloudSlider("SSS相位g", 0.0, 0.95, 0.05,
+                        this.addOptionRow(cloudSlider("前向散射", 0.0, 0.95, 0.05,
                                         waterSssPhaseG, "%.2f", value -> waterSssPhaseG = (float) value));
 
-                        // 2026-11-13 审计 ④：删除四个**死控件**（风源波纹尺度 / 波纹方向 /
-                        // 波纹幅度 / 波峰不规则度）。它们写的是
-                        // g_waterWaveLengthScale / Direction / CrestSharpness / WarpStrength，
-                        // 全仓**没有任何读取点** —— 旧波浪系统已被 FBM 波场取代，接线无从可接。
-                        // 存档字段保留（不改保存格式），只是不再暴露入口。
-
-                        this.group("海浪与风场");
-                        this.addOptionRow(cloudSlider("最长波长", 2.0, 8.0, 0.1,
-                                        waterWaveAflScale, "%.1f 格", value -> waterWaveAflScale = (float) value));
-                        // 2026-11-13 审计 ③：这个滑条原标"波数 1..12 根"，但着色器
-                        // （water_wave_field.glsl:73）把它当 **drag（阻尼）** 用，JNI 又钳到
-                        // 0..1.5 ⇒ 原来 7 以上全一样，默认 12 实际一直是 1.5。
-                        // 改成与真实语义一致：0..1.5 的阻尼，默认 1.5（等价于旧的 12）。
-                        this.addOptionRow(cloudSlider("波形阻尼", 0.0, 1.5, 0.05,
-                                        waterWaveAflLayers, "%.2f", value -> waterWaveAflLayers = (float) value));
-
-                        this.addOptionRow(CycleButton.builder(
-                                        enabled -> Component.literal(enabled ? "开" : "关"),
-                                        this.waterFftEnabled)
-                                        .withValues(false, true)
-                                        .create(Component.literal("海浪"),
-                                                        (button, enabled) -> this.waterFftEnabled = enabled));
-                        // 2026-11-20「风速」：浪的推进速度（0.5~14，出厂 3.5）。
-                        // 这是唯一一个真正能调"浪走多快"的旋钮 —— 它同时缩放 FFT 频谱的演化时钟、
-                        // 波面的采样漂移、以及旧解析波路径的相位，三处同源，不会出现纹理动、波峰不动的错位。
-                        this.addOptionRow(cloudSlider("风速", 0.5, 14.0, 0.5,
-                                        waterFftWindSpeed, "%.1f", value -> waterFftWindSpeed = (float) value));
-                        this.addOptionRow(cloudSlider("振幅", 0.0, 3.0, 0.05,
-                                        waterFftAmplitude, "%.2f 倍", value -> waterFftAmplitude = (float) value));
-                        this.addOptionRow(cloudSlider("平铺尺度", 2.0, 128.0, 1.0,
-                                        waterFftTilePeriod, "%.0f 格", value -> waterFftTilePeriod = (float) value));
-                        this.addOptionRow(cloudSlider("波峰锐化", 0.0, 3.0, 0.05,
+                        this.group("破浪与短波");
+                        this.addOptionRow(cloudSlider("破浪强度", 0.0, 3.0, 0.05,
                                         waterFftChoppiness, "%.2f", value -> waterFftChoppiness = (float) value));
-                        this.addOptionRow(cloudSlider("波浪细节", 0.0, 3.0, 0.05,
-                                        waterFftDetail, "%.2f 倍", value -> waterFftDetail = (float) value));
-                        // 2026-11-20 波面 cascade 配平：两级 cascade 各管一段波长，权重决定谁占主视觉。
-                        // 长波级是瓦片重复感的唯一来源，压低它 = 看得见浪、看不住格。
-                        this.addOptionRow(cloudSlider("涌浪权重", 0.02, 2.0, 0.01,
-                                        waterFftSwellWeight, "%.2f 倍", value -> waterFftSwellWeight = (float) value));
-                        this.addOptionRow(cloudSlider("短波权重", 0.02, 3.0, 0.01,
-                                        waterFftDetailWeight, "%.2f 倍", value -> waterFftDetailWeight = (float) value));
-
+                        this.addOptionRow(cloudSlider("短波细节", 0.0, 3.0, 0.05,
+                                        waterFftDetail, "%.2f", value -> waterFftDetail = (float) value));
                         this.section = PAGE_WATER;
                 }
 
@@ -2416,10 +2274,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 if (this.page == PAGE_ADV_WATER) {
                         this.section = this.page;
 
-                        this.group("透光与焦散");
-                        this.addOptionRow(cloudSlider("焦散亮度", 0.0, 4.0, 0.05,
-                                        pendingWaterStyleCausticStrength, "%.2f",
-                                        value -> pendingWaterStyleCausticStrength = (float) value));
                         this.group("材质与反射");
                         this.addOptionRow(pomDepthSlider);
                         this.group("局部光源");
@@ -2446,7 +2300,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.addOptionRow(
                                         armorMetalButton);
 
-                        this.addOptionRow(cloudSlider("镜面弹射层数", 1, 8, 1,
+                        this.addOptionRow(cloudSlider("镜面弹射层数", 1, RTXSettingsConfig.MAX_MIRROR_BOUNCES, 1,
                                         postMirrorBounceCount, "%.0f 层",
                                         value -> postMirrorBounceCount = (int) (float) value));
 
@@ -3079,7 +2933,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         allApplied = false;
                 }
                 RTXSettingsConfig.WaterWaveAflSettings updatedWaterAfl = new RTXSettingsConfig.WaterWaveAflSettings(
-                                waterWaveAflScale, waterWaveAflLayers);
+                                waterWaveSpacing, waterWaveFoam, waterWaveSpray);
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setWaterWaveAflParams(updatedWaterAfl.toParamArray())) {
                         RTXSettingsConfig.setWaterWaveAflSettings(updatedWaterAfl);
                 } else {
@@ -3089,7 +2943,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 waterFftEnabled, waterFftAmplitude, waterFftChoppiness,
                                 waterFftTilePeriod, waterFftDetail,
                                 waterFftSwellWeight, waterFftDetailWeight, waterFftWindSpeed,
-                                waterFftWaveShape);
+                                0);
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setWaterFftParams(updatedWaterFft.toParamArray())) {
                         RTXSettingsConfig.setWaterFftSettings(updatedWaterFft);
                 } else {
@@ -3207,14 +3061,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.pendingFogNeuralMsStrength = NativeVulkan.getFogNeuralMsStrength();
                         allApplied = false;
                 }
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCirrusHaloStrength(
-                                this.pendingCirrusHaloStrength)) {
-                        RTXSettingsConfig.setCirrusHaloStrength(
-                                        this.pendingCirrusHaloStrength);
-                } else {
-                        this.pendingCirrusHaloStrength = NativeVulkan.getCirrusHaloStrength();
-                        allApplied = false;
-                }
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudVirgaStrength(
                                 this.pendingCloudVirgaStrength)) {
                         RTXSettingsConfig.setCloudVirgaStrength(
@@ -3255,14 +3101,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.pendingDynamicSkyCloudMode = NativeVulkan.getDynamicSkyCloudMode();
                         allApplied = false;
                 }
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setUdwWeatherParams(
-                                this.pendingUdwWeatherPreset,
-                                this.pendingUdwTransitionSeconds)) {
-                        RTXSettingsConfig.setUdwWeatherPreset(this.pendingUdwWeatherPreset);
-                        RTXSettingsConfig.setUdwTransitionSeconds(this.pendingUdwTransitionSeconds);
-                } else {
-                        allApplied = false;
-                }
+                RTXSettingsConfig.setUdwWeatherPreset(this.pendingUdwWeatherPreset);
+                RTXSettingsConfig.setUdwTransitionSeconds(this.pendingUdwTransitionSeconds);
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudAnvilStrength(
                                 this.pendingCloudAnvilStrength)) {
                         RTXSettingsConfig.setCloudAnvilStrength(
@@ -3327,14 +3167,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.pendingCloudConvectionSpeed = NativeVulkan.getCloudConvectionSpeed();
                         allApplied = false;
                 }
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCirrusMorphMix(
-                                this.pendingCirrusMorphMix)) {
-                        RTXSettingsConfig.setCirrusMorphMix(
-                                        this.pendingCirrusMorphMix);
-                } else {
-                        this.pendingCirrusMorphMix = NativeVulkan.getCirrusMorphMix();
-                        allApplied = false;
-                }
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudTemporalMode(
                                 this.pendingCloudTemporalMode)) {
                         RTXSettingsConfig.setCloudTemporalMode(
@@ -3352,16 +3184,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 this.pendingCloudCurvature)) {
                         RTXSettingsConfig.setCloudCurvature(
                                         this.pendingCloudCurvature);
-                }
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudLayer2Params(
-                                this.pendingCloudLayer2Coverage,
-                                this.pendingCloudLayer2Density,
-                                this.pendingCloudLayer2StartH,
-                                this.pendingCloudLayer2Scale)) {
-                        RTXSettingsConfig.setCloudLayer2Coverage(this.pendingCloudLayer2Coverage);
-                        RTXSettingsConfig.setCloudLayer2Density(this.pendingCloudLayer2Density);
-                        RTXSettingsConfig.setCloudLayer2StartH(this.pendingCloudLayer2StartH);
-                        RTXSettingsConfig.setCloudLayer2Scale(this.pendingCloudLayer2Scale);
                 }
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudBacklitSilverLining(
                                 this.pendingCloudBacklitSilverLining)) {
@@ -3476,21 +3298,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 msPhiIntensity, msPhiDepthPow, msPhiDepthBias, msOctaveStrength);
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudMsParams(updatedCloudMs.toParamArray())) {
                         RTXSettingsConfig.setCloudMsSettings(updatedCloudMs);
-                } else {
-                        allApplied = false;
-                }
-                RTXSettingsConfig.PlaneCloudSettings updatedPlaneCloud = new RTXSettingsConfig.PlaneCloudSettings(
-                                this.pendingPlaneCloudEnabled,
-                                this.pendingPlaneCloudHeightOffset,
-                                this.pendingPlaneCloudScale,
-                                this.pendingPlaneCloudSpeed,
-                                this.pendingPlaneCloudDensity,
-                                this.pendingPlaneCloudCoverage,
-                                Math.round(this.pendingPlaneCloudOctaves),
-                                this.pendingPlaneCloudFadeDistance,
-                                this.pendingPlaneCloudBrightness);
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setPlaneCloudParams(updatedPlaneCloud.toParamArray())) {
-                        RTXSettingsConfig.setPlaneCloudSettings(updatedPlaneCloud);
                 } else {
                         allApplied = false;
                 }
@@ -3719,10 +3526,11 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                 RTXSettingsConfig.SunVisualSettings updatedSunVisuals = new RTXSettingsConfig.SunVisualSettings(
                                 this.pendingSunDiskLuminance,
-                                this.pendingSunAngularDiameterDegrees);
+                                this.pendingSunAngularDiameterDegrees, this.pendingSolarPreset, this.pendingSunDiffuseStrength);
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setSunVisualSettings(
                                 updatedSunVisuals.diskLuminance(),
-                                updatedSunVisuals.angularDiameterDegrees())) {
+                                updatedSunVisuals.angularDiameterDegrees(), updatedSunVisuals.preset().hemisphere,
+                                updatedSunVisuals.diffuseStrength())) {
                         RTXSettingsConfig.setSunVisualSettings(updatedSunVisuals);
                 } else {
                         allApplied = false;
@@ -4320,7 +4128,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.waterFftSwellWeight = fft.swellWeight();
                 this.waterFftDetailWeight = fft.detailWeight();
                 this.waterFftWindSpeed = fft.windSpeed();
-                this.waterFftWaveShape = fft.waveShape();
         }
 
         // 2026-11-22 统一风场：读配置进界面字段（「风场」折叠组）。
@@ -4372,9 +4179,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private int dynamicCloudStyleIndex;
         private int fogStyleIndex;
         private int weatherMoodIndex;
-        private int waterStyleIndex;
         private int lightStyleIndex;
-        private int cirrusStyleIndex;
         // 天气氛围总强度 w（会话内）：lane = B * w。首次拖动时快照当前 lane 为基线。
         private float weatherMoodW = 1.0f;
         private float[] weatherMoodBase;
@@ -5279,150 +5084,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingFogGroundMistExtinction = mistSettings.extinction();
         }
 
-        // —— 水面风格（顾问 §4.2 C 表；只动光学与 FFT 权重类旋钮，外观模型不动） ——
-
-        private void applyWaterStylePreset(int i) {
-                final float tintMix;
-                final float densityScale;
-                final float waveStrength;
-                final float crestBacklit;
-                final float dispersion;
-                final float depthDiffusion;
-                final float causticStrength;
-                final float sssStrength;
-                final float sssBoost;
-                final float fftAmplitude;
-                final float fftChoppiness;
-                final float fftDetail;
-                final float fftSwellWeight;
-                final float fftDetailWeight;
-                final float fftWindSpeed;
-                switch (i) {
-                        case 1 -> {
-                                tintMix = 1.00f;
-                                densityScale = 0.38f;
-                                waveStrength = 0.65f;
-                                crestBacklit = 1.80f;
-                                dispersion = 0.65f;
-                                depthDiffusion = 0.45f;
-                                causticStrength = 1.85f;
-                                sssStrength = 1.40f;
-                                sssBoost = 2.40f;
-                                fftAmplitude = 0.45f;
-                                fftChoppiness = 1.10f;
-                                fftDetail = 0.20f;
-                                fftSwellWeight = 0.70f;
-                                fftDetailWeight = 1.80f;
-                                fftWindSpeed = 2.20f;
-                        }
-                        case 2 -> {
-                                tintMix = 0.85f;
-                                densityScale = 1.45f;
-                                waveStrength = 1.55f;
-                                crestBacklit = 1.40f;
-                                dispersion = 0.30f;
-                                depthDiffusion = 1.00f;
-                                causticStrength = 0.65f;
-                                sssStrength = 0.70f;
-                                sssBoost = 1.40f;
-                                fftAmplitude = 1.45f;
-                                fftChoppiness = 2.40f;
-                                fftDetail = 0.35f;
-                                fftSwellWeight = 1.60f;
-                                fftDetailWeight = 3.50f;
-                                fftWindSpeed = 6.50f;
-                        }
-                        case 3 -> {
-                                tintMix = 0.90f;
-                                densityScale = 0.80f;
-                                waveStrength = 0.35f;
-                                crestBacklit = 0.60f;
-                                dispersion = 0.45f;
-                                depthDiffusion = 0.75f;
-                                causticStrength = 0.90f;
-                                sssStrength = 0.60f;
-                                sssBoost = 1.20f;
-                                fftAmplitude = 0.25f;
-                                fftChoppiness = 0.60f;
-                                fftDetail = 0.45f;
-                                fftSwellWeight = 0.40f;
-                                fftDetailWeight = 0.90f;
-                                fftWindSpeed = 1.40f;
-                        }
-                        default -> {
-                                tintMix = 1.00f;
-                                densityScale = 0.65f;
-                                waveStrength = 1.00f;
-                                crestBacklit = 2.00f;
-                                dispersion = 0.54f;
-                                depthDiffusion = 1.00f;
-                                causticStrength = 1.10f;
-                                sssStrength = 1.00f;
-                                sssBoost = 2.00f;
-                                fftAmplitude = 0.85f;
-                                fftChoppiness = 1.60f;
-                                fftDetail = 0.80f;
-                                fftSwellWeight = 1.00f;
-                                fftDetailWeight = 1.00f;
-                                fftWindSpeed = 3.50f;
-                        }
-                }
-
-                RTXSettingsConfig.WaterStyleSettings oldStyle = RTXSettingsConfig.getWaterStyleSettings();
-                RTXSettingsConfig.WaterStyleSettings style = new RTXSettingsConfig.WaterStyleSettings(
-                                oldStyle.waveScale(), tintMix, densityScale, causticStrength,
-                                oldStyle.waveSpeed(), oldStyle.swellScale(), oldStyle.midScale(),
-                                oldStyle.fineScale());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setWaterStyleSettings(
-                                style.waveScale(), style.tintMix(), style.densityScale(),
-                                style.causticStrength(), style.waveSpeed(), style.swellScale(),
-                                style.midScale(), style.fineScale())) {
-                        RTXSettingsConfig.setWaterStyleSettings(style);
-                }
-
-                RTXSettingsConfig.WaterWaveSettings oldWave = RTXSettingsConfig.getWaterWaveSettings();
-                RTXSettingsConfig.WaterWaveSettings wave = new RTXSettingsConfig.WaterWaveSettings(
-                                oldWave.calibration(), waveStrength, oldWave.blend(),
-                                oldWave.reflectCausticStrength());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setWaterWaveParams(wave.toParamArray())) {
-                        RTXSettingsConfig.setWaterWaveSettings(wave);
-                }
-
-                RTXSettingsConfig.WaterParamsSettings oldParams = RTXSettingsConfig.getWaterParamsSettings();
-                RTXSettingsConfig.WaterParamsSettings params = new RTXSettingsConfig.WaterParamsSettings(
-                                crestBacklit, dispersion, depthDiffusion, oldParams.physicalPhase());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setWaterParams(params.toParamArray())) {
-                        RTXSettingsConfig.setWaterParamsSettings(params);
-                }
-
-                RTXSettingsConfig.WaterSssSettings oldSss = RTXSettingsConfig.getWaterSssSettings();
-                RTXSettingsConfig.WaterSssSettings sss = new RTXSettingsConfig.WaterSssSettings(
-                                oldSss.nonlinear(), sssBoost, oldSss.phaseG(), sssStrength);
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setWaterSssParams(sss.toParamArray())) {
-                        RTXSettingsConfig.setWaterSssSettings(sss);
-                }
-
-                RTXSettingsConfig.WaterFftSettings oldFft = RTXSettingsConfig.getWaterFftSettings();
-                RTXSettingsConfig.WaterFftSettings fft = new RTXSettingsConfig.WaterFftSettings(
-                                oldFft.enabled(), fftAmplitude, fftChoppiness, oldFft.tilePeriod(),
-                                fftDetail, fftSwellWeight, fftDetailWeight, fftWindSpeed,
-                                oldFft.waveShape());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setWaterFftParams(fft.toParamArray())) {
-                        RTXSettingsConfig.setWaterFftSettings(fft);
-                }
-
-                this.loadWaterStylePendings(style);
-                this.loadWaterWaveSettings(wave);
-                this.loadWaterParamsSettings(params);
-                this.loadWaterSssSettings(sss);
-                this.loadWaterFftSettings(fft);
-                this.waterStyleIndex = i;
-                RTXSettingsConfig.flush();
-                this.scheduleRebuild();
-        }
-
-        // —— 光照风格（顾问 §4.2 D 表） ——
-
         private void applyLightStylePreset(int i) {
                 final float rayleigh;
                 final float mieDensity;
@@ -5513,9 +5174,10 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         RTXSettingsConfig.setPhysicalAtmosphereSettings(atmo);
                 }
 
-                RTXSettingsConfig.SunVisualSettings sun = new RTXSettingsConfig.SunVisualSettings(sunDisk, sunAngle);
+                RTXSettingsConfig.SunVisualSettings sun = new RTXSettingsConfig.SunVisualSettings(
+                                sunDisk, sunAngle, pendingSolarPreset, pendingSunDiffuseStrength);
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setSunVisualSettings(
-                                sun.diskLuminance(), sun.angularDiameterDegrees())) {
+                                sun.diskLuminance(), sun.angularDiameterDegrees(), sun.preset().hemisphere, sun.diffuseStrength())) {
                         RTXSettingsConfig.setSunVisualSettings(sun);
                 }
 
@@ -5550,76 +5212,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.lightStyleIndex = i;
                 RTXSettingsConfig.flush();
                 this.scheduleRebuild();
-        }
-
-        // —— 卷云（顾问 §2.2） ——
-
-        private void applyCirrusStylePreset(int i) {
-                final boolean enabled;
-                final float coverage;
-                final float brightness;
-                final float heightOffset;
-                final float scale;
-                final float speed;
-                switch (i) {
-                        case 1 -> {
-                                enabled = false;
-                                coverage = 0.74f;
-                                brightness = 1.35f;
-                                heightOffset = 6500f;
-                                scale = 1.40f;
-                                speed = 1.00f;
-                        }
-                        case 2 -> {
-                                enabled = true;
-                                coverage = 0.35f;
-                                brightness = 1.10f;
-                                heightOffset = 6500f;
-                                scale = 1.68f;
-                                speed = 0.80f;
-                        }
-                        case 3 -> {
-                                enabled = true;
-                                coverage = 0.92f;
-                                brightness = 1.55f;
-                                heightOffset = 5850f;
-                                scale = 1.05f;
-                                speed = 1.40f;
-                        }
-                        default -> {
-                                enabled = true;
-                                coverage = 0.74f;
-                                brightness = 1.35f;
-                                heightOffset = 6500f;
-                                scale = 1.40f;
-                                speed = 1.00f;
-                        }
-                }
-
-                RTXSettingsConfig.PlaneCloudSettings old = RTXSettingsConfig.getPlaneCloudSettings();
-                RTXSettingsConfig.PlaneCloudSettings cirrus = new RTXSettingsConfig.PlaneCloudSettings(
-                                enabled, heightOffset, scale, speed, old.density(),
-                                coverage, old.octaves(), old.fadeDistance(), brightness);
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setPlaneCloudParams(cirrus.toParamArray())) {
-                        RTXSettingsConfig.setPlaneCloudSettings(cirrus);
-                }
-
-                this.pendingPlaneCloudEnabled = cirrus.enabled();
-                this.pendingPlaneCloudCoverage = cirrus.coverage();
-                this.pendingPlaneCloudBrightness = cirrus.brightness();
-                this.pendingPlaneCloudHeightOffset = cirrus.heightOffset();
-                this.pendingPlaneCloudScale = cirrus.scale();
-                this.pendingPlaneCloudSpeed = cirrus.speed();
-                this.cirrusStyleIndex = i;
-                RTXSettingsConfig.flush();
-                this.scheduleRebuild();
-        }
-
-        private void loadWaterStylePendings(RTXSettingsConfig.WaterStyleSettings style) {
-                this.pendingWaterStyleTintMix = style.tintMix();
-                this.pendingWaterStyleDensityScale = style.densityScale();
-                this.pendingWaterStyleCausticStrength = style.causticStrength();
-                this.pendingWaterStyleWaveScale = style.waveScale();
         }
 
         private void applyColorGradePreset(int preset) {
@@ -5702,8 +5294,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         }
 
         private void loadWaterWaveAflSettings(RTXSettingsConfig.WaterWaveAflSettings afl) {
-                this.waterWaveAflScale = afl.wavelength();
-                this.waterWaveAflLayers = afl.octaves();
+                this.waterWaveSpacing = afl.spacing();
+                this.waterWaveFoam = afl.foam();
+                this.waterWaveSpray = afl.spray();
         }
 
         private void loadWaterSssSettings(RTXSettingsConfig.WaterSssSettings sss) {
@@ -6450,8 +6043,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                                 || name.equals("moonPhase");
                         case PAGE_CLOUD:
                                 return name.startsWith("pendingCloud")
-                                                || name.startsWith("pendingPlaneCloud")
-                                                || name.startsWith("pendingCirrus")
                                                 || name.startsWith("pendingDynamic")
                                                 || name.startsWith("pendingPowder")
                                                 || name.equals("pendingUeCloud")
@@ -6474,7 +6065,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                                 || name.equals("pendingPuddleRippleStrength")
                                                 || name.startsWith("fogExtras");
                         case PAGE_WATER:
-                                return (name.startsWith("pendingWater")
+                                return name.startsWith("waterWave") || name.startsWith("waterFft")
+                                                || (name.startsWith("pendingWater")
                                                                 && !name.equals("pendingWaterReflectionInterval"))
                                                 || name.startsWith("pendingTrueSubsurface")
                                                 || (name.startsWith("pendingLocalLight")
@@ -6537,9 +6129,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                                 || name.equals("moonStrength")
                                                 || name.equals("moonPhase");
                         case PAGE_ADV_CLOUD:
-                                return name.startsWith("pendingPlaneCloud")
-                                                || name.startsWith("pendingCirrus")
-                                                || name.equals("pendingCloudTurbulenceBoil")
+                                return name.equals("pendingCloudTurbulenceBoil")
                                                 || name.equals("pendingCloudLightningStrength")
                                                 || name.equals("pendingCloudViewDistance")
                                                 || name.equals("pendingCloudDriftSpeedMul")
@@ -6604,7 +6194,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         case PAGE_ADV_UPSCALER -> "高级性能";
                         case PAGE_ADV_GATES -> "实验与调试";
                         case PAGE_ADV_SKY -> "大气与月光";
-                        case PAGE_ADV_CLOUD -> "卷云与动态";
+                        case PAGE_ADV_CLOUD -> "云层动态与细节";
                         case PAGE_ADV_FOG -> "雾与雨雪细节";
                         case PAGE_ADV_WATER -> "波浪、材质与照明";
                         case PAGE_ADV_COLOR_GRADE -> "调色预设与分级";

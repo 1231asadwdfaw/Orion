@@ -1,0 +1,12 @@
+{
+	"required": false,
+	"package": "com.example.client.compat.indigo.mixin",
+	"compatibilityLevel": "JAVA_25",
+	"plugin": "com.example.client.compat.indigo.mixin.IndigoMixinPlugin",
+	"client": [
+		"ExtendedBlockModelFeatureRendererMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}

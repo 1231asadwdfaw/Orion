@@ -167,6 +167,10 @@ EXTRA_FLAGS = {
         ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
          '-DORION_K2_DIRECT_LOCAL_STAGE', '-DORION_K2_LOC_NEE_ONLY',
          '-DORION_K2_CONSUMER_MAT_REUSE_ONLY'],
+    'rt_test_k2loc_nee_inline.comp.spv':
+        ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
+         '-DORION_K2_DIRECT_LOCAL_STAGE', '-DORION_K2_LOC_NEE_ONLY',
+         '-DORION_K2_CONSUMER_MAT_REUSE_ONLY', '-DORION_K2_LOC_NEE_COMPUTE'],
     'rt_test_k2loc_nee_ser.rgen.spv':
         ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
          '-DORION_K2_DIRECT_LOCAL_STAGE', '-DORION_K2_LOC_NEE_ONLY',
@@ -201,6 +205,10 @@ EXTRA_FLAGS = {
     'rt_test_k2sunB.rgen.spv':
         ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
          '-DORION_K2_DIRECT_SUN_STAGE_B', '-DORION_K2_CONSUMER_MAT_REUSE_ONLY'],
+    'rt_test_k2sunB_inline.comp.spv':
+        ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
+         '-DORION_K2_DIRECT_SUN_STAGE_B', '-DORION_K2_CONSUMER_MAT_REUSE_ONLY',
+         '-DORION_K2_SUNB_COMPUTE'],
     'rt_test_k2sunB_ser.rgen.spv':
         ['-DORION_K2_TRANSPORT', '-DORION_K2_MATERIAL_INLINE',
          '-DORION_K2_DIRECT_SUN_STAGE_B', '-DORION_K2_CONSUMER_MAT_REUSE_ONLY',
@@ -314,6 +322,11 @@ def collect_targets():
         if spv not in [t[1] for t in targets]:
             targets.append((source, spv, extra))
 
+    add('lava_flow.comp', 'lava_flow.comp.spv', [])
+    # Bootstrap the first build. Subsequent builds are found by glob above.
+    if not os.path.exists(os.path.join(ROOT, 'end_native.comp.spv')):
+        add('end_native.comp', 'end_native.comp.spv', [])
+
     # 2) SER 变体：同一份源码 + -DRT_ENABLE_SER。
     add('rt_test.rgen', 'rt_test_ser.rgen.spv', ['-DRT_ENABLE_SER'])
     add('rt_test.rmiss', 'rt_test_ser.rmiss.spv', ['-DRT_ENABLE_SER'])
@@ -343,11 +356,15 @@ def collect_targets():
     add('orion_lod.frag', 'orion_lod_solid.frag.spv', ['-DORION_LOD_SOLID_NO_DISCARD=1'])
     add('glass_optics.comp', 'glass_optics.comp.spv', [])
     add('translucent_caustic_analytic.comp', 'translucent_caustic_analytic.comp.spv', [])
+    add('orion_lod_brick_cache_update.comp', 'orion_lod_brick_cache_update.comp.spv', [])
+    add('orion_lod_night_rt.comp', 'orion_lod_night_rt.comp.spv', [])
     add('translucent_caustic_prep.comp', 'translucent_caustic_prep.comp.spv', [])
     add('translucent_caustic_neural_sms.comp', 'translucent_caustic_neural_sms.comp.spv', [])
     add('vpt_k1_glass_compact.comp', 'vpt_k1_glass_compact.comp.spv', [])
     add('vpt_sharc_compact.comp', 'vpt_sharc_compact.comp.spv', [])
     add('vpt_k2_mega_compact.comp', 'vpt_k2_mega_compact.comp.spv', [])
+    add('k2i_voxel_sharc.comp', 'k2i_voxel_sharc.comp.spv', [])
+    add('k2i_stgi_resolve.comp', 'k2i_stgi_resolve.comp.spv', [])
     add('rt_k2_mat_resolve.comp', 'rt_k2_mat_resolve.comp.spv', [])
     add('aces2_bake_lut.comp', 'aces2_bake_lut.comp.spv', [])
     add('cloud_gi_dome_filter.comp', 'cloud_gi_dome_filter.comp.spv', [])
@@ -361,6 +378,7 @@ def collect_targets():
     add('orion_lod.frag', 'orion_lod.frag.spv', [])
     add('orion_lod_hiz_build.comp', 'orion_lod_hiz_build.comp.spv', [])
     add('orion_lod_hiz_cull.comp', 'orion_lod_hiz_cull.comp.spv', [])
+    add('orion_lod_brick_trace.comp', 'orion_lod_brick_trace.comp.spv', [])
     # rr_display_post.comp 由第 1) 节按源文件自动发现（SDR + HDR10 共用，RCAS 融合）。
 
     # 4) 半分辨率 GI 变体：同一份源码 + -DGI_HALFRES=1。
@@ -394,6 +412,7 @@ def collect_targets():
                      'rt_test_k2loc.rgen.spv',
                      'rt_test_k2loc_ser.rgen.spv',
                      'rt_test_k2loc_nee.rgen.spv',
+                     'rt_test_k2loc_nee_inline.comp.spv',
                      'rt_test_k2loc_nee_ser.rgen.spv',
                      'rt_test_k2loc_glossy.rgen.spv',
                      'rt_test_k2loc_glossy_ser.rgen.spv',
@@ -402,6 +421,7 @@ def collect_targets():
                      'rt_test_k2water.rgen.spv',
                      'rt_test_k2water_ser.rgen.spv',
                      'rt_test_k2sunB.rgen.spv',
+                     'rt_test_k2sunB_inline.comp.spv',
                      'rt_test_k2sunB_ser.rgen.spv'):
         add('rt_test.rgen', spv_name, EXTRA_FLAGS[spv_name])
 

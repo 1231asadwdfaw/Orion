@@ -815,46 +815,133 @@ vec3 waterFallNormal(vec3 pos, vec3 n, float distanceToEye)
                      (1.0 - smoothstep(8.0, 16.0, distanceToEye)));
 }
 
-vec3 waterContactNormal(vec3 pos, vec3 n, float distanceToEye, out float wash)
+#include "surface_swell.glsl"
+
+// Decode before interpolation. The grid is anchored to world multiples of
+// eight, independent of the two-block movement threshold of the local mask.
+float swellBiomeTap(ivec2 cell, float fallback)
+{
+    uvec2 rb = uvec2(texelFetch(waterBiomeMaskMap,cell,0).rb*255.0+0.5);
+    uint kind = (rb.x & 2u) | ((rb.y >> 1u) & 1u);
+    return kind==3u ? 1.0 : kind==2u ? 0.29 : kind==1u ? 0.095 : fallback;
+}
+
+float swellBiome(vec3 pos, float fallback)
+{
+    // 0.25 = regional samples only (high camera / no nearby surface).
+    if(cam.glassCausticParams.w<=0.0) return fallback;
+    vec2 delta=abs(pos.xz-cam.playerPositionAndWater.xz);
+    float fade=smoothstep(148.0,172.0,max(delta.x,delta.y));
+    if(fade>=1.0) return fallback;
+    vec2 extent=vec2(textureSize(waterBiomeMaskMap,0));
+    vec2 centre=extent*0.5;
+    vec2 uv=pos.xz/8.0-floor((cam.glassCausticParams.xy+centre)/8.0)+centre;
+    vec2 margin=min(uv,extent-1.0-uv);
+    if(min(margin.x,margin.y)<=0.0) return fallback;
+    ivec2 i=ivec2(floor(uv));
+    vec2 f = smoothstep(vec2(0),vec2(1),fract(uv));
+    float a = mix(swellBiomeTap(i,fallback),swellBiomeTap(i+ivec2(1,0),fallback),f.x);
+    float b = mix(swellBiomeTap(i+ivec2(0,1),fallback),swellBiomeTap(i+ivec2(1,1),fallback),f.x);
+    return mix(mix(a,b,f.y),fallback,fade);
+}
+
+float swellExposure(vec3 pos)
+{
+    float exposure = swellBiome(pos,0.29);
+    vec2 grid = pos.xz-cam.glassCausticParams.xy;
+    vec2 extent = vec2(textureSize(waterBiomeMaskMap,0));
+    vec2 margin = min(grid,extent-grid);
+    // Only use the eight-block neighbourhood while all taps are resident.
+    vec2 fromEye = abs(pos.xz-cam.viewInverse[3].xz);
+    float valid = (1.0-smoothstep(6.0,12.0,max(fromEye.x,fromEye.y))) *
+        (1.0-smoothstep(22.0,30.0,abs(pos.y-cam.playerPositionAndWater.y))) *
+        smoothstep(8.0,9.0,min(margin.x,margin.y)) *
+        (1.0-smoothstep(0.35,0.95,abs(pos.y-cam.waterSimSurfaceAndOrigin.x)));
+    if(cam.glassCausticParams.w<0.5 || valid<=0.0) return exposure;
+    float open = 0.0;
+    for(int i=0;i<4;++i)
+    {
+        vec2 dir = i==0 ? vec2(1,0) : i==1 ? vec2(-1,0) : i==2 ? vec2(0,1) : vec2(0,-1);
+        open += smoothstep(0.10,0.68,textureLod(waterBiomeMaskMap,(grid+3.0*dir)/extent,0.0).a);
+        open += smoothstep(0.10,0.68,textureLod(waterBiomeMaskMap,(grid+8.0*dir)/extent,0.0).a);
+    }
+    float local = mix(0.025,exposure,smoothstep(2.0,8.0,open));
+    int flow = waterFlowAt(ivec2(grid));
+    // Current direction is added by waterContactNormal. Rotating the world
+    // coordinate basis per flow cell would create phase seams between blocks.
+    if(flow>0 && flow<=10) local = min(local,0.05);
+    return mix(exposure,local,valid);
+}
+
+// Preview strength 1.36 and time rate 1 at the stock 2 m/s, amplitude 0.5.
+float swellTimeSeconds()
+{
+    return uintBitsToFloat(cam.padding)*clamp(cam.waterFftParams.w*3.5,0.0,1.6);
+}
+
+vec2 visibleBreaker(vec4 wave,vec2 pos,float lod,float dist)
+{
+    // Both components are exactly zero below the whitecap onset.
+    float chop=clamp(cam.waterFftParams.z/3.0,0.0,1.0);
+    if(cam.waterWaveShapeParams.y<=0.0 && (cam.waterWaveShapeParams.w<=1.0 || dist>=54.0)) return vec2(0);
+    if(wave.x<=0.24 || dot(wave.yz,wave.yz)<=0.0144 || chop<=0.0)
+        return vec2(0);
+    float front=breakingFront(pos,wave,windDirXZ(),swellTimeSeconds());
+    if(front<=0.0) return vec2(0);
+    return swellBreak(wave,waterFoamField(pos,lod,dist),chop)*front;
+}
+
+float swellIntensity(float exposure)
+{
+    float wind = clamp(cam.waterFftParams.w*3.5,0.0,1.8);
+    float gain = clamp(cam.waterFftParams.y*2.0,0.0,1.6)*
+                 clamp(cam.waterFftParams2.z*0.5,0.0,1.5);
+    return min(2.3,exposure*gain*(cam.waterStyleParams0.x/0.8)*(0.24+1.12*wind+0.52*clamp(cam.weatherParams.x,0.0,1.0)));
+}
+
+float swellSpacing() { return clamp(cam.waterWaveShapeParams.x/5.7,0.35,1.41); }
+vec4 surfaceSwell(inout vec2 p, vec3 eye, vec2 wind, float t, float scale, float dist, float pixel)
+{
+    float spacing=swellSpacing();
+    vec2 q=p/spacing;
+    vec4 w=swellHit(q,eye,wind,t,scale/spacing,dist/spacing,pixel/spacing);
+    p=q*spacing;
+    w.xw*=spacing;
+    return w;
+}
+
+vec3 swellNormal(vec3 n,vec4 w,float exposure,float lod)
+{
+    if(cam.waterFftParams.y<=0.0 || cam.waterFftParams2.z<=0.0) return n;
+    float detail = mix(0.055,0.10,exposure)*(1.0-0.55*smoothstep(2.0,6.0,lod));
+    vec2 slope = w.yz + clamp(-n.xz/max(n.y,0.35),vec2(-0.75),vec2(0.75))*detail;
+    return normalize(vec3(-slope.x,1.0,-slope.y));
+}
+
+vec3 waterContactNormal(vec3 pos, vec3 n, float distanceToEye, vec4 swell, float lod, out float wash)
 {
     wash = 0.0;
-    // Keep the simulation and its mask local. Beyond the mask, derive only
-    // the short returning crest from solid neighbours in resident VLI pages.
-    vec2 fromPlayer = pos.xz - cam.playerPositionAndWater.xz;
-    float rangeSq = dot(fromPlayer, fromPlayer);
-    if(rangeSq >= 64.0 * 64.0) return n;
-    vec2 grid = pos.xz - cam.glassCausticParams.xy;
-    ivec2 cell = ivec2(floor(grid));
-    ivec2 extent = textureSize(waterBiomeMaskMap, 0);
+    // Restore the wake attenuated by swellNormal's detail weight.
+    if(cam.waterFftParams.y>0.0 && cam.waterFftParams2.z>0.0 &&
+       cam.waterWaveParams.y>0.0 && cam.waterSimState.y!=0u)
+    {
+        float matchY=1.0-smoothstep(0.65,1.50,abs(pos.y-cam.waterSimSurfaceAndOrigin.x));
+        float border;
+        vec2 wake=waterInteractionSlope(pos.xz,border);
+        vec2 slope=waterBlendWaveSlopes(-n.xz/max(n.y,0.3),wake*(border*matchY*0.90),waterWaveBlendMode());
+        n=normalize(vec3(-slope.x,1.0,-slope.y));
+    }
+    ivec2 cell = ivec2(floor(pos.xz - cam.glassCausticParams.xy));
+    ivec2 extent = textureSize(waterBiomeMaskMap,0);
     bool inMask = cam.glassCausticParams.w >= 0.5 &&
-        all(greaterThanEqual(cell, ivec2(1))) && all(lessThan(cell, extent - 1)) &&
-        abs(pos.y - cam.waterSimSurfaceAndOrigin.x) <= 0.95;
-    vec2 offset = fract(pos.xz) - 0.5;
-    vec2 edge = 0.5 - abs(offset);
-    const float reachLimit = 0.38;
-    int flow;
-    if(inMask)
-    {
-        flow = waterFlowAt(cell);
-        if(flow <= 0 || (flow <= 10 && distanceToEye >= 18.0)) return n;
-        if(flow == 9)
-            wash = 0.9 * (1.0 - smoothstep(0.25, 0.72, length(offset)));
-    }
-    else
-    {
-        if(min(edge.x, edge.y) >= reachLimit) return n;
-        ivec3 waterCell = ivec3(floor(pos - vec3(0.0, 0.06, 0.0)));
-        int sx = offset.x < 0.0 ? -1 : 1;
-        int sz = offset.y < 0.0 ? -1 : 1;
-        int sides = 0;
-        if(edge.x < reachLimit && (vliReadSourceVoxel(waterCell + ivec3(sx,0,0)) & 3u) == 1u)
-            sides |= sx < 0 ? 1 : 2;
-        if(edge.y < reachLimit && (vliReadSourceVoxel(waterCell + ivec3(0,0,sz)) & 3u) == 1u)
-            sides |= sz < 0 ? 4 : 8;
-        if(sides == 0) return n;
-        flow = 10 + sides;
-    }
-    float fade = 1.0 - smoothstep(9.0, 18.0, distanceToEye);
+        all(greaterThanEqual(cell,ivec2(1))) && all(lessThan(cell,extent-1)) &&
+        abs(pos.y-cam.waterSimSurfaceAndOrigin.x) <= 0.95;
+    vec2 offset = fract(pos.xz)-0.5;
+    int wet = inMask ? int(texelFetch(waterBiomeMaskMap,cell,0).a*255.0+0.5) : 0;
+    int flow = wet >= 128 ? (255-wet)/3 : -1;
+    if(flow == 9)
+        wash = 0.9 * (1.0 - smoothstep(0.25,0.72,length(offset)));
+    float fade = 1.0 - smoothstep(16.0,64.0,distanceToEye);
     float t = uintBitsToFloat(cam.padding);
     if(flow > 0 && flow <= 8)
     {
@@ -864,105 +951,90 @@ vec3 waterContactNormal(vec3 pos, vec3 n, float distanceToEye, out float wash)
         float ripple = sin(phase + 0.7 * sin(dot(vec2(-dir.y,dir.x), pos.xz) * 6.0));
         return normalize(n + vec3(dir.x, 0.0, dir.y) * (0.075 * fade * ripple));
     }
-    if(flow <= 10 || min(edge.x, edge.y) >= reachLimit ||
-       (inMask && abs(pos.y - cam.waterSimSurfaceAndOrigin.x) > 0.22)) return n;
-    int dry = flow - 10;
-    vec2 bank = vec2((dry & (offset.x < 0.0 ? 1 : 2)) != 0 ? -sign(offset.x) : 0.0,
-                     (dry & (offset.y < 0.0 ? 4 : 8)) != 0 ? -sign(offset.y) : 0.0);
-    if(dot(bank, bank) == 0.0) return n;
-    vec2 lip = 0.19 * (1.0 - smoothstep(vec2(0.0), vec2(0.085), edge));
-    // Short returning crest fades into the simulated wave before mid-block.
-    vec2 crest = sin(edge * 16.0 - t * 8.0 + 0.65 * sin(pos.zx * 2.3)) *
-                 (1.0 - smoothstep(vec2(0.04), vec2(reachLimit), edge));
-    // Do not animate a perfectly flat pool. Reuse the incident surface tilt.
-    float activity = smoothstep(0.0, 0.0064, dot(n.xz, n.xz));
-    float crestFade = 1.0 - smoothstep(40.0 * 40.0, 64.0 * 64.0, rangeSq);
-    vec2 returnSlope = bank * (0.105 * activity * clamp(cam.waterWaveParams.y, 0.0, 1.5) * crestFade) * crest;
-    if(fade <= 0.0 || !inMask)
-        return normalize(n + vec3(returnSlope.x, 0.0, returnSlope.y));
-    // A slow run-up front with a broken tail. The along-bank phase is
-    // continuous across block seams and independent of the optical ripples.
-    vec2 runup = 0.5 + 0.5 * sin(2.35*t + pos.zx*1.7 + 0.72*sin(pos.zx*4.3 - t));
-    vec2 reach = (0.10 + 0.28 * runup) * (0.55 + 0.45 * activity);
-    vec2 x = edge / reach;
-    vec2 rim = 1.0 - smoothstep(vec2(0.06), vec2(0.29), abs(x - 0.70));
-    vec2 tail = 1.0 - smoothstep(vec2(0.0), vec2(0.86), x);
-    vec2 band = abs(bank) * (0.75*rim + 0.68*tail);
-    wash = max(band.x, band.y) * fade * (0.16 + 0.84 * activity);
-    vec2 bend = bank * fade * lip + returnSlope;
-    return normalize(n + vec3(bend.x, 0.0, bend.y));
-}
+    if(flow == 9 || flow == 10 || distanceToEye>=120.0 || cam.waterFftParams.y<=0.0) return n;
 
-float crestFoamTexel(ivec2 p)
-{
-    uint i = uint(p.y * 450 + p.x);
-    uint bits = glassBlueNoise.foamWords[i >> 2u];
-    return float((bits >> ((i & 3u) * 8u)) & 255u) / 255.0;
-}
-
-float crestFoamPattern(vec2 uv)
-{
-    vec2 p = fract(uv) * 450.0;
-    ivec2 a = ivec2(p);
-    ivec2 b = (a + 1) % 450;
-    vec2 f = fract(p);
-    return mix(mix(crestFoamTexel(a), crestFoamTexel(ivec2(b.x,a.y)), f.x),
-               mix(crestFoamTexel(ivec2(a.x,b.y)), crestFoamTexel(b), f.x), f.y);
-}
-
-vec3 waterWhitecaps(vec3 color, vec3 pos, float dist, float wash, vec3 sun)
-{
-    if(dist >= 26.0) return color;
-    float cap = 0.0;
-    vec2 wind = windDirXZ();
-    if(cam.waterFftParams.y > 0.0 && cam.waterFftParams2.z > 0.0)
+    // Distance to the nearest solid face or exposed corner, in block units.
+    // Air and unloaded voxels must not produce a shoreline.
+    ivec3 wc = ivec3(floor(pos-vec3(0,0.06,0)));
+    ivec2 side = ivec2(mix(vec2(-1),vec2(1),greaterThanEqual(offset,vec2(0))));
+    vec2 edge = 0.5-abs(offset);
+    int dry = max(flow-10,0);
+    bool bx = (dry & (side.x < 0 ? 1 : 2)) != 0;
+    bool bz = (dry & (side.y < 0 ? 4 : 8)) != 0;
+    if(flow < 0) bx = (vliReadSourceVoxel(wc+ivec3(side.x,0,0)) & 3u) == 1u;
+    if(flow < 0) bz = (vliReadSourceVoxel(wc+ivec3(0,0,side.y)) & 3u) == 1u;
+    vec2 delta;
+    if(bx || bz)
+        delta = bx && (!bz || edge.x < edge.y) ? vec2(edge.x,0) : vec2(0,edge.y);
+    else
     {
-        // A directional slope difference also fires on ordinary concave-down
-        // flanks. Require opposite slopes on both sides of a narrow peak.
-        vec2 dx = wind * clamp(1.5 * cam.waterFftParams.x / 512.0, 0.09, 0.26);
-        vec4 a = waterSwellMoments(pos.xz - dx, 0.5);
-        vec4 b = waterSwellMoments(pos.xz + dx, 0.5);
-        float gain = WATER_FFT_TOTAL_GAIN * min(cam.waterFftParams2.z, 1.35);
-        float steep = min(dot(a.zw,wind), -dot(b.zw,wind)) * gain;
-        // Modes with no signed displacement store zero in both height lanes.
-        float above = (a.x == 0.0 && b.x == 0.0) ? 1.0 :
-                      smoothstep(0.0, 0.028, (a.x+b.x)*gain);
-        cap = smoothstep(0.155, 0.48, steep) * above;
+        if(inMask && wet>=128 && texelFetch(waterBiomeMaskMap,cell+side,0).a>0.49) return n;
+        if(dot(edge,edge) > 0.25 ||
+           (vliReadSourceVoxel(wc+ivec3(side.x,0,side.y)) & 3u) != 1u) return n;
+        delta = edge;
     }
-    if(dist < 16.0 && cam.waterSimState.y != 0u && cam.waterSimSurfaceAndOrigin.w > 0.0 &&
+    float d = length(delta);
+    vec2 inward = -vec2(side)*delta/max(d,0.0001);
+    // The mask packs depth in the remainder below the flow code.
+    bool shallow = flow >= 0 ? (255-wet)%3 == 2 :
+        (vliReadSourceVoxel(wc-ivec3(0,1,0)) & 3u) == 1u;
+    float pixel = exp2(lod)*cam.waterFftParams.x/512.0;
+    wash = swellWash(swell,d,inward,shallow ? 1.20 : 0.95,pixel,pos.xz,swellTimeSeconds())
+         *(1.0-smoothstep(78.0,120.0,distanceToEye));
+    vec2 bend = inward*wash*0.095*fade;
+    return normalize(n+vec3(bend.x,0,bend.y));
+}
+
+float waterWakeAir(vec2 p)
+{
+    vec2 uv = (p-cam.waterSimSurfaceAndOrigin.yz)/(512.0*cam.waterSimSurfaceAndOrigin.w);
+    vec2 edge = min(uv,1.0-uv);
+    float fade = smoothstep(0.0,0.12,min(edge.x,edge.y));
+    if(fade <= 0.0) return 0.0;
+    return fade*textureLod(waterSimulationState,vec3(uv,float(cam.waterSimState.x)),0.0).b;
+}
+
+// Intersect the eye ray with small ballistic beads. Launch cells stay fixed
+// in world space, so camera movement never reseeds the spray.
+#include "crest_spray.glsl"
+
+vec3 waterFoamLight(vec3 color,vec3 sun,float spray)
+{
+    const vec3 luma = vec3(0.2126,0.7152,0.0722);
+    float day = smoothstep(-0.10,0.23,getTimeDrivenSunElevation());
+    float lit = smoothstep(0.001,0.034,dot(color+sun,luma));
+    float ambient = max(lit*mix(0.035,0.68,day),min(0.85,1.65*dot(color,luma)));
+    float radiance = ambient+0.92*dot(sun,luma);
+    return  vec3(0.98,0.995,1.0)*radiance*(1.0+0.28*spray);
+}
+
+vec3 waterWhitecaps(vec3 color, vec3 pos, vec3 eyeDir, float dist, float wash,
+                    vec2 waveFoam, float lod, vec4 swell, vec2 crestPos, float waveScale, vec3 sun)
+{
+    float cap = waveFoam.x;
+    vec2 wind = windDirXZ();
+    if(cam.waterWaveShapeParams.y>0.0 && dist < 16.0 && cam.waterSimState.y != 0u && cam.waterSimSurfaceAndOrigin.w > 0.0 &&
        abs(pos.y - cam.waterSimSurfaceAndOrigin.x) < 0.65 && cam.waterWaveParams.y > 0.0)
     {
-        vec2 uv = (pos.xz - cam.waterSimSurfaceAndOrigin.yz) / (512.0 * cam.waterSimSurfaceAndOrigin.w);
-        if(all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0))))
-        {
-            vec3 wave = textureLod(waterSimulationState, vec3(uv, float(cam.waterSimState.x)), 0.0).xyz;
-            // A moving positive ridge can break. Suppress steady currents
-            // and standing height offsets, including at low damping settings.
-            float wake = smoothstep(0.045, 0.19, wave.x) *
-                         smoothstep(0.0012, 0.009, dot(wave.yz,wave.yz));
-            cap = max(cap, wake * (1.0 - smoothstep(9.0, 16.0, dist)) *
-                           min(cam.waterWaveParams.y, 1.0));
-        }
+        float wakeGain = (1.0-smoothstep(9.0,16.0,dist))*min(cam.waterWaveParams.y,1.0);
+        wash = max(wash,0.20*waterWakeAir(pos.xz)*wakeGain);
     }
-    cap *= 1.0 - smoothstep(12.0, 26.0, dist);
-    if(max(cap, wash) < 0.025) return color;
-    float t = uintBitsToFloat(cam.padding);
-    // Crest R8 has median 0.69. Preserve its open cells even at full energy.
-    // Let the material move with the swell, slowing it in the shore wash.
-    float drift = cam.waterFftParams.x * 0.0629 * clamp(cam.waterFftParams.w, 0.0, 4.0);
-    vec2 advect = wind * t * (wash > cap ? 0.07 : drift);
-    vec2 uv = (pos.xz - advect + 0.037*sin(pos.zx*4.2 + t)) / 3.2;
-    float pattern = crestFoamPattern(uv);
-    float white = cap * smoothstep(0.69, 0.87, pattern) * 0.55;
-    float lace = wash * smoothstep(0.53, 0.81, pattern) * 0.85;
-    float coverage = max(white, lace);
+    float t = swellTimeSeconds();
+    float sprayGain = clamp((cam.waterWaveShapeParams.w-1.0)*0.2,0.0,2.0);
+    if(max(cap,wash)<0.0001 && waveFoam.y*sprayGain<0.008) return color;
+    float projection=float(rtLaunchSize().y)/(2.0*max(tan(cam.cameraParams.z*0.5),0.05));
+    float spray = waterCrestSpray(pos.xz,crestPos,swell.x,eyeDir,dist,wind,t,
+                                  waveFoam.y*sprayGain,projection,waveScale,swellSpacing());
+    if(max(max(cap,wash),spray) < 0.0001) return color;
+    // When the lace becomes subpixel resolve to its mean coverage.
+    float pixel = exp2(lod)*cam.waterFftParams.x/512.0;
+    float lace = cam.waterWaveShapeParams.y>0.0 ? swellLace(crestPos,pos.xz,wind,t,pixel,swell,cap,wash) : 0.0;
+    float coverage = clamp(lace*cam.waterWaveShapeParams.y,0.0,1.0);
+    coverage += (1.0-coverage)*spray;
     // Diffuse scattering replaces part of the transmitted radiance. Keep
     // shadows and highlights, but avoid painting saturated sun tint on water.
-    const vec3 luma = vec3(0.2126,0.7152,0.0722);
-    float ambient = min(0.44, 1.65 * dot(color, luma));
-    vec3 diffuse = mix(vec3(dot(sun,luma)), sun, 0.23);
-    vec3 foam = vec3(0.90,0.97,1.0) * (ambient + 0.88*diffuse);
-    return mix(color, foam + 0.12*color, coverage);
+    vec3 foam = waterFoamLight(color,sun,spray);
+    return mix(color,foam+0.035*color,coverage);
 }
 
 // The reflection walker suppresses both celestial disks. Restore a finite,

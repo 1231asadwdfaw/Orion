@@ -3340,6 +3340,7 @@ VkDeviceSize createSectionBLAS(
     section.vertexStride = sectionVertexStride;
     section.packedSectionVertices =
         sectionVertexStride == static_cast<uint32_t>(sizeof(SectionVertex));
+    section.contentSerial = nextSectionContentSerial();
 
     const uint32_t actualTriangleCount =
         indexedGeometry
@@ -4550,9 +4551,140 @@ namespace
 {
     uint32_t s_sectionVertexAddressDirtyMin = 0xFFFFFFFFu;
     uint32_t s_sectionVertexAddressDirtyMax = 0u;
+    uint32_t s_regionVertexAddressDirtyMin = 0xFFFFFFFFu;
+    uint32_t s_regionVertexAddressDirtyMax = 0u;
     uint32_t s_sectionRoleDirtyMin = 0xFFFFFFFFu;
     uint32_t s_sectionRoleDirtyMax = 0u;
     bool s_lodCoverageDirty = false;
+
+    uint32_t s_nextRegionSlotBlock = 0u;
+    std::vector<uint32_t> s_freeRegionSlotBlocks;
+    struct RetiredRegionSlotBlock
+    {
+        uint32_t blockIndex = 0u;
+        uint64_t retireFrame = 0u;
+    };
+    std::vector<RetiredRegionSlotBlock> s_retiredRegionSlotBlocks;
+    std::atomic<uint64_t> s_sectionContentSerialGen{1u};
+}
+
+uint64_t nextSectionContentSerial()
+{
+    return s_sectionContentSerialGen.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void resetRegionVertexAddressAllocator()
+{
+    s_nextRegionSlotBlock = 0u;
+    s_freeRegionSlotBlocks.clear();
+    s_retiredRegionSlotBlocks.clear();
+    s_regionVertexAddressDirtyMin = 0xFFFFFFFFu;
+    s_regionVertexAddressDirtyMax = 0u;
+}
+
+void reapRetiredRegionVertexAddressBlocks()
+{
+    if(s_retiredRegionSlotBlocks.empty())
+    {
+        return;
+    }
+    constexpr uint64_t kRegionSlotMinAgeFrames = 10u;
+    size_t writeIdx = 0u;
+    for(size_t i = 0u; i < s_retiredRegionSlotBlocks.size(); ++i)
+    {
+        const RetiredRegionSlotBlock& item = s_retiredRegionSlotBlocks[i];
+        if(g_perfL10FrameSerial >= item.retireFrame + kRegionSlotMinAgeFrames)
+        {
+            s_freeRegionSlotBlocks.push_back(item.blockIndex);
+        }
+        else
+        {
+            s_retiredRegionSlotBlocks[writeIdx++] = item;
+        }
+    }
+    s_retiredRegionSlotBlocks.resize(writeIdx);
+}
+
+bool allocateRegionVertexAddressBlock(
+    const GPUSectionVertexAddress* entries,
+    uint32_t count,
+    uint32_t& outBaseSlot)
+{
+    if(g_sectionVertexAddressMapped == nullptr ||
+       entries == nullptr ||
+       count == 0u ||
+       count > REGION_BLAS_BLOCK_SLOTS)
+    {
+        return false;
+    }
+
+    reapRetiredRegionVertexAddressBlocks();
+
+    uint32_t blockIndex = 0u;
+    if(!s_freeRegionSlotBlocks.empty())
+    {
+        blockIndex = s_freeRegionSlotBlocks.back();
+        s_freeRegionSlotBlocks.pop_back();
+    }
+    else if(s_nextRegionSlotBlock < REGION_BLAS_MAX_BLOCKS)
+    {
+        blockIndex = s_nextRegionSlotBlock++;
+    }
+    else
+    {
+        return false;
+    }
+
+    const uint32_t baseSlot =
+        REGION_BLAS_SLOT_BASE + blockIndex * REGION_BLAS_BLOCK_SLOTS;
+    if(baseSlot + count > SECTION_VERTEX_ADDRESS_SLOT_LIMIT)
+    {
+        return false;
+    }
+
+    GPUSectionVertexAddress* dst =
+        static_cast<GPUSectionVertexAddress*>(g_sectionVertexAddressMapped);
+    for(uint32_t i = 0u; i < count; ++i)
+    {
+        dst[baseSlot + i] = entries[i];
+    }
+
+    if(baseSlot < s_regionVertexAddressDirtyMin)
+    {
+        s_regionVertexAddressDirtyMin = baseSlot;
+    }
+    if(baseSlot + count > s_regionVertexAddressDirtyMax)
+    {
+        s_regionVertexAddressDirtyMax = baseSlot + count;
+    }
+
+    outBaseSlot = baseSlot;
+    return true;
+}
+
+void retireRegionVertexAddressBlock(uint32_t baseSlot, uint64_t retireFrame)
+{
+    if(baseSlot < REGION_BLAS_SLOT_BASE ||
+       baseSlot >= SECTION_VERTEX_ADDRESS_SLOT_LIMIT)
+    {
+        return;
+    }
+    const uint32_t offset = baseSlot - REGION_BLAS_SLOT_BASE;
+    if((offset % REGION_BLAS_BLOCK_SLOTS) != 0u)
+    {
+        return;
+    }
+    const uint32_t blockIndex = offset / REGION_BLAS_BLOCK_SLOTS;
+    if(blockIndex >= REGION_BLAS_MAX_BLOCKS)
+    {
+        return;
+    }
+    s_retiredRegionSlotBlocks.push_back(
+        RetiredRegionSlotBlock{blockIndex, retireFrame});
+}
+
+namespace
+{
 }
 
 void markLodCoverageDirty()
@@ -4635,6 +4767,7 @@ void destroySectionVertexAddressBuffer()
     g_sectionVertexAddressFreeSlots.clear();
     // 2026-11-15：槽位表重建 ⇒ 存活位图必须一起清空（见文件头槽位竞态说明）。
     g_sectionSlotLiveBits.clear();
+    resetRegionVertexAddressAllocator();
 
     if(g_sectionRoleMapped != nullptr && g_sectionRoleStagingMemory != VK_NULL_HANDLE)
     {
@@ -5164,7 +5297,7 @@ static bool allocateAndWriteSectionVertexAddressSlot(
     }
     else
     {
-        if(g_sectionVertexAddressNextSlot >= SECTION_VERTEX_ADDRESS_SLOT_LIMIT)
+        if(g_sectionVertexAddressNextSlot >= REGION_BLAS_SLOT_BASE)
         {
             static uint64_t exhaustedEvents = 0u;
             ++exhaustedEvents;
@@ -5174,7 +5307,7 @@ static bool allocateAndWriteSectionVertexAddressSlot(
                 std::stringstream warn;
                 warn
                     << "[SECTION AS] vertexAddressSlots exhausted"
-                    << " limit=" << SECTION_VERTEX_ADDRESS_SLOT_LIMIT
+                    << " limit=" << REGION_BLAS_SLOT_BASE
                     << " events=" << exhaustedEvents
                     << " action=skipSectionThisFrame";
                 RTLog(warn.str());
@@ -5200,14 +5333,14 @@ static bool allocateAndWriteSectionVertexAddressSlot(
                 " action=freshSlot");
         }
 
-        if(g_sectionVertexAddressNextSlot < SECTION_VERTEX_ADDRESS_SLOT_LIMIT)
+        if(g_sectionVertexAddressNextSlot < REGION_BLAS_SLOT_BASE)
         {
             allocatedSlot = g_sectionVertexAddressNextSlot++;
             slotLiveSet(allocatedSlot);
         }
     }
 
-    if(allocatedSlot >= SECTION_VERTEX_ADDRESS_SLOT_LIMIT)
+    if(allocatedSlot >= REGION_BLAS_SLOT_BASE)
     {
         throw std::runtime_error("Section vertex address slot write rejected");
     }
@@ -5438,7 +5571,7 @@ void recordSectionTablesSync(VkCommandBuffer cmd)
         return;
     }
 
-    VkBufferMemoryBarrier barriers[3]{};
+    VkBufferMemoryBarrier barriers[4]{};
     uint32_t barrierCount = 0u;
 
     auto addBarrier = [&](VkBuffer buf, VkDeviceSize offset, VkDeviceSize size)
@@ -5481,6 +5614,35 @@ void recordSectionTablesSync(VkCommandBuffer cmd)
         }
         s_sectionVertexAddressDirtyMin = 0xFFFFFFFFu;
         s_sectionVertexAddressDirtyMax = 0u;
+    }
+
+    if(s_regionVertexAddressDirtyMin < s_regionVertexAddressDirtyMax &&
+       g_sectionVertexAddressStagingBuffer != VK_NULL_HANDLE &&
+       g_sectionVertexAddressBuffer != VK_NULL_HANDLE &&
+       g_sectionVertexAddressCapacity > 0u)
+    {
+        const uint32_t clampedMax = std::min<uint32_t>(
+            s_regionVertexAddressDirtyMax,
+            static_cast<uint32_t>(g_sectionVertexAddressCapacity));
+        if(s_regionVertexAddressDirtyMin < clampedMax)
+        {
+            const VkDeviceSize off =
+                static_cast<VkDeviceSize>(s_regionVertexAddressDirtyMin) *
+                sizeof(GPUSectionVertexAddress);
+            const VkDeviceSize len =
+                static_cast<VkDeviceSize>(clampedMax - s_regionVertexAddressDirtyMin) *
+                sizeof(GPUSectionVertexAddress);
+            const VkBufferCopy region{off, off, len};
+            vkCmdCopyBuffer(
+                cmd,
+                g_sectionVertexAddressStagingBuffer,
+                g_sectionVertexAddressBuffer,
+                1u,
+                &region);
+            addBarrier(g_sectionVertexAddressBuffer, off, len);
+        }
+        s_regionVertexAddressDirtyMin = 0xFFFFFFFFu;
+        s_regionVertexAddressDirtyMax = 0u;
     }
 
     if(s_sectionRoleDirtyMin < s_sectionRoleDirtyMax &&

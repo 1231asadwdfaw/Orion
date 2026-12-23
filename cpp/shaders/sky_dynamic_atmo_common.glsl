@@ -11,7 +11,7 @@ float dynamicSunElevationFromPhase(float phase01)
 {
     float angle = fract(phase01) * 6.28318530718;
     float s = sin(angle);
-    return normalize(vec3(cos(angle), 0.81915204429 * s, 0.57357643635 * s)).y;
+    return normalize(vec3(cos(angle), SOLAR_LATITUDE_COS * s, SOLAR_LATITUDE_SIN * s)).y;
 }
 
 float dynamicComputeOvercast01(float cloudCov, float rain, float thunder)

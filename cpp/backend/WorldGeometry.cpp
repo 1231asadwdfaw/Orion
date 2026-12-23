@@ -79,6 +79,1331 @@ namespace
         return a.instanceShaderBindingTableRecordOffset <
                b.instanceShaderBindingTableRecordOffset;
     }
+
+    // =========================================================================
+    // 2026-12-21 重型架构优化：多几何体静态 Region BLAS 合并引擎（零 RT 冷编、100% 无损）
+    //
+    // 原理：全部命中着色器（rchit/rahit/lod_coverage）已原生按
+    //   slot = gl_InstanceCustomIndexEXT + gl_GeometryIndexEXT
+    // 索引 sectionVertexAddresses[]。本引擎将同一 2×4×2 区域（32×64×32m 摩天楼竖井）内
+    // 同材质类的静态无 OMM 地形段直接以多 geometryCount（最多 16 个）引用原顶点缓冲
+    // 构建单一硬件 Region BLAS（零顶点拷贝、零额外顶点显存），并分配专属连续 16 槽块
+    // [196608..262143]。任何成员改动/卸载/驱逐时当帧即时退回独立 BLAS（0 缺失、0 卡顿）。
+    // 回退：置 kREGION_BLAS_MERGE_OPT = false 逐位回到独立 Section BLAS。
+    // =========================================================================
+    constexpr bool kREGION_BLAS_MERGE_OPT = true;
+    constexpr uint32_t kRegionShiftXZ = 1u; // 2 chunks = 32m
+    constexpr uint32_t kRegionShiftY = 2u;  // 4 vertical sections = 64m
+    constexpr uint32_t kRegionMinMembers = 2u;
+    constexpr uint32_t kRegionMaxMembers = REGION_BLAS_BLOCK_SLOTS; // 16
+    constexpr uint64_t kRegionStableDebounceFrames = 4u;
+    constexpr uint32_t kMaxRegionBuildsPerFrame = 8u;
+    constexpr uint32_t kMaxRegionBuildTrisPerFrame = 220000u;
+    constexpr double kMaxRegionBuildCpuMsPerFrame = 1.0;
+    constexpr VkDeviceSize kMaxTotalRegionBlasBytes = 192ull * 1024ull * 1024ull;
+    constexpr double kRegionBlasBuildVramCeiling = 0.845;
+    constexpr double kRegionBlasEvictVramCeiling = 0.895;
+    constexpr uint32_t kRegionCompactPoolSize = 64u;
+    constexpr uint32_t kRegionCompactMaxPending = 32u;
+
+    inline int32_t regionSignExtend(uint64_t value, int bits)
+    {
+        const uint64_t mask = 1ull << (bits - 1);
+        return static_cast<int32_t>((value ^ mask) - mask);
+    }
+
+    inline int32_t regionFloorDivPow2(int32_t v, uint32_t shift)
+    {
+        return v >= 0 ? (v >> shift) : ~((~v) >> shift);
+    }
+
+    inline uint64_t makeRegionBlasKey(uint64_t spatialKey, uint64_t geometryClass)
+    {
+        const int32_t sx = regionSignExtend(spatialKey & 0x3FFFFFull, 22);
+        const int32_t sz = regionSignExtend((spatialKey >> 22) & 0x3FFFFFull, 22);
+        const int32_t sy = regionSignExtend((spatialKey >> 44) & 0xFFFFull, 16);
+        const int32_t rx = regionFloorDivPow2(sx, kRegionShiftXZ);
+        const int32_t rz = regionFloorDivPow2(sz, kRegionShiftXZ);
+        const int32_t ry = regionFloorDivPow2(sy, kRegionShiftY);
+        // 4-bit class key (OPAQUE=1, OMM=2, ALPHA=3, WATER=4, OMM_LEAVES=9; zero collision)
+        const uint64_t cls = (geometryClass >> 60u) & 0xFull;
+        return cls |
+            (static_cast<uint64_t>(static_cast<uint32_t>(rx + 0x80000) & 0xFFFFFu) << 4u) |
+            (static_cast<uint64_t>(static_cast<uint32_t>(rz + 0x80000) & 0xFFFFFu) << 24u) |
+            (static_cast<uint64_t>(static_cast<uint32_t>(ry + 0x8000) & 0xFFFFu) << 44u);
+    }
+
+    inline VkDeviceSize regionBlasScratchAlign()
+    {
+        static const VkDeviceSize s_align = []() -> VkDeviceSize
+        {
+            if(g_physicalDevice == VK_NULL_HANDLE)
+            {
+                return 256u;
+            }
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR
+            };
+            VkPhysicalDeviceProperties2 props2{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+            };
+            props2.pNext = &asProps;
+            vkGetPhysicalDeviceProperties2(g_physicalDevice, &props2);
+            const VkDeviceSize minAlign = static_cast<VkDeviceSize>(
+                asProps.minAccelerationStructureScratchOffsetAlignment);
+            return minAlign > 256u ? minAlign : 256u;
+        }();
+        return s_align;
+    }
+
+    struct RegionMemberInfo
+    {
+        uint64_t classKey = 0u;
+        uint64_t spatialKey = 0u;
+        uint64_t contentSerial = 0u;
+        VkDeviceAddress vertexAddress = 0u;
+        VkDeviceSize vertexBytes = 0u;
+        VkDeviceSize vertexMotionOffset = 0u;
+        uint32_t vertexStride = 32u;
+        uint32_t triangleCount = 0u;
+        bool indexedGeometry = false;
+        float worldX = 0.0f;
+        float worldY = 0.0f;
+        float worldZ = 0.0f;
+        uint64_t chunkColKey = 0u;
+    };
+
+    struct RTRegionBLAS
+    {
+        uint64_t regionKey = 0u;
+        uint64_t geometryClass = 0u;
+        bool opaqueGeometry = false;
+        VkBuffer blasBuffer = VK_NULL_HANDLE;
+        VkAccelerationStructureKHR blas = VK_NULL_HANDLE;
+        VkDeviceAddress blasAddress = 0u;
+        VkDeviceSize blasBytes = 0u;
+        VkDeviceSize buildScratchSize = 0u;
+        uint32_t blasMemorySlab = 0u;
+        uint32_t blasMemoryChunk = 0u;
+        VkDeviceSize blasMemoryChunkBytes = 0u;
+        bool hasBlasMemoryChunk = false;
+        uint32_t baseSlot = 0u;
+        uint64_t memberSigHash = 0u;
+        uint32_t totalTriangles = 0u;
+        bool compactCapable = false;
+        bool compacted = false;
+        std::vector<RegionMemberInfo> members;
+    };
+
+    struct PendingRegionCompactQuery
+    {
+        uint64_t regionKey = 0u;
+        VkAccelerationStructureKHR origBlas = VK_NULL_HANDLE;
+        VkDeviceSize origBytes = 0u;
+        uint32_t queryIndex = 0u;
+        uint64_t buildFrameSerial = 0u;
+    };
+
+    struct RegionDebounceState
+    {
+        uint64_t sigHash = 0u;
+        uint64_t stableSinceFrame = 0u;
+    };
+
+    std::unordered_map<uint64_t, RTRegionBLAS> s_regionBlasMap;
+    std::unordered_map<uint64_t, RegionDebounceState> s_regionDebounceMap;
+    // 2026-12-21 Route 1: Sorted flat vector (0 heap node churn, rebuilt ONLY on s_regionBlasVersion change).
+    std::vector<uint64_t> s_activeRegionMergedMemberKeys;
+    uint64_t s_activeMergedMemberVersion = ~0ull;
+    uint64_t s_regionLastTerrainSerial = ~0ull;
+    bool s_regionLastEntityEmpty = true;
+    bool s_regionLastAllowBuilds = false;
+    uint32_t s_regionLastMergedSecCount = 0u;
+    uint32_t s_regionLastTotalEligible = 0u;
+    std::atomic<uint64_t> s_regionNextWakeFrame{0u};
+    static constexpr bool kROUTE1_GEOM_CPU_ZERO_BUBBLE_OPT = true;
+    VkQueryPool s_regionCompactQueryPool = VK_NULL_HANDLE;
+    std::vector<uint32_t> s_freeRegionCompactQueries;
+    std::vector<PendingRegionCompactQuery> s_pendingRegionCompactions;
+    uint64_t s_regionBlasVersion = 0u;
+    VkDeviceSize s_totalRegionBlasBytes = 0u;
+    uint64_t s_regionBlasTotalBuilds = 0u;
+    uint64_t s_regionBlasTotalRetires = 0u;
+    uint64_t s_regionBlasTotalCompacted = 0u;
+    uint64_t s_regionBlasCompactSavedBytes = 0u;
+    std::atomic<bool> s_regionHasPendingMerges{false};
+
+    void initRegionCompactResources()
+    {
+        if(s_regionCompactQueryPool != VK_NULL_HANDLE || g_device == VK_NULL_HANDLE)
+        {
+            return;
+        }
+        VkQueryPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        poolInfo.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+        poolInfo.queryCount = kRegionCompactPoolSize;
+        if(vkCreateQueryPool(g_device, &poolInfo, nullptr, &s_regionCompactQueryPool) != VK_SUCCESS)
+        {
+            s_regionCompactQueryPool = VK_NULL_HANDLE;
+            return;
+        }
+        s_freeRegionCompactQueries.clear();
+        s_freeRegionCompactQueries.reserve(kRegionCompactPoolSize);
+        for(uint32_t i = kRegionCompactPoolSize; i > 0u; --i)
+        {
+            s_freeRegionCompactQueries.push_back(i - 1u);
+        }
+    }
+
+    void destroyRegionCompactResources()
+    {
+        if(g_device != VK_NULL_HANDLE && s_regionCompactQueryPool != VK_NULL_HANDLE)
+        {
+            vkDestroyQueryPool(g_device, s_regionCompactQueryPool, nullptr);
+        }
+        s_regionCompactQueryPool = VK_NULL_HANDLE;
+        s_freeRegionCompactQueries.clear();
+        s_pendingRegionCompactions.clear();
+        s_regionBlasTotalCompacted = 0u;
+        s_regionBlasCompactSavedBytes = 0u;
+    }
+
+    void enqueueRegionBlasCompactionQuery(VkCommandBuffer cmd, RTRegionBLAS& reg)
+    {
+        if(!reg.compactCapable || reg.compacted ||
+           reg.blas == VK_NULL_HANDLE || cmd == VK_NULL_HANDLE)
+        {
+            return;
+        }
+        auto cmdWriteProps = getCmdWriteAccelerationStructuresProperties();
+        if(!cmdWriteProps)
+        {
+            return;
+        }
+        initRegionCompactResources();
+        if(s_regionCompactQueryPool == VK_NULL_HANDLE || s_freeRegionCompactQueries.empty())
+        {
+            return;
+        }
+        const uint32_t queryIndex = s_freeRegionCompactQueries.back();
+        s_freeRegionCompactQueries.pop_back();
+        vkCmdResetQueryPool(cmd, s_regionCompactQueryPool, queryIndex, 1u);
+        cmdWriteProps(
+            cmd,
+            1u,
+            &reg.blas,
+            VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+            s_regionCompactQueryPool,
+            queryIndex);
+        s_pendingRegionCompactions.push_back(PendingRegionCompactQuery{
+            reg.regionKey,
+            reg.blas,
+            reg.blasBytes,
+            queryIndex,
+            g_perfL10FrameSerial
+        });
+    }
+
+    bool recordPendingRegionBlasCompactions(
+        VkCommandBuffer cmd,
+        std::vector<BlasCompactedAddressRemap>& outRemaps)
+    {
+        if(cmd == VK_NULL_HANDLE ||
+           s_regionCompactQueryPool == VK_NULL_HANDLE ||
+           s_pendingRegionCompactions.empty())
+        {
+            return false;
+        }
+        auto cmdCopyAS = getCmdCopyAccelerationStructure();
+        auto createAS = getCreateAccelerationStructure();
+        auto getASAddress = getGetAccelerationStructureDeviceAddress();
+        if(!cmdCopyAS || !createAS || !getASAddress)
+        {
+            return false;
+        }
+
+        std::vector<PendingRegionCompactQuery> remaining;
+        remaining.reserve(s_pendingRegionCompactions.size());
+        uint32_t compactedThisFrame = 0u;
+        constexpr uint32_t kMaxRegionCompactionsPerFrame = 8u;
+        bool anyCompacted = false;
+
+        for(size_t i = 0u; i < s_pendingRegionCompactions.size(); ++i)
+        {
+            const PendingRegionCompactQuery& entry = s_pendingRegionCompactions[i];
+            if(g_perfL10FrameSerial < entry.buildFrameSerial + 2u ||
+               compactedThisFrame >= kMaxRegionCompactionsPerFrame)
+            {
+                remaining.push_back(entry);
+                continue;
+            }
+            uint64_t compactedSize = 0u;
+            const VkResult qr = vkGetQueryPoolResults(
+                g_device,
+                s_regionCompactQueryPool,
+                entry.queryIndex,
+                1u,
+                sizeof(uint64_t),
+                &compactedSize,
+                sizeof(uint64_t),
+                VK_QUERY_RESULT_64_BIT);
+            if(qr == VK_NOT_READY)
+            {
+                remaining.push_back(entry);
+                continue;
+            }
+            s_freeRegionCompactQueries.push_back(entry.queryIndex);
+            if(qr != VK_SUCCESS)
+            {
+                continue;
+            }
+
+            auto regIt = s_regionBlasMap.find(entry.regionKey);
+            if(regIt == s_regionBlasMap.end())
+            {
+                continue;
+            }
+            RTRegionBLAS& reg = regIt->second;
+            if(reg.blas != entry.origBlas || reg.compacted || !reg.hasBlasMemoryChunk)
+            {
+                continue;
+            }
+            reg.compacted = true;
+
+            if(compactedSize == 0u ||
+               compactedSize + 4096u >= reg.blasBytes ||
+               compactedSize > (reg.blasBytes * 7u) / 8u)
+            {
+                continue;
+            }
+
+            VkBuffer newBuf = VK_NULL_HANDLE;
+            VkBufferCreateInfo bufInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bufInfo.size = compactedSize;
+            bufInfo.usage =
+                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            if(vkCreateBuffer(g_device, &bufInfo, nullptr, &newBuf) != VK_SUCCESS)
+            {
+                continue;
+            }
+            VkMemoryRequirements memReq{};
+            vkGetBufferMemoryRequirements(g_device, newBuf, &memReq);
+            const uint32_t memType = findMemoryType(
+                g_physicalDevice,
+                memReq.memoryTypeBits,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+            VkDeviceMemory newMem = VK_NULL_HANDLE;
+            VkDeviceSize newOffset = 0u;
+            VkDeviceSize newChunkBytes = 0u;
+            uint32_t newSlab = 0u;
+            uint32_t newChunk = 0u;
+            if(!acquireSectionMemory(
+                   memReq.size,
+                   std::max<VkDeviceSize>(memReq.alignment, 256u),
+                   memType,
+                   newMem,
+                   newOffset,
+                   newChunkBytes,
+                   newSlab,
+                   newChunk,
+                   sectionPoolChunkWasteLog2(),
+                   /*allowColdAlloc=*/true))
+            {
+                vkDestroyBuffer(g_device, newBuf, nullptr);
+                continue;
+            }
+            if(vkBindBufferMemory(g_device, newBuf, newMem, newOffset) != VK_SUCCESS)
+            {
+                releaseSectionMemory(newSlab, newChunk);
+                vkDestroyBuffer(g_device, newBuf, nullptr);
+                continue;
+            }
+
+            VkAccelerationStructureKHR newAs = VK_NULL_HANDLE;
+            VkAccelerationStructureCreateInfoKHR createInfo{
+                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR
+            };
+            createInfo.buffer = newBuf;
+            createInfo.offset = 0u;
+            createInfo.size = compactedSize;
+            createInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+            if(createAS(g_device, &createInfo, nullptr, &newAs) != VK_SUCCESS)
+            {
+                releaseSectionMemory(newSlab, newChunk);
+                vkDestroyBuffer(g_device, newBuf, nullptr);
+                continue;
+            }
+
+            VkAccelerationStructureDeviceAddressInfoKHR addrInfo{
+                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR
+            };
+            addrInfo.accelerationStructure = newAs;
+            const VkDeviceAddress newAddr = getASAddress(g_device, &addrInfo);
+
+            VkCopyAccelerationStructureInfoKHR copyInfo{
+                VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR
+            };
+            copyInfo.src = reg.blas;
+            copyInfo.dst = newAs;
+            copyInfo.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+            cmdCopyAS(cmd, &copyInfo);
+
+            const VkDeviceAddress oldAddr = reg.blasAddress;
+            const VkDeviceSize oldBytes = reg.blasBytes;
+            RTSectionAS oldBlasOnly{};
+            oldBlasOnly.sectionKey = reg.regionKey;
+            oldBlasOnly.blas = reg.blas;
+            oldBlasOnly.blasBuffer = reg.blasBuffer;
+            oldBlasOnly.blasAddress = oldAddr;
+            oldBlasOnly.blasBytes = oldBytes;
+            oldBlasOnly.blasMemorySlab = reg.blasMemorySlab;
+            oldBlasOnly.blasMemoryChunk = reg.blasMemoryChunk;
+            oldBlasOnly.blasMemoryChunkBytes = reg.blasMemoryChunkBytes;
+            oldBlasOnly.hasBlasMemoryChunk = true;
+            retireSectionAS(oldBlasOnly);
+
+            reg.blas = newAs;
+            reg.blasBuffer = newBuf;
+            reg.blasAddress = newAddr;
+            reg.blasBytes = compactedSize;
+            reg.blasMemorySlab = newSlab;
+            reg.blasMemoryChunk = newChunk;
+            reg.blasMemoryChunkBytes = newChunkBytes;
+            reg.hasBlasMemoryChunk = true;
+
+            if(oldBytes > compactedSize)
+            {
+                const VkDeviceSize saved = oldBytes - compactedSize;
+                s_regionBlasCompactSavedBytes += saved;
+                if(saved <= s_totalRegionBlasBytes)
+                {
+                    s_totalRegionBlasBytes -= saved;
+                }
+            }
+            ++s_regionBlasTotalCompacted;
+            ++s_regionBlasVersion;
+            outRemaps.push_back(BlasCompactedAddressRemap{oldAddr, newAddr});
+            ++compactedThisFrame;
+            anyCompacted = true;
+        }
+
+        s_pendingRegionCompactions.swap(remaining);
+        if(anyCompacted)
+        {
+            VkMemoryBarrier compactBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            compactBarrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+            compactBarrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+            vkCmdPipelineBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                0u,
+                1u,
+                &compactBarrier,
+                0u,
+                nullptr,
+                0u,
+                nullptr);
+        }
+        return anyCompacted;
+    }
+
+    inline bool isSectionRegionMergeEligible(const RTSectionAS& section)
+    {
+        if(section.blas == VK_NULL_HANDLE ||
+           section.blasAddress == 0u ||
+           section.vertexAddress == 0u ||
+           section.triangleCount == 0u ||
+           section.hasDynamicRing ||
+           section.hasOpacityMicromap ||
+           section.pendingRefit ||
+           section.pendingInPlaceRebuild ||
+           isDynamicSpatialKey(section.sectionKey) ||
+           isDynamicBlasClass(section.sectionKey) ||
+           isLodBlasSectionKey(section.sectionKey) ||
+           sectionRoleOf(section) != SECTION_ROLE_TERRAIN)
+        {
+            return false;
+        }
+
+        const uint64_t geometryClass = section.sectionKey & ~SPATIAL_SECTION_KEY_MASK;
+        if(geometryClass != SECTION_AS_CLASS_OPAQUE &&
+           geometryClass != SECTION_AS_CLASS_ALPHA &&
+           geometryClass != SECTION_AS_CLASS_WATER &&
+           geometryClass != SECTION_AS_CLASS_OMM &&
+           geometryClass != SECTION_AS_CLASS_OMM_LEAVES)
+        {
+            return false;
+        }
+
+        const uint64_t spatialKey = section.sectionKey & SPATIAL_SECTION_KEY_MASK;
+        const int32_t sy = regionSignExtend((spatialKey >> 44) & 0xFFFFull, 16);
+        return sy >= -64 && sy <= 512;
+    }
+
+    void retireRegionBlasEntry(RTRegionBLAS& region)
+    {
+        if(region.blasBytes <= s_totalRegionBlasBytes)
+        {
+            s_totalRegionBlasBytes -= region.blasBytes;
+        }
+        else
+        {
+            s_totalRegionBlasBytes = 0u;
+        }
+
+        if(region.baseSlot >= REGION_BLAS_SLOT_BASE)
+        {
+            retireRegionVertexAddressBlock(region.baseSlot, g_perfL10FrameSerial);
+            region.baseSlot = 0u;
+        }
+
+        if(region.blas != VK_NULL_HANDLE || region.blasBuffer != VK_NULL_HANDLE)
+        {
+            RTSectionAS blasOnly{};
+            blasOnly.sectionKey = region.regionKey;
+            blasOnly.blas = region.blas;
+            blasOnly.blasBuffer = region.blasBuffer;
+            blasOnly.blasAddress = region.blasAddress;
+            blasOnly.blasBytes = region.blasBytes;
+            blasOnly.blasMemorySlab = region.blasMemorySlab;
+            blasOnly.blasMemoryChunk = region.blasMemoryChunk;
+            blasOnly.blasMemoryChunkBytes = region.blasMemoryChunkBytes;
+            blasOnly.hasBlasMemoryChunk = region.hasBlasMemoryChunk;
+            retireSectionAS(blasOnly);
+            region.blas = VK_NULL_HANDLE;
+            region.blasBuffer = VK_NULL_HANDLE;
+            region.blasAddress = 0u;
+            region.hasBlasMemoryChunk = false;
+        }
+
+        ++s_regionBlasTotalRetires;
+        ++s_regionBlasVersion;
+    }
+
+    void retireAllRegionBLASes()
+    {
+        for(auto& kv : s_regionBlasMap)
+        {
+            retireRegionBlasEntry(kv.second);
+        }
+        s_regionBlasMap.clear();
+        s_regionDebounceMap.clear();
+        s_activeRegionMergedMemberKeys.clear();
+        s_activeMergedMemberVersion = ~0ull;
+        s_regionLastTerrainSerial = ~0ull;
+        s_regionLastMergedSecCount = 0u;
+        s_totalRegionBlasBytes = 0u;
+        s_regionHasPendingMerges.store(false, std::memory_order_relaxed);
+        s_regionNextWakeFrame.store(0u, std::memory_order_relaxed);
+    }
+
+    bool createRegionBlasResource(
+        uint64_t regionKey,
+        uint64_t geometryClass,
+        uint64_t sigHash,
+        std::vector<RegionMemberInfo>&& members,
+        RTRegionBLAS& outRegion)
+    {
+        auto getBuildSizes = getGetAccelerationStructureBuildSizes();
+        auto createAS = getCreateAccelerationStructure();
+        auto getASAddress = getGetAccelerationStructureDeviceAddress();
+        if(!getBuildSizes || !createAS || !getASAddress || members.empty() ||
+           members.size() > kRegionMaxMembers)
+        {
+            return false;
+        }
+
+        const bool opaqueGeometry = (geometryClass == SECTION_AS_CLASS_OPAQUE);
+        const uint32_t geomCount = static_cast<uint32_t>(members.size());
+
+        std::array<VkAccelerationStructureGeometryKHR, kRegionMaxMembers> geoms{};
+        std::array<uint32_t, kRegionMaxMembers> maxPrimCounts{};
+        std::array<GPUSectionVertexAddress, kRegionMaxMembers> slotEntries{};
+        uint32_t totalTris = 0u;
+
+        for(uint32_t g = 0u; g < geomCount; ++g)
+        {
+            const RegionMemberInfo& m = members[g];
+            VkAccelerationStructureGeometryTrianglesDataKHR tri{
+                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR
+            };
+            tri.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            tri.vertexData.deviceAddress = m.vertexAddress;
+            tri.vertexStride = static_cast<VkDeviceSize>(m.vertexStride);
+            if(m.indexedGeometry)
+            {
+                tri.maxVertex = static_cast<uint32_t>(m.vertexBytes / m.vertexStride) - 1u;
+                tri.indexType = VK_INDEX_TYPE_UINT16;
+                tri.indexData.deviceAddress = sectionQuadIndexAddress();
+            }
+            else
+            {
+                tri.maxVertex = m.triangleCount * 3u - 1u;
+                tri.indexType = VK_INDEX_TYPE_NONE_KHR;
+            }
+
+            geoms[g] = VkAccelerationStructureGeometryKHR{
+                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR
+            };
+            geoms[g].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            geoms[g].flags = opaqueGeometry ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0u;
+            geoms[g].geometry.triangles = tri;
+
+            maxPrimCounts[g] = m.triangleCount;
+            totalTris += m.triangleCount;
+
+            GPUSectionVertexAddress entry{};
+            entry.addressLo = static_cast<uint32_t>(m.vertexAddress & 0xFFFFFFFFull);
+            entry.addressHi = static_cast<uint32_t>(m.vertexAddress >> 32u);
+            entry.motionOffset = static_cast<uint32_t>(m.vertexMotionOffset);
+            entry.vertexStride = m.indexedGeometry ? (m.vertexStride | 1u) : m.vertexStride;
+            slotEntries[g] = entry;
+        }
+
+        const bool compactCapable =
+            getCmdWriteAccelerationStructuresProperties() != nullptr &&
+            getCmdCopyAccelerationStructure() != nullptr;
+
+        VkAccelerationStructureBuildGeometryInfoKHR buildInfo{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR
+        };
+        buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        buildInfo.flags =
+            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+            (compactCapable ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0u);
+        buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        buildInfo.geometryCount = geomCount;
+        buildInfo.pGeometries = geoms.data();
+
+        VkAccelerationStructureBuildSizesInfoKHR sizesInfo{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR
+        };
+        getBuildSizes(
+            g_device,
+            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+            &buildInfo,
+            maxPrimCounts.data(),
+            &sizesInfo);
+
+        if(sizesInfo.accelerationStructureSize == 0u ||
+           s_totalRegionBlasBytes + sizesInfo.accelerationStructureSize > kMaxTotalRegionBlasBytes)
+        {
+            return false;
+        }
+
+        uint32_t baseSlot = 0u;
+        if(!allocateRegionVertexAddressBlock(slotEntries.data(), geomCount, baseSlot))
+        {
+            return false;
+        }
+
+        VkBuffer blasBuf = VK_NULL_HANDLE;
+        VkBufferCreateInfo bufInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bufInfo.size = sizesInfo.accelerationStructureSize;
+        bufInfo.usage =
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if(vkCreateBuffer(g_device, &bufInfo, nullptr, &blasBuf) != VK_SUCCESS)
+        {
+            retireRegionVertexAddressBlock(baseSlot, g_perfL10FrameSerial);
+            return false;
+        }
+
+        VkMemoryRequirements memReq{};
+        vkGetBufferMemoryRequirements(g_device, blasBuf, &memReq);
+        const uint32_t memType = findMemoryType(
+            g_physicalDevice,
+            memReq.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+        VkDeviceMemory blasMem = VK_NULL_HANDLE;
+        VkDeviceSize blasOffset = 0u;
+        VkDeviceSize chunkBytes = 0u;
+        uint32_t slabIdx = 0u;
+        uint32_t chunkIdx = 0u;
+        if(!acquireSectionMemory(
+               memReq.size,
+               std::max<VkDeviceSize>(memReq.alignment, 256u),
+               memType,
+               blasMem,
+               blasOffset,
+               chunkBytes,
+               slabIdx,
+               chunkIdx,
+               sectionPoolChunkWasteLog2(),
+               /*allowColdAlloc=*/true))
+        {
+            vkDestroyBuffer(g_device, blasBuf, nullptr);
+            retireRegionVertexAddressBlock(baseSlot, g_perfL10FrameSerial);
+            return false;
+        }
+
+        if(vkBindBufferMemory(g_device, blasBuf, blasMem, blasOffset) != VK_SUCCESS)
+        {
+            releaseSectionMemory(slabIdx, chunkIdx);
+            vkDestroyBuffer(g_device, blasBuf, nullptr);
+            retireRegionVertexAddressBlock(baseSlot, g_perfL10FrameSerial);
+            return false;
+        }
+
+        VkAccelerationStructureKHR blasHandle = VK_NULL_HANDLE;
+        VkAccelerationStructureCreateInfoKHR createInfo{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR
+        };
+        createInfo.buffer = blasBuf;
+        createInfo.offset = 0u;
+        createInfo.size = sizesInfo.accelerationStructureSize;
+        createInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        if(createAS(g_device, &createInfo, nullptr, &blasHandle) != VK_SUCCESS)
+        {
+            releaseSectionMemory(slabIdx, chunkIdx);
+            vkDestroyBuffer(g_device, blasBuf, nullptr);
+            retireRegionVertexAddressBlock(baseSlot, g_perfL10FrameSerial);
+            return false;
+        }
+
+        VkAccelerationStructureDeviceAddressInfoKHR addrInfo{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR
+        };
+        addrInfo.accelerationStructure = blasHandle;
+        const VkDeviceAddress blasAddr = getASAddress(g_device, &addrInfo);
+
+        outRegion = {};
+        outRegion.regionKey = regionKey;
+        outRegion.geometryClass = geometryClass;
+        outRegion.opaqueGeometry = opaqueGeometry;
+        outRegion.blasBuffer = blasBuf;
+        outRegion.blas = blasHandle;
+        outRegion.blasAddress = blasAddr;
+        outRegion.blasBytes = sizesInfo.accelerationStructureSize;
+        outRegion.buildScratchSize = sizesInfo.buildScratchSize;
+        outRegion.blasMemorySlab = slabIdx;
+        outRegion.blasMemoryChunk = chunkIdx;
+        outRegion.blasMemoryChunkBytes = chunkBytes;
+        outRegion.hasBlasMemoryChunk = true;
+        outRegion.baseSlot = baseSlot;
+        outRegion.memberSigHash = sigHash;
+        outRegion.totalTriangles = totalTris;
+        outRegion.compactCapable = compactCapable;
+        outRegion.compacted = false;
+        outRegion.members = std::move(members);
+
+        s_totalRegionBlasBytes += outRegion.blasBytes;
+        ++s_regionBlasTotalBuilds;
+        ++s_regionBlasVersion;
+        return true;
+    }
+
+    void updateAndScheduleRegionBLASes(
+        const std::vector<RTSectionAS*>& orderedSections,
+        const std::vector<RTSectionAS*>& sectionsNeedingBuild,
+        bool entityInstancesEmpty,
+        std::vector<uint64_t>& outRegionBuildsThisFrame)
+    {
+        outRegionBuildsThisFrame.clear();
+
+        if(!kREGION_BLAS_MERGE_OPT)
+        {
+            if(!s_regionBlasMap.empty())
+            {
+                retireAllRegionBLASes();
+            }
+            s_regionHasPendingMerges.store(false, std::memory_order_relaxed);
+            return;
+        }
+
+        reapRetiredRegionVertexAddressBlocks();
+
+        const double curVramRatio =
+            (g_vramGovernor.available && g_vramGovernor.budgetMb > 1.0)
+                ? (g_vramGovernor.usedMb / g_vramGovernor.budgetMb)
+                : 0.0;
+        const double freeVramMb =
+            (g_vramGovernor.available && g_vramGovernor.budgetMb > 1.0)
+                ? (g_vramGovernor.budgetMb - g_vramGovernor.usedMb)
+                : 4096.0;
+        const bool vramForceEvict =
+            (curVramRatio >= kRegionBlasEvictVramCeiling) ||
+            (freeVramMb < 450.0);
+        if(vramForceEvict)
+        {
+            if(!s_regionBlasMap.empty())
+            {
+                retireAllRegionBLASes();
+            }
+            s_regionHasPendingMerges.store(false, std::memory_order_relaxed);
+            s_regionNextWakeFrame.store(0u, std::memory_order_relaxed);
+            return;
+        }
+
+        const bool vramAllowNewBuilds =
+            (curVramRatio < kRegionBlasBuildVramCeiling) &&
+            (freeVramMb >= 750.0) &&
+            (s_totalRegionBlasBytes < kMaxTotalRegionBlasBytes) &&
+            (s_pendingRegionCompactions.size() < kRegionCompactMaxPending);
+
+        bool anyStaticBuilding = false;
+        for(const RTSectionAS* sec : sectionsNeedingBuild)
+        {
+            if(sec != nullptr && !isDynamicSpatialKey(sec->sectionKey))
+            {
+                anyStaticBuilding = true;
+                break;
+            }
+        }
+
+        // 2026-12-21 Route 1 O(1) Fast-Path Skip:
+        // When static terrain BLAS topology hasn't changed, no static section is building,
+        // and no scheduled Region debounce/compaction wake frame is due, skip O(N) scan completely!
+        if(kROUTE1_GEOM_CPU_ZERO_BUBBLE_OPT &&
+           !anyStaticBuilding &&
+           g_terrainBlasMutationSerial == s_regionLastTerrainSerial &&
+           entityInstancesEmpty == s_regionLastEntityEmpty &&
+           (!vramAllowNewBuilds || s_regionLastAllowBuilds) &&
+           (!s_regionHasPendingMerges.load(std::memory_order_relaxed) ||
+            g_perfL10FrameSerial < s_regionNextWakeFrame.load(std::memory_order_relaxed)))
+        {
+            static uint64_t s_lastRegionLogFrameFast = 0u;
+            if(g_perfL10FrameSerial >= s_lastRegionLogFrameFast + 600u)
+            {
+                s_lastRegionLogFrameFast = g_perfL10FrameSerial;
+                const uint32_t activeRegions = static_cast<uint32_t>(s_regionBlasMap.size());
+                const int32_t savedInst =
+                    static_cast<int32_t>(s_regionLastMergedSecCount) - static_cast<int32_t>(activeRegions);
+                std::ostringstream oss;
+                oss << std::fixed << std::setprecision(1)
+                    << "[REGION BLAS] active=" << activeRegions
+                    << " mergedSec=" << s_regionLastMergedSecCount << "/" << s_regionLastTotalEligible
+                    << " savedInst=" << savedInst
+                    << " blasMB=" << (static_cast<double>(s_totalRegionBlasBytes) / 1048576.0)
+                    << " compactN=" << s_regionBlasTotalCompacted
+                    << " compactSavedMB=" << (static_cast<double>(s_regionBlasCompactSavedBytes) / 1048576.0)
+                    << " builds=" << s_regionBlasTotalBuilds
+                    << " retired=" << s_regionBlasTotalRetires
+                    << " vramRatio=" << std::setprecision(3) << curVramRatio
+                    << " pending=" << (s_regionHasPendingMerges.load(std::memory_order_relaxed) ? 1 : 0);
+                RTLog(oss.str());
+            }
+            return;
+        }
+
+        static std::vector<uint64_t> s_buildingKeys;
+        s_buildingKeys.clear();
+        if(anyStaticBuilding)
+        {
+            for(const RTSectionAS* sec : sectionsNeedingBuild)
+            {
+                if(sec != nullptr && !isDynamicSpatialKey(sec->sectionKey))
+                {
+                    s_buildingKeys.push_back(sec->sectionKey);
+                }
+            }
+            std::sort(s_buildingKeys.begin(), s_buildingKeys.end());
+        }
+
+        // Zero-allocation flat bucket construction (replaces ~500 heap std::vector allocs/frame)
+        struct FlatSecEntry
+        {
+            uint64_t regionKey;
+            uint64_t geomClass;
+            const RTSectionAS* sec;
+        };
+        static std::vector<FlatSecEntry> s_flatEntries;
+        s_flatEntries.clear();
+        s_flatEntries.reserve(orderedSections.size());
+
+        uint32_t totalEligibleSections = 0u;
+        for(const RTSectionAS* sec : orderedSections)
+        {
+            if(sec == nullptr || !isSectionRegionMergeEligible(*sec))
+            {
+                continue;
+            }
+            if(!entityInstancesEmpty &&
+               g_entityMeshInstances.find(sec->sectionKey) != g_entityMeshInstances.end())
+            {
+                continue;
+            }
+            if(!s_buildingKeys.empty() &&
+               std::binary_search(s_buildingKeys.begin(), s_buildingKeys.end(), sec->sectionKey))
+            {
+                continue;
+            }
+            ++totalEligibleSections;
+            const uint64_t spatialKey = sec->sectionKey & SPATIAL_SECTION_KEY_MASK;
+            const uint64_t geomClass = sec->sectionKey & ~SPATIAL_SECTION_KEY_MASK;
+            s_flatEntries.push_back(FlatSecEntry{
+                makeRegionBlasKey(spatialKey, geomClass),
+                geomClass,
+                sec});
+        }
+
+        std::sort(
+            s_flatEntries.begin(),
+            s_flatEntries.end(),
+            [](const FlatSecEntry& a, const FlatSecEntry& b)
+            {
+                if(a.regionKey != b.regionKey)
+                {
+                    return a.regionKey < b.regionKey;
+                }
+                return a.sec->sectionKey < b.sec->sectionKey;
+            });
+
+        struct BucketSpan
+        {
+            uint64_t regionKey;
+            uint64_t geomClass;
+            uint32_t offset;
+            uint32_t count;
+            uint64_t sigHash;
+        };
+        static std::vector<BucketSpan> s_bucketSpans;
+        s_bucketSpans.clear();
+        for(size_t i = 0u; i < s_flatEntries.size(); )
+        {
+            const uint64_t rk = s_flatEntries[i].regionKey;
+            const uint64_t gc = s_flatEntries[i].geomClass;
+            size_t j = i + 1u;
+            while(j < s_flatEntries.size() && s_flatEntries[j].regionKey == rk)
+            {
+                ++j;
+            }
+            const uint32_t cnt = static_cast<uint32_t>(
+                std::min<size_t>(j - i, kRegionMaxMembers));
+            if(cnt >= kRegionMinMembers)
+            {
+                uint64_t h = 0xcbf29ce484222325ull;
+                h = mixU64(h, static_cast<uint64_t>(cnt));
+                for(uint32_t k = 0u; k < cnt; ++k)
+                {
+                    const RTSectionAS* s = s_flatEntries[i + k].sec;
+                    h = mixU64(h, s->sectionKey);
+                    h = mixU64(h, s->contentSerial);
+                    h = mixU64(h, static_cast<uint64_t>(s->vertexAddress));
+                    h = mixU64(h, static_cast<uint64_t>(s->triangleCount));
+                }
+                s_bucketSpans.push_back(BucketSpan{
+                    rk, gc, static_cast<uint32_t>(i), cnt, h});
+            }
+            i = j;
+        }
+
+        auto findSpan = [&](uint64_t rk) -> const BucketSpan*
+        {
+            auto it = std::lower_bound(
+                s_bucketSpans.begin(),
+                s_bucketSpans.end(),
+                rk,
+                [](const BucketSpan& sp, uint64_t key) { return sp.regionKey < key; });
+            if(it != s_bucketSpans.end() && it->regionKey == rk)
+            {
+                return &(*it);
+            }
+            return nullptr;
+        };
+
+        // 1. Validate all live Region BLASes; retire any stale/changed/disappeared region immediately.
+        for(auto it = s_regionBlasMap.begin(); it != s_regionBlasMap.end(); )
+        {
+            const BucketSpan* sp = findSpan(it->first);
+            if(sp != nullptr && sp->sigHash == it->second.memberSigHash)
+            {
+                ++it;
+            }
+            else
+            {
+                retireRegionBlasEntry(it->second);
+                it = s_regionBlasMap.erase(it);
+            }
+        }
+
+        // Prune stale debounce entries
+        for(auto it = s_regionDebounceMap.begin(); it != s_regionDebounceMap.end(); )
+        {
+            if(findSpan(it->first) == nullptr)
+            {
+                it = s_regionDebounceMap.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+
+        // 2. Debounce and collect ready merge candidates (pace behind compaction so transient VRAM stays <25MB)
+        struct MergeCandidate
+        {
+            uint32_t spanIndex = 0u;
+            uint32_t memberCount = 0u;
+            uint64_t regionKey = 0u;
+        };
+        static std::vector<MergeCandidate> s_candidates;
+        s_candidates.clear();
+        bool anyWaitingDebounce = false;
+        uint64_t earliestWakeFrame = UINT64_MAX;
+
+        if(vramAllowNewBuilds)
+        {
+            for(uint32_t si = 0u; si < static_cast<uint32_t>(s_bucketSpans.size()); ++si)
+            {
+                const BucketSpan& sp = s_bucketSpans[si];
+                if(s_regionBlasMap.find(sp.regionKey) != s_regionBlasMap.end())
+                {
+                    continue;
+                }
+                auto& deb = s_regionDebounceMap[sp.regionKey];
+                if(deb.sigHash != sp.sigHash)
+                {
+                    deb.sigHash = sp.sigHash;
+                    deb.stableSinceFrame = g_perfL10FrameSerial;
+                    anyWaitingDebounce = true;
+                    earliestWakeFrame = std::min(earliestWakeFrame, deb.stableSinceFrame + kRegionStableDebounceFrames);
+                }
+                else if(g_perfL10FrameSerial >= deb.stableSinceFrame + kRegionStableDebounceFrames)
+                {
+                    s_candidates.push_back(MergeCandidate{
+                        si, sp.count, sp.regionKey
+                    });
+                }
+                else
+                {
+                    anyWaitingDebounce = true;
+                    earliestWakeFrame = std::min(earliestWakeFrame, deb.stableSinceFrame + kRegionStableDebounceFrames);
+                }
+            }
+        }
+
+        if(!s_candidates.empty())
+        {
+            std::sort(
+                s_candidates.begin(),
+                s_candidates.end(),
+                [](const MergeCandidate& a, const MergeCandidate& b)
+                {
+                    if(a.memberCount != b.memberCount)
+                    {
+                        return a.memberCount > b.memberCount;
+                    }
+                    return a.regionKey < b.regionKey;
+                });
+
+            const auto buildStart = std::chrono::steady_clock::now();
+            uint32_t builtCount = 0u;
+            uint32_t builtTris = 0u;
+
+            for(const MergeCandidate& cand : s_candidates)
+            {
+                if(builtCount >= kMaxRegionBuildsPerFrame)
+                {
+                    break;
+                }
+                if(builtCount > 0u)
+                {
+                    const double elapsedMs = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - buildStart).count();
+                    if(elapsedMs >= kMaxRegionBuildCpuMsPerFrame ||
+                       builtTris >= kMaxRegionBuildTrisPerFrame)
+                    {
+                        break;
+                    }
+                }
+
+                const BucketSpan& sp = s_bucketSpans[cand.spanIndex];
+                std::vector<RegionMemberInfo> members;
+                members.reserve(sp.count);
+                for(uint32_t k = 0u; k < sp.count; ++k)
+                {
+                    const RTSectionAS* s = s_flatEntries[sp.offset + k].sec;
+                    const uint64_t sk = s->sectionKey & SPATIAL_SECTION_KEY_MASK;
+                    RegionMemberInfo m{};
+                    m.classKey = s->sectionKey;
+                    m.spatialKey = sk;
+                    m.contentSerial = s->contentSerial;
+                    m.vertexAddress = s->vertexAddress;
+                    m.vertexBytes = s->vertexBytes;
+                    m.vertexMotionOffset = s->vertexMotionOffset;
+                    m.vertexStride = s->vertexStride;
+                    m.triangleCount = s->triangleCount;
+                    m.indexedGeometry = s->indexedGeometry;
+                    m.worldX = static_cast<float>(regionSignExtend(sk & 0x3FFFFFull, 22)) * 16.0f + 8.0f;
+                    m.worldZ = static_cast<float>(regionSignExtend((sk >> 22) & 0x3FFFFFull, 22)) * 16.0f + 8.0f;
+                    m.worldY = static_cast<float>(regionSignExtend((sk >> 44) & 0xFFFFull, 16)) * 16.0f + 8.0f;
+                    const uint32_t cxU = static_cast<uint32_t>(sectionKeyColumnX(sk));
+                    const uint32_t czU = static_cast<uint32_t>(sectionKeyColumnZ(sk));
+                    m.chunkColKey = (static_cast<uint64_t>(cxU) << 32u) | static_cast<uint64_t>(czU);
+                    members.push_back(m);
+                }
+
+                RTRegionBLAS created{};
+                if(createRegionBlasResource(
+                       sp.regionKey,
+                       sp.geomClass,
+                       sp.sigHash,
+                       std::move(members),
+                       created))
+                {
+                    builtTris += created.totalTriangles;
+                    s_regionBlasMap.emplace(sp.regionKey, std::move(created));
+                    outRegionBuildsThisFrame.push_back(sp.regionKey);
+                    ++builtCount;
+                }
+            }
+
+            if(builtCount < s_candidates.size())
+            {
+                anyWaitingDebounce = true;
+                earliestWakeFrame = std::min(earliestWakeFrame, g_perfL10FrameSerial + 1u);
+            }
+        }
+
+        const bool hasPendingCompact = !s_pendingRegionCompactions.empty();
+        if(hasPendingCompact)
+        {
+            earliestWakeFrame = std::min(earliestWakeFrame, g_perfL10FrameSerial + 3u);
+        }
+        const bool pendingNow = anyWaitingDebounce || hasPendingCompact;
+        s_regionHasPendingMerges.store(pendingNow, std::memory_order_relaxed);
+        s_regionNextWakeFrame.store(
+            pendingNow ? earliestWakeFrame : 0u,
+            std::memory_order_relaxed);
+
+        // 3. Rebuild sorted merged-member skip vector ONLY when s_regionBlasVersion changed!
+        if(s_activeMergedMemberVersion != s_regionBlasVersion)
+        {
+            s_activeRegionMergedMemberKeys.clear();
+            for(const auto& kv : s_regionBlasMap)
+            {
+                for(const RegionMemberInfo& m : kv.second.members)
+                {
+                    s_activeRegionMergedMemberKeys.push_back(m.classKey);
+                }
+            }
+            std::sort(s_activeRegionMergedMemberKeys.begin(), s_activeRegionMergedMemberKeys.end());
+            s_activeMergedMemberVersion = s_regionBlasVersion;
+        }
+        const uint32_t mergedSecCount = static_cast<uint32_t>(s_activeRegionMergedMemberKeys.size());
+        s_regionLastTerrainSerial = g_terrainBlasMutationSerial;
+        s_regionLastEntityEmpty = entityInstancesEmpty;
+        s_regionLastAllowBuilds = vramAllowNewBuilds;
+        s_regionLastMergedSecCount = mergedSecCount;
+        s_regionLastTotalEligible = totalEligibleSections;
+
+        static uint64_t s_lastRegionLogFrame = 0u;
+        if(g_perfL10FrameSerial >= s_lastRegionLogFrame + 600u)
+        {
+            s_lastRegionLogFrame = g_perfL10FrameSerial;
+            const uint32_t activeRegions = static_cast<uint32_t>(s_regionBlasMap.size());
+            const int32_t savedInst =
+                static_cast<int32_t>(mergedSecCount) - static_cast<int32_t>(activeRegions);
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(1)
+                << "[REGION BLAS] active=" << activeRegions
+                << " mergedSec=" << mergedSecCount << "/" << totalEligibleSections
+                << " savedInst=" << savedInst
+                << " blasMB=" << (static_cast<double>(s_totalRegionBlasBytes) / 1048576.0)
+                << " compactN=" << s_regionBlasTotalCompacted
+                << " compactSavedMB=" << (static_cast<double>(s_regionBlasCompactSavedBytes) / 1048576.0)
+                << " builds=" << s_regionBlasTotalBuilds
+                << " retired=" << s_regionBlasTotalRetires
+                << " vramRatio=" << std::setprecision(3) << curVramRatio
+                << " pending=" << (anyWaitingDebounce ? 1 : 0);
+            RTLog(oss.str());
+        }
+    }
+
+    void recordRegionBlasBuildWaves(
+        VkCommandBuffer cmd,
+        const std::vector<uint64_t>& regionKeysToBuild,
+        VkDeviceAddress scratchBaseAddress,
+        const VkMemoryBarrier& asBuildBarrier)
+    {
+        if(cmd == VK_NULL_HANDLE || regionKeysToBuild.empty() || scratchBaseAddress == 0u)
+        {
+            return;
+        }
+        auto cmdBuild = getCmdBuildAccelerationStructures();
+        if(!cmdBuild)
+        {
+            return;
+        }
+
+        const VkDeviceSize align = regionBlasScratchAlign();
+        constexpr VkDeviceSize kMaxRegionWaveScratchBytes = 16ull * 1024ull * 1024ull;
+
+        std::vector<RTRegionBLAS*> liveRegions;
+        liveRegions.reserve(regionKeysToBuild.size());
+        for(uint64_t rKey : regionKeysToBuild)
+        {
+            auto it = s_regionBlasMap.find(rKey);
+            if(it != s_regionBlasMap.end() && it->second.blas != VK_NULL_HANDLE &&
+               !it->second.members.empty())
+            {
+                liveRegions.push_back(&it->second);
+            }
+        }
+        if(liveRegions.empty())
+        {
+            return;
+        }
+
+        size_t cursor = 0u;
+        while(cursor < liveRegions.size())
+        {
+            size_t waveEnd = cursor;
+            VkDeviceSize waveScratch = 0u;
+            std::vector<VkDeviceSize> offsets;
+            while(waveEnd < liveRegions.size())
+            {
+                const VkDeviceSize req = std::max<VkDeviceSize>(liveRegions[waveEnd]->buildScratchSize, 256u);
+                const VkDeviceSize alignedReq = (req + align - 1u) & ~(align - 1u);
+                if(waveEnd > cursor && waveScratch + alignedReq > kMaxRegionWaveScratchBytes)
+                {
+                    break;
+                }
+                offsets.push_back(waveScratch);
+                waveScratch += alignedReq;
+                ++waveEnd;
+            }
+
+            const size_t waveN = waveEnd - cursor;
+            size_t totalGeoms = 0u;
+            for(size_t i = 0u; i < waveN; ++i)
+            {
+                totalGeoms += liveRegions[cursor + i]->members.size();
+            }
+
+            std::vector<VkAccelerationStructureGeometryKHR> allGeoms;
+            std::vector<VkAccelerationStructureBuildRangeInfoKHR> allRanges;
+            allGeoms.reserve(totalGeoms);
+            allRanges.reserve(totalGeoms);
+            std::vector<VkAccelerationStructureBuildGeometryInfoKHR> buildInfos(waveN);
+            std::vector<const VkAccelerationStructureBuildRangeInfoKHR*> rangePtrs(waveN);
+
+            for(size_t i = 0u; i < waveN; ++i)
+            {
+                const RTRegionBLAS& reg = *liveRegions[cursor + i];
+                const size_t geomBase = allGeoms.size();
+                for(const RegionMemberInfo& m : reg.members)
+                {
+                    VkAccelerationStructureGeometryTrianglesDataKHR tri{
+                        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR
+                    };
+                    tri.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+                    tri.vertexData.deviceAddress = m.vertexAddress;
+                    tri.vertexStride = static_cast<VkDeviceSize>(m.vertexStride);
+                    if(m.indexedGeometry)
+                    {
+                        tri.maxVertex = static_cast<uint32_t>(m.vertexBytes / m.vertexStride) - 1u;
+                        tri.indexType = VK_INDEX_TYPE_UINT16;
+                        tri.indexData.deviceAddress = sectionQuadIndexAddress();
+                    }
+                    else
+                    {
+                        tri.maxVertex = m.triangleCount * 3u - 1u;
+                        tri.indexType = VK_INDEX_TYPE_NONE_KHR;
+                    }
+
+                    VkAccelerationStructureGeometryKHR g{
+                        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR
+                    };
+                    g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+                    g.flags = reg.opaqueGeometry ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0u;
+                    g.geometry.triangles = tri;
+                    allGeoms.push_back(g);
+
+                    VkAccelerationStructureBuildRangeInfoKHR r{};
+                    r.primitiveCount = m.triangleCount;
+                    allRanges.push_back(r);
+                }
+
+                buildInfos[i] = VkAccelerationStructureBuildGeometryInfoKHR{
+                    VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR
+                };
+                buildInfos[i].type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+                buildInfos[i].flags =
+                    VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+                    (reg.compactCapable ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0u);
+                buildInfos[i].mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+                buildInfos[i].dstAccelerationStructure = reg.blas;
+                buildInfos[i].geometryCount = static_cast<uint32_t>(reg.members.size());
+                buildInfos[i].pGeometries = allGeoms.data() + geomBase;
+                buildInfos[i].scratchData.deviceAddress = scratchBaseAddress + offsets[i];
+                rangePtrs[i] = allRanges.data() + geomBase;
+            }
+
+            cmdBuild(
+                cmd,
+                static_cast<uint32_t>(waveN),
+                buildInfos.data(),
+                rangePtrs.data());
+
+            vkCmdPipelineBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                0,
+                1,
+                &asBuildBarrier,
+                0,
+                nullptr,
+                0,
+                nullptr);
+
+            for(size_t i = 0u; i < waveN; ++i)
+            {
+                enqueueRegionBlasCompactionQuery(cmd, *liveRegions[cursor + i]);
+            }
+
+            cursor = waveEnd;
+        }
+    }
+}
+
+bool hasPendingRegionBlasMerges()
+{
+    return kREGION_BLAS_MERGE_OPT &&
+           s_regionHasPendingMerges.load(std::memory_order_relaxed) &&
+           (g_perfL10FrameSerial >= s_regionNextWakeFrame.load(std::memory_order_relaxed));
+}
+
+void destroyAllRegionBLASes()
+{
+    for(auto& kv : s_regionBlasMap)
+    {
+        RTRegionBLAS& region = kv.second;
+        if(region.blas != VK_NULL_HANDLE || region.blasBuffer != VK_NULL_HANDLE)
+        {
+            RTSectionAS blasOnly{};
+            blasOnly.sectionKey = region.regionKey;
+            blasOnly.blas = region.blas;
+            blasOnly.blasBuffer = region.blasBuffer;
+            blasOnly.blasAddress = region.blasAddress;
+            blasOnly.blasBytes = region.blasBytes;
+            blasOnly.blasMemorySlab = region.blasMemorySlab;
+            blasOnly.blasMemoryChunk = region.blasMemoryChunk;
+            blasOnly.blasMemoryChunkBytes = region.blasMemoryChunkBytes;
+            blasOnly.hasBlasMemoryChunk = region.hasBlasMemoryChunk;
+            destroySectionAS(blasOnly);
+        }
+    }
+    s_regionBlasMap.clear();
+    s_regionDebounceMap.clear();
+    s_activeRegionMergedMemberKeys.clear();
+    s_activeMergedMemberVersion = ~0ull;
+    s_regionLastTerrainSerial = ~0ull;
+    s_regionLastMergedSecCount = 0u;
+    s_totalRegionBlasBytes = 0u;
+    s_regionBlasVersion = 0u;
+    s_regionHasPendingMerges.store(false, std::memory_order_relaxed);
+    s_regionNextWakeFrame.store(0u, std::memory_order_relaxed);
+    destroyRegionCompactResources();
+    resetRegionVertexAddressAllocator();
 }
 
 
@@ -1137,6 +2462,8 @@ bool rebuildWorldGeometry(
 
     if(forceReset)
     {
+        retireAllRegionBLASes();
+
         for(auto& entry : g_sectionBLAS)
         {
             retireSectionAS(
@@ -1628,6 +2955,12 @@ bool rebuildWorldGeometry(
                                 // entire map, slowing all RT rays 8x-20x. Force MODE_BUILD on any count change,
                                 // on large dynamic buckets (>2048 tris), or every 8 frames (false = rollback).
                                 static constexpr bool kDYN_BLAS_REFIT_SAFE_BUILD = true;
+                                // 2026-12-21 高压城区无损优化：三角形数不变（无顶点索引错位）且未满
+                                // 8 帧定期重建时，将每帧无条件 MODE_BUILD 的大桶阈值从 2048 提到 8192，
+                                // 保留三角形增减即刻 BUILD 与 8 帧周期 BUILD 防 AABB 膨胀。回退：置 false。
+                                static constexpr bool kDYN_BLAS_REFIT_LARGE_BUCKET_OPT = true;
+                                constexpr uint32_t kDynRefitUncondBuildTriCap =
+                                    kDYN_BLAS_REFIT_LARGE_BUCKET_OPT ? 8192u : 2048u;
                                 const bool isAggDynamicClass =
                                     isEntityRtLayerKey(classKey) ||
                                     classKey == PARTICLE_RT_LAYER_KEY;
@@ -1650,7 +2983,7 @@ bool rebuildWorldGeometry(
                                         needInPlaceBuild =
                                             !refitSection.dynamicRing[prevSlot].everBuilt ||
                                             (newTriangleCount != prevActive) ||
-                                            (newTriangleCount > 2048u) ||
+                                            (newTriangleCount > kDynRefitUncondBuildTriCap) ||
                                             (refitSection.refitGeneration >= 8u);
                                     }
                                     else
@@ -1672,7 +3005,7 @@ bool rebuildWorldGeometry(
                                     {
                                         needInPlaceBuild =
                                             (newTriangleCount != prevActive) ||
-                                            (newTriangleCount > 2048u) ||
+                                            (newTriangleCount > kDynRefitUncondBuildTriCap) ||
                                             (refitSection.refitGeneration >= 8u);
                                     }
                                     else
@@ -1707,6 +3040,7 @@ bool rebuildWorldGeometry(
                             {
                                 refitSection.pendingRefit = true;
                                 refitSection.pendingInPlaceRebuild = false;
+                                refitSection.contentSerial = nextSectionContentSerial();
                             }
                             sectionsNeedingBuild.push_back(&refitSection);
 
@@ -3212,8 +4546,8 @@ bool rebuildWorldGeometry(
             const float angle =
                 (phase - std::floor(phase)) * 6.28318530718f;
             float sunX = std::cos(angle);
-            float sunY = 0.81915204429f * std::sin(angle);
-            float sunZ = 0.57357643635f * std::sin(angle);
+            float sunY = solarLatitudeCos() * std::sin(angle);
+            float sunZ = solarLatitudeSin() * std::sin(angle);
             const float sunLen =
                 std::sqrt(sunX * sunX + sunY * sunY + sunZ * sunZ);
 
@@ -3898,8 +5232,15 @@ bool rebuildWorldGeometry(
     instances.clear();
     uint32_t activeWaterSectionCount = 0u;
 
+    static std::vector<uint64_t> s_regionBuildsThisFrame;
+    s_regionBuildsThisFrame.clear();
+
     if(orderedSections.empty())
     {
+        if(!s_regionBlasMap.empty())
+        {
+            retireAllRegionBLASes();
+        }
         VkAccelerationStructureInstanceKHR inactive{};
 
         inactive.transform.matrix[0][0] = 1.0f;
@@ -4012,19 +5353,36 @@ bool rebuildWorldGeometry(
         const int visCullMode = visibleSectionCullMode();
 
         static std::vector<uint64_t> s_visibleSectionKeysLocal;
-
+        static uint64_t s_cachedVisKeysRev = ~0ull;
+        static uint64_t s_cachedVisKeysHash = 0xcbf29ce484222325ull;
         static int s_visCullCandidateCount = 0;
-
-        s_visibleSectionKeysLocal.clear();
 
         if(visCullMode > 0)
         {
-            std::lock_guard<std::mutex> visLock(g_visibleSectionKeysMutex);
-
-            s_visibleSectionKeysLocal.assign(
-                g_visibleSectionKeys.begin(),
-                g_visibleSectionKeys.end()
-            );
+            const uint64_t visRev = g_visibleSectionKeysRevision.load(std::memory_order_acquire);
+            if(!kROUTE1_GEOM_CPU_ZERO_BUBBLE_OPT || visRev != s_cachedVisKeysRev)
+            {
+                {
+                    std::lock_guard<std::mutex> visLock(g_visibleSectionKeysMutex);
+                    s_visibleSectionKeysLocal.assign(
+                        g_visibleSectionKeys.begin(),
+                        g_visibleSectionKeys.end()
+                    );
+                }
+                uint64_t vh = mixU64(0xcbf29ce484222325ull, s_visibleSectionKeysLocal.size());
+                for(const uint64_t vk : s_visibleSectionKeysLocal)
+                {
+                    vh = mixU64(vh, vk);
+                }
+                s_cachedVisKeysHash = vh;
+                s_cachedVisKeysRev = visRev;
+            }
+        }
+        else if(!s_visibleSectionKeysLocal.empty())
+        {
+            s_visibleSectionKeysLocal.clear();
+            s_cachedVisKeysRev = ~0ull;
+            s_cachedVisKeysHash = 0xcbf29ce484222325ull;
         }
 
 
@@ -4046,7 +5404,14 @@ bool rebuildWorldGeometry(
         const float diagCenterY = diagUbo ? diagUbo->playerY : 0.0f;
         const bool entityInstancesEmpty = g_entityMeshInstances.empty();
 
+        updateAndScheduleRegionBLASes(
+            orderedSections,
+            sectionsNeedingBuild,
+            entityInstancesEmpty,
+            s_regionBuildsThisFrame);
+
         uint64_t terrainCullFingerprint = 0xcbf29ce484222325ull;
+        terrainCullFingerprint = mixU64(terrainCullFingerprint, s_regionBlasVersion);
         terrainCullFingerprint = mixU64(terrainCullFingerprint, static_cast<uint64_t>(tlasCullModeValue));
         terrainCullFingerprint = mixU64(terrainCullFingerprint, static_cast<uint64_t>(cullDistanceLane));
         terrainCullFingerprint = mixU64(terrainCullFingerprint, static_cast<uint64_t>(cullMarginLane));
@@ -4059,13 +5424,9 @@ bool rebuildWorldGeometry(
         terrainCullFingerprint = mixU64(terrainCullFingerprint, static_cast<uint64_t>(diagCullLimit));
         terrainCullFingerprint = mixU64(terrainCullFingerprint, g_dhRasterLodEnabled ? 1ull : 0ull);
         terrainCullFingerprint = mixU64(terrainCullFingerprint, floatBitsU32(g_dhFarFieldMode));
-        if(visCullMode > 0)
+        if(visCullMode >= 2)
         {
-            terrainCullFingerprint = mixU64(terrainCullFingerprint, s_visibleSectionKeysLocal.size());
-            for(const uint64_t vk : s_visibleSectionKeysLocal)
-            {
-                terrainCullFingerprint = mixU64(terrainCullFingerprint, vk);
-            }
+            terrainCullFingerprint = mixU64(terrainCullFingerprint, s_cachedVisKeysHash);
         }
         if(cullKeepBoxEnabled && s_sunShadowKeepValid)
         {
@@ -4108,12 +5469,25 @@ bool rebuildWorldGeometry(
             terrainCullFingerprint = mixU64(terrainCullFingerprint, floatBitsU32(diagCenterZ));
         }
 
+        static std::vector<uint64_t> s_primaryTerrainChunksScratch;
+        const bool recordPrimaryTerrainChunks = true;
         auto emitSectionInstances =
             [&](const RTSectionAS& section,
                 std::vector<VkAccelerationStructureInstanceKHR>& outInstances,
                 uint32_t& outWaterCount)
         {
+            if(kREGION_BLAS_MERGE_OPT &&
+               !s_activeRegionMergedMemberKeys.empty() &&
+               std::binary_search(
+                   s_activeRegionMergedMemberKeys.begin(),
+                   s_activeRegionMergedMemberKeys.end(),
+                   section.sectionKey))
+            {
+                return;
+            }
+
             float diagDistance = 0.0f;
+            float diagHorizDistance = 0.0f;
 
             bool primaryMaskCull = false;
 
@@ -4136,6 +5510,7 @@ bool rebuildWorldGeometry(
                 const float diagDx = sectionWorldX - diagCenterX;
                 const float diagDy = sectionWorldY - diagCenterY;
                 const float diagDz = sectionWorldZ - diagCenterZ;
+                diagHorizDistance = std::hypot(diagDx, diagDz);
                 diagDistance = std::sqrt(
                     diagDx * diagDx + diagDy * diagDy + diagDz * diagDz);
 
@@ -4209,6 +5584,7 @@ bool rebuildWorldGeometry(
                 }
 
                 if(visCullMode > 0 &&
+                   !s_visibleSectionKeysLocal.empty() &&
                    diagWorldHeightSection &&
                    !cullGuardKeepsSection)
                 {
@@ -4230,10 +5606,12 @@ bool rebuildWorldGeometry(
                     }
                 }
 
+                // 按水平 XZ 距离做 cullDist 裁剪，避免高空飞行时把低 1 段的河水 (sy=3, y=56)
+                // 比正上方河岸 (sy=4, y=72) 提前 1 区块剔除而在河道交界留下棕色空缺带。
                 if(diagWorldHeightSection && !sunShadowKeepsSection &&
                    !cullGuardKeepsSection &&
                    cullDistanceActive &&
-                   diagDistance > static_cast<float>(diagCullLimit))
+                   diagHorizDistance > static_cast<float>(diagCullLimit))
                 {
                     diagCulledCount += 1;
                     return;
@@ -4386,7 +5764,7 @@ bool rebuildWorldGeometry(
             else if(geometryClass == SECTION_AS_CLASS_ENTITY)
             {
                 instance.instanceShaderBindingTableRecordOffset =
-                    SBT_RECORD_ENTITY;
+                    section.sectionKey == SLIME_SHELL_LAYER_KEY ? SBT_RECORD_ALPHA : SBT_RECORD_ENTITY;
             }
             else if(geometryClass == SECTION_AS_CLASS_LOCAL_PLAYER)
             {
@@ -4420,13 +5798,15 @@ bool rebuildWorldGeometry(
                 (!opaqueGeometry && !ommGeometry) ||
                 (kTLAS_LOD_FORCE_NO_OPAQUE && lodSpatialKey);
 
-            const bool ommSurfaceCutout =
-                (geometryClass == SECTION_AS_CLASS_OMM) && ommGeometry;
-            const bool ommLeafCutout =
-                (geometryClass == SECTION_AS_CLASS_OMM_LEAVES) && ommGeometry;
+            // Crossed plants have mirrored back faces. Keep primary-ray culling
+            // stable across OMM budget/debounce fallback. LOD alpha shares class bits.
+            const bool terrainCutout =
+                !lodSpatialKey &&
+                (geometryClass == SECTION_AS_CLASS_OMM ||
+                 geometryClass == SECTION_AS_CLASS_OMM_LEAVES);
 
             instance.flags =
-                ((ommSurfaceCutout || ommLeafCutout)
+                (terrainCutout
                     ? 0u
                     : VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR) |
                 (
@@ -4437,6 +5817,29 @@ bool rebuildWorldGeometry(
 
             instance.accelerationStructureReference =
                 section.blasAddress;
+
+            // 记录真正进入主射线 g_tlas（含仅被 visMode/primaryMaskCull 隐藏主射线但仍驻留的
+            // 静态地形区块），供 Far-Field Voxel RT 精确掩码裁剪，杜绝近远空缺环或重叠砖块。
+            if(recordPrimaryTerrainChunks &&
+               ((instance.mask & 0x01u) != 0u || primaryMaskCull) &&
+               (!cullDistanceActive || diagHorizDistance <= static_cast<float>(diagCullLimit) - 16.0f) &&
+               !isDynamicSpatialKey(section.sectionKey) &&
+               (section.sectionKey & VOXY_LOD_RESERVED_Y) != VOXY_LOD_RESERVED_Y &&
+               sectionRoleOf(section) == SECTION_ROLE_TERRAIN &&
+               (geometryClass == 0ull ||
+                geometryClass == SECTION_AS_CLASS_OPAQUE ||
+                geometryClass == SECTION_AS_CLASS_OMM ||
+                geometryClass == SECTION_AS_CLASS_ALPHA ||
+                geometryClass == SECTION_AS_CLASS_WATER ||
+                geometryClass == SECTION_AS_CLASS_OMM_LEAVES))
+            {
+                const uint64_t sk = section.sectionKey & SPATIAL_SECTION_KEY_MASK;
+                const uint32_t cxU = static_cast<uint32_t>(sectionKeyColumnX(sk));
+                const uint32_t czU = static_cast<uint32_t>(sectionKeyColumnZ(sk));
+                s_primaryTerrainChunksScratch.push_back(
+                    (static_cast<uint64_t>(cxU) << 32u) | static_cast<uint64_t>(czU)
+                );
+            }
 
             if(geometryClass == SECTION_AS_CLASS_OMM_LEAVES)
             {
@@ -4505,6 +5908,231 @@ bool rebuildWorldGeometry(
             }
         };
 
+        auto emitRegionBlasInstances =
+            [&](std::vector<VkAccelerationStructureInstanceKHR>& outInstances,
+                uint32_t& outWaterCount)
+        {
+            if(!kREGION_BLAS_MERGE_OPT || s_regionBlasMap.empty())
+            {
+                return;
+            }
+
+            for(const auto& kv : s_regionBlasMap)
+            {
+                const RTRegionBLAS& reg = kv.second;
+                if(reg.blasAddress == 0u || reg.members.empty())
+                {
+                    continue;
+                }
+
+                bool anyPassesDistAndFrustum = false;
+                bool anyNearGuard = false;
+                bool anyVisibleInGraph = false;
+                bool anyFrontFrustum = false;
+
+                for(const RegionMemberInfo& m : reg.members)
+                {
+                    const float dx = m.worldX - diagCenterX;
+                    const float dy = m.worldY - diagCenterY;
+                    const float dz = m.worldZ - diagCenterZ;
+                    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    const float hDist = std::sqrt(dx * dx + dz * dz);
+
+                    bool sunKeeps = false;
+                    if(cullKeepBoxEnabled && s_sunShadowKeepValid)
+                    {
+                        const float kx = m.worldX - s_sunShadowKeepCenter[0];
+                        const float ky = m.worldY - s_sunShadowKeepCenter[1];
+                        const float kz = m.worldZ - s_sunShadowKeepCenter[2];
+                        constexpr float kHalfDiag = 13.8564f;
+                        sunKeeps =
+                            std::fabs(kx * s_sunShadowKeepBasis[0][0] +
+                                ky * s_sunShadowKeepBasis[0][1] +
+                                kz * s_sunShadowKeepBasis[0][2]) <= SUN_SHADOW_EXTENT_XY + kHalfDiag &&
+                            std::fabs(kx * s_sunShadowKeepBasis[1][0] +
+                                ky * s_sunShadowKeepBasis[1][1] +
+                                kz * s_sunShadowKeepBasis[1][2]) <= SUN_SHADOW_EXTENT_XY + kHalfDiag &&
+                            std::fabs(kx * s_sunShadowKeepBasis[2][0] +
+                                ky * s_sunShadowKeepBasis[2][1] +
+                                kz * s_sunShadowKeepBasis[2][2]) <= SUN_SHADOW_EXTENT_Z + kHalfDiag;
+                    }
+
+                    const bool nearGuard = cullNearGuardBlocks > 0.0f && dist < cullNearGuardBlocks;
+                    if(nearGuard)
+                    {
+                        anyNearGuard = true;
+                    }
+
+                    if(cullPrimaryMaskActive && !nearGuard && s_tlasFrustumPlanesValid)
+                    {
+                        bool inFront = true;
+                        for(int p = 0; p < 5; ++p)
+                        {
+                            const float pd =
+                                s_tlasFrustumPlanes[p][0] * m.worldX +
+                                s_tlasFrustumPlanes[p][1] * m.worldY +
+                                s_tlasFrustumPlanes[p][2] * m.worldZ +
+                                s_tlasFrustumPlanes[p][3];
+                            if(pd < -cullSphereRadius)
+                            {
+                                inFront = false;
+                                break;
+                            }
+                        }
+                        if(inFront)
+                        {
+                            anyFrontFrustum = true;
+                        }
+                    }
+                    else
+                    {
+                        anyFrontFrustum = true;
+                    }
+
+                    if(visCullMode > 0 && !s_visibleSectionKeysLocal.empty() && !nearGuard)
+                    {
+                        if(std::binary_search(
+                               s_visibleSectionKeysLocal.begin(),
+                               s_visibleSectionKeysLocal.end(),
+                               m.spatialKey))
+                        {
+                            anyVisibleInGraph = true;
+                        }
+                    }
+                    else
+                    {
+                        anyVisibleInGraph = true;
+                    }
+
+                    bool memberCulled = false;
+                    if(!sunKeeps && !nearGuard && cullDistanceActive &&
+                       hDist > static_cast<float>(diagCullLimit))
+                    {
+                        memberCulled = true;
+                    }
+                    if(!memberCulled && !sunKeeps && !nearGuard &&
+                       (cullViewFrustumActive || cullCasterFrustumActive))
+                    {
+                        const float (*cullPlanes)[4] =
+                            cullCasterFrustumActive ? s_casterPlanes : s_tlasFrustumPlanes;
+                        const int planeCount = cullCasterFrustumActive ? s_casterPlaneCount : 5;
+                        for(int p = 0; p < planeCount; ++p)
+                        {
+                            const float pd =
+                                cullPlanes[p][0] * m.worldX +
+                                cullPlanes[p][1] * m.worldY +
+                                cullPlanes[p][2] * m.worldZ +
+                                cullPlanes[p][3];
+                            if(pd < -cullSphereRadius)
+                            {
+                                memberCulled = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if(!memberCulled)
+                    {
+                        anyPassesDistAndFrustum = true;
+                        const int band =
+                            (dist < 32.0f) ? 0 :
+                            (dist < 64.0f) ? 1 :
+                            (dist < 96.0f) ? 2 :
+                            (dist < 128.0f) ? 3 :
+                            (dist < 192.0f) ? 4 :
+                            (dist < 256.0f) ? 5 : 6;
+                        diagBandCount[band] += 1;
+                        diagBandTriangles[band] += m.triangleCount;
+                        diagTotalTriangles += m.triangleCount;
+
+                        if(recordPrimaryTerrainChunks &&
+                           (!cullDistanceActive || hDist <= static_cast<float>(diagCullLimit) - 16.0f))
+                        {
+                            s_primaryTerrainChunksScratch.push_back(m.chunkColKey);
+                        }
+                    }
+                    else
+                    {
+                        diagCulledCount += 1;
+                    }
+                }
+
+                if(!anyPassesDistAndFrustum)
+                {
+                    continue;
+                }
+
+                bool regionPrimaryMaskCull = false;
+                if(cullPrimaryMaskActive && !anyNearGuard && !anyFrontFrustum)
+                {
+                    regionPrimaryMaskCull = true;
+                }
+                if(visCullMode > 0 && !s_visibleSectionKeysLocal.empty() &&
+                   !anyNearGuard && !anyVisibleInGraph)
+                {
+                    s_visCullCandidateCount += static_cast<int>(reg.members.size());
+                    if(visCullMode >= 2)
+                    {
+                        regionPrimaryMaskCull = true;
+                    }
+                }
+
+                VkAccelerationStructureInstanceKHR inst{};
+                inst.transform.matrix[0][0] = 1.0f;
+                inst.transform.matrix[1][1] = 1.0f;
+                inst.transform.matrix[2][2] = 1.0f;
+                inst.instanceCustomIndex = reg.baseSlot;
+                inst.mask = (reg.geometryClass == SECTION_AS_CLASS_ALPHA) ? 0xfbu : 0xffu;
+                if(regionPrimaryMaskCull)
+                {
+                    inst.mask &= 0xfeu;
+                    s_cullPrimaryMaskedCount += 1;
+                }
+                inst.mask &= static_cast<uint8_t>(~0x30u);
+
+                if(reg.geometryClass == SECTION_AS_CLASS_OPAQUE)
+                {
+                    inst.instanceShaderBindingTableRecordOffset = SBT_RECORD_OPAQUE;
+                }
+                else if(reg.geometryClass == SECTION_AS_CLASS_WATER)
+                {
+                    inst.instanceShaderBindingTableRecordOffset = SBT_RECORD_WATER;
+                    outWaterCount += static_cast<uint32_t>(reg.members.size());
+                }
+                else if(reg.geometryClass == SECTION_AS_CLASS_OMM_LEAVES)
+                {
+                    inst.mask = regionPrimaryMaskCull ? 0xc6u : 0xc7u;
+                    inst.instanceShaderBindingTableRecordOffset = SBT_RECORD_ALPHA;
+                }
+                else
+                {
+                    inst.instanceShaderBindingTableRecordOffset = SBT_RECORD_ALPHA;
+                }
+
+                const bool terrainCutout =
+                    (reg.geometryClass == SECTION_AS_CLASS_OMM ||
+                     reg.geometryClass == SECTION_AS_CLASS_OMM_LEAVES);
+                const bool forceNoOpaque = !reg.opaqueGeometry;
+                inst.flags =
+                    (terrainCutout ? 0u : VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR) |
+                    (forceNoOpaque ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR : 0u);
+                inst.accelerationStructureReference = reg.blasAddress;
+
+                outInstances.push_back(inst);
+
+                if(reg.geometryClass == SECTION_AS_CLASS_OMM_LEAVES)
+                {
+                    VkAccelerationStructureInstanceKHR solidLeaves = inst;
+                    solidLeaves.mask = 0x10u;
+                    solidLeaves.instanceShaderBindingTableRecordOffset = SBT_RECORD_OPAQUE;
+                    solidLeaves.flags =
+                        VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR |
+                        VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+                    outInstances.push_back(solidLeaves);
+                }
+            }
+        };
+
         const bool canReuseTerrainInstances =
             s_cachedTerrainInstancesValid &&
             !forceReset &&
@@ -4541,17 +6169,25 @@ bool rebuildWorldGeometry(
         {
             ++s_terrainInstCacheMisses;
             s_cachedTerrainInstancesValid = false;
+            s_primaryTerrainChunksScratch.clear();
             for(const RTSectionAS* section : orderedSections)
             {
                 emitSectionInstances(*section, instances, activeWaterSectionCount);
             }
+            emitRegionBlasInstances(instances, activeWaterSectionCount);
             std::sort(instances.begin(), instances.end(), canonicalInstanceLess);
+            {
+                std::lock_guard<std::mutex> pLock(g_tlasPrimaryChunksMutex);
+                g_tlasPrimaryTerrainChunkKeys = s_primaryTerrainChunksScratch;
+                g_tlasPrimaryChunksVersion.fetch_add(1u, std::memory_order_release);
+            }
         }
         else
         {
             ++s_terrainInstCacheMisses;
             s_cachedTerrainInstances.clear();
             s_dynamicInstancesScratch.clear();
+            s_primaryTerrainChunksScratch.clear();
             s_cachedTerrainWaterCount = 0u;
             uint32_t dynWaterCount = 0u;
             for(const RTSectionAS* section : orderedSections)
@@ -4566,6 +6202,12 @@ bool rebuildWorldGeometry(
                 {
                     emitSectionInstances(*section, s_cachedTerrainInstances, s_cachedTerrainWaterCount);
                 }
+            }
+            emitRegionBlasInstances(s_cachedTerrainInstances, s_cachedTerrainWaterCount);
+            {
+                std::lock_guard<std::mutex> pLock(g_tlasPrimaryChunksMutex);
+                g_tlasPrimaryTerrainChunkKeys = s_primaryTerrainChunksScratch;
+                g_tlasPrimaryChunksVersion.fetch_add(1u, std::memory_order_release);
             }
             std::sort(
                 s_cachedTerrainInstances.begin(),
@@ -5206,6 +6848,36 @@ bool rebuildWorldGeometry(
     }
 
 
+    if(!s_regionBuildsThisFrame.empty())
+    {
+        const VkDeviceSize align = regionBlasScratchAlign();
+        constexpr VkDeviceSize kMaxRegionWaveScratchBytes = 16ull * 1024ull * 1024ull;
+        VkDeviceSize waveScratch = 0u;
+        size_t waveCount = 0u;
+        for(uint64_t rKey : s_regionBuildsThisFrame)
+        {
+            auto it = s_regionBlasMap.find(rKey);
+            if(it == s_regionBlasMap.end())
+            {
+                continue;
+            }
+            const VkDeviceSize req = std::max<VkDeviceSize>(it->second.buildScratchSize, 256u);
+            const VkDeviceSize alignedReq = (req + align - 1u) & ~(align - 1u);
+            if(waveCount > 0u && waveScratch + alignedReq > kMaxRegionWaveScratchBytes)
+            {
+                requiredBlasScratchSize = std::max(requiredBlasScratchSize, waveScratch);
+                waveScratch = 0u;
+                waveCount = 0u;
+            }
+            waveScratch += alignedReq;
+            ++waveCount;
+        }
+        if(waveCount > 0u)
+        {
+            requiredBlasScratchSize = std::max(requiredBlasScratchSize, waveScratch);
+        }
+    }
+
     VkBuffer blasScratchBuffer =
         VK_NULL_HANDLE;
 
@@ -5217,7 +6889,7 @@ bool rebuildWorldGeometry(
 
 
     if(
-        !liveSectionsToBuild.empty() &&
+        (!liveSectionsToBuild.empty() || !s_regionBuildsThisFrame.empty()) &&
         requiredBlasScratchSize > 0
     )
     {
@@ -5552,15 +7224,26 @@ bool rebuildWorldGeometry(
             );
         }
     }
+    if(!s_regionBuildsThisFrame.empty())
+    {
+        recordRegionBlasBuildWaves(
+            cmd,
+            s_regionBuildsThisFrame,
+            blasScratchAddress,
+            asBuildBarrier);
+    }
     const auto rtxRecAfterBlas = std::chrono::steady_clock::now();
 
     const uint64_t terrainBlasSerialBeforeCompact = g_terrainBlasMutationSerial;
     std::vector<BlasCompactedAddressRemap> blasCompactedRemaps;
-    const bool compactedAnyBlas = recordPendingBlasCompactions(
+    const bool compactedAnySectionBlas = recordPendingBlasCompactions(
         cmd,
         blasCompactedRemaps,
         rebuiltSectionCount > 1u
     );
+    const bool compactedAnyRegionBlas =
+        recordPendingRegionBlasCompactions(cmd, blasCompactedRemaps);
+    const bool compactedAnyBlas = compactedAnySectionBlas || compactedAnyRegionBlas;
     if(g_terrainBlasMutationSerial > terrainBlasSerialBeforeCompact)
     {
         s_trackedOrderedBlasSerial +=

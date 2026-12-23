@@ -314,6 +314,27 @@ vec4 waterSwellMoments(vec2 xz, float lod)
     return textureLod(waterFftSlope, vec3(uv, 1.0), clamp(lod, 0.0, 9.0));
 }
 
+
+// RG = accumulated coverage and fresh breaking. Filter coverage, not the
+// Jacobian: averaging compression before thresholding loses distant breakers.
+vec2 waterFoamField(vec2 p, float lod, float dist)
+{
+    if(cam.waterFftParams.y <= 0.0 || textureSize(waterFftSlope,0).z < 3) return vec2(0);
+    float tile = max(cam.waterFftParams.x, 0.001);
+    float smallTile = tile >= 24.0 ? 16.0 : WATER_FFT_DETAIL_TILE;
+    vec2 drift = windDirXZ() * 0.0629 * uintBitsToFloat(cam.padding) * clamp(cam.waterFftParams.w,0.0,4.0);
+    float level = max(lod, log2(max(dist / 64.0, 1.0)));
+    float farBlend = smoothstep(256.0,1024.0,dist);
+    vec2 swell = textureLod(waterFftSlope, vec3(fract(p/tile-drift),2),
+                            mix(clamp(level,0.0,9.0),9.0,farBlend)).rg;
+    vec2 detail = textureLod(waterFftSlope, vec3(fract(p/smallTile-drift*1.45),2),
+                             mix(clamp(level+log2(tile/smallTile),0.0,9.0),9.0,farBlend)).ba;
+    swell *= smoothstep(0.0,1.4,cam.waterFftParams2.z);
+    detail *= smoothstep(0.0,2.0,cam.waterFftParams2.x);
+    return swell + (1.0-swell)*detail*vec2(0.24,0.32);
+}
+
+
 // horizonFade = HORIZON_WAVE_FADE = 1 − exp(−4·|NoV|)，由调用方按
 // 相机→水面的视线与竖直方向的夹角算好传入（NoV = 该夹角的余弦 = |viewDir.y|）。
 // waveLod = 上面算好的 mip 级（0 = 最清，8 = 最糊）。
@@ -552,7 +573,7 @@ vec2 waterInteractionSlope(vec2 worldXZ, out float stateAndBorderMask)
     return vec2(0.0);
 #else
     float worldTexel = cam.waterSimSurfaceAndOrigin.w;
-    if(cam.waterSimState.y == 0u || worldTexel <= 0.0)
+    if(cam.waterSimState.y == 0u || worldTexel <= 0.0 || cam.waterWaveParams.y <= 0.0)
     {
         return vec2(0.0);
     }

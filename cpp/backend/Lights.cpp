@@ -723,6 +723,9 @@ void rebuildLocalLightGpuBuffer()
                 );
             }
         }
+        // Acknowledge only the snapshot protected by g_lightMutex. Edits made
+        // during grid packing or GPU upload must trigger another rebuild.
+        g_localLightsDirty.store(false, std::memory_order_release);
     }
 
 
@@ -1237,10 +1240,6 @@ void rebuildLocalLightGpuBuffer()
 
     g_localLightGridHashCapacity =
         hashCapacity;
-
-    g_localLightsDirty =
-        false;
-
 
     static uint32_t localLightLogThrottle = 0u;
     const bool localLightLogDue =

@@ -39,6 +39,10 @@ public class ModelFeatureRendererMixin {
             ci.cancel();
             return;
         }
+        if (EntityRtCapture.beginStaticModelSubmit(submit)) {
+            ci.cancel();
+            return;
+        }
         // 2026-11-12：同 getVertexBuilder —— 只在诊断开启时才计 nanoTime
         final boolean probe = com.example.client.LevelPhaseProbe.probeEnabled();
         final long captureStart = probe ? System.nanoTime() : 0L;
@@ -53,6 +57,7 @@ public class ModelFeatureRendererMixin {
         final boolean probe = com.example.client.LevelPhaseProbe.probeEnabled();
         final long captureStart = probe ? System.nanoTime() : 0L;
         EntityRtCapture.endModel();
+        EntityRtCapture.endStaticItemSubmit();
         if (probe && captureStart != 0L) {
             com.example.client.LevelPhaseProbe.captureAdd(System.nanoTime() - captureStart);
         }

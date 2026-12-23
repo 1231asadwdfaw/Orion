@@ -33,6 +33,10 @@ import net.minecraft.client.renderer.rendertype.RenderSetup;
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.entity.SlimeRenderer;
+import net.minecraft.client.renderer.entity.state.SlimeRenderState;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.util.RandomSource;
@@ -479,6 +483,7 @@ public final class EntityRtCapture {
         captureFrameActive = false;
         entityFrameOpen = false;
         handCaptureWindow = false;
+        finishStaticItemCacheFrame();
         flushTextBatch();
 
         if (LOG_TEXT_PERF && textPerfFrame && (textGlyphs != 0 || textUploads != 0)) {
@@ -598,6 +603,7 @@ public final class EntityRtCapture {
         }
         if (textBatchSlot == 0) {
             batch.reset(textureSlot, false, false);
+            batch.sourceTag = SRC_TEXT;
             textBatchSlot = textureSlot;
         }
 
@@ -704,6 +710,7 @@ public final class EntityRtCapture {
     }
 
     public static void invalidateTextureCache() {        frameTextureSlotCount = 0;
+        clearStaticItemCache();
         Arrays.fill(frameTextureSlots, null);
         Arrays.fill(frameTextureLabels, null);
         Arrays.fill(slotLastSeenFrame, -1);
@@ -1309,6 +1316,15 @@ public final class EntityRtCapture {
         }
         if (textureSlot != 0) {
             ActiveBatch batch = acquireBatch(textureSlot, localPlayerProxy, false);
+            // Both slime models share a skin. Only SlimeOuterLayer submits the
+            // translucent pass. Keep the eyes, mouth and inner cube on the skin.
+            if (submit.state() instanceof SlimeRenderState slime && !slime.isInvisible
+                    && SlimeRenderer.SLIME_LOCATION.equals(texture)
+                    && "entity_translucent".equals(meta.typeName)) {
+                batch.slimeShell = Minecraft.getInstance().getModelManager().getBlockStateModelSet()
+                        .getParticleMaterial(Blocks.SLIME_BLOCK.defaultBlockState()).sprite();
+                batch.atlasMaterial = true;
+            }
             batch.enchanted = meta.enchanted;
             batch.diagHand = handBatch;
             boolean thirdPersonPlayer = false;
@@ -1609,7 +1625,7 @@ public final class EntityRtCapture {
 
         // Vanilla subtracts CameraRenderState.pos when it submits world entities.
         // The RT inverse view also includes the translation from view/hurt bob.
-        setCameraOrigin((float) captureOrigin.x, (float) captureOrigin.y, (float) captureOrigin.z);
+        setCameraOriginExact(captureOrigin.x, captureOrigin.y, captureOrigin.z);
 
         float clampedWorldFov = (Float.isFinite(worldFovDeg) && worldFovDeg >= 10.0f && worldFovDeg <= 150.0f)
                 ? worldFovDeg : 70.0f;
@@ -1632,6 +1648,23 @@ public final class EntityRtCapture {
     private static float cameraWorldX;
     private static float cameraWorldY;
     private static float cameraWorldZ;
+    private static double cameraWorldXd;
+    private static double cameraWorldYd;
+    private static double cameraWorldZd;
+
+    public static void setCameraOriginExact(double x, double y, double z) {
+        cameraWorldXd = x;
+        cameraWorldYd = y;
+        cameraWorldZd = z;
+        setCameraOrigin((float) x, (float) y, (float) z);
+    }
+
+    /** 仅同步高精度 double 世界原点，不改写 prevCameraWorldX/Y/Z（避免清零实体相机运动矢量）。 */
+    public static void syncCameraOriginDouble(double x, double y, double z) {
+        cameraWorldXd = x;
+        cameraWorldYd = y;
+        cameraWorldZd = z;
+    }
 
     public static void setCameraOrigin(float x, float y, float z) {
         prevCameraWorldX = cameraWorldX;
@@ -2078,8 +2111,37 @@ public final class EntityRtCapture {
         // 实测第一视角贴图错乱 —— 该层的顶点上传路径没有接通，instance 指向无效的
         // 顶点地址，读到的贴图槽是垃圾。整项已回退（rgen 的 cullMask 也已还原为
         // 0xff / 0x01）；native 侧新增的 HAND 层定义保留为死代码，不影响运行。
+        if (capturingStaticItemKey != 0L) {
+            final Identifier batchTex = (batch.textureSlot >= 1 && batch.textureSlot <= MAX_TEXTURE_SLOTS)
+                    ? frameTextureSlots[batch.textureSlot - 1]
+                    : null;
+            if (capturingStaticItemValid
+                    && batchTex != null
+                    && batch.vertexCount > 0
+                    && !batch.diagHand
+                    && !batch.localPlayerProxy
+                    && !batch.thirdPersonLocalPlayer
+                    && batch.slimeShell == null
+                    && batch.coplanarLayerBoost == 0
+                    && !batch.projectiveUv
+                    && !batch.positionOnlyCapture
+                    && !batch.destroyOverlay
+                    && capturingStaticItemTexCount < capturingStaticItemTextures.length) {
+                capturingStaticItemTextures[capturingStaticItemTexCount] = batchTex;
+                ++capturingStaticItemTexCount;
+                NativeVulkan.appendCachedEntityGroupBatch(
+                        capturingStaticItemKey,
+                        batch.textureSlot,
+                        MemoryUtil.memAddress(batch.buffer),
+                        batch.vertexCount,
+                        BYTES_PER_VERTEX);
+                return;
+            }
+            capturingStaticItemValid = false;
+        }
         final long uploadJniStartNanos =
                 com.example.client.LevelPhaseProbe.enabled() ? System.nanoTime() : 0L;
+        recordDynamicSourceVerts(batch.sourceTag, batch.vertexCount);
         NativeVulkan.uploadEntityBatch(batch.textureSlot, MemoryUtil.memAddress(batch.buffer), batch.vertexCount, BYTES_PER_VERTEX, motionPointer);
         if (uploadJniStartNanos != 0L) {
             com.example.client.LevelPhaseProbe.captureJniAdd(
@@ -2717,6 +2779,876 @@ public final class EntityRtCapture {
         final long v = modelSubmitCount;
         modelSubmitCount = 0L;
         return v;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // 2026-12-23 (§128): 逐物品世界坐标不变静态实体零拷贝缓存（默认开启）
+    //
+    // 根治高模 3D 家具/物品展示框密集区（如 rt1 资源包 37 万实体三角形 / 78.87 MB/帧）
+    // 造成的 Java 主线程 110ms 写顶点 + C++ 15-50ms 搬运 + GPU 5.7ms 拷贝重建：
+    //   1) 键使用世界坐标 (m30 + cameraWorldX) 1/128 格量化 + 3x3 姿态 1/1024 量化 +
+    //      模型首/中/尾 BakedQuad identity + tintLayers，走路/转头/飞图 99.9% 命中；
+    //   2) 连续 2 帧静止才晋升缓存，彻底避免旋转掉落物污染；
+    //   3) 顶点纯存 C++ 原生内存（0 Java 堆占用）并隔离在 8 个独立静态 BLAS 分桶；
+    //   4) 命中时直接 cancel 原版 ItemFeatureRenderer.prepareSubmit，Java/JNI/GPU 均零拷贝。
+    // 回退：环境变量 ORION_ITEM_CACHE=0 或将 STATIC_ITEM_CACHE_ENABLED 置 false。
+    // ═══════════════════════════════════════════════════════════════════
+    private static final boolean STATIC_ITEM_CACHE_ENABLED =
+            !"0".equals(System.getenv("ORION_ITEM_CACHE"));
+    private static final int STATIC_ITEM_CACHE_MAX_ENTRIES = 32768;
+
+    private static final class StaticItemMeta {
+        final Identifier[] textures;
+        long lastHitFrame;
+
+        StaticItemMeta(Identifier[] textures, long frame) {
+            this.textures = textures;
+            this.lastHitFrame = frame;
+        }
+    }
+
+    private static final java.util.HashMap<Long, StaticItemMeta> staticItemCache =
+            new java.util.HashMap<>(1024);
+    private static java.util.HashSet<Long> prevFrameStaticItemKeys =
+            new java.util.HashSet<>(1024);
+    private static java.util.HashSet<Long> curFrameStaticItemKeys =
+            new java.util.HashSet<>(1024);
+    private static final java.util.HashMap<Long, int[]> curFrameStaticItemOcc =
+            new java.util.HashMap<>(1024);
+    private static final int[] staticTouchSlotScratch = new int[32];
+    private static long capturingStaticItemKey;
+    private static boolean capturingStaticItemValid;
+    private static final Identifier[] capturingStaticItemTextures = new Identifier[32];
+    private static int capturingStaticItemTexCount;
+    private static long staticItemFrameSerial;
+    private static boolean staticCacheNativeAvailable = true;
+
+    // 2026-12-23 (§130/§132/§133): 零开销分通道实体顶点/缓存统计（每 300 帧输出一次，定位剩余动态顶点来源）
+    private static final int SRC_MODEL = 0;
+    private static final int SRC_ITEM = 1;
+    private static final int SRC_BLOCK_MODEL = 2;
+    private static final int SRC_MOVING_BLOCK = 3;
+    private static final int SRC_CUSTOM = 4;
+    private static final int SRC_TEXT = 5;
+    private static final int SRC_OTHER = 6;
+    private static final int SRC_EXT_BLOCK_MODEL = 7;
+    private static int currentFeatureSource = SRC_MODEL;
+    private static String lastOtherRendererName = "-";
+    private static String lastUncachedModelStateName = "-";
+    private static long statItemHits300;
+    private static long statItemMisses300;
+    private static long statBlockHits300;
+    private static long statBlockMisses300;
+    private static long statExtBlockHits300;
+    private static long statExtBlockMisses300;
+    private static long statMovingHits300;
+    private static long statMovingMisses300;
+    private static long statModelHits300;
+    private static long statModelMisses300;
+    private static final long[] statDynVerts300 = new long[8];
+    private static final long[] statDynBatches300 = new long[8];
+
+    public static void beginCustomFeatureSource(final Object renderer) {
+        if (renderer instanceof net.minecraft.client.renderer.feature.ItemFeatureRenderer) {
+            currentFeatureSource = SRC_ITEM;
+        } else if (renderer instanceof net.minecraft.client.renderer.feature.BlockModelFeatureRenderer) {
+            currentFeatureSource = SRC_BLOCK_MODEL;
+        } else if (renderer instanceof net.minecraft.client.renderer.feature.MovingBlockFeatureRenderer) {
+            currentFeatureSource = SRC_MOVING_BLOCK;
+        } else if (renderer instanceof net.minecraft.client.renderer.feature.CustomFeatureRenderer) {
+            currentFeatureSource = SRC_CUSTOM;
+        } else if (renderer instanceof net.minecraft.client.renderer.feature.ModelFeatureRenderer) {
+            currentFeatureSource = SRC_MODEL;
+        } else if (renderer instanceof net.minecraft.client.renderer.feature.TextFeatureRenderer) {
+            currentFeatureSource = SRC_TEXT;
+        } else if (renderer != null
+                && "ExtendedBlockModelFeatureRenderer".equals(renderer.getClass().getSimpleName())) {
+            currentFeatureSource = SRC_EXT_BLOCK_MODEL;
+        } else {
+            currentFeatureSource = SRC_OTHER;
+            if (renderer != null) {
+                lastOtherRendererName = renderer.getClass().getSimpleName();
+            }
+        }
+    }
+
+    public static void endCustomFeatureSource() {
+        currentFeatureSource = SRC_MODEL;
+    }
+
+    private static void recordDynamicSourceVerts(final int sourceTag, final int vertexCount) {
+        if (vertexCount <= 0) {
+            return;
+        }
+        final int src = (sourceTag >= 0 && sourceTag < statDynVerts300.length) ? sourceTag : SRC_OTHER;
+        statDynVerts300[src] += vertexCount;
+        ++statDynBatches300[src];
+    }
+
+    public static boolean isStaticItemCacheActive() {
+        return STATIC_ITEM_CACHE_ENABLED
+                && staticCacheNativeAvailable
+                && CAPTURE_ENABLED
+                && entityFrameOpen
+                && !handCaptureWindow
+                && NativeVulkan.isLoaded();
+    }
+
+    private static long mixWorldPoseKey(long h, final org.joml.Matrix4fc m) {
+        // 2026-12-23 (§130): 使用 53-bit double cameraWorldXd/Yd/Zd 与 1/32 格相位偏移量化 (+0.173)，
+        // 让全部 Minecraft 二进分数坐标 (n/16, n/32, n/64, n/128) 远离格边界，走动 0 边界翻转。
+        final long wx = (long) Math.floor(((double) m.m30() + cameraWorldXd) * 32.0 + 0.173);
+        final long wy = (long) Math.floor(((double) m.m31() + cameraWorldYd) * 32.0 + 0.173);
+        final long wz = (long) Math.floor(((double) m.m32() + cameraWorldZd) * 32.0 + 0.173);
+        h = (h ^ wx) * 0x100000001b3L;
+        h = (h ^ wy) * 0x100000001b3L;
+        h = (h ^ wz) * 0x100000001b3L;
+        h = (h ^ Math.round(m.m00() * 512.0f)) * 0x100000001b3L;
+        h = (h ^ Math.round(m.m01() * 512.0f)) * 0x100000001b3L;
+        h = (h ^ Math.round(m.m02() * 512.0f)) * 0x100000001b3L;
+        h = (h ^ Math.round(m.m10() * 512.0f)) * 0x100000001b3L;
+        h = (h ^ Math.round(m.m11() * 512.0f)) * 0x100000001b3L;
+        h = (h ^ Math.round(m.m12() * 512.0f)) * 0x100000001b3L;
+        h = (h ^ Math.round(m.m20() * 512.0f)) * 0x100000001b3L;
+        h = (h ^ Math.round(m.m21() * 512.0f)) * 0x100000001b3L;
+        h = (h ^ Math.round(m.m22() * 512.0f)) * 0x100000001b3L;
+        return h;
+    }
+
+    private static long finalizeStaticKey(long h) {
+        h ^= (h >>> 33);
+        h *= 0xff51afd7ed558ccdL;
+        h ^= (h >>> 33);
+        if (h == 0L) {
+            h = 1L;
+        }
+        final int[] occ = curFrameStaticItemOcc.computeIfAbsent(h, k -> new int[1]);
+        final int ord = occ[0]++;
+        if (ord > 0) {
+            h ^= (long) ord * 0x9e3779b97f4a7c15L;
+            if (h == 0L) {
+                h = 2L;
+            }
+        }
+        return h;
+    }
+
+    private static long computeWorldItemSubmitKey(final ItemFeatureRenderer.Submit submit) {
+        final com.mojang.blaze3d.vertex.PoseStack.Pose pose = submit.pose();
+        final org.joml.Matrix4f m = pose == null ? null : pose.pose();
+        if (m == null) {
+            return 0L;
+        }
+        final java.util.List<?> quads = submit.quads();
+        final int quadCount = quads == null ? 0 : quads.size();
+        if (quadCount <= 0) {
+            return 0L;
+        }
+        long h = mixWorldPoseKey(0xcbf29ce484222325L, m);
+        h = (h ^ submit.displayContext().ordinal()) * 0x100000001b3L;
+        h = (h ^ submit.foilType().ordinal()) * 0x100000001b3L;
+        final int[] tint = submit.tintLayers();
+        h = (h ^ (tint == null ? 0 : java.util.Arrays.hashCode(tint))) * 0x100000001b3L;
+        h = (h ^ quadCount) * 0x100000001b3L;
+        h = (h ^ System.identityHashCode(quads.get(0))) * 0x100000001b3L;
+        if (quadCount > 2) {
+            h = (h ^ System.identityHashCode(quads.get(quadCount >> 1))) * 0x100000001b3L;
+        }
+        if (quadCount > 1) {
+            h = (h ^ System.identityHashCode(quads.get(quadCount - 1))) * 0x100000001b3L;
+        }
+        return finalizeStaticKey(h);
+    }
+
+    private static long computeWorldBlockModelSubmitKey(
+            final net.minecraft.client.renderer.feature.BlockModelFeatureRenderer.Submit submit) {
+        if (submit == null || submit.sheetedDecalPose() != null) {
+            return 0L;
+        }
+        final com.mojang.blaze3d.vertex.PoseStack.Pose pose = submit.pose();
+        final org.joml.Matrix4f m = pose == null ? null : pose.pose();
+        if (m == null) {
+            return 0L;
+        }
+        final java.util.List<?> parts = submit.modelParts();
+        final int partCount = parts == null ? 0 : parts.size();
+        if (partCount <= 0) {
+            return 0L;
+        }
+        long h = mixWorldPoseKey(0xb10c57a71c234567L, m);
+        h = (h ^ System.identityHashCode(submit.renderType())) * 0x100000001b3L;
+        h = (h ^ submit.tintColor()) * 0x100000001b3L;
+        final int[] tint = submit.tintLayers();
+        h = (h ^ (tint == null ? 0 : java.util.Arrays.hashCode(tint))) * 0x100000001b3L;
+        h = (h ^ partCount) * 0x100000001b3L;
+        h = (h ^ System.identityHashCode(parts.get(0))) * 0x100000001b3L;
+        if (partCount > 2) {
+            h = (h ^ System.identityHashCode(parts.get(partCount >> 1))) * 0x100000001b3L;
+        }
+        if (partCount > 1) {
+            h = (h ^ System.identityHashCode(parts.get(partCount - 1))) * 0x100000001b3L;
+        }
+        return finalizeStaticKey(h);
+    }
+
+    private static boolean tryBeginStaticCachedSubmit(final long key) {
+        curFrameStaticItemKeys.add(key);
+
+        final StaticItemMeta meta = staticItemCache.get(key);
+        if (meta != null) {
+            final int nTex = meta.textures.length;
+            if (nTex > 0 && nTex <= staticTouchSlotScratch.length) {
+                boolean slotsOk = true;
+                for (int i = 0; i < nTex; ++i) {
+                    final int s = slotFor(meta.textures[i]);
+                    if (s <= 0) {
+                        slotsOk = false;
+                        break;
+                    }
+                    staticTouchSlotScratch[i] = s;
+                }
+                if (slotsOk) {
+                    try {
+                        if (NativeVulkan.touchCachedEntityGroup(key, staticTouchSlotScratch, nTex)) {
+                            meta.lastHitFrame = staticItemFrameSerial;
+                            pendingCustomItemKey = null;
+                            return true;
+                        }
+                    } catch (UnsatisfiedLinkError staleNative) {
+                        staticCacheNativeAvailable = false;
+                        return false;
+                    }
+                }
+            }
+            staticItemCache.remove(key);
+        }
+
+        if (prevFrameStaticItemKeys.contains(key)) {
+            if (staticItemCache.size() >= STATIC_ITEM_CACHE_MAX_ENTRIES) {
+                staticItemCache.entrySet().removeIf(
+                        e -> staticItemFrameSerial - e.getValue().lastHitFrame > 180L);
+                if (staticItemCache.size() >= STATIC_ITEM_CACHE_MAX_ENTRIES) {
+                    staticItemCache.clear();
+                }
+            }
+            try {
+                NativeVulkan.beginCachedEntityGroup(key);
+                capturingStaticItemKey = key;
+                capturingStaticItemValid = true;
+                capturingStaticItemTexCount = 0;
+                pendingCustomItemKey = null;
+                return false;
+            } catch (UnsatisfiedLinkError staleNative) {
+                staticCacheNativeAvailable = false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * {@code ItemFeatureRenderer.prepareSubmit} HEAD：
+     * 命中静态缓存时直接通知 C++ 激活并返回 true（调用方 cancel 原版 prepareSubmit，
+     * 跳过全部原版顶点写入与 RT 逐顶点转换）。
+     */
+    public static boolean beginStaticItemSubmit(final ItemFeatureRenderer.Submit submit) {
+        if (!isStaticItemCacheActive() || submit == null) {
+            noteItemSubmitKey(submit);
+            return false;
+        }
+        if (customBatchOpen) {
+            flushCustomBatch();
+        }
+        final long key = computeWorldItemSubmitKey(submit);
+        if (key == 0L) {
+            ++statItemMisses300;
+            noteItemSubmitKey(submit);
+            return false;
+        }
+        if (tryBeginStaticCachedSubmit(key)) {
+            ++statItemHits300;
+            return true;
+        }
+        ++statItemMisses300;
+        if (capturingStaticItemKey == 0L) {
+            noteItemSubmitKey(submit);
+        }
+        return false;
+    }
+
+    /**
+     * {@code BlockModelFeatureRenderer.buildGroup} 逐 Submit 入口：
+     * 命中静态缓存时返回 true，跳过原版 getVertexBuilder 与 putPartQuads。
+     */
+    public static boolean beginStaticBlockModelSubmit(
+            final net.minecraft.client.renderer.feature.BlockModelFeatureRenderer.Submit submit) {
+        if (!isStaticItemCacheActive() || submit == null) {
+            return false;
+        }
+        if (customBatchOpen) {
+            flushCustomBatch();
+        }
+        final long key = computeWorldBlockModelSubmitKey(submit);
+        if (key == 0L) {
+            ++statBlockMisses300;
+            return false;
+        }
+        if (tryBeginStaticCachedSubmit(key)) {
+            ++statBlockHits300;
+            return true;
+        }
+        ++statBlockMisses300;
+        return false;
+    }
+
+    private static long computeWorldMovingBlockSubmitKey(
+            final net.minecraft.client.renderer.feature.MovingBlockFeatureRenderer.Submit submit) {
+        if (submit == null) {
+            return 0L;
+        }
+        final org.joml.Matrix4fc m = submit.pose();
+        final net.minecraft.client.renderer.block.MovingBlockRenderState s = submit.movingBlockRenderState();
+        if (m == null || s == null || s.blockState == null) {
+            return 0L;
+        }
+        long h = mixWorldPoseKey(0x407106b10c57a71cL, m);
+        h = (h ^ System.identityHashCode(s.blockState)) * 0x100000001b3L;
+        if (s.randomSeedPos != null) {
+            h = (h ^ s.randomSeedPos.getX()) * 0x100000001b3L;
+            h = (h ^ s.randomSeedPos.getY()) * 0x100000001b3L;
+            h = (h ^ s.randomSeedPos.getZ()) * 0x100000001b3L;
+        }
+        h = (h ^ System.identityHashCode(s.biome)) * 0x100000001b3L;
+        h = (h ^ submit.outlineColor()) * 0x100000001b3L;
+        h = (h ^ (submit.forceTranslucent() ? 1L : 0L)) * 0x100000001b3L;
+        return finalizeStaticKey(h);
+    }
+
+    public static boolean beginStaticMovingBlockSubmit(
+            final net.minecraft.client.renderer.feature.MovingBlockFeatureRenderer.Submit submit) {
+        if (!isStaticItemCacheActive() || submit == null) {
+            return false;
+        }
+        if (customBatchOpen) {
+            flushCustomBatch();
+        }
+        final long key = computeWorldMovingBlockSubmitKey(submit);
+        if (key == 0L) {
+            ++statMovingMisses300;
+            return false;
+        }
+        if (tryBeginStaticCachedSubmit(key)) {
+            ++statMovingHits300;
+            return true;
+        }
+        ++statMovingMisses300;
+        return false;
+    }
+
+    private static final class StaticMovingBlockIterator
+            implements java.util.Iterator<net.minecraft.client.renderer.feature.MovingBlockFeatureRenderer.Submit> {
+        private java.util.List<net.minecraft.client.renderer.feature.MovingBlockFeatureRenderer.Submit> list;
+        private int index;
+        private int size;
+        private net.minecraft.client.renderer.feature.MovingBlockFeatureRenderer.Submit nextMiss;
+        private boolean hasNextMiss;
+
+        StaticMovingBlockIterator reset(
+                final java.util.List<net.minecraft.client.renderer.feature.MovingBlockFeatureRenderer.Submit> submits) {
+            this.list = submits;
+            this.index = 0;
+            this.size = submits == null ? 0 : submits.size();
+            this.nextMiss = null;
+            this.hasNextMiss = false;
+            return this;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (hasNextMiss) {
+                return true;
+            }
+            // 提交上一件未命中但处于晋升捕获态的 MovingBlock
+            endStaticItemSubmit();
+            while (index < size) {
+                final net.minecraft.client.renderer.feature.MovingBlockFeatureRenderer.Submit s = list.get(index++);
+                if (!beginStaticMovingBlockSubmit(s)) {
+                    nextMiss = s;
+                    hasNextMiss = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public net.minecraft.client.renderer.feature.MovingBlockFeatureRenderer.Submit next() {
+            if (!hasNextMiss && !hasNext()) {
+                throw new java.util.NoSuchElementException();
+            }
+            hasNextMiss = false;
+            final net.minecraft.client.renderer.feature.MovingBlockFeatureRenderer.Submit out = nextMiss;
+            nextMiss = null;
+            return out;
+        }
+    }
+
+    private static final StaticMovingBlockIterator movingBlockFilterIter = new StaticMovingBlockIterator();
+
+    public static java.util.Iterator<net.minecraft.client.renderer.feature.MovingBlockFeatureRenderer.Submit> wrapMovingBlockSubmits(
+            final java.util.List<net.minecraft.client.renderer.feature.MovingBlockFeatureRenderer.Submit> submits) {
+        if (!isStaticItemCacheActive() || submits == null || submits.isEmpty()) {
+            return submits == null ? java.util.Collections.emptyIterator() : submits.iterator();
+        }
+        return movingBlockFilterIter.reset(submits);
+    }
+
+    // =========================================================================
+    // 2026-12-23 (§133/§134): Fabric Indigo ExtendedBlockModelSubmit 零拷贝静态缓存
+    //   通过一次性绑定的 MethodHandle 访问 record 字段，零编译期 Fabric API 依赖；
+    //   对 Indigo MeshImpl(extends MeshViewImpl) 内部 int[] data[0..limit] 做内容哈希
+    //   （BlockModelRenderStateMixin 每帧 immutableCopy() 新建 MeshImpl 实例，不能用 identityHashCode）。
+    // =========================================================================
+    private static volatile boolean extSubmitHandlesInited;
+    private static volatile boolean extSubmitHandlesReady;
+    private static java.lang.invoke.MethodHandle extPoseMh;
+    private static java.lang.invoke.MethodHandle extSheetedDecalMh;
+    private static java.lang.invoke.MethodHandle extRenderTypeFnMh;
+    private static java.lang.invoke.MethodHandle extModelPartsMh;
+    private static java.lang.invoke.MethodHandle extMeshMh;
+    private static java.lang.invoke.MethodHandle extTintLayersMh;
+    private static java.lang.invoke.MethodHandle extTintColorMh;
+
+    private static volatile boolean extMeshFieldsInited;
+    private static volatile Class<?> extMeshFieldsBaseClass;
+    private static java.lang.reflect.Field extMeshDataField;
+    private static java.lang.reflect.Field extMeshLimitField;
+
+    private static void ensureExtMeshFields(final Object mesh) {
+        if (extMeshFieldsInited) {
+            return;
+        }
+        synchronized (EntityRtCapture.class) {
+            if (extMeshFieldsInited) {
+                return;
+            }
+            try {
+                Class<?> c = mesh.getClass();
+                java.lang.reflect.Field fData = null;
+                java.lang.reflect.Field fLimit = null;
+                while (c != null && c != Object.class) {
+                    try {
+                        if (fData == null) {
+                            fData = c.getDeclaredField("data");
+                        }
+                    } catch (NoSuchFieldException ignored) {
+                    }
+                    try {
+                        if (fLimit == null) {
+                            fLimit = c.getDeclaredField("limit");
+                        }
+                    } catch (NoSuchFieldException ignored) {
+                    }
+                    if (fData != null && fLimit != null) {
+                        break;
+                    }
+                    c = c.getSuperclass();
+                }
+                if (fData != null && fData.getType() == int[].class && fLimit != null && fLimit.getType() == int.class) {
+                    fData.setAccessible(true);
+                    fLimit.setAccessible(true);
+                    extMeshDataField = fData;
+                    extMeshLimitField = fLimit;
+                    extMeshFieldsBaseClass = fData.getDeclaringClass();
+                }
+            } catch (Throwable t) {
+                System.err.println("[STATIC-CACHE-JAVA] MeshViewImpl field bind failed: " + t);
+            } finally {
+                extMeshFieldsInited = true;
+            }
+        }
+    }
+
+    private static long mixExtMeshContentHash(long h, final Object mesh) {
+        if (mesh == null) {
+            return h * 0x100000001b3L;
+        }
+        if (!extMeshFieldsInited) {
+            ensureExtMeshFields(mesh);
+        }
+        final Class<?> base = extMeshFieldsBaseClass;
+        if (base != null && base.isInstance(mesh)) {
+            try {
+                final int[] data = (int[]) extMeshDataField.get(mesh);
+                final int rawLimit = extMeshLimitField.getInt(mesh);
+                if (data != null && rawLimit > 0) {
+                    final int limit = Math.min(rawLimit, data.length);
+                    h = (h ^ limit) * 0x100000001b3L;
+                    // 全量 32-bit 步进哈希（展示框 ~1000 ints 耗时 <200ns），任何顶点/UV/色变立即失效
+                    for (int i = 0; i < limit; ++i) {
+                        h = (h ^ data[i]) * 0x100000001b3L;
+                    }
+                    return h;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return (h ^ System.identityHashCode(mesh)) * 0x100000001b3L;
+    }
+
+    private static int extPartIdentityOrRecordHash(final Object part) {
+        if (part == null) {
+            return 0;
+        }
+        return part.getClass().isRecord() ? part.hashCode() : System.identityHashCode(part);
+    }
+
+    private static boolean ensureExtSubmitHandles(final Object sample) {
+        if (extSubmitHandlesInited) {
+            return extSubmitHandlesReady;
+        }
+        synchronized (EntityRtCapture.class) {
+            if (extSubmitHandlesInited) {
+                return extSubmitHandlesReady;
+            }
+            try {
+                final Class<?> cls = sample.getClass();
+                final java.lang.invoke.MethodHandles.Lookup lookup = java.lang.invoke.MethodHandles.publicLookup();
+                extPoseMh = lookup.unreflect(cls.getMethod("pose"));
+                extSheetedDecalMh = lookup.unreflect(cls.getMethod("sheetedDecalPose"));
+                extRenderTypeFnMh = lookup.unreflect(cls.getMethod("renderTypeFunction"));
+                extModelPartsMh = lookup.unreflect(cls.getMethod("modelParts"));
+                extMeshMh = lookup.unreflect(cls.getMethod("mesh"));
+                extTintLayersMh = lookup.unreflect(cls.getMethod("tintLayers"));
+                extTintColorMh = lookup.unreflect(cls.getMethod("tintColor"));
+                extSubmitHandlesReady = true;
+            } catch (Throwable t) {
+                System.err.println("[STATIC-CACHE-JAVA] ExtendedBlockModelSubmit MethodHandle bind failed: " + t);
+                extSubmitHandlesReady = false;
+            } finally {
+                extSubmitHandlesInited = true;
+            }
+        }
+        return extSubmitHandlesReady;
+    }
+
+    private static long computeWorldExtendedBlockModelSubmitKey(final Object submit) {
+        if (submit == null || !ensureExtSubmitHandles(submit)) {
+            return 0L;
+        }
+        try {
+            if (extSheetedDecalMh.invoke(submit) != null) {
+                return 0L;
+            }
+            final Object poseObj = extPoseMh.invoke(submit);
+            if (!(poseObj instanceof com.mojang.blaze3d.vertex.PoseStack.Pose pose)) {
+                return 0L;
+            }
+            final org.joml.Matrix4f m = pose.pose();
+            if (m == null) {
+                return 0L;
+            }
+            final java.util.List<?> parts = (java.util.List<?>) extModelPartsMh.invoke(submit);
+            final int partCount = parts == null ? 0 : parts.size();
+            final Object mesh = extMeshMh.invoke(submit);
+            if (partCount <= 0 && mesh == null) {
+                return 0L;
+            }
+            final Object rtFn = extRenderTypeFnMh.invoke(submit);
+            final int tintColor = (int) extTintColorMh.invoke(submit);
+            final int[] tint = (int[]) extTintLayersMh.invoke(submit);
+
+            long h = mixWorldPoseKey(0xe7b10c57a71c6789L, m);
+            h = (h ^ (rtFn == null ? 0 : System.identityHashCode(rtFn.getClass()))) * 0x100000001b3L;
+            h = (h ^ tintColor) * 0x100000001b3L;
+            h = (h ^ (tint == null ? 0 : java.util.Arrays.hashCode(tint))) * 0x100000001b3L;
+            h = mixExtMeshContentHash(h, mesh);
+            h = (h ^ partCount) * 0x100000001b3L;
+            if (partCount > 0) {
+                h = (h ^ extPartIdentityOrRecordHash(parts.get(0))) * 0x100000001b3L;
+                if (partCount > 2) {
+                    h = (h ^ extPartIdentityOrRecordHash(parts.get(partCount >> 1))) * 0x100000001b3L;
+                }
+                if (partCount > 1) {
+                    h = (h ^ extPartIdentityOrRecordHash(parts.get(partCount - 1))) * 0x100000001b3L;
+                }
+            }
+            return finalizeStaticKey(h);
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    public static boolean beginStaticExtendedBlockModelSubmit(final Object submit) {
+        if (!isStaticItemCacheActive() || submit == null) {
+            return false;
+        }
+        if (customBatchOpen) {
+            flushCustomBatch();
+        }
+        final long key = computeWorldExtendedBlockModelSubmitKey(submit);
+        if (key == 0L) {
+            ++statExtBlockMisses300;
+            return false;
+        }
+        if (tryBeginStaticCachedSubmit(key)) {
+            ++statExtBlockHits300;
+            return true;
+        }
+        ++statExtBlockMisses300;
+        return false;
+    }
+
+    private static final class StaticExtendedBlockModelIterator implements java.util.Iterator<Object> {
+        private java.util.List<?> list;
+        private int index;
+        private int size;
+        private Object nextMiss;
+        private boolean hasNextMiss;
+
+        StaticExtendedBlockModelIterator reset(final java.util.List<?> submits) {
+            this.list = submits;
+            this.index = 0;
+            this.size = submits == null ? 0 : submits.size();
+            this.nextMiss = null;
+            this.hasNextMiss = false;
+            return this;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (hasNextMiss) {
+                return true;
+            }
+            endStaticItemSubmit();
+            while (index < size) {
+                final Object s = list.get(index++);
+                if (!beginStaticExtendedBlockModelSubmit(s)) {
+                    nextMiss = s;
+                    hasNextMiss = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public Object next() {
+            if (!hasNextMiss && !hasNext()) {
+                throw new java.util.NoSuchElementException();
+            }
+            hasNextMiss = false;
+            final Object out = nextMiss;
+            nextMiss = null;
+            return out;
+        }
+    }
+
+    private static final StaticExtendedBlockModelIterator extBlockFilterIter = new StaticExtendedBlockModelIterator();
+
+    public static java.util.Iterator<?> wrapExtendedBlockModelSubmits(final java.util.List<?> submits) {
+        if (!isStaticItemCacheActive() || submits == null || submits.isEmpty()) {
+            return submits == null ? java.util.Collections.emptyIterator() : submits.iterator();
+        }
+        return extBlockFilterIter.reset(submits);
+    }
+
+    private static long mixRotations(long h, final net.minecraft.core.Rotations r) {
+        if (r == null) {
+            return h * 0x100000001b3L;
+        }
+        h = (h ^ Float.floatToIntBits(r.x())) * 0x100000001b3L;
+        h = (h ^ Float.floatToIntBits(r.y())) * 0x100000001b3L;
+        h = (h ^ Float.floatToIntBits(r.z())) * 0x100000001b3L;
+        return h;
+    }
+
+    private static long computeWorldStaticModelSubmitKey(final ModelFeatureRenderer.Submit<?> submit) {
+        if (submit == null || submit.sheetedDecalPose() != null || submit.renderType() == null || submit.model() == null) {
+            return 0L;
+        }
+        final Object state = submit.state();
+        if (state == null) {
+            return 0L;
+        }
+        // 严禁缓存第一人称手、旗帜图案（风吹摇摆+共面层序）、史莱姆外壳及所有活体生物/玩家（保留骨骼动画）
+        final RenderTypeMeta meta = getRenderTypeMeta(submit.renderType());
+        if (meta.bannerPattern || meta.sampler0 == null || isEnchantedGlintTexture(meta.sampler0)) {
+            return 0L;
+        }
+        final com.mojang.blaze3d.vertex.PoseStack.Pose pose = submit.pose();
+        final org.joml.Matrix4f m = pose == null ? null : pose.pose();
+        if (m == null) {
+            return 0L;
+        }
+        long h = mixWorldPoseKey(0x30de157a71c98765L, m);
+        h = (h ^ System.identityHashCode(submit.model())) * 0x100000001b3L;
+        h = (h ^ System.identityHashCode(submit.renderType())) * 0x100000001b3L;
+        h = (h ^ submit.tintedColor()) * 0x100000001b3L;
+        h = (h ^ System.identityHashCode(submit.uvMapping())) * 0x100000001b3L;
+
+        if (state instanceof net.minecraft.util.Unit) {
+            // 第一人称手部已在 isStaticItemCacheActive() 中被 !handCaptureWindow 挡掉；
+            // 世界阶段的 Unit 提交（床/牌子/装饰罐等静态块模型）几何完全由 pose+model+renderType+tint+uvMapping 决定。
+            h = (h ^ 0x554E4954L) * 0x100000001b3L;
+            return finalizeStaticKey(h);
+        }
+        if (state instanceof Float f) {
+            // 箱子开合角 / 潜影盒进度 / 旗帜相位：静止时不变，开合或摇摆时每帧变化不会命中。
+            h = (h ^ 0x464C4F41L) * 0x100000001b3L;
+            h = (h ^ Float.floatToIntBits(f.floatValue())) * 0x100000001b3L;
+            return finalizeStaticKey(h);
+        }
+        if (state instanceof net.minecraft.client.model.object.skull.SkullModelBase.State sk) {
+            h = (h ^ 0x534B554CL) * 0x100000001b3L;
+            h = (h ^ Float.floatToIntBits(sk.animationPos)) * 0x100000001b3L;
+            h = (h ^ Float.floatToIntBits(sk.yRot)) * 0x100000001b3L;
+            h = (h ^ Float.floatToIntBits(sk.xRot)) * 0x100000001b3L;
+            return finalizeStaticKey(h);
+        }
+        if (state instanceof net.minecraft.client.renderer.entity.state.ArmorStandRenderState as) {
+            if (as.wiggle != 0.0f) {
+                return 0L;
+            }
+            h = (h ^ 0x41524D53L) * 0x100000001b3L;
+            h = (h ^ Float.floatToIntBits(as.yRot)) * 0x100000001b3L;
+            final int flags = (as.isSmall ? 1 : 0)
+                    | (as.showArms ? 2 : 0)
+                    | (as.showBasePlate ? 4 : 0)
+                    | (as.isMarker ? 8 : 0);
+            h = (h ^ flags) * 0x100000001b3L;
+            h = mixRotations(h, as.headPose);
+            h = mixRotations(h, as.bodyPose);
+            h = mixRotations(h, as.leftArmPose);
+            h = mixRotations(h, as.rightArmPose);
+            h = mixRotations(h, as.leftLegPose);
+            h = mixRotations(h, as.rightLegPose);
+            return finalizeStaticKey(h);
+        }
+        lastUncachedModelStateName = state.getClass().getSimpleName();
+        return 0L;
+    }
+
+    /**
+     * {@code ModelFeatureRenderer.prepareModel} HEAD：
+     * 仅对 100% 动画安全的静态模型白名单（静止盔甲架/头颅/闭箱/静态方块实体）启用零拷贝缓存，
+     * 命中时返回 true，调用方 cancel prepareModel（跳过 setupAnim + renderToBuffer + captureVertex）。
+     */
+    public static boolean beginStaticModelSubmit(final ModelFeatureRenderer.Submit<?> submit) {
+        if (!isStaticItemCacheActive() || submit == null || activeBatch.get() != null) {
+            return false;
+        }
+        final long key = computeWorldStaticModelSubmitKey(submit);
+        if (key == 0L) {
+            ++statModelMisses300;
+            return false;
+        }
+        if (tryBeginStaticCachedSubmit(key)) {
+            ++statModelHits300;
+            return true;
+        }
+        ++statModelMisses300;
+        return false;
+    }
+
+    /** {@code ItemFeatureRenderer.prepareSubmit} RETURN：若本件处于晋升捕获态则提交至 C++ 静态缓存。 */
+    public static void endStaticItemSubmit() {
+        final long key = capturingStaticItemKey;
+        if (key == 0L) {
+            return;
+        }
+        try {
+            if (customBatchOpen) {
+                flushCustomBatch();
+            }
+            if (capturingStaticItemValid && capturingStaticItemTexCount > 0) {
+                if (NativeVulkan.commitCachedEntityGroup(key)) {
+                    final Identifier[] copy = new Identifier[capturingStaticItemTexCount];
+                    System.arraycopy(capturingStaticItemTextures, 0, copy, 0, capturingStaticItemTexCount);
+                    staticItemCache.put(key, new StaticItemMeta(copy, staticItemFrameSerial));
+                }
+            } else {
+                NativeVulkan.discardCachedEntityGroup(key);
+            }
+        } catch (UnsatisfiedLinkError staleNative) {
+            staticCacheNativeAvailable = false;
+        } finally {
+            capturingStaticItemKey = 0L;
+            capturingStaticItemValid = false;
+            capturingStaticItemTexCount = 0;
+        }
+    }
+
+    private static void finishStaticItemCacheFrame() {
+        if (capturingStaticItemKey != 0L) {
+            try {
+                NativeVulkan.discardCachedEntityGroup(capturingStaticItemKey);
+            } catch (Throwable ignored) {
+            }
+            capturingStaticItemKey = 0L;
+            capturingStaticItemValid = false;
+            capturingStaticItemTexCount = 0;
+        }
+        ++staticItemFrameSerial;
+        if ((staticItemFrameSerial % 300L) == 0L) {
+            long totDyn = 0L;
+            for (int i = 0; i < statDynVerts300.length; ++i) {
+                totDyn += statDynVerts300[i];
+            }
+            if (totDyn > 0L || statItemHits300 > 0L || statBlockHits300 > 0L
+                    || statExtBlockHits300 > 0L || statMovingHits300 > 0L || statModelHits300 > 0L) {
+                System.out.println("[STATIC-CACHE-JAVA] win=300f"
+                        + " item=" + statItemHits300 + "/" + statItemMisses300
+                        + " mov=" + statMovingHits300 + "/" + statMovingMisses300
+                        + " mdl=" + statModelHits300 + "/" + statModelMisses300
+                        + " blk=" + statBlockHits300 + "/" + statBlockMisses300
+                        + " extBlk=" + statExtBlockHits300 + "/" + statExtBlockMisses300
+                        + " dynV/f(model=" + (statDynVerts300[SRC_MODEL] / 300L)
+                        + " item=" + (statDynVerts300[SRC_ITEM] / 300L)
+                        + " mov=" + (statDynVerts300[SRC_MOVING_BLOCK] / 300L)
+                        + " blk=" + (statDynVerts300[SRC_BLOCK_MODEL] / 300L)
+                        + " extBlk=" + (statDynVerts300[SRC_EXT_BLOCK_MODEL] / 300L)
+                        + " custom=" + (statDynVerts300[SRC_CUSTOM] / 300L)
+                        + " text=" + (statDynVerts300[SRC_TEXT] / 300L)
+                        + " other=" + (statDynVerts300[SRC_OTHER] / 300L)
+                        + "[" + lastOtherRendererName + "])"
+                        + " uncachedMdl=" + lastUncachedModelStateName
+                        + " entries=" + staticItemCache.size());
+            }
+            statItemHits300 = 0L;
+            statItemMisses300 = 0L;
+            statBlockHits300 = 0L;
+            statBlockMisses300 = 0L;
+            statExtBlockHits300 = 0L;
+            statExtBlockMisses300 = 0L;
+            statMovingHits300 = 0L;
+            statMovingMisses300 = 0L;
+            statModelHits300 = 0L;
+            statModelMisses300 = 0L;
+            java.util.Arrays.fill(statDynVerts300, 0L);
+            java.util.Arrays.fill(statDynBatches300, 0L);
+        }
+        final java.util.HashSet<Long> tmp = prevFrameStaticItemKeys;
+        prevFrameStaticItemKeys = curFrameStaticItemKeys;
+        curFrameStaticItemKeys = tmp;
+        curFrameStaticItemKeys.clear();
+        curFrameStaticItemOcc.clear();
+    }
+
+    private static void clearStaticItemCache() {
+        staticItemCache.clear();
+        prevFrameStaticItemKeys.clear();
+        curFrameStaticItemKeys.clear();
+        curFrameStaticItemOcc.clear();
+        capturingStaticItemKey = 0L;
+        capturingStaticItemValid = false;
+        capturingStaticItemTexCount = 0;
+        if (staticCacheNativeAvailable && NativeVulkan.isLoaded()) {
+            try {
+                NativeVulkan.clearCachedEntityGroups();
+            } catch (UnsatisfiedLinkError staleNative) {
+                staticCacheNativeAvailable = false;
+            }
+        }
     }
 
     // ── 2026-11-11：物品几何缓存的命中率探针（只统计，不改行为） ──
@@ -3555,6 +4487,7 @@ public final class EntityRtCapture {
         customBatch.flameGeometry = flameGeometry;
         customBatch.atlasMaterial = atlasMaterial;
         customBatch.enchanted = meta.enchanted;
+        customBatch.sourceTag = currentFeatureSource;
         customBatch.customItemKey = pendingCustomItemKey;
         if (pendingCustomItemKey != null) {
             customBatch.vertexHistory = customItemVertexHistories;
@@ -3823,6 +4756,7 @@ public final class EntityRtCapture {
         // emit 时 pad2 写 0 ⇒ 原生侧不覆盖 ⇒ rchit/rahit 走地形材质路径（blockAtlas
         // + LabPBR _n/_s + POM），资源包的物品 PBR 才能生效。见 beginCustomSubmit。
         private boolean atlasMaterial;
+        private TextureAtlasSprite slimeShell;
         private float minX = Float.MAX_VALUE;
         private float minY = Float.MAX_VALUE;
         private float minZ = Float.MAX_VALUE;
@@ -3842,6 +4776,7 @@ public final class EntityRtCapture {
         // 2026-11-26：物品（custom）批次的身份键 —— 「换物品就收批」与逐顶点历史共用。
         private Object customItemKey;
         private boolean enchanted;
+        private int sourceTag = SRC_MODEL;
         // 逐顶点历史的容量上限：模型批次沿用 32；物品批次共用一张大表（展示框墙可有
         // 上百件），单独放大，避免整表被频繁 clear 导致历史反复失效。
         private int vertexHistoryMaxKeys = ENTITY_VERTEX_HISTORY_MAX_KEYS;
@@ -3861,12 +4796,14 @@ public final class EntityRtCapture {
             this.thirdPersonLocalPlayer = false;
             this.emissive = emissive;
             this.enchanted = false;
+            this.sourceTag = SRC_MODEL;
             this.diagHand = false;
             this.projectiveUv = false;
             this.positionOnlyCapture = false;
             this.flameGeometry = false;
             this.destroyOverlay = false;
             this.atlasMaterial = false;
+            this.slimeShell = null;
             this.coplanarLayering = false;
             this.coplanarHits = 0;
             this.minX = this.minY = this.minZ = Float.MAX_VALUE;
@@ -3951,6 +4888,9 @@ public final class EntityRtCapture {
             pendingQuadVertices[offset + 4] = v;
             pendingQuadColors[vertex] = color;
             if (pendingQuadVertexCount == 4) {
+                if (slimeShell != null) {
+                    mapSlimeShellFace();
+                }
                 if (coplanarLayering) {
                     applyCoplanarLayerOffset();
                 }
@@ -4119,6 +5059,27 @@ public final class EntityRtCapture {
             return hash;
         }
 
+        // Normalize each face's skin rectangle without changing its orientation.
+        // The translucent hit shaders read the block atlas, never the entity slot.
+        private void mapSlimeShellFace() {
+            float u0 = Float.MAX_VALUE, v0 = Float.MAX_VALUE;
+            float u1 = -Float.MAX_VALUE, v1 = -Float.MAX_VALUE;
+            for (int i = 0; i < 4; i++) {
+                int uv = i * PENDING_VERTEX_FLOATS + 3;
+                u0 = Math.min(u0, pendingQuadVertices[uv]);
+                u1 = Math.max(u1, pendingQuadVertices[uv]);
+                v0 = Math.min(v0, pendingQuadVertices[uv + 1]);
+                v1 = Math.max(v1, pendingQuadVertices[uv + 1]);
+            }
+            for (int i = 0; i < 4; i++) {
+                int uv = i * PENDING_VERTEX_FLOATS + 3;
+                float u = u1 > u0 ? (pendingQuadVertices[uv] - u0) / (u1 - u0) : 0.5f;
+                float v = v1 > v0 ? (pendingQuadVertices[uv + 1] - v0) / (v1 - v0) : 0.5f;
+                pendingQuadVertices[uv] = slimeShell.getU(u);
+                pendingQuadVertices[uv + 1] = slimeShell.getV(v);
+            }
+        }
+
         private void emit(int vertex) {
             ensureCapacity(BYTES_PER_VERTEX);
             int offset = vertex * PENDING_VERTEX_FLOATS;
@@ -4138,7 +5099,7 @@ public final class EntityRtCapture {
             } else {
                 pad1 = emissive ? -1.0f : 0.0f;
             }
-            buffer.putFloat(0.0f)
+            buffer.putFloat(slimeShell != null ? 2.3f : 0.0f)
                     .putFloat(pad1)
                     .putFloat(encodedTextureSlot());
             ++vertexCount;

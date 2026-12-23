@@ -80,10 +80,6 @@ struct NcCloudParams
     float bottomSmoothHeight;
     float windShearMul;
     float cloudCurvatureRadius;
-    float l2Coverage;
-    float l2Density;
-    float l2StartH;
-    float l2Scale;
     vec2 anchorXZ;
     float timeSec;
     int viewSteps;
@@ -182,10 +178,6 @@ NcCloudParams ncLoadCloudParams()
     p.windShearMul = clamp(cam.cloudShapeParams.y >= 0.0 ? cam.cloudShapeParams.y : 1.0, 0.0, 3.0);
     float curvMul = clamp(cam.cloudShapeParams.w >= 0.5 ? cam.cloudShapeParams.w : 4.5, 1.0, 12.0);
     p.cloudCurvatureRadius = NC_PLANET_RADIUS / curvMul;
-    p.l2Coverage = clamp(cam.cloudPhiParams.x, 0.0, 1.5);
-    p.l2Density = clamp(cam.cloudPhiParams.y > 0.01 ? cam.cloudPhiParams.y : 0.85, 0.10, 2.0);
-    p.l2StartH = clamp(cam.cloudPhiParams.z >= 0.45 ? cam.cloudPhiParams.z : 0.72, 0.55, 0.85);
-    p.l2Scale = clamp(cam.cloudPhiParams.w > 0.05 ? cam.cloudPhiParams.w : 1.0, 0.40, 2.50);
     p.anchorXZ = cam.cloudParams3.xy;
     p.timeSec = max(uintBitsToFloat(cam.padding), 0.0);
     p.viewSteps = int(clamp(cam.cloudParams2.x, 32.0, 96.0));

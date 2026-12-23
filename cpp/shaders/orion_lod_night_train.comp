@@ -1,0 +1,785 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+
+// ============================================================================
+// Orion Night-NRC Pass 1: Dual-Teacher Online Training (2,048 threads = 32 WG)
+//
+//   - 1,024 Near-Field True RT Anchor samples: directly teaches 1:1 physical
+//     exposure, color balance, shadow contrast, and multi-bounce urban GI
+//     from near-field RT (makes whiteout impossible!).
+//   - 1,024 Far-Field Hardware-Shadow RT Teacher samples: traces 2 unbiased
+//     hardware shadow rays per sample against farLodTlas + nearVanillaTlas
+//     using fixed energy-normalized 2-level Light Grids (32768 L0 / 16384 L1),
+//     teaching true 3D shadows & district lighting across the 4 km metropolis.
+//
+// Strictly ZERO local arrays (fnArr=0, prArr=0).
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(set = 0, binding = 1) uniform accelerationStructureEXT farLodTlas;
+
+struct FarLodRegionMeta
+{
+    int originWorldX;
+    int originWorldY;
+    int originWorldZ;
+    uint brickBaseIndex;
+    uint lodLevel;
+    uint brickCount;
+    uint pad0;
+    uint pad1;
+};
+
+struct FarNightLight
+{
+    vec4 posAndRadius;
+    vec4 fluxAndPacked;
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer FarRegionTable
+{
+    FarLodRegionMeta g_regions[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer FarBrickMetaPool
+{
+    uvec4 g_bricks[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer FarBrickMaskPool
+{
+    uvec2 g_brickMasks[];
+};
+
+layout(std430, set = 0, binding = 5) readonly buffer FarVoxelMatPool
+{
+    uint g_voxelMats[];
+};
+
+layout(std430, set = 0, binding = 6) readonly buffer FarNightLightPool
+{
+    FarNightLight g_lights[];
+};
+
+layout(std430, set = 0, binding = 7) readonly buffer FarLightGridL0
+{
+    uint g_gridL0[]; // 32768 buckets * 8 slots
+};
+
+layout(std430, set = 0, binding = 8) readonly buffer FarLightGridL1
+{
+    uint g_gridL1[]; // 16384 buckets * 8 slots
+};
+
+layout(std430, set = 0, binding = 9) readonly buffer NightNrcWeights
+{
+    float w[];
+} nightWeights;
+
+layout(std430, set = 0, binding = 12) buffer NightNrcGrads
+{
+    int g[];
+} nightGrads;
+
+layout(std430, set = 0, binding = 13) buffer NightNrcMeta
+{
+    uint trainStep;
+    uint validSamples;
+    int lossSumFix;
+    uint lastValidSamples;
+    float lastMeanLoss;
+    uint validNear;
+    uint validFar;
+    uint pad0;
+} nightMeta;
+
+layout(rgba16f, set = 0, binding = 14) uniform readonly image2D rtOutputImage;
+layout(r32f,    set = 0, binding = 15) uniform readonly image2D depthImage;
+layout(rgba16f, set = 0, binding = 16) uniform readonly image2D diffuseAlbedoImage;
+layout(rgba16f, set = 0, binding = 17) uniform readonly image2D normalRoughnessImage;
+layout(rgba8,   set = 0, binding = 18) uniform readonly image2D orionLodColorImage;
+layout(rgba8,   set = 0, binding = 19) uniform readonly image2D orionLodNormalMatImage;
+layout(r32f,    set = 0, binding = 20) uniform readonly image2D orionLodDepthImage;
+
+layout(set = 0, binding = 22) uniform accelerationStructureEXT nearVanillaTlas;
+layout(set = 0, binding = 23) uniform sampler2D lodBlockAtlas;
+layout(set = 0, binding = 24) uniform sampler3D skyAerialPerspectiveTex;
+
+layout(push_constant) uniform FarNightRtPush
+{
+    ivec3 camOriginInt;
+    uint width;
+    vec3 camOriginFrac;
+    uint height;
+    ivec3 tlasAnchorInt;
+    uint frameSeed;
+    uint lightCount;
+    uint flags; // bit0=hasNearTlas, bit1=hasAtlas, bit2=hasHistory, bit3=hasAerial
+    float nightFactor;
+    float maxTraceDist;
+    float jitterX;
+    float jitterY;
+    uint grassTilesPacked;
+    uint pad0;
+} pc;
+
+#define NIGHT_NRC_NEED_EVAL 1
+#define NIGHT_NRC_USE_SHARED_MLP 1
+#define NIGHT_NRC_HASH_BUF nightWeights
+#include "lod_night_nrc_common.glsl"
+#include "sky_model_common.glsl"
+#include "sky_hillaire_lut.glsl"
+
+const uint LIGHT_GRID_L0_MASK = 32767u;
+const uint LIGHT_GRID_L1_MASK = 16383u;
+const uint LIGHT_INVALID_IDX = 0xFFFFu;
+
+shared int s_gradFix[NIGHT_NRC_MLP_PARAMS];
+
+uint pcgNext(inout uint state)
+{
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(inout uint state)
+{
+    return float(pcgNext(state) & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+uint lightCellHash(ivec3 c, uint mask)
+{
+    uint h = (uint(c.x) * 73856093u) ^ (uint(c.y) * 19349663u) ^ (uint(c.z) * 83492791u);
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    return h & mask;
+}
+
+vec3 decodeOctNormal(vec2 e01)
+{
+    vec2 f = e01 * 2.0 - 1.0;
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = clamp(-n.z, 0.0, 1.0);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    float lenSq = dot(n, n);
+    return (lenSq > 1.0e-8) ? n * inversesqrt(lenSq) : vec3(0.0, 1.0, 0.0);
+}
+
+vec3 computeRayDir(ivec2 pixel, ivec2 extent, vec2 jitter)
+{
+    vec2 uv = (vec2(pixel) + vec2(0.5) + jitter) / vec2(max(extent, ivec2(1)));
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec4 tgt = cam.projInverse * vec4(ndc, 1.0, 1.0);
+    vec3 viewTgt = abs(tgt.w) > 1.0e-6 ? tgt.xyz / tgt.w : tgt.xyz;
+    float lenSq = dot(viewTgt, viewTgt);
+    return lenSq > 1.0e-12
+        ? normalize((cam.viewInverse * vec4(viewTgt * inversesqrt(lenSq), 0.0)).xyz)
+        : vec3(0.0, 0.0, -1.0);
+}
+
+float sceneDistFromDepth(ivec2 pixel, ivec2 extent, float depthVal)
+{
+    if (depthVal <= 1.0e-5) return 1.0e30;
+    vec2 uv = (vec2(pixel) + vec2(0.5)) / vec2(max(extent, ivec2(1)));
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec4 vp = cam.projInverse * vec4(ndc, depthVal, 1.0);
+    if (abs(vp.w) <= 1.0e-6) return 1.0e30;
+    return length(vp.xyz / vp.w);
+}
+
+void evalAerialParams(vec3 camPos, vec3 rayDir, float dist, out float outT, out vec3 outInscatter)
+{
+    outT = 1.0;
+    outInscatter = vec3(0.0);
+    if ((pc.flags & 8u) == 0u || dist <= 0.5) return;
+    float d = clamp(dist, 0.0, 16000.0);
+    float aerialScale = (cam.atmoParams2.w > 0.5) ? max(cam.atmoParams1.y, 0.0) : 1.0;
+    if (aerialScale <= 1.0e-4) return;
+    vec4 clip = cam.viewProj * vec4(camPos + rayDir * d, 1.0);
+    vec2 ndc = (clip.w > 1.0e-5) ? (clip.xy / clip.w) : vec2(0.0);
+    vec2 uv = clamp(vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5), vec2(0.001), vec2(0.999));
+    float slice = skyHilApDistKmToSlice(d * 0.001);
+    vec4 ap = textureLod(skyAerialPerspectiveTex, vec3(uv, slice), 0.0);
+    float nearFade = smoothstep(0.0, 16.0, d);
+    outT = mix(1.0, clamp(ap.a, 0.0, 1.0), nearFade);
+    outInscatter = max(ap.rgb, vec3(0.0)) * nearFade;
+}
+
+float evalLocalLightUserIntensity()
+{
+    float user = uintBitsToFloat(cam.historyPadding1) - 1.0;
+    return (user >= 0.0 && user <= 16.0) ? clamp(user, 0.25, 4.0) : 1.0;
+}
+
+vec3 sampleAtlasMip4(uint tileId)
+{
+    if (tileId >= 2047u || (pc.flags & 2u) == 0u) return vec3(1.0);
+    const float TILE_UV_SIZE = 1.0 / 64.0;
+    vec2 tileOrigin = vec2(float(tileId & 63u), float(tileId >> 6u)) * TILE_UV_SIZE;
+    return max(textureLod(lodBlockAtlas, tileOrigin + vec2(0.5 * TILE_UV_SIZE), 4.0).rgb, vec3(0.0));
+}
+
+vec3 resolveLightFlux(FarNightLight lt, out uint outKind, out uint outLod)
+{
+    uint packedMeta = floatBitsToUint(lt.fluxAndPacked.w);
+    uint tileId = packedMeta & 0x7FFu;
+    outKind = (packedMeta >> 11u) & 7u;
+    outLod = (packedMeta >> 14u) & 7u;
+    vec3 flux = max(lt.fluxAndPacked.rgb, vec3(0.0));
+    if (outKind == 0u && tileId < 2047u && (pc.flags & 2u) != 0u)
+    {
+        vec3 texRgb = sampleAtlasMip4(tileId);
+        vec3 linTex = texRgb * texRgb;
+        float tl = dot(linTex, vec3(0.2126, 0.7152, 0.0722));
+        if (tl > 0.005)
+        {
+            flux = flux * (linTex / max(tl, 0.08));
+        }
+    }
+    return flux;
+}
+
+uint fetchBrickVoxelMat(uint brickId, uint voxelBaseOffset, uint subIdx, uint bitIdx)
+{
+    uint rank = 0u;
+    for (uint s = 0u; s < subIdx; ++s)
+    {
+        uvec2 sm = g_brickMasks[brickId * 8u + s];
+        rank += bitCount(sm.x) + bitCount(sm.y);
+    }
+    uvec2 cm = g_brickMasks[brickId * 8u + subIdx];
+    if (bitIdx < 32u)
+    {
+        rank += bitCount(cm.x & ((1u << bitIdx) - 1u));
+    }
+    else
+    {
+        rank += bitCount(cm.x) + bitCount(cm.y & ((1u << (bitIdx - 32u)) - 1u));
+    }
+    return g_voxelMats[voxelBaseOffset + rank];
+}
+
+bool intersectBrickShadowDDA(
+    uint regIdx, uint primIdx,
+    vec3 rayOriginWorld, vec3 rayDir,
+    float tMinCurrent, float tMaxCurrent)
+{
+    FarLodRegionMeta reg = g_regions[regIdx];
+    uint brickId = reg.brickBaseIndex + primIdx;
+    uvec4 rawMeta = g_bricks[brickId];
+
+    int localBrickX = bitfieldExtract(int(rawMeta.x), 0, 16);
+    int localBrickY = bitfieldExtract(int(rawMeta.x), 16, 16);
+    int localBrickZ = bitfieldExtract(int(rawMeta.y), 0, 16);
+    uint subMask = (rawMeta.y >> 16u) & 0xFFu;
+    uint bmFlags = (rawMeta.y >> 24u) & 0xFFu;
+    uint voxelBase = rawMeta.z;
+    uint pb = rawMeta.w;
+
+    uint lod = reg.lodLevel;
+    int xzStepInt = int(1u << lod);
+    float invXzStep = 1.0 / float(xzStepInt);
+
+    vec3 brickWorldOrigin = vec3(
+        float(reg.originWorldX + localBrickX * (8 * xzStepInt)),
+        float(reg.originWorldY + localBrickY * 8),
+        float(reg.originWorldZ + localBrickZ * (8 * xzStepInt)));
+    vec3 invScale = vec3(invXzStep, 1.0, invXzStep);
+    vec3 localOrigin = (rayOriginWorld - brickWorldOrigin) * invScale;
+    vec3 localDir = rayDir * invScale;
+    vec3 safeDir = vec3(
+        abs(localDir.x) < 1.0e-7 ? (localDir.x < 0.0 ? -1.0e-7 : 1.0e-7) : localDir.x,
+        abs(localDir.y) < 1.0e-7 ? (localDir.y < 0.0 ? -1.0e-7 : 1.0e-7) : localDir.y,
+        abs(localDir.z) < 1.0e-7 ? (localDir.z < 0.0 ? -1.0e-7 : 1.0e-7) : localDir.z);
+    vec3 invDir = 1.0 / safeDir;
+
+    ivec3 bMinI = ivec3(int(pb & 7u), int((pb >> 3u) & 7u), int((pb >> 6u) & 7u));
+    ivec3 bMaxI = ivec3(int(((pb >> 9u) & 7u) + 1u), int(((pb >> 12u) & 7u) + 1u), int(((pb >> 15u) & 7u) + 1u));
+
+    vec3 t0 = (vec3(bMinI) - localOrigin) * invDir;
+    vec3 t1 = (vec3(bMaxI) - localOrigin) * invDir;
+    vec3 tMinV = min(t0, t1);
+    vec3 tMaxV = max(t0, t1);
+    float tEnter = max(tMinCurrent, max(max(tMinV.x, tMinV.y), tMinV.z));
+    float tExit = min(tMaxCurrent, min(min(tMaxV.x, tMaxV.y), tMaxV.z));
+    if (tEnter >= tExit) return false;
+
+    float tSample = min(tEnter + 1.0e-4, 0.5 * (tEnter + tExit));
+    ivec3 vPos = clamp(ivec3(floor(localOrigin + localDir * tSample)), bMinI, bMaxI - ivec3(1));
+    ivec3 stepSign = ivec3(localDir.x >= 0.0 ? 1 : -1, localDir.y >= 0.0 ? 1 : -1, localDir.z >= 0.0 ? 1 : -1);
+    vec3 tNext = (vec3(vPos) + vec3(greaterThanEqual(localDir, vec3(0.0))) - localOrigin) * invDir;
+    vec3 tDelta = abs(invDir);
+    float tCur = tEnter;
+    bool brickHasWaterOrEmissive = (bmFlags & 3u) != 0u;
+
+    for (int iter = 0; iter < 24; ++iter)
+    {
+        if (tCur >= tExit) break;
+        uint subIdx = ((uint(vPos.z) >> 2u) << 2u) | ((uint(vPos.y) >> 2u) << 1u) | (uint(vPos.x) >> 2u);
+        if ((subMask & (1u << subIdx)) != 0u)
+        {
+            uvec2 mask64 = g_brickMasks[brickId * 8u + subIdx];
+            uint bitIdx = ((uint(vPos.z) & 3u) << 4u) | ((uint(vPos.y) & 3u) << 2u) | (uint(vPos.x) & 3u);
+            bool occ = (bitIdx < 32u)
+                ? ((mask64.x & (1u << bitIdx)) != 0u)
+                : ((mask64.y & (1u << (bitIdx - 32u))) != 0u);
+            if (occ)
+            {
+                uint mw = fetchBrickVoxelMat(brickId, voxelBase, subIdx, bitIdx);
+                uint mc = (mw >> 23u) & 7u;
+                bool skip = (brickHasWaterOrEmissive && (mc == 1u || mc == 4u))
+                         || (mc == 3u && (tMaxCurrent - tCur) < 8.0);
+                if (!skip) return true;
+            }
+        }
+        if (tNext.x <= tNext.y && tNext.x <= tNext.z) { tCur = tNext.x; tNext.x += tDelta.x; vPos.x += stepSign.x; }
+        else if (tNext.y <= tNext.z)                  { tCur = tNext.y; tNext.y += tDelta.y; vPos.y += stepSign.y; }
+        else                                          { tCur = tNext.z; tNext.z += tDelta.z; vPos.z += stepSign.z; }
+        if (vPos.x < bMinI.x || vPos.x >= bMaxI.x ||
+            vPos.y < bMinI.y || vPos.y >= bMaxI.y ||
+            vPos.z < bMinI.z || vPos.z >= bMaxI.z) break;
+    }
+    return false;
+}
+
+bool traceShadowVisible(vec3 originWorld, vec3 originTlas, vec3 Ldir, float dist, uint packedMeta, float lodDist)
+{
+    uint lKind = (packedMeta >> 11u) & 7u;
+    uint lLod = (packedMeta >> 14u) & 7u;
+    float xzStep = float(1u << min(lLod, 3u));
+    float stopMargin = (lKind == 0u)
+        ? clamp(max(2.2, xzStep * 2.2), 2.2, 12.0)
+        : clamp(max(6.5, xzStep * 5.5), 6.5, 24.0);
+    float tMax = dist - stopMargin;
+    if (tMax <= 0.45) return true;
+
+    rayQueryEXT sq;
+    rayQueryInitializeEXT(sq, farLodTlas, gl_RayFlagsTerminateOnFirstHitEXT, 0xFFu, originTlas, 0.15, Ldir, tMax);
+    while (rayQueryProceedEXT(sq))
+    {
+        if (rayQueryGetIntersectionTypeEXT(sq, false) == gl_RayQueryCandidateIntersectionAABBEXT)
+        {
+            uint regIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(sq, false);
+            uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(sq, false));
+            if (intersectBrickShadowDDA(regIdx, primIdx, originWorld, Ldir, 0.15, tMax))
+            {
+                rayQueryTerminateEXT(sq);
+                return false;
+            }
+        }
+    }
+    if ((pc.flags & 1u) != 0u && lodDist < 340.0)
+    {
+        // 2026-12-21: 0x04u 命中全部近场不透明地形（含仅清 bit0 主射线掩码的遮挡区），避开玻璃/玩家/手部
+        rayQueryEXT nq;
+        rayQueryInitializeEXT(nq, nearVanillaTlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT, 0x04u, originWorld, 0.25, Ldir, min(tMax, 384.0));
+        while (rayQueryProceedEXT(nq)) {}
+        if (rayQueryGetIntersectionTypeEXT(nq, true) != gl_RayQueryCommittedIntersectionNoneEXT) return false;
+    }
+    return true;
+}
+
+// Calibrated physical incident irradiance E (lm/m^2) from one FarNightLight — NO L1/L2 double amplification!
+vec3 evalLightIrradiance(FarNightLight lt, vec3 worldPos, vec3 N, out float outLuma)
+{
+    vec3 Lvec = lt.posAndRadius.xyz - worldPos;
+    float d2 = dot(Lvec, Lvec);
+    float maxR = max(lt.posAndRadius.w, 8.0);
+    if (d2 >= maxR * maxR || d2 < 0.04)
+    {
+        outLuma = 0.0;
+        return vec3(0.0);
+    }
+    float dist = sqrt(d2);
+    vec3 L = Lvec / dist;
+    float NdotL = dot(N, L);
+    if (NdotL <= 0.01)
+    {
+        outLuma = 0.0;
+        return vec3(0.0);
+    }
+
+    uint lKind, lLod;
+    vec3 flux = resolveLightFlux(lt, lKind, lLod);
+    float scaleMul = (lKind == 0u)
+        ? (1.0 + 0.30 * float(min(lLod, 3u)))
+        : (1.35 + 0.35 * float(min(lLod, 3u)));
+    float dEff = dist / scaleMul;
+    float ratio = clamp(dist / maxR, 0.0, 1.0);
+    float win = (1.0 - ratio * ratio);
+    win *= win;
+    float atten = (0.55 * win) / (1.0 + 0.18 * dEff + 0.025 * dEff * dEff);
+    float userInt = evalLocalLightUserIntensity();
+
+    vec3 E = flux * (NdotL * atten * userInt);
+    outLuma = dot(E, vec3(0.2126, 0.7152, 0.0722));
+    return E;
+}
+
+void splatHashGradLevel(vec3 worldPos, float invCellSize, uint tableBase, uint salt, vec2 dF)
+{
+    vec3 p = worldPos * invCellSize;
+    ivec3 b = ivec3(floor(p));
+    vec3 f = clamp(p - vec3(b), vec3(0.0), vec3(1.0));
+    for (int dz = 0; dz <= 1; ++dz)
+    {
+        float wz = (dz == 0) ? (1.0 - f.z) : f.z;
+        for (int dy = 0; dy <= 1; ++dy)
+        {
+            float wyz = wz * ((dy == 0) ? (1.0 - f.y) : f.y);
+            for (int dx = 0; dx <= 1; ++dx)
+            {
+                float w = wyz * ((dx == 0) ? (1.0 - f.x) : f.x);
+                uint idx = tableBase + nightNrcHashSlot(b + ivec3(dx, dy, dz), salt) * 2u;
+                int g0 = int(round(clamp(dF.x * w * NIGHT_NRC_GRAD_SCALE, -65536.0, 65536.0)));
+                int g1 = int(round(clamp(dF.y * w * NIGHT_NRC_GRAD_SCALE, -65536.0, 65536.0)));
+                if (g0 != 0) atomicAdd(nightGrads.g[idx], g0);
+                if (g1 != 0) atomicAdd(nightGrads.g[idx + 1u], g1);
+            }
+        }
+    }
+}
+
+void addSharedGrad(uint idx, float v)
+{
+    int q = int(round(clamp(v * NIGHT_NRC_GRAD_SCALE, -131072.0, 131072.0)));
+    if (q != 0) atomicAdd(s_gradFix[idx], q);
+}
+
+void main()
+{
+    uint tid = gl_LocalInvocationIndex;
+    uint gid = gl_GlobalInvocationID.x;
+
+    // Load MLP weights into shared memory & zero local gradient accumulator
+    for (uint i = tid; i < NIGHT_NRC_MLP_PARAMS; i += 64u)
+    {
+        s_nightMlpW[i] = nightWeights.w[i];
+        s_gradFix[i] = 0;
+    }
+    barrier();
+
+    ivec2 extent = ivec2(int(pc.width), int(pc.height));
+    uint rng = (gid * 747796405u) ^ (pc.frameSeed * 2891336453u + 1337u);
+    pcgNext(rng);
+
+    // Stratified 64x32 grid over screen (2,048 samples/frame)
+    uint gx = gid & 63u;
+    uint gy = gid >> 6u;
+    ivec2 pixel = ivec2(
+        clamp(int((float(gx) + rand01(rng)) * (float(extent.x) / 64.0)), 0, extent.x - 1),
+        clamp(int((float(gy) + rand01(rng)) * (float(extent.y) / 32.0)), 0, extent.y - 1));
+
+    bool isNearTeacher = ((gid & 1u) == 0u);
+    bool valid = false;
+    vec3 worldPos = vec3(0.0);
+    vec3 N = vec3(0.0, 1.0, 0.0);
+    float auxHint = 0.0;
+    float isGlass = 0.0;
+    vec3 E_gt = vec3(0.0);
+    float sampleW = 1.0;
+
+    vec3 camPos = vec3(pc.camOriginInt) + pc.camOriginFrac;
+    vec3 rayDir = computeRayDir(pixel, extent, vec2(pc.jitterX, pc.jitterY));
+
+    if (isNearTeacher)
+    {
+        // Teacher A: Near-Field True RT (anchors 1:1 physical exposure & multi-bounce urban GI!)
+        float clipDepth = imageLoad(depthImage, pixel).r;
+        float realDist = sceneDistFromDepth(pixel, extent, clipDepth);
+        float lodDist = imageLoad(orionLodDepthImage, pixel).r;
+        if (clipDepth > 2.5e-5 && realDist > 1.5 && realDist < 360.0 && (lodDist <= 0.5 || realDist + 2.0 < lodDist))
+        {
+            vec4 nr = imageLoad(normalRoughnessImage, pixel);
+            float nLenSq = dot(nr.xyz, nr.xyz);
+            vec3 alb = imageLoad(diffuseAlbedoImage, pixel).rgb;
+            float albLuma = dot(max(alb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            if (!any(isnan(nr)) && !any(isinf(nr)) && nLenSq > 0.25 && nr.w >= 0.45 && albLuma >= 0.04)
+            {
+                vec3 L_rt = imageLoad(rtOutputImage, pixel).rgb;
+                if (!any(isnan(L_rt)) && !any(isinf(L_rt)))
+                {
+                    float apT;
+                    vec3 apIn;
+                    evalAerialParams(camPos, rayDir, realDist, apT, apIn);
+                    vec3 L_surf = max((L_rt - apIn) / max(apT, 0.05), vec3(0.0));
+                    float maxC = max(L_surf.r, max(L_surf.g, L_surf.b));
+                    // Exclude pure emissive bulbs so network only learns incident illumination
+                    if (maxC < 2.8)
+                    {
+                        worldPos = camPos + rayDir * realDist;
+                        N = nr.xyz * inversesqrt(nLenSq);
+                        // Remove tiny moonlight ambient floor and convert reflected radiance -> irradiance
+                        vec3 L_loc = max(L_surf - alb * 0.008, vec3(0.0));
+                        E_gt = clamp(L_loc * (3.14159265 / max(alb, vec3(0.08))), vec3(0.0), vec3(2.8));
+                        auxHint = clamp(dot(E_gt, vec3(0.2126, 0.7152, 0.0722)) * 0.65, 0.0, 1.0);
+                        isGlass = 0.0;
+                        sampleW = 1.15;
+                        valid = true;
+                        atomicAdd(nightMeta.validNear, 1u);
+                    }
+                }
+            }
+        }
+    }
+    else
+    {
+        // Teacher B: Far-Field True Hardware-Shadow RT (2 unbiased shadow rays per sample!)
+        float lodDist = imageLoad(orionLodDepthImage, pixel).r;
+        if (lodDist > 0.5 && lodDist < 2200.0)
+        {
+            worldPos = camPos + rayDir * lodDist;
+            float clipDepth = imageLoad(depthImage, pixel).r;
+            vec4 lodClip = cam.viewProj * vec4(worldPos, 1.0);
+            bool depthOk = false;
+            if (abs(lodClip.w) > 1.0e-4)
+            {
+                float expD = clamp(lodClip.z / lodClip.w, 2.0e-5, 1.0);
+                depthOk = (abs(clipDepth - expD) <= max(2.0e-5, expD * 0.002));
+            }
+            if (depthOk)
+            {
+                vec4 lodNM = imageLoad(orionLodNormalMatImage, pixel);
+                int mc = int(floor(lodNM.b * 4.0 + 0.5));
+                if (mc != 1 && mc != 4)
+                {
+                    N = decodeOctNormal(lodNM.rg);
+                    auxHint = clamp(lodNM.a, 0.0, 1.0);
+                    isGlass = (mc == 3) ? 1.0 : 0.0;
+
+                    vec3 E_sum = vec3(0.0);
+                    if (pc.lightCount > 0u)
+                    {
+                        vec3 hitRelTlas = vec3(pc.camOriginInt - pc.tlasAnchorInt) + pc.camOriginFrac + rayDir * lodDist;
+                        float surfBias = max(0.30, lodDist * 0.0012);
+                        vec3 origWorld = worldPos + N * surfBias;
+                        vec3 origTlas = hitRelTlas + N * surfBias;
+
+                        vec3 pL0 = worldPos * vec3(1.0 / 24.0, 1.0 / 32.0, 1.0 / 24.0);
+                        ivec3 cL0a = ivec3(floor(pL0));
+                        vec3 fL0 = fract(pL0) - vec3(0.5);
+                        ivec3 cL0b = cL0a + ((abs(fL0.x) >= abs(fL0.z))
+                            ? ivec3((fL0.x >= 0.0) ? 1 : -1, 0, 0)
+                            : ivec3(0, 0, (fL0.z >= 0.0) ? 1 : -1));
+                        uint bL0a = lightCellHash(cL0a, LIGHT_GRID_L0_MASK) * 8u;
+                        uint bL0b = lightCellHash(cL0b, LIGHT_GRID_L0_MASK) * 8u;
+
+                        vec3 pL1 = worldPos * vec3(1.0 / 96.0, 1.0 / 128.0, 1.0 / 96.0);
+                        ivec3 cL1a = ivec3(floor(pL1));
+                        vec3 fL1 = fract(pL1) - vec3(0.5);
+                        ivec3 cL1b = cL1a + ((abs(fL1.x) >= abs(fL1.z))
+                            ? ivec3((fL1.x >= 0.0) ? 1 : -1, 0, 0)
+                            : ivec3(0, 0, (fL1.z >= 0.0) ? 1 : -1));
+                        uint bL1a = lightCellHash(cL1a, LIGHT_GRID_L1_MASK) * 8u;
+                        uint bL1b = lightCellHash(cL1b, LIGHT_GRID_L1_MASK) * 8u;
+
+                        // 2 independent hardware-shadowed RIS estimators covering all 32 slots
+                        for (uint pass = 0u; pass < 2u; ++pass)
+                        {
+                            uint winIdx = LIGHT_INVALID_IDX;
+                            float wSum = 0.0;
+                            float winPdf = 0.0;
+                            vec3 winE = vec3(0.0);
+                            uint par = pass & 1u;
+                            for (uint c = 0u; c < 16u; ++c)
+                            {
+                                uint q = c >> 2u;
+                                uint slot = ((c & 3u) * 2u + par) & 7u;
+                                uint ci = 0xFFFFFFFFu;
+                                if (q == 0u)      ci = g_gridL0[bL0a + slot];
+                                else if (q == 1u) ci = g_gridL0[bL0b + slot];
+                                else if (q == 2u) ci = g_gridL1[bL1a + slot];
+                                else              ci = g_gridL1[bL1b + slot];
+
+                                if (ci < pc.lightCount && ci < LIGHT_INVALID_IDX)
+                                {
+                                    float pHat = 0.0;
+                                    vec3 candE = evalLightIrradiance(g_lights[ci], worldPos, N, pHat);
+                                    if (pHat > 1.0e-5)
+                                    {
+                                        float w = pHat * 32.0;
+                                        wSum += w;
+                                        if (rand01(rng) * wSum < w)
+                                        {
+                                            winIdx = ci;
+                                            winPdf = pHat;
+                                            winE = candE;
+                                        }
+                                    }
+                                }
+                            }
+                            if (winIdx < pc.lightCount && winPdf > 1.0e-5)
+                            {
+                                FarNightLight wLt = g_lights[winIdx];
+                                vec3 Lvec = wLt.posAndRadius.xyz - origWorld;
+                                float dist = length(Lvec);
+                                uint meta = floatBitsToUint(wLt.fluxAndPacked.w);
+                                bool vis = (dist <= 0.25) || traceShadowVisible(origWorld, origTlas, Lvec / dist, dist, meta, lodDist);
+                                if (vis)
+                                {
+                                    float W = clamp(wSum / (winPdf * 16.0), 0.0, 12.0);
+                                    E_sum += winE * W;
+                                }
+                            }
+                        }
+                    }
+
+                    // Average 2 passes + smooth physical soft-saturation knee (prevents whiteout in dense hubs!)
+                    vec3 E_raw = E_sum * 0.5;
+                    float maxRaw = max(E_raw.r, max(E_raw.g, E_raw.b));
+                    E_gt = E_raw / (1.0 + 0.42 * maxRaw);
+                    E_gt = clamp(E_gt, vec3(0.0), vec3(2.4));
+                    sampleW = 1.0;
+                    valid = true;
+                    atomicAdd(nightMeta.validFar, 1u);
+                }
+            }
+        }
+    }
+
+    if (valid)
+    {
+        vec4 x0, x1, x2, x3;
+        nightNrcBuildFeatures(worldPos, N, auxHint, isGlass, x0, x1, x2, x3);
+
+        vec4 z0_0, z0_1, z0_2, z0_3, z0_4, z0_5;
+        vec4 h0_0, h0_1, h0_2, h0_3, h0_4, h0_5;
+        vec4 z1_0, z1_1, z1_2, z1_3, z1_4, z1_5;
+        vec4 h1_0, h1_1, h1_2, h1_3, h1_4, h1_5;
+        vec4 z2;
+        nightNrcForwardFull(
+            x0, x1, x2, x3,
+            z0_0, z0_1, z0_2, z0_3, z0_4, z0_5,
+            h0_0, h0_1, h0_2, h0_3, h0_4, h0_5,
+            z1_0, z1_1, z1_2, z1_3, z1_4, z1_5,
+            h1_0, h1_1, h1_2, h1_3, h1_4, h1_5,
+            z2);
+
+        vec3 yTarget = clamp(log(E_gt + vec3(NIGHT_NRC_EXP_FLOOR)), vec3(NIGHT_NRC_LOG_FLOOR), vec3(NIGHT_NRC_LOG_CEIL));
+        vec3 err = clamp(z2.xyz - yTarget, vec3(-1.5), vec3(1.5));
+        vec4 dz2 = vec4(err * sampleW, 0.0);
+        float loss = dot(err, err) * (1.0 / 3.0);
+
+        atomicAdd(nightMeta.validSamples, 1u);
+        atomicAdd(nightMeta.lossSumFix, int(round(clamp(loss * NIGHT_NRC_GRAD_SCALE, 0.0, 65536.0))));
+
+        // Backprop through W2 (4 x 24) -> dh1 (6 vec4s)
+        vec4 dh1_0 = vec4(0.0), dh1_1 = vec4(0.0), dh1_2 = vec4(0.0);
+        vec4 dh1_3 = vec4(0.0), dh1_4 = vec4(0.0), dh1_5 = vec4(0.0);
+
+        for (uint r = 0u; r < 3u; ++r)
+        {
+            float dr = (r == 0u) ? dz2.x : ((r == 1u) ? dz2.y : dz2.z);
+            uint b = 1008u + r * 24u;
+            addSharedGrad(1104u + r, dr);
+
+            vec4 w0v = vec4(s_nightMlpW[b+ 0u], s_nightMlpW[b+ 1u], s_nightMlpW[b+ 2u], s_nightMlpW[b+ 3u]);
+            vec4 w1v = vec4(s_nightMlpW[b+ 4u], s_nightMlpW[b+ 5u], s_nightMlpW[b+ 6u], s_nightMlpW[b+ 7u]);
+            vec4 w2v = vec4(s_nightMlpW[b+ 8u], s_nightMlpW[b+ 9u], s_nightMlpW[b+10u], s_nightMlpW[b+11u]);
+            vec4 w3v = vec4(s_nightMlpW[b+12u], s_nightMlpW[b+13u], s_nightMlpW[b+14u], s_nightMlpW[b+15u]);
+            vec4 w4v = vec4(s_nightMlpW[b+16u], s_nightMlpW[b+17u], s_nightMlpW[b+18u], s_nightMlpW[b+19u]);
+            vec4 w5v = vec4(s_nightMlpW[b+20u], s_nightMlpW[b+21u], s_nightMlpW[b+22u], s_nightMlpW[b+23u]);
+
+            dh1_0 += w0v * dr; dh1_1 += w1v * dr; dh1_2 += w2v * dr;
+            dh1_3 += w3v * dr; dh1_4 += w4v * dr; dh1_5 += w5v * dr;
+
+            addSharedGrad(b+ 0u, dr*h1_0.x); addSharedGrad(b+ 1u, dr*h1_0.y); addSharedGrad(b+ 2u, dr*h1_0.z); addSharedGrad(b+ 3u, dr*h1_0.w);
+            addSharedGrad(b+ 4u, dr*h1_1.x); addSharedGrad(b+ 5u, dr*h1_1.y); addSharedGrad(b+ 6u, dr*h1_1.z); addSharedGrad(b+ 7u, dr*h1_1.w);
+            addSharedGrad(b+ 8u, dr*h1_2.x); addSharedGrad(b+ 9u, dr*h1_2.y); addSharedGrad(b+10u, dr*h1_2.z); addSharedGrad(b+11u, dr*h1_2.w);
+            addSharedGrad(b+12u, dr*h1_3.x); addSharedGrad(b+13u, dr*h1_3.y); addSharedGrad(b+14u, dr*h1_3.z); addSharedGrad(b+15u, dr*h1_3.w);
+            addSharedGrad(b+16u, dr*h1_4.x); addSharedGrad(b+17u, dr*h1_4.y); addSharedGrad(b+18u, dr*h1_4.z); addSharedGrad(b+19u, dr*h1_4.w);
+            addSharedGrad(b+20u, dr*h1_5.x); addSharedGrad(b+21u, dr*h1_5.y); addSharedGrad(b+22u, dr*h1_5.z); addSharedGrad(b+23u, dr*h1_5.w);
+        }
+
+        // Residual skip h1 = SiLU(z1) + h0
+        vec4 dz1_0 = dh1_0 * nightNrcDSiLU(z1_0);
+        vec4 dz1_1 = dh1_1 * nightNrcDSiLU(z1_1);
+        vec4 dz1_2 = dh1_2 * nightNrcDSiLU(z1_2);
+        vec4 dz1_3 = dh1_3 * nightNrcDSiLU(z1_3);
+        vec4 dz1_4 = dh1_4 * nightNrcDSiLU(z1_4);
+        vec4 dz1_5 = dh1_5 * nightNrcDSiLU(z1_5);
+
+        vec4 dh0_0 = dh1_0, dh0_1 = dh1_1, dh0_2 = dh1_2;
+        vec4 dh0_3 = dh1_3, dh0_4 = dh1_4, dh0_5 = dh1_5;
+
+        // Backprop through W1 (24 x 24)
+        for (uint r = 0u; r < 24u; ++r)
+        {
+            uint gIdx = r >> 2u;
+            uint cIdx = r & 3u;
+            vec4 grp = (gIdx == 0u) ? dz1_0 : ((gIdx == 1u) ? dz1_1 : ((gIdx == 2u) ? dz1_2 : ((gIdx == 3u) ? dz1_3 : ((gIdx == 4u) ? dz1_4 : dz1_5))));
+            float dr = (cIdx == 0u) ? grp.x : ((cIdx == 1u) ? grp.y : ((cIdx == 2u) ? grp.z : grp.w));
+            uint b = 408u + r * 24u;
+            addSharedGrad(984u + r, dr);
+
+            dh0_0 += vec4(s_nightMlpW[b+ 0u], s_nightMlpW[b+ 1u], s_nightMlpW[b+ 2u], s_nightMlpW[b+ 3u]) * dr;
+            dh0_1 += vec4(s_nightMlpW[b+ 4u], s_nightMlpW[b+ 5u], s_nightMlpW[b+ 6u], s_nightMlpW[b+ 7u]) * dr;
+            dh0_2 += vec4(s_nightMlpW[b+ 8u], s_nightMlpW[b+ 9u], s_nightMlpW[b+10u], s_nightMlpW[b+11u]) * dr;
+            dh0_3 += vec4(s_nightMlpW[b+12u], s_nightMlpW[b+13u], s_nightMlpW[b+14u], s_nightMlpW[b+15u]) * dr;
+            dh0_4 += vec4(s_nightMlpW[b+16u], s_nightMlpW[b+17u], s_nightMlpW[b+18u], s_nightMlpW[b+19u]) * dr;
+            dh0_5 += vec4(s_nightMlpW[b+20u], s_nightMlpW[b+21u], s_nightMlpW[b+22u], s_nightMlpW[b+23u]) * dr;
+
+            addSharedGrad(b+ 0u, dr*h0_0.x); addSharedGrad(b+ 1u, dr*h0_0.y); addSharedGrad(b+ 2u, dr*h0_0.z); addSharedGrad(b+ 3u, dr*h0_0.w);
+            addSharedGrad(b+ 4u, dr*h0_1.x); addSharedGrad(b+ 5u, dr*h0_1.y); addSharedGrad(b+ 6u, dr*h0_1.z); addSharedGrad(b+ 7u, dr*h0_1.w);
+            addSharedGrad(b+ 8u, dr*h0_2.x); addSharedGrad(b+ 9u, dr*h0_2.y); addSharedGrad(b+10u, dr*h0_2.z); addSharedGrad(b+11u, dr*h0_2.w);
+            addSharedGrad(b+12u, dr*h0_3.x); addSharedGrad(b+13u, dr*h0_3.y); addSharedGrad(b+14u, dr*h0_3.z); addSharedGrad(b+15u, dr*h0_3.w);
+            addSharedGrad(b+16u, dr*h0_4.x); addSharedGrad(b+17u, dr*h0_4.y); addSharedGrad(b+18u, dr*h0_4.z); addSharedGrad(b+19u, dr*h0_4.w);
+            addSharedGrad(b+20u, dr*h0_5.x); addSharedGrad(b+21u, dr*h0_5.y); addSharedGrad(b+22u, dr*h0_5.z); addSharedGrad(b+23u, dr*h0_5.w);
+        }
+
+        vec4 dz0_0 = dh0_0 * nightNrcDSiLU(z0_0);
+        vec4 dz0_1 = dh0_1 * nightNrcDSiLU(z0_1);
+        vec4 dz0_2 = dh0_2 * nightNrcDSiLU(z0_2);
+        vec4 dz0_3 = dh0_3 * nightNrcDSiLU(z0_3);
+        vec4 dz0_4 = dh0_4 * nightNrcDSiLU(z0_4);
+        vec4 dz0_5 = dh0_5 * nightNrcDSiLU(z0_5);
+
+        vec2 dHashL0 = vec2(0.0);
+        vec2 dHashL1 = vec2(0.0);
+        vec2 dHashL2 = vec2(0.0);
+
+        // Backprop through W0 (24 x 16) + accumulate gradients for 3-level Spatial Hash Grid
+        for (uint r = 0u; r < 24u; ++r)
+        {
+            uint gIdx = r >> 2u;
+            uint cIdx = r & 3u;
+            vec4 grp = (gIdx == 0u) ? dz0_0 : ((gIdx == 1u) ? dz0_1 : ((gIdx == 2u) ? dz0_2 : ((gIdx == 3u) ? dz0_3 : ((gIdx == 4u) ? dz0_4 : dz0_5))));
+            float dr = (cIdx == 0u) ? grp.x : ((cIdx == 1u) ? grp.y : ((cIdx == 2u) ? grp.z : grp.w));
+            uint b = r * 16u;
+            addSharedGrad(384u + r, dr);
+
+            dHashL0 += vec2(s_nightMlpW[b +  6u], s_nightMlpW[b +  7u]) * dr;
+            dHashL1 += vec2(s_nightMlpW[b +  8u], s_nightMlpW[b +  9u]) * dr;
+            dHashL2 += vec2(s_nightMlpW[b + 10u], s_nightMlpW[b + 11u]) * dr;
+
+            addSharedGrad(b+ 0u, dr*x0.x); addSharedGrad(b+ 1u, dr*x0.y); addSharedGrad(b+ 2u, dr*x0.z); addSharedGrad(b+ 3u, dr*x0.w);
+            addSharedGrad(b+ 4u, dr*x1.x); addSharedGrad(b+ 5u, dr*x1.y); addSharedGrad(b+ 6u, dr*x1.z); addSharedGrad(b+ 7u, dr*x1.w);
+            addSharedGrad(b+ 8u, dr*x2.x); addSharedGrad(b+ 9u, dr*x2.y); addSharedGrad(b+10u, dr*x2.z); addSharedGrad(b+11u, dr*x2.w);
+            addSharedGrad(b+12u, dr*x3.x); addSharedGrad(b+13u, dr*x3.y); addSharedGrad(b+14u, dr*x3.z); addSharedGrad(b+15u, dr*x3.w);
+        }
+
+        splatHashGradLevel(worldPos, 1.0 / 8.0,  NIGHT_NRC_HASH_L0_BASE, 0x13579bdfu, dHashL0);
+        splatHashGradLevel(worldPos, 1.0 / 24.0, NIGHT_NRC_HASH_L1_BASE, 0x2468ace1u, dHashL1);
+        splatHashGradLevel(worldPos, 1.0 / 96.0, NIGHT_NRC_HASH_L2_BASE, 0x9e3779b9u, dHashL2);
+    }
+
+    barrier();
+    for (uint i = tid; i < NIGHT_NRC_MLP_PARAMS; i += 64u)
+    {
+        int sg = s_gradFix[i];
+        if (sg != 0)
+        {
+            atomicAdd(nightGrads.g[i], sg);
+        }
+    }
+}

@@ -266,7 +266,18 @@ void main()
     if(heat > 1.0e-3)
     {
         const vec2 q = uv * fSize / (42.0 * resScale);
-        const float gate = smoothstep(3.0, 20.0, min(centerDist, 200.0));
+        // Bias convection toward bright orange sources just below this pixel.
+        // Keep a weak background shimmer for the existing desert/heat setting.
+        float hot = 0.0;
+        for(int i=1; i<=3; ++i)
+        {
+            vec2 tap = uv + vec2(0.0, float(i*i)*0.009);
+            vec3 c = camFxSampleScene(tap);
+            float orange = smoothstep(0.14,0.62,(c.r-c.b)/max(c.r,0.001))
+                         * smoothstep(0.04,0.18,c.g/max(c.r,0.001));
+            hot = max(hot, orange*smoothstep(0.6,2.0,c.r)*(1.15-0.15*float(i)));
+        }
+        float gate = smoothstep(1.2, 6.0, min(centerDist, 200.0)) * (0.14 + hot);
         // top-down Vulkan UV：+t 使对流波纹向上蒸腾
         const float n1 = sin(q.y * 2.9 + t * 2.6 + sin(q.x * 2.1 + t * 0.9) * 1.4);
         const float n2 = sin(q.x * 2.5 - t * 1.9 + sin(q.y * 1.8 + t * 1.1) * 1.2);

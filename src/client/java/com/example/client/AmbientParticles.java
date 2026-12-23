@@ -11,6 +11,9 @@ import net.minecraft.core.particles.ParticleType;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ParticleStatus;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.material.FlowingFluid;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Blocks;
@@ -22,7 +25,7 @@ import java.util.SplittableRandom;
 
 /** Small client-only pool. Simulation runs at most once per game tick, after vanilla capture. */
 public final class AmbientParticles {
-    private static final int DUST = 0, LEAF = 1, EMBER = 2, SPRAY = 3;
+    private static final int DUST = 0, LEAF = 1, EMBER = 2, SPRAY = 3, LAVA_DROP = 4, ASH = 5, SPORE = 6, SMOKE = 7;
     private static final int LIMIT = 24;
     private static final boolean ENABLED = !Boolean.getBoolean("orion.disableAmbientParticles");
     private static final class Mote {
@@ -117,6 +120,57 @@ public final class AmbientParticles {
         m.vy = 0.035f+rng.nextFloat()*0.044f;
     }
 
+    // Slow gusts move across the basalt deltas. Same phase drives the fog.
+    public static float ashGust(long time, int x, int z) {
+        double wave = Math.sin(time*0.0065 + x*0.034 + z*0.021)
+                + 0.35*Math.sin(time*0.013 - z*0.047);
+        return (float)Math.clamp((wave-0.46)*1.15,0.0,1.0);
+    }
+
+    private static void netherAir(ClientLevel level, Vec3 eye) {
+        var biome = level.getBiome(probe.set(eye.x,eye.y,eye.z));
+        boolean basalt = biome.is(Biomes.BASALT_DELTAS);
+        boolean soul = biome.is(Biomes.SOUL_SAND_VALLEY);
+        boolean warped = biome.is(Biomes.WARPED_FOREST);
+        boolean crimson = biome.is(Biomes.CRIMSON_FOREST);
+        float gust = basalt ? ashGust(tick,probe.getX(),probe.getZ()) : 0;
+        int attempts = 1 + (int)(2*gust);
+        for (int i=0; i<attempts && count<limit-3; ++i) {
+            double x=eye.x+rng.nextDouble(-6,6), z=eye.z+rng.nextDouble(-6,6);
+            double y=eye.y+rng.nextDouble(-2,4);
+            if (soul) {
+                probe.set(x,eye.y,z);
+                for (int j=0; j<5 && level.isEmptyBlock(probe); ++j) probe.setY(probe.getY()-1);
+                if (!level.getBlockState(probe).isSolidRender()) continue;
+                y=probe.getY()+rng.nextDouble(1.10,1.65);
+            }
+            if (!level.isEmptyBlock(probe.set(x,y,z))) continue;
+            boolean lit = soul || warped || crimson || (!basalt && rng.nextInt(4)==0);
+            int color = soul ? 0xff42caff : warped ? 0xff21edca : crimson ? 0xffff4762
+                    : lit ? 0xffff8125 : basalt ? 0xff938c88 : 0xff75615c;
+            Mote m=spawn(lit ? SPORE : ASH,x,y,z,40+rng.nextInt(20),color,0,
+                    (soul ? 0.034f : 0.012f)+rng.nextFloat()*0.012f);
+            m.vx=0.013f+0.09f*gust;
+            m.vy=lit ? 0.008f : -0.023f;
+            m.vz=0.008f+0.035f*gust;
+        }
+    }
+
+    private static void lavaBurst(double x,double y,double z,boolean impact) {
+        for(int j=0; j<(impact ? 5 : 3) && count<limit; ++j) {
+            Mote m=spawn(j==0 ? EMBER : LAVA_DROP,x,y,z,j==0 ? 23 : 15,
+                    j==0 ? 0xffffb83d : 0xffff5813,j==0 ? 4 : 0,j==0 ? 0.019f : 0.036f);
+            float spread=impact ? 0.26f : 0.14f;
+            m.vx=(rng.nextFloat()-0.5f)*spread;
+            m.vz=(rng.nextFloat()-0.5f)*spread;
+            m.vy=(impact ? 0.19f : 0.13f)+rng.nextFloat()*0.09f;
+        }
+        if (count<limit) {
+            Mote smoke=spawn(SMOKE,x,y+0.12,z,27,0xff4b4140,0,0.07f);
+            smoke.vy=0.045f;
+        }
+    }
+
     private static void step(ClientLevel level, Vec3 eye, int elapsed) {
         sparks = 0;
         var wind = RTXSettingsConfig.getWindSettings();
@@ -124,7 +178,7 @@ public final class AmbientParticles {
         float speed = wind.strength()*(1.0f + 0.32f*wind.gust()*(float)Math.sin(tick*0.071));
         windX = (float)Math.cos(angle)*speed;
         windZ = (float)Math.sin(angle)*speed;
-        boolean sunny = level.dimension() == Level.OVERWORLD && level.isBrightOutside() && !level.isRaining();
+        boolean sunny = level.dimension() == Level.OVERWORLD && level.isBrightOutside() && ClientWeather.current().total() <= 0.01f;
         for (int i=count-1; i>=0; --i) {
             Mote m = pool[i];
             m.age += elapsed;
@@ -139,12 +193,15 @@ public final class AmbientParticles {
                 pool[count] = m;
                 continue;
             }
-            if (m.kind == SPRAY) {
+            if (m.kind == SPRAY || m.kind == LAVA_DROP) {
                 m.vy -= 0.025f*elapsed;
                 continue;
             }
             float wave = (float)Math.sin(m.phase + m.age*0.19f);
-            if (m.kind == LEAF) {
+            if (m.kind == ASH || m.kind == SPORE || m.kind == SMOKE) {
+                m.vz += wave*0.0016f;
+                if (m.kind == SMOKE) m.size += 0.002f*elapsed;
+            } else if (m.kind == LEAF) {
                 m.vx = 0.028f*windX + wave*0.032f;
                 m.vz = 0.028f*windZ + (float)Math.cos(m.phase+m.age*0.13f)*0.026f;
                 m.vy = -0.047f + wave*0.011f;
@@ -157,6 +214,39 @@ public final class AmbientParticles {
                 m.vz = m.vz*0.94f + 0.001f*windZ;
                 m.vy *= 0.96f;
             }
+        }
+        if (level.dimension() == Level.NETHER) {
+            if (count<limit-3 && tick%4==0) netherAir(level,eye);
+            if (count>=limit || tick%5!=0) return;
+            // Reuse the twelve pool probes. Follow a falling stream at most four blocks.
+            for (int i=0; i<12; ++i) {
+                probe.set(eye.x+rng.nextDouble(-6,6),eye.y-rng.nextDouble(0,7),eye.z+rng.nextDouble(-6,6));
+                var fluid=level.getFluidState(probe);
+                if (!fluid.is(FluidTags.LAVA)) continue;
+                if (fluid.hasProperty(FlowingFluid.FALLING) && fluid.getValue(FlowingFluid.FALLING)) {
+                    for (int j=0; j<4; ++j) {
+                        var below=level.getBlockState(probe.below());
+                        if (below.isSolidRender() || below.getFluidState().isSource()) {
+                            int side=rng.nextInt(4);
+                            int dx=side==0 ? 1 : side==1 ? -1 : 0;
+                            int dz=side==2 ? 1 : side==3 ? -1 : 0;
+                            double x=probe.getX()+0.5+dx*0.62, z=probe.getZ()+0.5+dz*0.62;
+                            double y=probe.getY()+0.09;
+                            if (level.isEmptyBlock(probe.set(x,y,z))) lavaBurst(x,y,z,true);
+                            break;
+                        }
+                        if (!below.getFluidState().is(FluidTags.LAVA)) break;
+                        probe.setY(probe.getY()-1);
+                    }
+                    break;
+                }
+                if (!level.isEmptyBlock(probe.above())) continue;
+                lavaBurst(probe.getX()+rng.nextDouble(0.2,0.8),
+                        probe.getY()+fluid.getHeight(level,probe)+0.04,
+                        probe.getZ()+rng.nextDouble(0.2,0.8),false);
+                break;
+            }
+            return;
         }
         if (count >= limit || level.dimension() != Level.OVERWORLD) return;
         // One candidate every other tick. Spawn just outside the falling column.
@@ -235,7 +325,7 @@ public final class AmbientParticles {
             rotation.set(camera.rotation());
             if (m.kind == LEAF) rotation.rotateZ(m.phase+age*0.075f).rotateX(0.95f*(float)Math.sin(m.phase+age*0.14f));
             boolean moving = m.lastFrame == frame-1;
-            ParticleRtCapture.appendAmbient(sprite,x,y,z,m.size*fade,rotation,m.color,m.kind == EMBER,
+            ParticleRtCapture.appendAmbient(sprite,x,y,z,m.size*fade,rotation,m.color,m.kind == EMBER || m.kind == LAVA_DROP || m.kind == SPORE,
                     moving ? m.lastX-x : 0, moving ? m.lastY-y : 0, moving ? m.lastZ-z : 0);
             m.lastX=x; m.lastY=y; m.lastZ=z; m.lastFrame=frame;
         }

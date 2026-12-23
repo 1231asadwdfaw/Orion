@@ -1,0 +1,7 @@
+roll_1.ogg, roll_2.ogg, roll_3.ogg
+Adapted from rbh-thunder-storm by RHumphries, 2005.
+https://commons.wikimedia.org/wiki/File:Rhumphries_-_rbh-thunder-storm.ogg
+https://freesound.org/people/RHumphries/sounds/2523/
+Creative Commons Attribution 3.0 Unported
+https://creativecommons.org/licenses/by/3.0/
+Edits for Orion: excerpts, pitch and duration changes, filtering, delayed low-frequency reflections, fades and gain adjustment.

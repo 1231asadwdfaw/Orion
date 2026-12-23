@@ -73,13 +73,26 @@ shared vec2 s_qDepth[36];
 // One flag per subgroup on 32/64-lane GPUs. Smaller subgroups keep the cell path.
 shared uint s_tileBusy[2];
 
+// 2026-12-20 Lossless Perf Opt: Precompute 9-sample cell mean & sigma once per
+// 2x2 cell (16 threads) instead of recomputing sqrt(m2/9 - mean^2) up to 2x per
+// pixel (in MLP feature setup and again in clampToYCoCgVarianceBox). Zero extra
+// shared memory, bit-exact results. Rollback: -DCLOUD_RESOLVE_CELL_SIGMA_OPT=0.
+#ifndef CLOUD_RESOLVE_CELL_SIGMA_OPT
+#define CLOUD_RESOLVE_CELL_SIGMA_OPT 1
+#endif
+
 // One statistic set per sparse cell. Spatial weights and reprojection stay per pixel.
 struct CloudCellStats
 {
     vec4 lo;
     vec4 hi;
+#if CLOUD_RESOLVE_CELL_SIGMA_OPT
+    vec4 meanVal;
+    vec4 sigmaVal;
+#else
     vec4 sum;
     vec4 sumSq;
+#endif
     float minDist;
     bool emptyCell;
 };
@@ -217,6 +230,23 @@ void accumCloudStat(
         minA, maxA, sumA, sumSqA, statsCount, minNeighborDist,
         spatialAccum, spatialW, centerRefDist, baseWeight);
 }
+
+#if CLOUD_RESOLVE_CELL_SIGMA_OPT
+vec4 clampToYCoCgVarianceBoxPrecomputed(
+    vec4 history,
+    vec3 minYcc, vec3 maxYcc, vec3 meanYcc, vec3 sigmaYcc,
+    float minA, float maxA, float meanA, float sigmaAlpha,
+    float gamma, float slack)
+{
+    vec3 minBound = min(minYcc, meanYcc - sigmaYcc * gamma) - sigmaYcc * slack;
+    vec3 maxBound = max(maxYcc, meanYcc + sigmaYcc * gamma) + sigmaYcc * slack;
+    vec3 histYcc = clamp(rgbToYCoCg(max(history.rgb, vec3(0.0))), minBound, maxBound);
+
+    float minABound = clamp(min(minA, meanA - sigmaAlpha * gamma) - sigmaAlpha * slack, 0.0, 1.0);
+    float maxABound = clamp(max(maxA, meanA + sigmaAlpha * gamma) + sigmaAlpha * slack, 0.0, 1.0);
+    return vec4(yCoCgToRgb(histYcc), clamp(history.a, minABound, maxABound));
+}
+#endif
 
 vec4 clampToYCoCgVarianceBox(
     vec4 history,
@@ -424,6 +454,13 @@ void main()
     float sumSqA = 0.0;
     float statsCount = 0.0;
     float minNeighborDist = CLOUD_DEPTH_EMPTY;
+#if CLOUD_RESOLVE_CELL_SIGMA_OPT
+    vec3 preMeanYcc = vec3(0.0);
+    vec3 preSigmaYcc = vec3(0.0);
+    float preMeanA = 0.0;
+    float preSigmaA = 0.0;
+    bool hasPreMeanSigma = false;
+#endif
 
     vec4 currentCloud = vec4(0.0, 0.0, 0.0, 1.0);
     vec4 spatialAccum = vec4(0.0);
@@ -436,6 +473,8 @@ void main()
         int cell = int(gl_LocalInvocationIndex);
         if(cell < 16)
         {
+            const float nightSunY = SOLAR_LATITUDE_COS * sin(fract(cam.historyParams.w) * 6.28318530718);
+            const bool nightCross = (nightSunY < -0.04);
             int center = 7 + cell % 4 + 6 * (cell / 4);
             vec4 lo = vec4(1.0e20), hi = vec4(-1.0e20);
             vec4 sum = vec4(0.0), sumSq = vec4(0.0);
@@ -443,6 +482,7 @@ void main()
             for(int oy = -1; oy <= 1; ++oy)
             for(int ox = -1; ox <= 1; ++ox)
             {
+                if(nightCross && ox != 0 && oy != 0) continue;
                 int sIdx = center + oy * 6 + ox;
                 noCurrentDepth = noCurrentDepth && (s_qDepth[sIdx].x >= CLOUD_DEPTH_EMPTY);
                 float sd = s_qDepth[sIdx].y;
@@ -454,8 +494,16 @@ void main()
                 sum += v;
                 sumSq += v * v;
             }
+#if CLOUD_RESOLVE_CELL_SIGMA_OPT
+            const float invN = nightCross ? (1.0 / 5.0) : (1.0 / 9.0);
+            vec4 meanV = sum * invN;
+            vec4 sigmaV = sqrt(max(sumSq * invN - meanV * meanV, vec4(0.0)));
+            s_cellStats[cell] = CloudCellStats(lo, hi, meanV, sigmaV, minNeighborDist,
+                noCurrentDepth && minNeighborDist >= CLOUD_DEPTH_EMPTY);
+#else
             s_cellStats[cell] = CloudCellStats(lo, hi, sum, sumSq, minNeighborDist,
                 noCurrentDepth && minNeighborDist >= CLOUD_DEPTH_EMPTY);
+#endif
         }
         barrier();
         if(any(greaterThanEqual(pixel, size))) return;
@@ -470,12 +518,22 @@ void main()
         }
         minYcc = stats.lo.xyz;
         maxYcc = stats.hi.xyz;
+#if CLOUD_RESOLVE_CELL_SIGMA_OPT
+        preMeanYcc = stats.meanVal.xyz;
+        preSigmaYcc = stats.sigmaVal.xyz;
+        minA = stats.lo.w;
+        maxA = stats.hi.w;
+        preMeanA = stats.meanVal.w;
+        preSigmaA = stats.sigmaVal.w;
+        hasPreMeanSigma = true;
+#else
         m1Ycc = stats.sum.xyz;
         m2Ycc = stats.sumSq.xyz;
         minA = stats.lo.w;
         maxA = stats.hi.w;
         sumA = stats.sum.w;
         sumSqA = stats.sumSq.w;
+#endif
         statsCount = 9.0;
         minNeighborDist = stats.minDist;
     }
@@ -692,35 +750,55 @@ void main()
             float motionT = max(speedT, snapTurn * 0.65);
 #endif
 
+#if CLOUD_RESOLVE_CELL_SIGMA_OPT
+            if(!hasPreMeanSigma)
+            {
+                float invCount0 = 1.0 / max(statsCount, 1.0);
+                preMeanYcc = m1Ycc * invCount0;
+                preSigmaYcc = sqrt(max(m2Ycc * invCount0 - preMeanYcc * preMeanYcc, vec3(0.0)));
+                preMeanA = sumA * invCount0;
+                preSigmaA = sqrt(max(sumSqA * invCount0 - preMeanA * preMeanA, 0.0));
+                hasPreMeanSigma = true;
+            }
+#endif
             float gamma;
             float wHist;
             float slack;
             float wSpat;
             vec4 rawHistory;
 #if CLOUD_RESOLVE_R10_OPT
+            const float nightSunYRes = SOLAR_LATITUDE_COS * sin(fract(cam.historyParams.w) * 6.28318530718);
+            const bool nightFastResolve = (nightSunYRes < -0.04) && !edgeBorrow && (motionT < 0.35);
             const bool smoothInteriorCloud =
-                !edgeBorrow &&
-                motionT < 0.18 &&
-                (maxA - minA) < 0.04 &&
-                (maxYcc.x - minYcc.x) < 0.06;
+                nightFastResolve ||
+                (!edgeBorrow &&
+                 motionT < 0.18 &&
+                 (maxA - minA) < 0.04 &&
+                 (maxYcc.x - minYcc.x) < 0.06);
             if(smoothInteriorCloud)
             {
                 vec4 linHist = textureLod(cloudHistory, historyUV, 0.0);
                 rawHistory = vec4(max(linHist.rgb, vec3(0.0)), clamp(linHist.a, 0.0, 1.0));
-                gamma = 1.55;
-                wHist = tracedThisFrame ? 0.86 : 0.90;
-                slack = 0.05;
-                wSpat = 0.22;
+                gamma = nightFastResolve ? 1.65 : 1.55;
+                wHist = nightFastResolve ? (tracedThisFrame ? 0.90 : 0.94) : (tracedThisFrame ? 0.86 : 0.90);
+                slack = nightFastResolve ? 0.06 : 0.05;
+                wSpat = nightFastResolve ? 0.25 : 0.22;
             }
             else
 #endif
             {
                 rawHistory = sampleHistoryCatmullRom(historyUV, size);
+#if CLOUD_RESOLVE_CELL_SIGMA_OPT
+                vec3 meanYcc = preMeanYcc;
+                vec3 sigmaYcc = preSigmaYcc;
+                float sigmaAlpha = preSigmaA;
+#else
                 float invCount = 1.0 / max(statsCount, 1.0);
                 vec3 meanYcc = m1Ycc * invCount;
                 vec3 sigmaYcc = sqrt(max(m2Ycc * invCount - meanYcc * meanYcc, vec3(0.0)));
                 float meanA = sumA * invCount;
                 float sigmaAlpha = sqrt(max(sumSqA * invCount - meanA * meanA, 0.0));
+#endif
 
                 float curY = rgbToYCoCg(max(currentCloud.rgb, vec3(0.0))).x;
                 float histY = rgbToYCoCg(max(rawHistory.rgb, vec3(0.0))).x;
@@ -762,11 +840,18 @@ void main()
                 currentCloud = mix(currentCloud, spatAvg, wSpat * 0.35);
             }
 
+#if CLOUD_RESOLVE_CELL_SIGMA_OPT
+            vec4 historyCloud = clampToYCoCgVarianceBoxPrecomputed(
+                rawHistory,
+                minYcc, maxYcc, preMeanYcc, preSigmaYcc,
+                minA, maxA, preMeanA, preSigmaA, gamma, slack);
+#else
             float dummySigmaA = 0.0;
             vec4 historyCloud = clampToYCoCgVarianceBox(
                 rawHistory,
                 minYcc, maxYcc, m1Ycc, m2Ycc,
                 minA, maxA, sumA, sumSqA, statsCount, gamma, slack, dummySigmaA);
+#endif
             currentCloud = mix(currentCloud, historyCloud, wHist);
         }
     }

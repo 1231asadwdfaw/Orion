@@ -972,7 +972,16 @@ void main() {
         return;
     }
 #if !ORION_SECONDARY_RAHIT
-    if(isRtWeatherRain)
+    if(isRtWeatherRain && abs(particleMarker + 5.0) < 0.25)
+    {
+        // RT_DROP_MARKER: leave the center open, with continuous highlights.
+        // A stationary bead makes the streak coverage hash visible as speckles.
+        if(atlasSample.a < mix(0.82,0.34,clamp(vertexColor.a,0.0,1.0))) {
+            ignoreIntersectionEXT;
+            return;
+        }
+    }
+    else if(isRtWeatherRain)
     {
         // Ray tracing has no fixed-function alpha blending here.  Use stable
         // per-pixel coverage so the streak atlas alpha reveals the background

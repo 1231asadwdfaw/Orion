@@ -19,6 +19,9 @@ public class LevelExtractorProbeMixin {
     private void probe$dirtyMark(int sectionX, int sectionY, int sectionZ, boolean playerChanged,
             CallbackInfo ci) {
         InteractionLatencyProbe.noteDirtyMark(sectionX, sectionY, sectionZ);
+        if (playerChanged) {
+            com.example.client.lod.OrionLodManager.onChunkModified(sectionX, sectionZ);
+        }
     }
 
     @Inject(method = "setBlockDirty(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;)V", at = @At("HEAD"))

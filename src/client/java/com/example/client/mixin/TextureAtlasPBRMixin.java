@@ -881,6 +881,8 @@ public class TextureAtlasPBRMixin {
 
         // Reset clear-glass clean UV rect before scanning the stitched block atlas
         PBRAtlasStorage.clearGlassCleanUvValid = false;
+        TextureAtlasSprite endStone = null;
+        var lampAtlas = new com.example.client.ModLampShapes();
 
         for (var entry : preparations.regions().entrySet()) {
             String spriteName =
@@ -888,6 +890,8 @@ public class TextureAtlasPBRMixin {
 
             TextureAtlasSprite sprite =
                     entry.getValue();
+
+            if ("minecraft:block/end_stone".equals(spriteName)) endStone = sprite;
 
             // Capture non-cutout white_stained_glass UV rect for clear glass UV remapping
             if ("minecraft:block/white_stained_glass".equals(spriteName) ||
@@ -1038,9 +1042,12 @@ public class TextureAtlasPBRMixin {
             }
 
             // Release per-sprite _n/_s NativeImages immediately after copying into the stitched PBR atlases.
+            lampAtlas.capture(sprite, diffuseImg, specularImg == null ? null : PBRAtlasStorage.globalSpecularAtlas,
+                    atlasSpriteX, atlasSpriteY, atlasSpriteWidth, atlasSpriteHeight);
             ext.fabric_releasePbrImages();
         }
 
+        lampAtlas.publish();
         PBRAtlasStorage.setOmmSpriteRegions(ommSpriteRegions);
 
         try {
@@ -1064,6 +1071,10 @@ public class TextureAtlasPBRMixin {
                 spriteRects,
                 spriteRectCount
         );
+        // Always replace the region on reload, including packs with no End stone.
+        if (endStone == null) NativeVulkan.updateEndStoneRegion(0, 0, 0, 0);
+        else NativeVulkan.updateEndStoneRegion(endStone.getU0(), endStone.getV0(),
+                endStone.getU1(), endStone.getV1());
 
 
         System.out.println(

@@ -161,8 +161,6 @@ const float VPT_LOCAL_MAX_DISTANCE = 30.0;
 const float VPT_LOCAL_FADE_START_FRACTION = 0.40;
 const uint TC_LOCAL_COLLECT_MAX = 64u;
 
-const float SOLAR_LATITUDE_35_SIN = 0.57357643635;
-const float SOLAR_LATITUDE_35_COS = 0.81915204429;
 const float TIME_DRIVEN_SUN_NOON_SCALE = 1.22077458876;
 
 bool tcLens(uint group, float materialId)
@@ -307,8 +305,8 @@ vec3 getTimeDrivenSunDirection3D()
     const float dayAngle = fract(cam.historyParams.w) * TWO_PI;
     return normalize(vec3(
         cos(dayAngle),
-        SOLAR_LATITUDE_35_COS * sin(dayAngle),
-        SOLAR_LATITUDE_35_SIN * sin(dayAngle)
+        SOLAR_LATITUDE_COS * sin(dayAngle),
+        SOLAR_LATITUDE_SIN * sin(dayAngle)
     ));
 }
 

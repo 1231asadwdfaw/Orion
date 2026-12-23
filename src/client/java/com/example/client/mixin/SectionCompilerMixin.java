@@ -1513,8 +1513,24 @@ public class SectionCompilerMixin {
                 && stateB.isCollisionShapeFullBlock(region, b);
     }
 
+    // Vanilla gel models have a decorative inner cube. Tracing it as another
+    // air boundary flips the medium while the ray is still inside the block.
+    private static boolean isGelInnerQuad(ByteBuffer vertices, int base, int stride, int marker) {
+        final float inset = marker == RT_MARKER_SLIME ? 3f / 16f : 1f / 16f;
+        for (int axis = 0; axis < 12; axis += 4) {
+            final float center = (float)Math.floor(vertices.getFloat(base + axis)) + 0.5f;
+            for (int i = 0; i < 4; ++i) {
+                final float dist = Math.abs(vertices.getFloat(base + i * stride + axis) - center);
+                if (Math.abs(dist - (0.5f - inset)) > 0.0001f) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     /**
-     * 第二遍：把落在玻璃内部的共享面压缩掉。
+     * 第二遍：移除玻璃共享面和史莱姆块、蜂蜜块的装饰内层。
      *
      * 不改原缓冲（它仍属于原版 MeshData，可能被别处使用），而是整块拷进
      * 线程本地 scratch 后在 scratch 上做原地压缩（write 指针 <= read 指针，
@@ -1550,7 +1566,8 @@ public class SectionCompilerMixin {
         int glassQuads = 0;
 
         for (int quad = 0; quad < quadCount; ++quad) {
-            if (isGlassFamilyMarker(markerReader.get((quad * 4) * stride + 27) & 0xFF)) {
+            final int marker = markerReader.get((quad * 4) * stride + 27) & 0xFF;
+            if (isGlassFamilyMarker(marker) || marker == RT_MARKER_SLIME || marker == RT_MARKER_HONEY) {
                 if (++glassQuads >= 2) {
                     break;
                 }
@@ -1568,7 +1585,8 @@ public class SectionCompilerMixin {
         source.position(0);
         source.limit(byteCount);
 
-        final ByteBuffer out = glassCullScratch(byteCount);
+        // put(source) copies bytes only. Read positions in the mesh's native order.
+        final ByteBuffer out = glassCullScratch(byteCount).order(source.order());
         out.put(source);
         out.position(0);
 
@@ -1590,7 +1608,9 @@ public class SectionCompilerMixin {
 
             boolean drop = false;
 
-            if (isGlassFamilyMarker(marker)) {
+            if (marker == RT_MARKER_SLIME || marker == RT_MARKER_HONEY) {
+                drop = isGelInnerQuad(out, quad * 4 * stride, stride, marker);
+            } else if (isGlassFamilyMarker(marker)) {
                 float centerX = 0.0f;
                 float centerY = 0.0f;
                 float centerZ = 0.0f;
@@ -1855,6 +1875,8 @@ public class SectionCompilerMixin {
 
     private static int encodeEmitterShapePose(BlockState state, int typeCode) {
         switch (typeCode) {
+            case 0:
+                return com.example.client.ModLampShapes.pose(state);
             case 2:
             case 6:
                 if (state.hasProperty(BlockStateProperties.HANGING)) {
@@ -2115,7 +2137,9 @@ public class SectionCompilerMixin {
         final BlockPos.MutableBlockPos owner = new BlockPos.MutableBlockPos();
 
         for (int quad = 0; quad < vertexCount / 4; ++quad) {
-            if (cutoutLayer && isGlassFamilyMarker(vertices.get((quad * 4) * stride + 27) & 0xFF)) {
+            int existingMarker = vertices.get((quad * 4) * stride + 27) & 0xFF;
+            // Keep FluidRendererMixin's water and lava markers through rain/foliage tagging.
+            if (existingMarker == 1 || existingMarker == 27 || (cutoutLayer && isGlassFamilyMarker(existingMarker))) {
                 continue;
             }
             float centerX = 0.0f, centerY = 0.0f, centerZ = 0.0f;
@@ -2247,16 +2271,18 @@ public class SectionCompilerMixin {
                 continue;
             }
 
-            final boolean ownerResolved;
-
+            BlockState solidOwner;
+            // Bottom faces need the solid above the plane. Do not tag their
+            // undersides as ordinary puddle receivers.
+            boolean underside = flatY && (z1-z0)*(x2-x0) < (x1-x0)*(z2-z0);
             if (flatY) {
                 owner.set(
                         minX + (int)Math.floor(centerX),
-                        minY + (int)Math.floor(centerY - 0.01f),
+                        minY + (int)Math.floor(centerY + (underside ? 0.01f : -0.01f)),
                         minZ + (int)Math.floor(centerZ)
                 );
 
-                ownerResolved = region.getBlockState(owner).canOcclude();
+                solidOwner = region.getBlockState(owner);
             } else {
                 final float sideX = flatX ? 1.0f : 0.0f;
                 final float sideZ = flatZ ? 1.0f : 0.0f;
@@ -2267,27 +2293,32 @@ public class SectionCompilerMixin {
                         minZ + (int)Math.floor(centerZ - sideZ * 0.01f)
                 );
 
-                boolean resolved = region.getBlockState(owner).canOcclude();
+                solidOwner = region.getBlockState(owner);
 
-                if (!resolved) {
+                if (!solidOwner.canOcclude()) {
                     owner.set(
                             minX + (int)Math.floor(centerX + sideX * 0.01f),
                             minY + (int)Math.floor(centerY),
                             minZ + (int)Math.floor(centerZ + sideZ * 0.01f)
                     );
 
-                    resolved = region.getBlockState(owner).canOcclude();
+                    solidOwner = region.getBlockState(owner);
                 }
-
-                ownerResolved = resolved;
             }
 
-            if (!ownerResolved) {
+            if (!solidOwner.canOcclude()) {
                 continue;
             }
 
+            // Reuse the puddle owner query. See Geometry.cpp for the opaque subtypes.
+            Block rock = solidOwner.getBlock();
+            byte marker = (byte) (rock == Blocks.OBSIDIAN ? 28
+                    : rock == Blocks.NETHERRACK ? 29
+                    : rock == Blocks.BASALT || rock == Blocks.SMOOTH_BASALT ? 30
+                    : rock == Blocks.SHROOMLIGHT ? 31 : 23);
+            if (underside && marker == 23) continue;
             for (int vertex = 0; vertex < 4; ++vertex) {
-                vertices.put((quad * 4 + vertex) * stride + 27, (byte)23);
+                vertices.put((quad * 4 + vertex) * stride + 27, marker);
             }
         }
     }
@@ -2445,7 +2476,8 @@ public class SectionCompilerMixin {
                 case "packed_ice", "blue_ice", "ice", "frosted_ice" -> 5;
                 case "slime_block" -> 6;
                 case "honey_block" -> 7;
-                case "vine", "short_grass", "tall_grass", "fern", "large_fern",
+                case "crimson_roots", "warped_roots", "nether_sprouts", "weeping_vines_plant",
+                     "twisting_vines_plant", "vine", "short_grass", "tall_grass", "fern", "large_fern",
                      "weeping_vines", "twisting_vines", "cave_vines", "cave_vines_plant",
                      "bamboo", "sugar_cane", "cactus", "lily_pad", "big_dripleaf",
                      "small_dripleaf", "pink_petals", "moss_block", "moss_carpet",

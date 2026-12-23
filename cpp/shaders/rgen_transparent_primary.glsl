@@ -536,7 +536,7 @@ if(hitMaterialId <= 0.5 || hitIsOpaqueGlass)
                     cam.cameraParams.w,
                     0.0,
                     1.0
-                )) + endGalaxyAmbientLift();
+                )) + endPlanetLight(hitNormal);
 
 
             vec3 directAndEmission =

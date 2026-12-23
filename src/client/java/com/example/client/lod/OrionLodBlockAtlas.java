@@ -75,6 +75,7 @@ public final class OrionLodBlockAtlas {
     }
 
     private static volatile byte[] atlasBytes = null;
+    private static volatile int[] tileAvgRgb = null;
     private static volatile Map<String, Integer> spriteTiles = Map.of();
     private static volatile int atlasGeneration = 0;
     private static volatile long atlasLayoutHash = 0L;
@@ -127,7 +128,8 @@ public final class OrionLodBlockAtlas {
                     || path.endsWith("_normal") || path.endsWith("_specular")) {
                 continue;
             }
-            final int group = path.startsWith("block/") ? 0 : 1;
+            final boolean isVanilla = colon < 0 || "minecraft".equals(fullKey.substring(0, colon));
+            final int group = path.startsWith("block/") ? (isVanilla ? 0 : 1) : 2;
             entries.add(new AtlasEntry(fullKey, path, img, group));
         }
 
@@ -137,6 +139,9 @@ public final class OrionLodBlockAtlas {
         });
 
         long layoutHash = 0xCBF29CE484222325L;
+        final int[] avgRgbOut = new int[MAX_TILES + 1];
+        Arrays.fill(avgRgbOut, -1);
+        final int mip4Off = mipOffsets[MIP_LEVELS - 1];
         int nextTile = 0;
         for (AtlasEntry ae : entries) {
             if (nextTile >= MAX_TILES) {
@@ -149,6 +154,10 @@ public final class OrionLodBlockAtlas {
             final NativeImage overlay = "block/grass_block_side".equals(ae.path()) ? grassSideOverlayImg : null;
             writeTileMip0(ae.img(), overlay, buf, mipOffsets[0], tx, ty);
             generateTileMipChain(buf, mipOffsets, tileId);
+            final int m4Idx = mip4Off + ((tileId / GRID_TILES) * GRID_TILES + (tileId % GRID_TILES)) * 4;
+            avgRgbOut[tileId] = ((buf[m4Idx] & 0xFF) << 16)
+                    | ((buf[m4Idx + 1] & 0xFF) << 8)
+                    | (buf[m4Idx + 2] & 0xFF);
 
             final String fullKey = ae.fullKey();
             final String path = ae.path();
@@ -167,6 +176,7 @@ public final class OrionLodBlockAtlas {
         }
 
         atlasBytes = buf;
+        tileAvgRgb = avgRgbOut;
         spriteTiles = Map.copyOf(tileMap);
         VISUAL_CACHE.clear();
         atlasLayoutHash = layoutHash;
@@ -183,6 +193,14 @@ public final class OrionLodBlockAtlas {
 
     public static boolean isReady() {
         return atlasBytes != null && !spriteTiles.isEmpty();
+    }
+
+    public static int getTileAvgRgb(int tileId) {
+        final int[] arr = tileAvgRgb;
+        if (arr == null || tileId < 0 || tileId >= arr.length) {
+            return -1;
+        }
+        return arr[tileId];
     }
 
     public static boolean ensureUploadedToNative() {

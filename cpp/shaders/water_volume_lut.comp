@@ -38,8 +38,8 @@ void main()
     float sunAngle = fract(cam.historyParams.w) * 6.28318530718;
     vec3 sunRaw = vec3(
         cos(sunAngle),
-        0.81915204429 * sin(sunAngle),
-        0.57357643635 * sin(sunAngle));
+        SOLAR_LATITUDE_COS * sin(sunAngle),
+        SOLAR_LATITUDE_SIN * sin(sunAngle));
     float sunLen = max(length(sunRaw), 1.0e-5);
     float sunY = clamp(sunRaw.y / sunLen, -0.15, 1.0);
 

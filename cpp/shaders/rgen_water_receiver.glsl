@@ -563,6 +563,41 @@ const vec3 WATER_SCATTER_COLOR = waterScatterColorAt(startOrigin.xz);
                 glassBlueNoiseSample(skyBnPx, cam.frameCount, 83u);
             const vec3 skyOrigin = historyKeyPosition + vec3(0.0, 0.12, 0.0);
             float skyVisSum = 0.0;
+            // 2026-12-23 (§127): WATER_R3_PERF_OPT — 阴影水面 Sky AO 改 1-ray 蓝噪声旋转锥
+            // （原 3-ray 在 63.6 万水像素时多打 190 万条额外射线，期望严格无偏且由 DLSS-RR 平滑重建）；
+            // 保留 100% RTX Remix 水面外观、FFT 波浪、dirac 太阳高光与焦散。回退：置 0。
+#ifndef WATER_R3_PERF_OPT
+#define WATER_R3_PERF_OPT 1
+#endif
+#if WATER_R3_PERF_OPT
+            {
+                const vec3 skyDir = vec3(cos(skyPhi0) * 0.643, 0.766, sin(skyPhi0) * 0.643);
+                rayQueryEXT waterSkyQuery;
+                rayQueryInitializeEXT(
+                    waterSkyQuery,
+                    topLevelAS,
+                    gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT,
+                    0x18u,
+                    skyOrigin,
+                    0.02,
+                    skyDir,
+                    32.0
+                );
+                while(rayQueryProceedEXT(waterSkyQuery)) {}
+                if(rayQueryGetIntersectionTypeEXT(waterSkyQuery, true) ==
+                   gl_RayQueryCommittedIntersectionNoneEXT)
+                {
+                    skyVisSum = 1.0;
+                }
+                else
+                {
+                    const float skyHitDist =
+                        rayQueryGetIntersectionTEXT(waterSkyQuery, true);
+                    skyVisSum = smoothstep(1.5, 22.0, skyHitDist) * 0.45;
+                }
+            }
+            waterEntrySkyOpen = skyVisSum * daySkyGate;
+#else
             // 3-ray 120-deg tilted cone (elev ~50 deg) with hardware CullNoOpaque:
             // smooth world-space Sky AO (no 0-deg hard vertical cutouts, no glass/water
             // false shadow, no player-centered 10.5m/32m bright ring).
@@ -595,6 +630,7 @@ const vec3 WATER_SCATTER_COLOR = waterScatterColorAt(startOrigin.xz);
                 }
             }
             waterEntrySkyOpen = (skyVisSum * (1.0 / 3.0)) * daySkyGate;
+#endif
         }
         else
         {
@@ -621,9 +657,12 @@ const vec3 WATER_SCATTER_COLOR = waterScatterColorAt(startOrigin.xz);
 #endif
     bool crossedTranslucent = false;
     bool floatingWaterExited = false;
+    bool crossedWaterSide = false;
     // 2026-11-27: 反射瓣恒为 1 步超轻量路径；透射瓣按距离给足步数穿出悬空水柱/冰海，
     // UBO 掩蔽防 spirv-opt 展开膨胀。
-#if WATER_R2_PERF_OPT
+#if WATER_R3_PERF_OPT
+    int distTransmitSteps = (waterGILodDistance < 16.0) ? 3 : ((waterGILodDistance < 40.0) ? 2 : 1);
+#elif WATER_R2_PERF_OPT
     int distTransmitSteps = (waterGILodDistance < 24.0) ? 4 : ((waterGILodDistance < 48.0) ? 2 : 1);
 #else
     int distTransmitSteps = (waterGILodDistance < 48.0) ? 4 : 3;
@@ -890,6 +929,22 @@ if(payload.hitDistance < 0.0)
         }
     }
 
+    // A downward transmission can run off the near TLAS. Never interpret
+    // the miss shader's air/sky payload as an illuminated seabed.
+    if(startInsideWater && cam.waterSimState.w==0u && !crossedTranslucent &&
+       waterEntryDirection.y < -0.05 && currentDirection.y < -0.05 &&
+       (insideWater || (crossedWaterSide && int(cam.dhFarFieldLight.x+0.5)==16)))
+    {
+        vec3 sunVis=entrySunValid ? entrySunTrans*entryCloudShadow : vec3(waterSunVisibility);
+        float skyOpen=entrySunValid ? entrySunOpen : waterSunVisibility;
+#if WATER_WORLD_SKY_OPEN_FIX
+        if(entrySunValid) skyOpen=max(skyOpen,waterEntrySkyOpen*0.24);
+#endif
+        vec3 zenith=samplePhysicalClearSkyForAerialPerspective(vec3(0,1,0));
+        transmissionInfo.waterPathLength+=64.0;
+        return accumulatedWaterScattering + throughput * deepColumnLight(
+            WATER_ABSORPTION,WATER_SCATTER_COLOR,waterEntryDirection,64.0,sunVis,skyOpen,zenith);
+    }
 return
     accumulatedWaterScattering +
     throughput *
@@ -996,46 +1051,9 @@ if(insideWater)
 
     if(cam.waterSimState.w == 0u)
     {
-        const vec3 singleScatAlbedo = sigmaS / max(sigmaT, vec3(1.0e-5));
-        const vec3 skyLightDir = getTimeDrivenSkyLightDirection();
-        const float muV = max(abs(currentDirection.y), 0.15);
-        const float sinAirSq = max(0.0, 1.0 - skyLightDir.y * skyLightDir.y);
-        const float muS = sqrt(max(1.0 - sinAirSq / (WATER_IOR * WATER_IOR), 0.16));
-        const float kDepth = 1.0 + muV / muS;
-
-        const float scatterCos = dot(currentDirection, skyLightDir);
-        vec3 volumePhase;
-        if(cam.waterParams.w > 0.5)
-        {
-            float rayleigh = (3.0 / (4.0 * 3.14159265359)) *
-                (1.0 + scatterCos * scatterCos);
-            float mie = min(underwaterHGPhase(scatterCos, 0.65), 1.6);
-            vec3 phase3 = vec3(0.18, 0.42, 1.0) * (rayleigh * 0.12) +
-                vec3(mie * 0.88);
-            volumePhase = mix(phase3, vec3(0.26), 0.45);
-        }
-        else
-        {
-            volumePhase = vec3(
-                mix(min(underwaterHGPhase(scatterCos, 0.6), 1.4), 0.25, 0.45));
-        }
-
-        const float waterEntryCos = clamp(skyLightDir.y, 0.0, 1.0);
-        const float waterEntryOmc = 1.0 - waterEntryCos;
-        const float waterEntryOmc2 = waterEntryOmc * waterEntryOmc;
-        const float waterEntryFresnel = WATER_F0 +
-            (1.0 - WATER_F0) * (waterEntryOmc2 * waterEntryOmc2 * waterEntryOmc);
-
-        const vec3 directIntegral =
-            (vec3(1.0) - exp(-sigmaT * (kDepth * opticalLength))) / kDepth;
         const vec3 directSunVis = entrySunValid
             ? (entrySunTrans * entryCloudShadow)
             : vec3(waterSunVisibility);
-        const vec3 directInScatter =
-            getTimeDrivenSkyLightColor() * 3.2 * getTimeDrivenSkyLightRadianceScale() *
-            (1.0 - waterEntryFresnel) * directSunVis *
-            singleScatAlbedo * volumePhase * directIntegral;
-
 #if WATER_WORLD_SKY_OPEN_FIX
         const float openSkyGate = entrySunValid
             ? max(entrySunOpen, waterEntrySkyOpen * 0.24)
@@ -1047,21 +1065,8 @@ if(insideWater)
 #endif
         const vec3 skyZenith =
             samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
-        const vec3 ambientIntegral = vec3(1.0) - exp(-sigmaT * opticalLength);
-        const vec3 ambientInScatter =
-            skyZenith * 0.22 * openSkyGate * singleScatAlbedo * ambientIntegral;
-
-#if WATER_NEURAL_VOLUME_LUT
-        float wvDepthU = clamp(sqrt(clamp(opticalLength, 0.0, 64.0) / 64.0), 0.0, 1.0);
-        float wvMuVU = clamp((muV - 0.08) / 0.92, 0.0, 1.0);
-        float wvScatterU = clamp(scatterCos * 0.5 + 0.5, 0.0, 1.0);
-        vec4 wvMs = clamp(
-            textureLod(waterVolumeLut, vec3(wvDepthU, wvMuVU, wvScatterU), 0.0),
-            vec4(0.85), vec4(3.0, 3.0, 3.0, 2.5));
-        accumulatedWaterScattering += throughput * (directInScatter * wvMs.rgb + ambientInScatter * wvMs.a);
-#else
-        accumulatedWaterScattering += throughput * (directInScatter + ambientInScatter);
-#endif
+        accumulatedWaterScattering += throughput * waterColumnLight(
+            sigmaT,sigmaS,currentDirection,opticalLength,directSunVis,openSkyGate,skyZenith);
     }
 
     const vec3 absorption = exp(-sigmaT * opticalLength);
@@ -1331,7 +1336,12 @@ if(hitMaterialId <= 0.5)
         {
             rxSkyOpen = 0.32;
         }
-#if WATER_R2_PERF_OPT
+#if WATER_R3_PERF_OPT
+        else if(waterGILodDistance >= (reflectionLobe ? 16.0 : 32.0))
+        {
+            rxSkyOpen = mix(0.55, 0.90, clamp(hitNormal.y * 0.5 + 0.5, 0.0, 1.0));
+        }
+#elif WATER_R2_PERF_OPT
         else if(waterGILodDistance >= 36.0)
         {
             rxSkyOpen = mix(0.55, 0.90, clamp(hitNormal.y * 0.5 + 0.5, 0.0, 1.0));
@@ -1620,6 +1630,7 @@ if(hitMaterialId >= 2.5)
             if(insideWater)
             {
                 floatingWaterExited = true;
+                crossedWaterSide = abs(hitNormal.y)<0.5;
             }
             walkerStepBudget =
                 max(

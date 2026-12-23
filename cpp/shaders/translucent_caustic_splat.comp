@@ -262,8 +262,6 @@ vec3 evalSunCausticRadiance(vec3 sunL)
     return sunWarm * (3.2 * 1.2208 * smoothstep(0.02, 0.12, sunElev) * weatherAtten);
 }
 
-const float SOLAR_LATITUDE_35_SIN = 0.57357643635;
-const float SOLAR_LATITUDE_35_COS = 0.81915204429;
 
 vec3 getTimeDrivenSunDirection3D()
 {
@@ -275,8 +273,8 @@ vec3 getTimeDrivenSunDirection3D()
     const float dayAngle = fract(cam.historyParams.w) * TWO_PI;
     return normalize(vec3(
         cos(dayAngle),
-        SOLAR_LATITUDE_35_COS * sin(dayAngle),
-        SOLAR_LATITUDE_35_SIN * sin(dayAngle)
+        SOLAR_LATITUDE_COS * sin(dayAngle),
+        SOLAR_LATITUDE_SIN * sin(dayAngle)
     ));
 }
 

@@ -621,6 +621,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_clearWorldGeometry(J
 
         clearDhLodSpatialTablesLocked();
         clearOrionLodState();
+        clearStaticEntityGroupCacheLocked();
 
         g_dirtySectionKeys.clear();
         g_dirtyDynamicClassKeys.clear();
@@ -977,7 +978,10 @@ bool SetCurrentPCLMarker(
         const uint32_t frameForLog =
             static_cast<uint32_t>(g_currentSLFrameIndex);
 
-        if((frameForLog % 60u) == 0u)
+        // 2026-12-20 Lossless Perf Opt: Throttle routine PCL marker heartbeat
+        // from every 60 frames (6 lines/s) to every 3600 frames (~1/min) to stop
+        // rt_debug.log bloat (365 MB+) and I/O jitter; failures still log immediately.
+        if((frameForLog % 3600u) == 0u)
         {
             DWORD tid = 0u;
 #ifdef _WIN32
@@ -1455,13 +1459,13 @@ bool BeginStreamlineFrame()
         if(slTokenMs > slSplitTokenMaxMs) { slSplitTokenMaxMs = slTokenMs; }
         if(slSleepMs > slSplitSleepMaxMs) { slSplitSleepMaxMs = slSleepMs; }
 
-        if((slSplitFrames % 60u) == 0u)
+        if((slSplitFrames % 3600u) == 0u)
         {
             RTLog(
                 "[SL FRAME SPLIT] n=" + std::to_string(slSplitFrames) +
-                " tokenAvgMs=" + std::to_string(slSplitTokenSumMs / 60.0) +
+                " tokenAvgMs=" + std::to_string(slSplitTokenSumMs / 3600.0) +
                 " tokenMaxMs=" + std::to_string(slSplitTokenMaxMs) +
-                " sleepAvgMs=" + std::to_string(slSplitSleepSumMs / 60.0) +
+                " sleepAvgMs=" + std::to_string(slSplitSleepSumMs / 3600.0) +
                 " sleepMaxMs=" + std::to_string(slSplitSleepMaxMs) +
                 " frameLimitUs=" + std::to_string(
                     ResolveFgBaseFrameLimitHz() == 0u

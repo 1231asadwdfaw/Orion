@@ -2205,6 +2205,10 @@ static uint32_t evictFurthestColumnsForLevel(int32_t lod, uint32_t neededQuads,
 // 公共后端接口（由 Frame.cpp / Cleanup.cpp / Streamline.cpp 调用）
 // ---------------------------------------------------------------------------
 bool orionBuiltinLodActive() {
+  if constexpr (kORION_LOD_PURE_BRICK_RT) {
+    return g_lodEnabled.load() && !g_dhRasterLodEnabled &&
+           !dhTexturesAvailable() && g_orionLodColorView != VK_NULL_HANDLE;
+  }
   return g_lodEnabled.load() && !g_dhRasterLodEnabled &&
          !dhTexturesAvailable() && g_orionLodPipeline != VK_NULL_HANDLE;
 }
@@ -2228,7 +2232,8 @@ void createOrionLodResources(uint32_t renderWidth, uint32_t renderHeight) {
   if (!wantFullTargets) {
     updateOrionLodRtDescriptorsIfNeeded(false);
     if (g_orionLodFramebuffer != VK_NULL_HANDLE ||
-        g_orionLodQuadBuffer != VK_NULL_HANDLE) {
+        g_orionLodQuadBuffer != VK_NULL_HANDLE ||
+        g_orionLodColorImage != VK_NULL_HANDLE) {
       FGDeviceWaitIdle(g_device);
       destroyOrionLodRenderTargets();
       destroyOrionLodPoolAndStaging();
@@ -2238,6 +2243,41 @@ void createOrionLodResources(uint32_t renderWidth, uint32_t renderHeight) {
 
   const uint32_t w = std::max(renderWidth, 1u);
   const uint32_t h = std::max(renderHeight, 1u);
+
+  if constexpr (kORION_LOD_PURE_BRICK_RT) {
+    // Phase 2.5 纯 Brick RT 模式：不再创建旧光栅管线、D32 深度、Framebuffer 与 224 MB Quad SSBO 池
+    if (g_orionLodWidth != w || g_orionLodHeight != h ||
+        g_orionLodColorImage == VK_NULL_HANDLE) {
+      if (g_orionLodColorImage != VK_NULL_HANDLE) {
+        FGDeviceWaitIdle(g_device);
+        destroyOrionLodRenderTargets();
+      }
+      createLodImage2D(w, h, VK_FORMAT_R8G8B8A8_UNORM,
+                       VK_IMAGE_USAGE_STORAGE_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                       VK_IMAGE_ASPECT_COLOR_BIT, g_orionLodColorImage,
+                       g_orionLodColorMemory, g_orionLodColorView);
+      createLodImage2D(w, h, VK_FORMAT_R8G8B8A8_UNORM,
+                       VK_IMAGE_USAGE_STORAGE_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                       VK_IMAGE_ASPECT_COLOR_BIT, g_orionLodNormalMatImage,
+                       g_orionLodNormalMatMemory, g_orionLodNormalMatView);
+      createLodImage2D(w, h, VK_FORMAT_R32_SFLOAT,
+                       VK_IMAGE_USAGE_STORAGE_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                       VK_IMAGE_ASPECT_COLOR_BIT, g_orionLodDepthOutImage,
+                       g_orionLodDepthOutMemory, g_orionLodDepthOutView);
+
+      g_orionLodWidth = w;
+      g_orionLodHeight = h;
+
+      RTLog("[ORION-LOD] Phase2.5 Pure Brick RT G-buffer 就绪 " +
+            std::to_string(w) + "x" + std::to_string(h) +
+            " (已省去 224MB 旧光栅 Quad 池)");
+    }
+    updateOrionLodRtDescriptorsIfNeeded(true);
+    return;
+  }
 
   ensureOrionLodRenderPassAndPipeline();
   ensureOrionLodQuadPoolAndStaging();
@@ -2296,40 +2336,56 @@ void createOrionLodResources(uint32_t renderWidth, uint32_t renderHeight) {
 static uint32_t g_lodLastRenderedSlices = 0u;
 
 void recordOrionLodPass(VkCommandBuffer cmd) {
-  if (cmd == VK_NULL_HANDLE || !orionBuiltinLodActive() ||
-      g_orionLodFramebuffer == VK_NULL_HANDLE ||
-      g_orionLodQuadBuffer == VK_NULL_HANDLE || g_orionLodWidth == 0u ||
-      g_orionLodHeight == 0u) {
-    g_lodLastRenderedSlices = 0u;
-    return;
-  }
-
-  updateOrionLodRtDescriptorsIfNeeded(true);
-  if (g_orionLodBoundAtlasView != g_voxyAtlasView) {
-    FGDeviceWaitIdle(g_device);
-    refreshOrionLodPipelineDescriptorSet(g_voxyAtlasView);
+  resetFarVoxelRtFrameFlag();
+  if constexpr (kORION_LOD_PURE_BRICK_RT) {
+    if (cmd == VK_NULL_HANDLE || !orionBuiltinLodActive() ||
+        g_orionLodColorImage == VK_NULL_HANDLE ||
+        g_orionLodNormalMatImage == VK_NULL_HANDLE ||
+        g_orionLodDepthOutImage == VK_NULL_HANDLE || g_orionLodWidth == 0u ||
+        g_orionLodHeight == 0u) {
+      g_lodLastRenderedSlices = 0u;
+      return;
+    }
+    updateOrionLodRtDescriptorsIfNeeded(true);
+  } else {
+    if (cmd == VK_NULL_HANDLE || !orionBuiltinLodActive() ||
+        g_orionLodFramebuffer == VK_NULL_HANDLE ||
+        g_orionLodQuadBuffer == VK_NULL_HANDLE || g_orionLodWidth == 0u ||
+        g_orionLodHeight == 0u) {
+      g_lodLastRenderedSlices = 0u;
+      return;
+    }
+    updateOrionLodRtDescriptorsIfNeeded(true);
+    if (g_orionLodBoundAtlasView != g_voxyAtlasView) {
+      FGDeviceWaitIdle(g_device);
+      refreshOrionLodPipelineDescriptorSet(g_voxyAtlasView);
+    }
   }
 
   ++g_lodRenderFrame;
   static uint64_t s_lodCpuTopoVer = 1u;
   const uint64_t curEpoch = g_lodEpoch.load();
-  if (g_renderedEpoch != curEpoch) {
-    for (const auto &kv : g_gpuColumns) {
-      retireColumnSlices(kv.second, g_lodRenderFrame);
+  if constexpr (!kORION_LOD_PURE_BRICK_RT) {
+    if (g_renderedEpoch != curEpoch) {
+      for (const auto &kv : g_gpuColumns) {
+        retireColumnSlices(kv.second, g_lodRenderFrame);
+      }
+      g_gpuColumns.clear();
+      g_renderedEpoch = curEpoch;
+      g_orionLodShadowMeshDirty = true;
+      ++s_lodCpuTopoVer;
     }
-    g_gpuColumns.clear();
-    g_renderedEpoch = curEpoch;
-    g_orionLodShadowMeshDirty = true;
-    ++s_lodCpuTopoVer;
-  }
 
-  while (!g_retiredQuadRanges.empty() &&
-         g_retiredQuadRanges.front().retireAfterFrame <= g_lodRenderFrame) {
-    const RetiredQuadRange r = g_retiredQuadRanges.front();
-    g_retiredQuadRanges.pop_front();
-    if (r.lod >= 0 && r.lod < static_cast<int32_t>(ORION_LOD_MAX_LEVELS)) {
-      g_levelAllocs[r.lod].freeRange(r.offset, r.count);
+    while (!g_retiredQuadRanges.empty() &&
+           g_retiredQuadRanges.front().retireAfterFrame <= g_lodRenderFrame) {
+      const RetiredQuadRange r = g_retiredQuadRanges.front();
+      g_retiredQuadRanges.pop_front();
+      if (r.lod >= 0 && r.lod < static_cast<int32_t>(ORION_LOD_MAX_LEVELS)) {
+        g_levelAllocs[r.lod].freeRange(r.offset, r.count);
+      }
     }
+  } else {
+    g_renderedEpoch = curEpoch;
   }
 
   const double camX = g_lodCamX.load();
@@ -2345,6 +2401,12 @@ void recordOrionLodPass(VkCommandBuffer cmd) {
   const int32_t qIdx = std::clamp(g_lodQuality.load(), 0, 4);
   const double dhUnit =
       std::max(kDhUnitBlocks[qIdx], static_cast<double>(vanillaBlocks) + 32.0);
+  const uint32_t ringIdx =
+      static_cast<uint32_t>(g_lodRenderFrame % ORION_LOD_STAGING_FRAMES);
+
+  // 2026-12-23 (§127): 纯 Brick RT 模式在下方直接返回、从不绘制旧 Quad 缓冲，
+  // 跳过已废弃的旧 Quad 列排序/拷贝/阻塞锁路径（0 视觉变化）。
+  if constexpr (!kORION_LOD_PURE_BRICK_RT) {
   auto ringMaxForLevel = [&](int32_t lod) -> double {
     if (lod >= 4) {
       return static_cast<double>(outerRadiusBlocks);
@@ -2355,8 +2417,6 @@ void recordOrionLodPass(VkCommandBuffer cmd) {
   };
 
   // 2. 分帧上传就绪的 8B Quad 列（粗到细 + 由近到远，零卡顿）
-  const uint32_t ringIdx =
-      static_cast<uint32_t>(g_lodRenderFrame % ORION_LOD_STAGING_FRAMES);
   uint8_t *stagingPtr =
       static_cast<uint8_t *>(g_orionLodStagingMapped[ringIdx]);
   VkBuffer stagingBuf = g_orionLodStagingBuffer[ringIdx];
@@ -2578,24 +2638,28 @@ void recordOrionLodPass(VkCommandBuffer cmd) {
                          VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0u, 0u, nullptr,
                          1u, &bb, 0u, nullptr);
   }
+  } // !kORION_LOD_PURE_BRICK_RT
 
-  // 2.5. 单一事实源：直接从当帧 Vulkan TLAS (g_sectionBLAS) 生成 128x128 R8UI
-  // 占用掩码
-  //      入场 4 帧稳定滞后防闪，退场立即解除遮罩；零 4
-  //      邻域侵蚀、同命令缓冲绝对同步。
+  // 2.5. 单一事实源：直接从真正进入主射线 g_tlas 的地形区块（而非含剔除段的 g_sectionBLAS）
+  //      生成 128x128 占用掩码，并对纯 Brick RT 做 1 区块内缩（保留最外 1 圈原版边界后的 L0 兜底），
+  //      彻底消除近场与 LOD 之间的 1 区块空缺环。
   const int32_t maskCenterCx = static_cast<int32_t>(std::floor(camX / 16.0));
   const int32_t maskCenterCz = static_cast<int32_t>(std::floor(camZ / 16.0));
   {
     std::lock_guard<std::mutex> ml(g_lodMaskMutex);
     static uint64_t s_lastTlasTopologyVersion = 0u;
+    static uint64_t s_lastPrimaryChunksVer = 0u;
     const uint64_t curTopoVer =
         g_sectionBlasTopologyVersion.load(std::memory_order_relaxed);
+    const uint64_t curPrimaryVer =
+        g_tlasPrimaryChunksVersion.load(std::memory_order_acquire);
     const size_t tlasCount = g_sectionBLAS.size();
     const bool needMaskScan =
         !g_tlasMaskCenterInit || maskCenterCx != g_lodMaskCenterCx ||
         maskCenterCz != g_lodMaskCenterCz ||
         tlasCount != g_lastTlasSectionCount || g_tlasAnyTransitioning ||
         curTopoVer != s_lastTlasTopologyVersion ||
+        curPrimaryVer != s_lastPrimaryChunksVer ||
         (g_lodRenderFrame & 63u) == 0u;
     if (needMaskScan) {
       if (!g_tlasMaskCenterInit ||
@@ -2605,35 +2669,81 @@ void recordOrionLodPass(VkCommandBuffer cmd) {
       }
       g_tlasPresentScratch.fill(0u);
       float maxOccChunkDist = 0.0f;
-      for (const auto &kv : g_sectionBLAS) {
-        const RTSectionAS &sec = kv.second;
-        const uint64_t classBits = sec.sectionKey & ~SPATIAL_SECTION_KEY_MASK;
-        const bool isStaticTerrainClass =
-            classBits == 0ull || classBits == SECTION_AS_CLASS_OPAQUE ||
-            classBits == SECTION_AS_CLASS_OMM ||
-            classBits == SECTION_AS_CLASS_ALPHA ||
-            classBits == SECTION_AS_CLASS_WATER ||
-            classBits == SECTION_AS_CLASS_OMM_LEAVES;
-        if (sec.blas == VK_NULL_HANDLE ||
-            (sec.activeTriangleCount == 0u && sec.triangleCount == 0u) ||
-            !isStaticTerrainClass || isDynamicSpatialKey(sec.sectionKey) ||
-            (sec.sectionKey & VOXY_LOD_RESERVED_Y) == VOXY_LOD_RESERVED_Y ||
-            sectionRoleOf(sec) != SECTION_ROLE_TERRAIN) {
-          continue;
+      if (curPrimaryVer > 0u) {
+        std::lock_guard<std::mutex> pLock(g_tlasPrimaryChunksMutex);
+        for (uint64_t packed : g_tlasPrimaryTerrainChunkKeys) {
+          const int32_t scx = static_cast<int32_t>(packed >> 32u);
+          const int32_t scz = static_cast<int32_t>(packed & 0xFFFFFFFFull);
+          if (std::abs(scx - maskCenterCx) <= 63 &&
+              std::abs(scz - maskCenterCz) <= 63) {
+            g_tlasPresentScratch[((scz & 127) << 7) | (scx & 127)] = 1u;
+            const float cdx = static_cast<float>(scx - maskCenterCx);
+            const float cdz = static_cast<float>(scz - maskCenterCz);
+            maxOccChunkDist =
+                std::max(maxOccChunkDist, std::sqrt(cdx * cdx + cdz * cdz));
+          }
         }
-        const uint64_t spatialKey = sec.sectionKey & SPATIAL_SECTION_KEY_MASK;
-        const int32_t scx = sectionKeyColumnX(spatialKey);
-        const int32_t scz = sectionKeyColumnZ(spatialKey);
-        if (std::abs(scx - maskCenterCx) <= 63 &&
-            std::abs(scz - maskCenterCz) <= 63) {
-          g_tlasPresentScratch[((scz & 127) << 7) | (scx & 127)] = 1u;
-          const float cdx = static_cast<float>(scx - maskCenterCx);
-          const float cdz = static_cast<float>(scz - maskCenterCz);
-          maxOccChunkDist =
-              std::max(maxOccChunkDist, std::sqrt(cdx * cdx + cdz * cdz));
+      } else {
+        for (const auto &kv : g_sectionBLAS) {
+          const RTSectionAS &sec = kv.second;
+          const uint64_t classBits = sec.sectionKey & ~SPATIAL_SECTION_KEY_MASK;
+          const bool isStaticTerrainClass =
+              classBits == 0ull || classBits == SECTION_AS_CLASS_OPAQUE ||
+              classBits == SECTION_AS_CLASS_OMM ||
+              classBits == SECTION_AS_CLASS_ALPHA ||
+              classBits == SECTION_AS_CLASS_WATER ||
+              classBits == SECTION_AS_CLASS_OMM_LEAVES;
+          if (sec.blas == VK_NULL_HANDLE ||
+              (sec.activeTriangleCount == 0u && sec.triangleCount == 0u) ||
+              !isStaticTerrainClass || isDynamicSpatialKey(sec.sectionKey) ||
+              (sec.sectionKey & VOXY_LOD_RESERVED_Y) == VOXY_LOD_RESERVED_Y ||
+              sectionRoleOf(sec) != SECTION_ROLE_TERRAIN) {
+            continue;
+          }
+          const uint64_t spatialKey = sec.sectionKey & SPATIAL_SECTION_KEY_MASK;
+          const int32_t scx = sectionKeyColumnX(spatialKey);
+          const int32_t scz = sectionKeyColumnZ(spatialKey);
+          if (std::abs(scx - maskCenterCx) <= 63 &&
+              std::abs(scz - maskCenterCz) <= 63) {
+            g_tlasPresentScratch[((scz & 127) << 7) | (scx & 127)] = 1u;
+            const float cdx = static_cast<float>(scx - maskCenterCx);
+            const float cdz = static_cast<float>(scz - maskCenterCz);
+            maxOccChunkDist =
+                std::max(maxOccChunkDist, std::sqrt(cdx * cdx + cdz * cdz));
+          }
         }
       }
       g_lodMaskMaxDistBlocks = maxOccChunkDist * 16.0f + 48.0f;
+
+      // 纯 Brick RT 1 区块内缩：仅当 4 邻域均在主射线 g_tlas 内才剔除 L0，
+      // 最外 1 圈保留 L0 兜底（前景原版 RT 永远 100% 优先覆盖，杜绝边界空缺区块）。
+      if constexpr (kORION_LOD_PURE_BRICK_RT) {
+        static std::array<uint8_t, ORION_LOD_MASK_BYTES> s_erodedScratch{};
+        s_erodedScratch.fill(0u);
+        for (int32_t dz = -62; dz <= 62; ++dz) {
+          const int32_t cz = maskCenterCz + dz;
+          const uint32_t rowC = static_cast<uint32_t>(cz & 127) << 7u;
+          const uint32_t rowN = static_cast<uint32_t>((cz - 1) & 127) << 7u;
+          const uint32_t rowS = static_cast<uint32_t>((cz + 1) & 127) << 7u;
+          for (int32_t dx = -62; dx <= 62; ++dx) {
+            const int32_t cx = maskCenterCx + dx;
+            const uint32_t cIdx = rowC | static_cast<uint32_t>(cx & 127);
+            if (g_tlasPresentScratch[cIdx] == 0u) {
+              continue;
+            }
+            const uint32_t xW = static_cast<uint32_t>((cx - 1) & 127);
+            const uint32_t xE = static_cast<uint32_t>((cx + 1) & 127);
+            const uint32_t xC = static_cast<uint32_t>(cx & 127);
+            if (g_tlasPresentScratch[rowC | xW] != 0u &&
+                g_tlasPresentScratch[rowC | xE] != 0u &&
+                g_tlasPresentScratch[rowN | xC] != 0u &&
+                g_tlasPresentScratch[rowS | xC] != 0u) {
+              s_erodedScratch[cIdx] = 1u;
+            }
+          }
+        }
+        g_tlasPresentScratch = s_erodedScratch;
+      }
 
       bool maskChanged = !g_lodMaskInitialized || !g_tlasMaskCenterInit ||
                          maskCenterCx != g_lodMaskCenterCx ||
@@ -2668,6 +2778,7 @@ void recordOrionLodPass(VkCommandBuffer cmd) {
       g_lodMaskInitialized = true;
       g_lastTlasSectionCount = tlasCount;
       s_lastTlasTopologyVersion = curTopoVer;
+      s_lastPrimaryChunksVer = curPrimaryVer;
       g_tlasAnyTransitioning = anyTransitioning;
       if (maskChanged) {
         g_lodMaskDirty = true;
@@ -2709,6 +2820,74 @@ void recordOrionLodPass(VkCommandBuffer cmd) {
       vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0u, 0u,
                            nullptr, 0u, nullptr, 1u, &toRead);
+    }
+  }
+
+  // 2.5 Far-Field Voxel RT (Phase 1.5 + Phase 2): 硬件 Brick AABB TLAS + 64-bit Bitmask DDA
+  // 直接输出带 16x16 真纹理与近场+远场精确太阳阴影的 G-buffer，并同步供主 RT (binding 112..117) 消费；
+  // 启动首帧若尚未有任何 BLAS 就绪则自动降级走下方既有光栅管线，零黑帧。
+  if constexpr (kORION_LOD_BRICK_RT_PHASE1) {
+    if (recordFarVoxelRtPass(
+            cmd, g_orionLodWidth, g_orionLodHeight, camX, camY, camZ,
+            outerRadiusBlocks, vanillaBlocks, qIdx, g_lodMaskShadow.data(),
+            g_lodMaskCenterCx, g_lodMaskCenterCz, g_lodMaskInitialized,
+            g_orionLodColorImage, g_orionLodColorView,
+            g_orionLodNormalMatImage, g_orionLodNormalMatView,
+            g_orionLodDepthOutImage, g_orionLodDepthOutView, g_voxyAtlasView,
+            g_orionLodFallbackAtlasView, g_orionLodAtlasSampler)) {
+      g_lodLastRenderedSlices = 1u;
+      return;
+    }
+    if constexpr (kORION_LOD_PURE_BRICK_RT) {
+      // 首帧尚无任何 BLAS 就绪：清零 3 张 G-buffer 并切回 GENERAL，零旧光栅回落依赖
+      VkImage imgs[3] = {g_orionLodColorImage, g_orionLodNormalMatImage,
+                         g_orionLodDepthOutImage};
+      VkImageMemoryBarrier toClear[3]{};
+      for (uint32_t i = 0u; i < 3u; ++i) {
+        toClear[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toClear[i].srcAccessMask =
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        toClear[i].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toClear[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toClear[i].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toClear[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toClear[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toClear[i].image = imgs[i];
+        toClear[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u,
+                                       1u};
+      }
+      vkCmdPipelineBarrier(cmd,
+                           VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u,
+                           nullptr, 3u, toClear);
+
+      VkClearColorValue zeroClear{};
+      VkImageSubresourceRange subRange{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u,
+                                       1u};
+      for (uint32_t i = 0u; i < 3u; ++i) {
+        vkCmdClearColorImage(cmd, imgs[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             &zeroClear, 1u, &subRange);
+      }
+
+      VkImageMemoryBarrier toGen[3]{};
+      for (uint32_t i = 0u; i < 3u; ++i) {
+        toGen[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toGen[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toGen[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        toGen[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toGen[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        toGen[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toGen[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toGen[i].image = imgs[i];
+        toGen[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+      }
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0u, 0u, nullptr, 0u, nullptr, 3u, toGen);
+      g_lodLastRenderedSlices = 0u;
+      return;
     }
   }
 
@@ -3749,8 +3928,8 @@ void recordOrionLodPass(VkCommandBuffer cmd) {
     const float phase = ubo->historyParamsPadding1;
     const float angle = (phase - std::floor(phase)) * 6.28318530718f;
     float sdx = std::cos(angle);
-    float sdy = 0.81915204429f * std::sin(angle);
-    float sdz = 0.57357643635f * std::sin(angle);
+    float sdy = solarLatitudeCos() * std::sin(angle);
+    float sdz = solarLatitudeSin() * std::sin(angle);
     const float sdLen = std::sqrt(sdx * sdx + sdy * sdy + sdz * sdz);
     if (sdLen > 1.0e-5f) {
       sdx /= sdLen;
@@ -4054,7 +4233,7 @@ struct LodNnPushConstants {
   float jitterX;
   float jitterY;
   float strength;
-  float pad0;
+  float maxLodDist;
   float lodSunViewProj[16];
   float lodSunShadowParams[4];
 };
@@ -4536,7 +4715,12 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
           ? g_sparseActiveMaskView
           : g_lodNnDummyR8uiView;
 
+  VkSampler farRtShadowSampler = VK_NULL_HANDLE;
+  VkImageView farRtShadowView = VK_NULL_HANDLE;
+  const bool hasFarRtShadow =
+      getFarVoxelRtShadowSamplerView(farRtShadowSampler, farRtShadowView);
   const bool hasLodSunShadow =
+      !hasFarRtShadow &&
       (g_orionLodShadowValid && g_orionLodShadowView != VK_NULL_HANDLE &&
        g_orionLodShadowSampler != VK_NULL_HANDLE);
   VkSampler cloudDomeSampler = VK_NULL_HANDLE;
@@ -4545,7 +4729,9 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
       getCloudReflDomeSamplerView(cloudDomeSampler, cloudDomeView);
 
   const VkImageView lodShadowView =
-      hasLodSunShadow ? g_orionLodShadowView : g_orionLodFallbackAtlasView;
+      hasFarRtShadow ? farRtShadowView
+                     : (hasLodSunShadow ? g_orionLodShadowView
+                                        : g_orionLodFallbackAtlasView);
   const VkImageView cloudDomeBoundView =
       hasCloudReflDome ? cloudDomeView : g_orionLodFallbackAtlasView;
 
@@ -4603,10 +4789,12 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
         {VK_NULL_HANDLE, sparseMaskView, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, g_rrSpecularHitDistanceView, VK_IMAGE_LAYOUT_GENERAL}};
     VkDescriptorImageInfo extraSampInfos[2]{
-        {hasLodSunShadow ? g_orionLodShadowSampler : g_orionLodAtlasSampler,
+        {hasFarRtShadow ? farRtShadowSampler
+                        : (hasLodSunShadow ? g_orionLodShadowSampler
+                                           : g_orionLodAtlasSampler),
          lodShadowView,
-         hasLodSunShadow ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+         hasFarRtShadow ? VK_IMAGE_LAYOUT_GENERAL
+                        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {hasCloudReflDome ? cloudDomeSampler : g_orionLodAtlasSampler,
          cloudDomeBoundView,
          hasCloudReflDome ? VK_IMAGE_LAYOUT_GENERAL
@@ -4815,6 +5003,7 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
   }
 
   static constexpr float kModeStrengths[4] = {0.0f, 0.50f, 0.85f, 1.00f};
+  const bool hasRealNightRt = isFarVoxelNightRtActiveThisFrame();
   LodNnPushConstants pc{};
   pc.width = renderWidth;
   pc.height = renderHeight;
@@ -4824,10 +5013,13 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
              (hasK1Landing ? 16u : 0u) | (hasK2GiTrace ? 32u : 0u) |
              (checkSparseMask ? 64u : 0u) |
              (hasLodSunShadow ? 128u : 0u) |
-             (hasCloudReflDome ? 256u : 0u);
+             (hasCloudReflDome ? 256u : 0u) |
+             (hasFarRtShadow ? 512u : 0u) |
+             (hasRealNightRt ? 1024u : 0u);
   pc.jitterX = jx;
   pc.jitterY = jy;
   pc.strength = kModeStrengths[std::clamp(mode, 0, 3)];
+  pc.maxLodDist = static_cast<float>(std::max(32, g_lodMaxDistanceChunks.load()) * 16);
   if (hasLodSunShadow) {
     std::memcpy(pc.lodSunViewProj, g_orionLodShadowViewProj,
                 sizeof(pc.lodSunViewProj));
@@ -4846,8 +5038,10 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
   vkCmdPushConstants(cmd, g_lodNnPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u,
                      sizeof(pc), &pc);
 
+  // Performance & quality opt: skip daytime sky-GI neural training during full night
+  // (saves GPU cycles & keeps daytime sky weights pristine while Night-NRC trains separately)
   const bool runTrainThisFrame =
-      (mode > 0) &&
+      (mode > 0) && !hasRealNightRt &&
       (g_lodNnLastTrainStep < 256u ||
        (g_lodNnLastTrainStep < 1024u ? ((frameCount & 3u) == 0u)
                                      : ((frameCount % 24u) == 0u)));
@@ -4901,6 +5095,16 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
                            VK_PIPELINE_STAGE_TRANSFER_BIT,
                        0u, 0u, nullptr, 0u, nullptr, 4u, postRtBarriers);
 
+  // Pass 4 (Nighttime only, 0.000 ms in daytime): True Far-Field Night Ray Tracing
+  // (ReSTIR DI over real extracted 3D lights + hardware shadow rays + true RT reflections)
+  if (hasRealNightRt) {
+    recordFarVoxelNightRtPass(
+        cmd, renderWidth, renderHeight, g_orionLodColorView,
+        g_orionLodNormalMatView, g_orionLodDepthOutView, g_voxyAtlasView,
+        g_orionLodFallbackAtlasView, g_orionLodAtlasSampler, skyAerialView,
+        hasSkyAerial);
+  }
+
   if (mode > 0) {
     ++g_lodNnLogCounter;
     if ((g_lodNnLogCounter % 300u) == 0u) {
@@ -4925,6 +5129,7 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
 }
 
 void clearOrionLodState() {
+  clearFarVoxelRtState();
   g_lodEpoch.fetch_add(1u);
   g_lodNeuralResetRequested.store(true);
   std::lock_guard<std::mutex> ql(g_lodQueueMutex);
@@ -4934,6 +5139,7 @@ void clearOrionLodState() {
 }
 
 void destroyOrionLodResources() {
+  destroyFarVoxelRtResources();
   destroyOrionLodHiZResources();
   destroyOrionLodShadowResources();
   destroyOrionLodNeuralResources();
@@ -5169,6 +5375,9 @@ Java_com_example_vulkan_NativeVulkan_submitOrionLodColumnQuads(
 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_example_vulkan_NativeVulkan_getOrionLodPendingCount(JNIEnv *, jclass) {
+  if constexpr (kORION_LOD_PURE_BRICK_RT) {
+    return static_cast<jint>(getFarVoxelRtPendingCount());
+  }
   return static_cast<jint>(g_pendingQuadCount.load(std::memory_order_relaxed));
 }
 
@@ -5176,7 +5385,12 @@ extern "C" JNIEXPORT jlongArray JNICALL
 Java_com_example_vulkan_NativeVulkan_drainEvictedOrionLodKeys(JNIEnv *env,
                                                               jclass) {
   std::vector<int64_t> drained;
-  {
+  if constexpr (kORION_LOD_PURE_BRICK_RT) {
+    drainFarVoxelRtEvictedKeys(drained);
+    if (drained.empty()) {
+      return nullptr;
+    }
+  } else {
     std::lock_guard<std::mutex> ql(g_lodQueueMutex);
     if (g_evictedColKeys.empty()) {
       return nullptr;

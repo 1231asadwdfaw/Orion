@@ -540,6 +540,11 @@ bool g_glassReflectionDominatesPixel = false;
 #ifndef ORION_GLASS_REFL_LUMA_DOMINANCE
 #define ORION_GLASS_REFL_LUMA_DOMINANCE 1
 #endif
+bool glassStraightGel(int profile)
+{
+    return profile == 3 || profile == 4;
+}
+
 #if defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF
 bool g_glassHandoffActive = false;
 vec3 g_glassHandoffOrigin = vec3(0.0);
@@ -552,6 +557,23 @@ float g_glassHandoffFresnel = 0.0;
 float g_glassHandoffReflDist = 65504.0;
 uint g_glassHandoffFlags = 0u;
 #if ORION_GLASS_ANALYTIC_MV
+// A dense gel absorbs transmitted light even at normal incidence. A dark
+// receiver does not turn it into a mirror. Keep the transmitted depth/MV
+// paired across the block; the reflected lobe has its own specular MV.
+bool glassUseReflectedGuides(int profile, float fresnel, vec3 transmission, vec3 reflection)
+{
+    if(glassStraightGel(profile)) return false;
+    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    float transmitted = dot(transmission, luma);
+#if ORION_GLASS_REFL_LUMA_DOMINANCE
+    float reflected = dot(max(reflection, vec3(0.0)), luma);
+    return fresnel >= 0.55 || transmitted < 0.15 ||
+           (reflected >= 1.25 && fresnel >= 0.08);
+#else
+    return fresnel >= 0.72 || transmitted < 0.15;
+#endif
+}
+
 vec3 g_glassMvEntryPos = vec3(0.0);
 vec3 g_glassMvEntryNormal = vec3(0.0, 0.0, -1.0);
 float g_glassMvEntryIor = 1.5;
@@ -818,7 +840,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
     int glassTirCount = 0;
 #if GLASS_WALL_RAIN
     bool rainExitPending = transparentProfile <= 1 && detailDist < 16.0 &&
-        rainWallEnabled() && getOverworldRainStrength() > 0.01;
+        rainWallEnabled() && cam.surfacePrecipitation.x > 0.01;
 #endif
 #endif
     const float entryIor = max(glassIorForProfile(transparentProfile), 1.0);
@@ -1001,6 +1023,9 @@ vec3 tracePrimaryDielectricGlassRadiance(
     // 从"穿过第一块板"之后的点开始沿**透射方向**继续。
     vec3 travelDirection = viewDirection;
 #if VPT_GLASS_TRANSMIT_BENT
+    // Keep the surface Fresnel and tint, but don't send adjacent gel samples
+    // down unrelated paths when they cross a side/bottom TIR boundary.
+    if(!glassStraightGel(transparentProfile))
     {
         const vec3 bentDirection = refract(
             viewDirection,
@@ -1031,7 +1056,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
         mediumScatter += removed * source * getTransparentProfileSubsurfaceWeight(transparentProfile);
 #endif
 #if GLASS_INCLUSIONS
-        if(detailDist < 10.0)
+        if(transparentProfile == 2 && detailDist < 10.0)
         {
             float f = glassInclusion(interior, transparentProfile, detailDist);
             mediumScatter += throughput * f * (getSurfaceAmbientRadiance()+source);
@@ -1040,13 +1065,23 @@ vec3 tracePrimaryDielectricGlassRadiance(
 #endif
     }
 #endif
+#if GLASS_DETAIL_ACTIVE && GLASS_INCLUSIONS
+    if(glassStraightGel(transparentProfile) && detailDist < 24.0)
+    {
+        // Anchor to the geometric hit, before the surface relief offset.
+        vec2 core = glassGelInterior(historyKeyPosition,flatEntryNormal,viewDirection,
+                                     transparentProfile,detailDist);
+        mediumScatter += throughput * core.y * getSurfaceAmbientRadiance();
+        throughput *= 1.0-core.x;
+    }
+#endif
     vec3 travelOrigin = glassSurfacePosition;
     bool reachedEndpoint = false;
     float accumulatedGlassOpticalDist = 0.0;
     bool nextStepSkipGlass = false;
 #if !defined(ORION_K2_TRANSPORT) && ORION_GLASS_TWO_INTERFACE_REFRACT
     bool insideGlass = true;
-    float currentIor = entryIor;
+    float currentIor = glassStraightGel(transparentProfile) ? 1.0 : entryIor;
     int currentGlassProfile = transparentProfile;
 #endif
 #if defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF && ORION_GLASS_ANALYTIC_MV
@@ -1059,7 +1094,9 @@ vec3 tracePrimaryDielectricGlassRadiance(
     vec3 gMvUnfoldTrans = vec3(0.0);
     uint gMvAxisFlipMask = 0u;
     bool gMvHasExit = false;
-    bool gMvPathAnalyticValid = (VPT_GLASS_BENT_STRENGTH >= 0.999);
+    // Straight transmission uses the projected receiver at geometric depth.
+    bool gMvPathAnalyticValid = !glassStraightGel(transparentProfile) &&
+        (VPT_GLASS_BENT_STRENGTH >= 0.999);
     vec3 gMvExitPosUnfolded = vec3(0.0);
     vec3 gMvExitNormalUnfolded = vec3(0.0, 0.0, -1.0);
 #endif
@@ -1078,7 +1115,28 @@ vec3 tracePrimaryDielectricGlassRadiance(
 #ifndef ORION_GLASS_DIST_LOD_R10
 #define ORION_GLASS_DIST_LOD_R10 1
 #endif
-#if ORION_GLASS_DIST_LOD_R10
+// 2026-12-23 (§133): 玻璃主路径独立步数分级（与 UI「镜面弹射层数」完全解耦）：
+//   <4m 保持 10 步（完整保留贴脸多层玻璃堆叠光追实验）、4-16m 8 步、>=16m 6 步；
+//   同时收敛下方共面/体内跳步上限 12 → 4，压降近距贴脸大玻璃幕墙 k1g 尖峰，1-2 层普通窗零变化。回退：置 0。
+#ifndef ORION_GLASS_DIST_LOD_V3
+#define ORION_GLASS_DIST_LOD_V3 1
+#endif
+// 2026-12-22 (§126): 贴脸玻璃幕墙步数分层收敛（<12m 保持 16 步防近距堆叠光追实验跳变；
+// 12-36m 10 步；>=36m 6 步），1-2 层普通窗依然提前退出零变化，压降高楼幕墙 k1g。回退：置 0。
+#ifndef ORION_GLASS_DIST_LOD_V2
+#define ORION_GLASS_DIST_LOD_V2 1
+#endif
+#if ORION_GLASS_DIST_LOD_V3
+    const int baseGlassInterfaces =
+        (glassCamDist < 4.0)
+            ? 10
+            : ((glassCamDist < 16.0) ? 8 : 6);
+#elif ORION_GLASS_DIST_LOD_V2
+    const int baseGlassInterfaces =
+        (glassCamDist < 12.0)
+            ? 16
+            : ((glassCamDist < 36.0) ? 10 : 6);
+#elif ORION_GLASS_DIST_LOD_R10
     const int baseGlassInterfaces =
         (glassCamDist < 28.0)
             ? 16
@@ -1336,7 +1394,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
                 mediumScatter += (incoming-throughput)*source*getTransparentProfileSubsurfaceWeight(mediumProfile);
 #endif
 #if GLASS_INCLUSIONS
-                if(detailDist<10.0)
+                if(mediumProfile==2 && detailDist<10.0)
                 {
                     float f = glassInclusion(interior,mediumProfile,detailDist);
                     mediumScatter += throughput*f*(getSurfaceAmbientRadiance()+source);
@@ -1389,7 +1447,11 @@ vec3 tracePrimaryDielectricGlassRadiance(
                 travelOrigin = hitPosition + travelDirection * 0.002;
                 accumulatedGlassOpticalDist += 0.002;
 #if ORION_GLASS_CAUSTICA_VOLUME
+#if ORION_GLASS_DIST_LOD_V3
+                if(internalGlassSkips < 4)
+#else
                 if(internalGlassSkips < 12)
+#endif
                 {
                     ++internalGlassSkips;
                     --slabStep;
@@ -1459,7 +1521,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
                     nextProfile = int(getTransparentProfile(hitState));
                 if(!nonGlassBehindGlass && crossesVoxelBoundary && nextProfile >= 0)
                 {
-                    float nextIndex = glassIorForProfile(nextProfile);
+                    float nextIndex = glassStraightGel(nextProfile) ? 1.0 : glassIorForProfile(nextProfile);
                     if(nextIndex != currentIor)
                     {
                         vec3 bent = refract(travelDirection,faceNormal,currentIor/nextIndex);
@@ -1529,13 +1591,18 @@ vec3 tracePrimaryDielectricGlassRadiance(
                     if(extContactProfile >= 0)
                     {
                         currentGlassProfile = extContactProfile;
-                        currentIor = max(glassIorForProfile(extContactProfile), 1.0);
+                        currentIor = glassStraightGel(extContactProfile) ? 1.0 :
+                            max(glassIorForProfile(extContactProfile), 1.0);
                     }
 #endif
                     travelOrigin = hitPosition - faceNormal * 0.002;
                     accumulatedGlassOpticalDist += 0.002;
 #if ORION_GLASS_CAUSTICA_VOLUME
+#if ORION_GLASS_DIST_LOD_V3
+                    if(internalGlassSkips < 4)
+#else
                     if(internalGlassSkips < 12)
+#endif
                     {
                         ++internalGlassSkips;
                         --slabStep;
@@ -1549,11 +1616,11 @@ vec3 tracePrimaryDielectricGlassRadiance(
 #else
                 const float maxInternalExitF = min(entryFresnel, 0.10);
 #endif
-                vec3 exitRefracted =
+                vec3 exitRefracted = glassStraightGel(currentGlassProfile) ? travelDirection :
                     refract(travelDirection, faceNormal, max(currentIor, 1.0));
                 if(dot(exitRefracted, exitRefracted) > 1.0e-8)
                 {
-                    const float exitFresnel = min(
+                    const float exitFresnel = glassStraightGel(currentGlassProfile) ? 0.0 : min(
                         clamp(
                             glassDielectricFresnel(interfaceCosine, currentIor, 1.0),
                             0.0,
@@ -1734,6 +1801,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
                     throughput *= (1.0 - nextEntryFresnel) * faceTint;
                 }
 #if VPT_GLASS_TRANSMIT_BENT
+                if(!glassStraightGel(nextGlassProfile))
                 {
                     const vec3 nextBent = refract(
                         viewDirection,
@@ -1749,7 +1817,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
                 }
 #endif
                 insideGlass = true;
-                currentIor = nextIor;
+                currentIor = glassStraightGel(nextGlassProfile) ? 1.0 : nextIor;
                 currentGlassProfile = nextGlassProfile;
             }
 #else
@@ -1963,17 +2031,8 @@ vec3 tracePrimaryDielectricGlassRadiance(
         g_glassHandoffReflDist = rrGlassReflectionHitDistance;
 #if ORION_GLASS_ANALYTIC_MV
         {
-            const float handoffTpLum = dot(throughput, vec3(0.2126, 0.7152, 0.0722));
-#if ORION_GLASS_REFL_LUMA_DOMINANCE
-            const float handoffReflLum = dot(max(handoffSurfaceRefl, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-            const bool handoffReflDominates =
-                (entryFresnel >= 0.55) ||
-                (handoffTpLum < 0.15) ||
-                (handoffReflLum >= 1.25 && entryFresnel >= 0.08);
-#else
-            const bool handoffReflDominates = (entryFresnel >= 0.72) || (handoffTpLum < 0.15);
-#endif
-            g_glassHandoffFlags = handoffReflDominates ? 1u : 0u;
+            g_glassHandoffFlags = glassUseReflectedGuides(
+                transparentProfile, entryFresnel, throughput, handoffSurfaceRefl) ? 1u : 0u;
             g_glassMvHasExit = gMvHasExit;
 #if !defined(ORION_K2_TRANSPORT) && ORION_GLASS_TWO_INTERFACE_REFRACT
             g_glassMvPathAnalyticValid = gMvPathAnalyticValid && !insideGlass;
@@ -2451,17 +2510,8 @@ vec3 tracePrimaryDielectricGlassRadiance(
             g_glassHandoffReflDist = rrGlassReflectionHitDistance;
 #if ORION_GLASS_ANALYTIC_MV
             {
-                const float handoffTpLum = dot(throughput, vec3(0.2126, 0.7152, 0.0722));
-#if ORION_GLASS_REFL_LUMA_DOMINANCE
-                const float handoffReflLum = dot(max(handoffSurfaceRefl, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-                const bool handoffReflDominates =
-                    (entryFresnel >= 0.55) ||
-                    (handoffTpLum < 0.15) ||
-                    (handoffReflLum >= 1.25 && entryFresnel >= 0.08);
-#else
-                const bool handoffReflDominates = (entryFresnel >= 0.72) || (handoffTpLum < 0.15);
-#endif
-                g_glassHandoffFlags = handoffReflDominates ? 1u : 0u;
+                g_glassHandoffFlags = glassUseReflectedGuides(
+                    transparentProfile, entryFresnel, throughput, handoffSurfaceRefl) ? 1u : 0u;
                 g_glassMvHasExit = gMvHasExit;
                 g_glassMvPathAnalyticValid = false;
                 g_glassMvExitPosUnfolded = gMvExitPosUnfolded;

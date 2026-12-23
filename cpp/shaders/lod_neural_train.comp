@@ -389,7 +389,7 @@ void main()
                     if(isOverworld && sunDir0.y > 0.03 && NdotL > 0.08)
                     {
                         vec3 sunRad = lodNnDirectSunRadiance(skyTransmittanceTex, (pc.flags & 2u) != 0u);
-                        vec3 L_sun_unocc = albedo * 0.96 * sunRad * NdotL;
+                        vec3 L_sun_unocc = albedo * 0.96 * sunRad * NdotL * cam.skyParams1.x;
                         const vec3 lumaW = vec3(0.2126, 0.7152, 0.0722);
                         float unoccLuma = dot(max(L_sun_unocc, vec3(0.0)), lumaW);
                         float dirLuma = dot(max(dirRaw.rgb, vec3(0.0)), lumaW);
@@ -457,7 +457,7 @@ void main()
                         else if(farVis > 0.95)
                         {
                             vec3 sunRad = lodNnDirectSunRadiance(skyTransmittanceTex, (pc.flags & 2u) != 0u);
-                            vec3 E_sun = sunRad * NdotL;
+                            vec3 E_sun = sunRad * NdotL * cam.skyParams1.x;
                             E_gt = max(E_obs - E_sun, vec3(0.0));
                             sampleW = 0.25;
                         }

@@ -30,6 +30,29 @@
 #ifndef MATERIAL_RESOLVE_GLSL
 #define MATERIAL_RESOLVE_GLSL
 
+// Integrate a grazing pixel along the projected view direction. A square mip
+// based on the long axis spreads tiny light masks across the entire short axis.
+// Clamp each mip independently so crossing an integer LOD never moves the UV.
+float panelEmissionFootprint(vec2 uv, vec2 spanUV, vec2 lo, vec2 hi, float lod)
+{
+    vec2 texel = 1.0 / vec2(textureSize(specularAtlas, 0));
+    vec2 inset0 = min(0.5 * exp2(floor(lod)) * texel, (hi - lo) * 0.5);
+    vec2 inset1 = min(2.0 * inset0, (hi - lo) * 0.5);
+    float sum = 0.0;
+    for(int i = 0; i < 6; ++i)
+    {
+        vec2 p = uv + ((float(i) - 2.5) / 6.0) * spanUV;
+        float a = textureLod(specularAtlas, clamp(p, lo + inset0, hi - inset0), floor(lod)).a;
+        if(fract(lod) > 0.0)
+        {
+            float b = textureLod(specularAtlas, clamp(p, lo + inset1, hi - inset1), floor(lod) + 1.0).a;
+            a = mix(a, b, fract(lod));
+        }
+        sum += 1.0 - a;
+    }
+    return sum / 6.0;
+}
+
 // 2026-11-22 批3：风场 helper（植物 UV 摇摆/法线倾斜）。本文件的全部宿主 TU
 //（rt_test.rchit / rt_test_material.rcall / rgen_k2_material_inline ← rgen）
 // 都在 include 本文件之前声明了 cam。
@@ -47,6 +70,9 @@ bool g_hitOffsetValid = false;
 // 打标）。getLegacyMaterialId 对不透明恒回 0 ⇒ rgen 侧叶子 SSS/摇摆分支只能
 // 从这里读叶道（照 g_hitWorldOffset 的全局导出先例，payload 零改动）。
 float g_hitVertexMaterialId = 0.0;
+
+#include "lava.glsl"
+#include "nether_surface.glsl"
 
 void resolveHitMaterial(vec3 rayOrigin, vec3 rayDirection)
 {
@@ -1072,6 +1098,12 @@ bool isRtWeatherRain =
         return;
     }
 
+    if(abs(materialId - 7.0) < 0.5)
+    {
+        resolveLava(payload, rayOrigin + rayDirection * hitT, geoNormal, rayDirection, hitT);
+        return;
+    }
+
     // =====================================================
     // POM-C5
     // Stable orthonormal TBN.
@@ -1683,6 +1715,9 @@ if(
 // edge classification.  Only material lookup returns to the centre of the
 // selected atlas texel so Minecraft pixel art is not blurred by linear
 // filtering at an arbitrary continuous POM coordinate.
+if(abs(materialId-6.0)<0.5 && hitT<32.0)
+    texCoord = netherPortalUV(texCoord,safeMin,safeMax,rayOrigin+rayDirection*hitT,hitT);
+
 vec2 materialSampleUV =
     (
         isPOMSurface &&
@@ -2074,6 +2109,30 @@ if(!isWaterMaterial && cam.perfAblationStage.x != 21u)
             ? 0.0
             : smoothstep(0.25, 1.0, pbrLod);
         emission = mix(exactEmission, filteredEmission, filterBlend);
+    }
+
+    // Keep the exact near texel and all secondary-ray cone policies. Do not
+    // gate on specularSample.a: a coarse compressed mip can lose a small LED.
+    if(hasSpriteBounds && pbrLod > 0.25 && pbrNoV < 0.8 &&
+       getRayPurpose(payload.state) == RT_PURPOSE_PRIMARY_SKY &&
+       cam.perfAblationStage.x != 20u && cam.perfAblationStage.x != 33u)
+    {
+        // Convert the world-space footprint to UV via triangle barycentrics.
+        // This also handles rotated / mirrored faces and small atlas regions.
+        vec3 along = normalize(rayDirection - geoNormal * dot(geoNormal, rayDirection));
+        vec3 across = cross(geoNormal, along);
+        float invArea = 1.0 / max(length(cross(dp1, dp2)), 1e-10);
+        vec3 grad1 = cross(dp2, geoNormal) * invArea;
+        vec3 grad2 = cross(geoNormal, dp1) * invArea;
+        vec2 major = (duv1 * dot(grad1, along) + duv2 * dot(grad2, along)) * pbrWorldPerPixel;
+        vec2 minor = (duv1 * dot(grad1, across) + duv2 * dot(grad2, across)) * (pbrWorldPerPixel * pbrNoV);
+        vec2 atlasPx = vec2(textureSize(specularAtlas, 0));
+        float width = max(length(minor * atlasPx), length(major * atlasPx) / 6.0);
+        float maxMip = clamp(floor(log2(min(spriteRawSpan.x * atlasPx.x, spriteRawSpan.y * atlasPx.y))), 0.0, 4.0);
+        float lod = min(log2(max(width, 1.0)), maxMip);
+        float directional = panelEmissionFootprint(pbrTexCoord, major, spriteMin, spriteMax, lod);
+        float blend = smoothstep(0.25, 0.95, pbrLod) * (1.0 - smoothstep(0.45, 0.8, pbrNoV));
+        emission = mix(emission, directional, blend);
     }
 }
 // R : perceptual smoothness -> linear roughness
@@ -2565,6 +2624,22 @@ if(!t12IsPortal && !t12IsGlass && emission > 0.05)
 }
 #endif
 
+// Dry, porous End stone. Identify the exact sprite by its triangle UV
+// centroid, never by colour or a pack-specific specular byte.
+if(abs(cam.weatherParams.z - 3.0) < 0.25 && !t12IsGlass && !t12IsWater &&
+   !t12IsPortal && !isEntityMaterial && !isParticleMaterial)
+{
+    uvec2 packedRect = floatBitsToUint(cam.galaxyParams.zw) - uvec2(0x08000000u);
+    vec2 lo = vec2(packedRect.x & 32767u, packedRect.x >> 15u);
+    vec2 hi = vec2(packedRect.y & 32767u, packedRect.y >> 15u);
+    vec2 centerPx = (uv0 + uv1 + uv2) * (16384.0 / 3.0);
+    if(all(greaterThanEqual(centerPx,lo)) && all(lessThan(centerPx,hi)))
+    {
+        float grain = clamp(dot(albedoColor.rgb,vec3(.2126,.7152,.0722)),0.,1.);
+        roughness = max(roughness,mix(.94,.79,grain));
+    }
+}
+
 payload.roughness =
     roughness;
 
@@ -2573,6 +2648,8 @@ payload.f0Metal =
 // 地狱传送门的自发光。注意 t12IsGlass 现在**包含**传送门（它要玻璃族的锐利面），
 // 所以这里必须先判 t12IsPortal，否则会走进"玻璃清零"那一支 ⇒ 门不发光。
 payload.emission = resolvedEmission;
+if(materialId > 0.02 && materialId < 0.14)
+    netherSurface(payload,materialId,rayOrigin+rayDirection*hitT,geoNormal,rayDirection,hasNormalData);
 }
 
 

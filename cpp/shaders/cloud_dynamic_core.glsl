@@ -194,6 +194,22 @@ vec3 dynamicEvalEmissive(
         * (1.0 - 0.88 * tod.twilightSilW);
 }
 
+// Carve distant lobes with the existing formation sample. The bias centers
+// the correction on the volume means (R 0.26664, G 0.26436).
+float dynamicFormationShape(vec2 formRG, float distToCam)
+{
+    float farWeight = smoothstep(12000.0, 30000.0, distToCam);
+    float relief = dot(formRG, vec2(0.15, -0.35)) + 0.05253;
+    return formRG.x + farWeight * relief;
+}
+
+// Fade to the existing zero-octave value before the last texture fetch stops.
+// The second octave is already gone throughout this transition.
+float dynamicFadeLastOctave(float hf, float distToCam)
+{
+    return mix(hf, 0.5, smoothstep(7400.0, 3200.0 / 0.3, distToCam));
+}
+
 float dynamicSampleDensity(
     vec3 posAlt,
     vec3 camAlt,
@@ -252,15 +268,13 @@ float dynamicSampleDensity(
     if(distFrac >= 0.98 || (!simpleMode && distToCam <= 45.0))
         return 0.0;
 #endif
+    // Select the vertical profile from local weather before distance trims coverage.
+    float profileU = clamp(finalDensity / 3.0, 0.0, 1.0);
     float farCovTrim = smoothstep(0.32, 0.92, distFrac) * 0.40;
     finalDensity = clamp(finalDensity - farCovTrim, 0.08, 3.40);
 
-    // Primary Cumulus Layer occupies [0.0, mainTop]; Clear-sky Margin [mainTop, l2Bot]; Secondary Altocumulus/Streaked Layer [l2Bot, 1.0]
-    bool l2Enabled = p.l2Coverage > 0.005;
-    float l2Bot = p.l2StartH;
-    float mainTop = l2Enabled ? clamp(l2Bot - 0.14, 0.40, 0.72) : 1.0;
-    float hMain = clamp(outH01 / mainTop, 0.0, 1.0);
-    float mainMask = (outH01 < mainTop) ? 1.0 : 0.0;
+    float hMain = clamp(outH01, 0.0, 1.0);
+    float mainMask = (outH01 < 1.0) ? 1.0 : 0.0;
 
     // DYNAMIC FormationVolume (256x256x128) calibrated to MC cloud thickness
     float dynamicCloudsScale = 7600.0 / max(p.noiseScale, 0.22);
@@ -276,7 +290,8 @@ float dynamicSampleDensity(
         // DYNAMIC Density Threshold: exact cube instead of SFU pow(x, 3.0)
         float dtBase = max(1.0 - finalDensity / 6.5, 0.0);
         float densityThreshold = dtBase * dtBase * dtBase - 0.25;
-        macroShape = clamp(form.r - densityThreshold, 0.0, 1.0) / max(1.0 - densityThreshold, 0.05);
+        float formation = dynamicFormationShape(form.rg, distToCam);
+        macroShape = clamp(formation - densityThreshold, 0.0, 1.0) / max(1.0 - densityThreshold, 0.05);
 
         // Since prof.r in [0,1], consR = clamp(macroShape - (1 - prof.r), 0, 1) <= macroShape.
         // Skip floorVar + Cloud_Profile texture lookup whenever macroShape <= 0.004.
@@ -287,12 +302,12 @@ float dynamicSampleDensity(
             float floorVar = clamp(
                 mix(hMain, 1.0, -(form.b * form.b) * mix(floorVarClear, floorVarCloudy, clamp(finalDensity - 1.5, 0.0, 1.0))) + overcastTurb * 0.08,
                 0.0, 1.0);
-            vec3 prof = dynamicSampleCloudProfile(formationTex, clamp(finalDensity / 3.0, 0.0, 1.0), 1.0 - floorVar);
+            vec3 prof = dynamicSampleCloudProfile(formationTex, profileU, 1.0 - floorVar);
             float consR = clamp(macroShape - (1.0 - prof.r), 0.0, 1.0);
 
             if(consR > 0.004)
             {
-                float mainThick = p.thickness * mainTop;
+                float mainThick = p.thickness;
                 float detailInv = 1.0 / max(p.detailScale, 0.35);
                 vec3 noiseScale3D = vec3(1100.0 * detailInv, max(880.0, mainThick * 0.62) * detailInv, 1100.0 * detailInv);
                 vec3 noisePos = vec3(pXZ.x, hMain * mainThick, pXZ.y) / noiseScale3D;
@@ -337,6 +352,7 @@ float dynamicSampleDensity(
                             }
                         }
 #endif
+                        hf = dynamicFadeLastOctave(hf, distToCam);
                         detailedShape = baseShape + (hf - 0.55) * hfScale;
                     }
                 }
@@ -362,14 +378,15 @@ float dynamicSampleDensity(
 
     // DYNAMIC Density Threshold & Cloud_Profile lookup
     float densityThreshold = pow(max(1.0 - finalDensity / 6.5, 0.0), 3.0) - 0.25;
-    macroShape = clamp(form.r - densityThreshold, 0.0, 1.0) / max(1.0 - densityThreshold, 0.05);
-    vec3 prof = dynamicSampleCloudProfile(formationTex, clamp(finalDensity / 3.0, 0.0, 1.0), 1.0 - floorVar);
+    float formation = dynamicFormationShape(form.rg, distToCam);
+    macroShape = clamp(formation - densityThreshold, 0.0, 1.0) / max(1.0 - densityThreshold, 0.05);
+    vec3 prof = dynamicSampleCloudProfile(formationTex, profileU, 1.0 - floorVar);
     float consR = clamp(macroShape - (1.0 - prof.r), 0.0, 1.0) * mainMask;
 
     // DYNAMIC 3D Erosion (3DCells_128) + Minimum Erosion floor (only fetched inside non-empty macro shape)
     if(consR > 0.004)
     {
-        float mainThick = p.thickness * mainTop;
+        float mainThick = p.thickness;
         float detailInv = 1.0 / max(p.detailScale, 0.35);
         vec3 noiseScale3D = vec3(1100.0 * detailInv, max(880.0, mainThick * 0.62) * detailInv, 1100.0 * detailInv);
         vec3 noisePos = vec3(pXZ.x, hMain * mainThick, pXZ.y) / noiseScale3D;
@@ -399,6 +416,7 @@ float dynamicSampleDensity(
                     oct -= 1.0;
                 }
             }
+            hf = dynamicFadeLastOctave(hf, distToCam);
             detailedShape = baseShape + (hf - 0.55) * (0.32 * p.detailContrast * mainSample.b * hfFade);
         }
         float extPow = clamp(2.15 * (p.sharpness / 0.75), 1.15, 3.60);
@@ -406,39 +424,7 @@ float dynamicSampleDensity(
     }
 #endif
 
-    // DYNAMIC TwoLayers High Altocumulus / Streaked Deck [l2Bot, 1.0] (Margin [mainTop, l2Bot], Layer2CloudScale=(0.6, 1.4))
-    float extL2 = 0.0;
-    if(l2Enabled && outH01 > l2Bot)
-    {
-        float l2Span = max(1.0 - l2Bot, 0.10);
-        float hL2 = clamp((outH01 - l2Bot) / l2Span, 0.0, 1.0);
-        float l2Bell = pow(max(sin(hL2 * 3.14159265), 0.0), 0.75);
-        vec2 l2PosXZ = pXZ - windUV * 0.42 - windDir * (hL2 * 160.0 * p.windShearMul);
-        vec2 windPerp = vec2(-windDir.y, windDir.x);
-        vec2 l2Aniso = vec2(dot(l2PosXZ, windDir) * 0.60, dot(l2PosXZ, windPerp) * 1.40);
-        vec2 l2UV = l2Aniso / (dynamicCloudsScale * 0.72 * p.l2Scale) + vec2(0.37, 0.23);
-        float l2Z = fract(0.35 + 0.17 + p.timeSec * 0.0016 * p.convectionSpeed - hL2 * 0.10);
-        float l2Form = textureLod(formationTex, vec3(l2UV, l2Z), simpleMode ? 0.9 : clamp(detailMip * 0.35 + 0.15, 0.1, 1.2)).r;
-        float l2Cov = clamp(p.l2Coverage * (0.65 + p.coverage * 0.45 + p.stormBuild * 0.25 + p.anvilStrength * 0.10), 0.05, 0.98);
-        float l2Thresh = mix(0.66, 0.26, l2Cov);
-        float l2Macro = clamp((l2Form - l2Thresh) / max(1.0 - l2Thresh, 0.15), 0.0, 1.0) * l2Bell;
-        if(l2Macro > 0.008)
-        {
-            float l2Erode = 0.28;
-            float l2DetFade = 1.0 - smoothstep(18000.0, 28000.0, distToCam);
-            if(!simpleMode && l2DetFade > 0.01)
-            {
-                float l2Thick = p.thickness * l2Span;
-                vec3 l2NPos = vec3(l2Aniso.x, hL2 * l2Thick, l2Aniso.y) / (vec3(1100.0, max(760.0, l2Thick * 0.85), 1100.0) / max(p.detailScale, 0.35));
-                float l2Sample = textureLod(cellsTex, l2NPos * 0.80, clamp(detailMip * 0.45 + 0.3, 0.2, 1.5)).r;
-                l2Erode = mix(0.28, l2Sample, l2DetFade);
-            }
-            float l2Scale = mix(0.62, 0.92, clamp(p.stormBuild + smoothstep(0.50, 0.90, p.coverage), 0.0, 1.0)) * p.l2Density;
-            float l2FarTaper = 1.0 - smoothstep(0.55, 0.96, distFrac) * 0.35;
-            extL2 = max(l2Macro - l2Erode * 0.24 * clamp(p.erosionStrength, 0.4, 1.15), 0.0) * l2Scale * l2FarTaper;
-        }
-    }
-    float ext = extMain + extL2;
+    float ext = extMain;
 
     // DYNAMIC Rain Virga / Precipitation Curtains hanging beneath thick rainy cloud bases
     if(p.virgaStrength > 0.01 && (p.rain > 0.12 || p.thunder > 0.12) && hMain < 0.28 && macroShape > 0.28)

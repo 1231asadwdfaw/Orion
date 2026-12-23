@@ -143,6 +143,545 @@ void destroyEntityPbrFallbackResources()
 
 static bool g_thirdPersonPlayerSeenThisFrame = false;
 static std::array<float, 3> g_entityCaptureOrigin{};
+static std::vector<Vertex> sSlimeShellVertices;
+static std::vector<float> sSlimeShellMotion;
+
+// 2026-12-23 (§128): 静态高模物品实体零拷贝 C++ 缓存 + 8 个独立静态 BLAS 分桶。
+// 命中时 Java 取消原版 prepareSubmit 且 0 字节 JNI 拷贝；C++ 按桶比对活跃 key 列表，
+// 静态集合未变时 0 哈希、0 顶点拷贝、0 Staging、0 BLAS 重建。回退：置 false。
+static constexpr bool kSTATIC_ENTITY_GROUP_CACHE_OPT = true;
+static constexpr size_t kMaxCachedEntityGroupBytes = 256ull * 1024ull * 1024ull;
+static constexpr uint64_t kCachedEntityGroupEvictIdleFrames = 180u;
+
+struct CachedEntityGroup
+{
+    std::vector<Vertex> vertices;
+    std::vector<int32_t> expectedSlots;
+    uint32_t staticBucket = 0u;
+    uint64_t lastTouchedFrame = 0u;
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float cz = 0.0f;
+    float radius = 0.0f;
+};
+
+static std::unordered_map<uint64_t, CachedEntityGroup> g_cachedEntityGroups;
+static size_t g_cachedEntityGroupBytes = 0u;
+static uint64_t g_staticEntityCacheFrame = 0u;
+static std::vector<uint64_t> g_touchedStaticGroupKeys;
+static bool g_buildingCachedGroup = false;
+static uint64_t g_buildingCachedGroupKey = 0u;
+static CachedEntityGroup g_buildingCachedGroupData;
+static std::array<std::vector<uint64_t>, ENTITY_RT_STATIC_CACHE_BUCKETS> g_lastStaticBucketKeys;
+static uint64_t g_staticCacheLogFrame = 0u;
+static uint32_t g_staticCacheRebuildsWindow = 0u;
+static uint64_t g_staticCacheActiveVertsLast = 0u;
+
+void clearStaticEntityGroupCacheLocked()
+{
+    g_cachedEntityGroups.clear();
+    g_cachedEntityGroupBytes = 0u;
+    g_touchedStaticGroupKeys.clear();
+    g_buildingCachedGroup = false;
+    g_buildingCachedGroupKey = 0u;
+    g_buildingCachedGroupData = CachedEntityGroup{};
+    for(uint32_t sb = 0u; sb < ENTITY_RT_STATIC_CACHE_BUCKETS; ++sb)
+    {
+        g_lastStaticBucketKeys[sb].clear();
+        g_chunkMeshes.erase(entityRtStaticBucketKey(sb));
+    }
+}
+
+static bool updateStaticEntityCacheBucketsLocked(size_t dynVerts)
+{
+    if constexpr (!kSTATIC_ENTITY_GROUP_CACHE_OPT)
+    {
+        return false;
+    }
+
+    std::array<std::vector<uint64_t>, ENTITY_RT_STATIC_CACHE_BUCKETS> activeKeys;
+    for(uint64_t k : g_touchedStaticGroupKeys)
+    {
+        auto it = g_cachedEntityGroups.find(k);
+        if(it == g_cachedEntityGroups.end())
+        {
+            continue;
+        }
+        const uint32_t sb = it->second.staticBucket % ENTITY_RT_STATIC_CACHE_BUCKETS;
+        activeKeys[sb].push_back(k);
+    }
+
+    // 2026-12-23 (§130): 视锥持久化 —— 仅因转头被原版视锥剔除或超距剔除的静态物品
+    // 保留在静态 BLAS 桶中，避免每转 1° 触发 10+ MB 整桶重建；同时保证背后反射/阴影不消失。
+    // 若物品正对视野中心（dot >= 0.65 且 <= 48m）连续 >= 3 帧消失（被玩家打掉/拿走），立刻移除。
+    const float camX = g_entityCaptureOrigin[0];
+    const float camY = g_entityCaptureOrigin[1];
+    const float camZ = g_entityCaptureOrigin[2];
+    float fx = -g_cameraUboHost.viewInverse[8];
+    float fy = -g_cameraUboHost.viewInverse[9];
+    float fz = -g_cameraUboHost.viewInverse[10];
+    const float fLen = std::sqrt(fx * fx + fy * fy + fz * fz);
+    if(fLen > 1e-4f)
+    {
+        fx /= fLen;
+        fy /= fLen;
+        fz /= fLen;
+    }
+    else
+    {
+        fx = 0.0f;
+        fy = 0.0f;
+        fz = -1.0f;
+    }
+
+    size_t keptByFrustum = 0u;
+    for(uint32_t sb = 0u; sb < ENTITY_RT_STATIC_CACHE_BUCKETS; ++sb)
+    {
+        auto& keys = activeKeys[sb];
+        for(uint64_t prevKey : g_lastStaticBucketKeys[sb])
+        {
+            auto it = g_cachedEntityGroups.find(prevKey);
+            if(it == g_cachedEntityGroups.end())
+            {
+                continue;
+            }
+            const CachedEntityGroup& grp = it->second;
+            if(grp.lastTouchedFrame == g_staticEntityCacheFrame)
+            {
+                continue; // 已在本帧 touched 中
+            }
+            if(g_staticEntityCacheFrame >= grp.lastTouchedFrame + kCachedEntityGroupEvictIdleFrames)
+            {
+                continue; // 超时淘汰
+            }
+            const float dx = grp.cx - camX;
+            const float dy = grp.cy - camY;
+            const float dz = grp.cz - camZ;
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            if(distSq > 96.0f * 96.0f)
+            {
+                continue; // 远离/传送
+            }
+            // 2026-12-23 (§132): 仅对玩家实际破坏交互距离 (<= 8m) 且正对视野中心的物体做 3 帧快速逐出；
+            // 超过 8m 的多隔间室内墙后家具被原版遮挡剔除时不再误逐，根治 bucketRebuilds300f=1128 整桶抖动。
+            const float dist = std::sqrt(distSq);
+            const float cosAng = (dist > 1e-3f) ? ((dx * fx + dy * fy + dz * fz) / dist) : 1.0f;
+            const bool inFrontCore = (dist <= 8.0f) && (dist <= grp.radius + 2.0f || cosAng >= 0.65f);
+            const bool keep = !inFrontCore || (g_staticEntityCacheFrame < grp.lastTouchedFrame + 3u);
+            if(keep)
+            {
+                keys.push_back(prevKey);
+                ++keptByFrustum;
+            }
+        }
+    }
+
+    bool anyChanged = false;
+    uint64_t totalActiveVerts = 0u;
+    std::vector<float> zeroMotion;
+
+    for(uint32_t sb = 0u; sb < ENTITY_RT_STATIC_CACHE_BUCKETS; ++sb)
+    {
+        auto& keys = activeKeys[sb];
+        if(keys.size() > 1u)
+        {
+            std::sort(keys.begin(), keys.end());
+            keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+        }
+
+        const uint64_t bucketKey = entityRtStaticBucketKey(sb);
+        const bool sameKeys = (keys == g_lastStaticBucketKeys[sb]);
+        if(sameKeys)
+        {
+            auto meshIt = g_chunkMeshes.find(bucketKey);
+            if(meshIt != g_chunkMeshes.end())
+            {
+                totalActiveVerts += meshIt->second.size();
+            }
+            continue;
+        }
+
+        anyChanged = true;
+        ++g_staticCacheRebuildsWindow;
+        g_lastStaticBucketKeys[sb] = keys;
+
+        if(keys.empty())
+        {
+            g_chunkMeshes.erase(bucketKey);
+            publishDynamicLayerMotion(bucketKey, zeroMotion, 0u, true);
+        }
+        else
+        {
+            size_t totalVerts = 0u;
+            for(uint64_t k : keys)
+            {
+                auto it = g_cachedEntityGroups.find(k);
+                if(it != g_cachedEntityGroups.end())
+                {
+                    totalVerts += it->second.vertices.size();
+                }
+            }
+            std::vector<Vertex> merged;
+            merged.reserve(totalVerts);
+            for(uint64_t k : keys)
+            {
+                auto it = g_cachedEntityGroups.find(k);
+                if(it != g_cachedEntityGroups.end() && !it->second.vertices.empty())
+                {
+                    merged.insert(
+                        merged.end(),
+                        it->second.vertices.begin(),
+                        it->second.vertices.end());
+                }
+            }
+            totalActiveVerts += merged.size();
+            if(merged.empty())
+            {
+                g_chunkMeshes.erase(bucketKey);
+                publishDynamicLayerMotion(bucketKey, zeroMotion, 0u, true);
+            }
+            else
+            {
+                const size_t n = merged.size();
+                g_chunkMeshes[bucketKey].swap(merged);
+                publishDynamicLayerMotion(bucketKey, zeroMotion, n, true);
+            }
+        }
+        g_dirtyDynamicClassKeys.insert(bucketKey);
+        g_dirtySectionKeys.insert(bucketKey & SPATIAL_SECTION_KEY_MASK);
+    }
+
+    g_staticCacheActiveVertsLast = totalActiveVerts;
+
+    // Periodic idle eviction (every 60 frames) so teleporting / leaving rooms frees memory cleanly.
+    if((g_staticEntityCacheFrame % 60u) == 0u && !g_cachedEntityGroups.empty())
+    {
+        for(auto it = g_cachedEntityGroups.begin(); it != g_cachedEntityGroups.end(); )
+        {
+            if(g_staticEntityCacheFrame >= it->second.lastTouchedFrame + kCachedEntityGroupEvictIdleFrames)
+            {
+                const size_t bytes = it->second.vertices.size() * sizeof(Vertex);
+                g_cachedEntityGroupBytes =
+                    (g_cachedEntityGroupBytes >= bytes) ? (g_cachedEntityGroupBytes - bytes) : 0u;
+                it = g_cachedEntityGroups.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
+
+    if(g_staticEntityCacheFrame >= g_staticCacheLogFrame + 300u)
+    {
+        g_staticCacheLogFrame = g_staticEntityCacheFrame;
+        if(totalActiveVerts > 0u || !g_cachedEntityGroups.empty())
+        {
+            RTLog(
+                "[STATIC-ITEM-CACHE] groups=" + std::to_string(g_cachedEntityGroups.size()) +
+                " touched=" + std::to_string(g_touchedStaticGroupKeys.size()) +
+                " keptFrustum=" + std::to_string(keptByFrustum) +
+                " activeVerts=" + std::to_string(totalActiveVerts) +
+                " dynVerts=" + std::to_string(dynVerts) +
+                " cacheMB=" + std::to_string(static_cast<double>(g_cachedEntityGroupBytes) / 1048576.0) +
+                " bucketRebuilds300f=" + std::to_string(g_staticCacheRebuildsWindow));
+        }
+        g_staticCacheRebuildsWindow = 0u;
+    }
+
+    g_touchedStaticGroupKeys.clear();
+    return anyChanged;
+}
+
+extern "C"
+JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_beginCachedEntityGroup(
+    JNIEnv*,
+    jclass,
+    jlong groupKey
+)
+{
+    if constexpr (!kSTATIC_ENTITY_GROUP_CACHE_OPT)
+    {
+        return;
+    }
+    std::lock_guard<std::timed_mutex> lock(g_chunkMutex);
+    if(!g_entityFrameOpen)
+    {
+        return;
+    }
+    g_buildingCachedGroup = true;
+    g_buildingCachedGroupKey = static_cast<uint64_t>(groupKey);
+    g_buildingCachedGroupData.vertices.clear();
+    g_buildingCachedGroupData.expectedSlots.clear();
+    g_buildingCachedGroupData.staticBucket = 0u;
+    g_buildingCachedGroupData.lastTouchedFrame = g_staticEntityCacheFrame;
+}
+
+extern "C"
+JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_appendCachedEntityGroupBatch(
+    JNIEnv*,
+    jclass,
+    jlong groupKey,
+    jint textureSlot,
+    jlong vertexPointer,
+    jint vertexCount,
+    jint vertexStride
+)
+{
+    if constexpr (!kSTATIC_ENTITY_GROUP_CACHE_OPT)
+    {
+        return;
+    }
+    if(textureSlot < 1 ||
+       textureSlot > static_cast<jint>(ENTITY_RT_TEXTURE_SLOT_COUNT) ||
+       vertexPointer == 0 ||
+       vertexCount <= 0 ||
+       vertexStride != static_cast<jint>(sizeof(Vertex)) ||
+       (vertexCount % 3) != 0)
+    {
+        return;
+    }
+    std::lock_guard<std::timed_mutex> lock(g_chunkMutex);
+    if(!g_entityFrameOpen || !g_buildingCachedGroup ||
+       g_buildingCachedGroupKey != static_cast<uint64_t>(groupKey))
+    {
+        return;
+    }
+    const Vertex* source = reinterpret_cast<const Vertex*>(vertexPointer);
+    const size_t oldSize = g_buildingCachedGroupData.vertices.size();
+    g_buildingCachedGroupData.vertices.resize(oldSize + static_cast<size_t>(vertexCount));
+    const float originX = g_entityCaptureOrigin[0];
+    const float originY = g_entityCaptureOrigin[1];
+    const float originZ = g_entityCaptureOrigin[2];
+    for(int index = 0; index < vertexCount; ++index)
+    {
+        Vertex vertex = source[index];
+        vertex.x += originX;
+        vertex.y += originY;
+        vertex.z += originZ;
+        vertex.materialId = 0.0f;
+        const float incomingPad2 = source[index].pad2;
+        const float classFraction =
+            incomingPad2 > 0.0f ? (incomingPad2 - std::round(incomingPad2)) : 0.0f;
+        vertex.pad2 = incomingPad2 > 0.0f
+            ? (static_cast<float>(textureSlot) + classFraction)
+            : 0.0f;
+        g_buildingCachedGroupData.vertices[oldSize + static_cast<size_t>(index)] = vertex;
+    }
+    g_buildingCachedGroupData.expectedSlots.push_back(static_cast<int32_t>(textureSlot));
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_commitCachedEntityGroup(
+    JNIEnv*,
+    jclass,
+    jlong groupKey
+)
+{
+    if constexpr (!kSTATIC_ENTITY_GROUP_CACHE_OPT)
+    {
+        return JNI_FALSE;
+    }
+    std::lock_guard<std::timed_mutex> lock(g_chunkMutex);
+    const uint64_t key = static_cast<uint64_t>(groupKey);
+    if(!g_entityFrameOpen || !g_buildingCachedGroup || g_buildingCachedGroupKey != key)
+    {
+        g_buildingCachedGroup = false;
+        return JNI_FALSE;
+    }
+    g_buildingCachedGroup = false;
+    if(g_buildingCachedGroupData.vertices.empty())
+    {
+        return JNI_FALSE;
+    }
+
+    const size_t newBytes = g_buildingCachedGroupData.vertices.size() * sizeof(Vertex);
+    if(newBytes > kMaxCachedEntityGroupBytes)
+    {
+        g_entityFrameVertices.insert(
+            g_entityFrameVertices.end(),
+            g_buildingCachedGroupData.vertices.begin(),
+            g_buildingCachedGroupData.vertices.end());
+        g_entityFrameMotion.resize(g_entityFrameVertices.size() * 3u, 0.0f);
+        g_buildingCachedGroupData.vertices.clear();
+        return JNI_FALSE;
+    }
+
+    // Evict oldest unused groups if adding this group would exceed budget.
+    if(g_cachedEntityGroupBytes + newBytes > kMaxCachedEntityGroupBytes)
+    {
+        for(auto it = g_cachedEntityGroups.begin(); it != g_cachedEntityGroups.end(); )
+        {
+            if(it->second.lastTouchedFrame < g_staticEntityCacheFrame)
+            {
+                const size_t b = it->second.vertices.size() * sizeof(Vertex);
+                g_cachedEntityGroupBytes =
+                    (g_cachedEntityGroupBytes >= b) ? (g_cachedEntityGroupBytes - b) : 0u;
+                it = g_cachedEntityGroups.erase(it);
+                if(g_cachedEntityGroupBytes + newBytes <= kMaxCachedEntityGroupBytes)
+                {
+                    break;
+                }
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
+    if(g_cachedEntityGroupBytes + newBytes > kMaxCachedEntityGroupBytes)
+    {
+        g_entityFrameVertices.insert(
+            g_entityFrameVertices.end(),
+            g_buildingCachedGroupData.vertices.begin(),
+            g_buildingCachedGroupData.vertices.end());
+        g_entityFrameMotion.resize(g_entityFrameVertices.size() * 3u, 0.0f);
+        g_buildingCachedGroupData.vertices.clear();
+        return JNI_FALSE;
+    }
+
+    // Compute deterministic 16m world-cell spatial bucket 0..7.
+    double sx = 0.0, sy = 0.0, sz = 0.0;
+    const size_t n = g_buildingCachedGroupData.vertices.size();
+    const size_t step = (n > 24u) ? (n / 24u) : 1u;
+    size_t samples = 0u;
+    for(size_t i = 0u; i < n; i += step)
+    {
+        sx += g_buildingCachedGroupData.vertices[i].x;
+        sy += g_buildingCachedGroupData.vertices[i].y;
+        sz += g_buildingCachedGroupData.vertices[i].z;
+        ++samples;
+    }
+    const double invS = samples > 0u ? (1.0 / static_cast<double>(samples)) : 1.0;
+    const float cx = static_cast<float>(sx * invS);
+    const float cy = static_cast<float>(sy * invS);
+    const float cz = static_cast<float>(sz * invS);
+    float maxR2 = 0.0f;
+    for(size_t i = 0u; i < n; i += step)
+    {
+        const float dx = g_buildingCachedGroupData.vertices[i].x - cx;
+        const float dy = g_buildingCachedGroupData.vertices[i].y - cy;
+        const float dz = g_buildingCachedGroupData.vertices[i].z - cz;
+        const float r2 = dx * dx + dy * dy + dz * dz;
+        if(r2 > maxR2) maxR2 = r2;
+    }
+    g_buildingCachedGroupData.cx = cx;
+    g_buildingCachedGroupData.cy = cy;
+    g_buildingCachedGroupData.cz = cz;
+    g_buildingCachedGroupData.radius = std::sqrt(maxR2);
+    const int gx = static_cast<int>(std::floor((sx * invS) * (1.0 / 16.0)));
+    const int gy = static_cast<int>(std::floor((sy * invS) * (1.0 / 16.0)));
+    const int gz = static_cast<int>(std::floor((sz * invS) * (1.0 / 16.0)));
+    uint32_t h =
+        (static_cast<uint32_t>(gx) * 73856093u) ^
+        (static_cast<uint32_t>(gy) * 19349663u) ^
+        (static_cast<uint32_t>(gz) * 83492791u);
+    h ^= (h >> 16u);
+    g_buildingCachedGroupData.staticBucket = h % ENTITY_RT_STATIC_CACHE_BUCKETS;
+    g_buildingCachedGroupData.lastTouchedFrame = g_staticEntityCacheFrame;
+
+    auto oldIt = g_cachedEntityGroups.find(key);
+    if(oldIt != g_cachedEntityGroups.end())
+    {
+        const size_t oldBytes = oldIt->second.vertices.size() * sizeof(Vertex);
+        g_cachedEntityGroupBytes =
+            (g_cachedEntityGroupBytes >= oldBytes) ? (g_cachedEntityGroupBytes - oldBytes) : 0u;
+    }
+    g_cachedEntityGroups[key] = std::move(g_buildingCachedGroupData);
+    g_cachedEntityGroupBytes += newBytes;
+    g_buildingCachedGroupData = CachedEntityGroup{};
+    g_touchedStaticGroupKeys.push_back(key);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_discardCachedEntityGroup(
+    JNIEnv*,
+    jclass,
+    jlong groupKey
+)
+{
+    std::lock_guard<std::timed_mutex> lock(g_chunkMutex);
+    if(g_buildingCachedGroup && g_buildingCachedGroupKey == static_cast<uint64_t>(groupKey))
+    {
+        if(!g_buildingCachedGroupData.vertices.empty() && g_entityFrameOpen)
+        {
+            g_entityFrameVertices.insert(
+                g_entityFrameVertices.end(),
+                g_buildingCachedGroupData.vertices.begin(),
+                g_buildingCachedGroupData.vertices.end());
+            g_entityFrameMotion.resize(g_entityFrameVertices.size() * 3u, 0.0f);
+        }
+        g_buildingCachedGroup = false;
+        g_buildingCachedGroupData.vertices.clear();
+        g_buildingCachedGroupData.expectedSlots.clear();
+    }
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_touchCachedEntityGroup(
+    JNIEnv* env,
+    jclass,
+    jlong groupKey,
+    jintArray expectedSlotsArr,
+    jint slotCount
+)
+{
+    if constexpr (!kSTATIC_ENTITY_GROUP_CACHE_OPT)
+    {
+        return JNI_FALSE;
+    }
+    if(slotCount <= 0 || expectedSlotsArr == nullptr)
+    {
+        return JNI_FALSE;
+    }
+    int32_t stackSlots[16];
+    std::vector<int32_t> heapSlots;
+    int32_t* slotPtr = stackSlots;
+    if(slotCount > 16)
+    {
+        heapSlots.resize(static_cast<size_t>(slotCount));
+        slotPtr = heapSlots.data();
+    }
+    env->GetIntArrayRegion(expectedSlotsArr, 0, slotCount, reinterpret_cast<jint*>(slotPtr));
+
+    std::lock_guard<std::timed_mutex> lock(g_chunkMutex);
+    if(!g_entityFrameOpen)
+    {
+        return JNI_FALSE;
+    }
+    const uint64_t key = static_cast<uint64_t>(groupKey);
+    auto it = g_cachedEntityGroups.find(key);
+    if(it == g_cachedEntityGroups.end())
+    {
+        return JNI_FALSE;
+    }
+    const auto& stored = it->second.expectedSlots;
+    if(static_cast<int32_t>(stored.size()) != slotCount)
+    {
+        return JNI_FALSE;
+    }
+    for(int32_t i = 0; i < slotCount; ++i)
+    {
+        if(stored[static_cast<size_t>(i)] != slotPtr[i])
+        {
+            return JNI_FALSE;
+        }
+    }
+    it->second.lastTouchedFrame = g_staticEntityCacheFrame;
+    g_touchedStaticGroupKeys.push_back(key);
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_clearCachedEntityGroups(
+    JNIEnv*,
+    jclass
+)
+{
+    std::lock_guard<std::timed_mutex> lock(g_chunkMutex);
+    clearStaticEntityGroupCacheLocked();
+}
 
 extern "C"
 JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_beginEntityFrameAt(
@@ -171,11 +710,16 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_beginEntityFrameAt(
         g_dynamicCaptureCameraZ = 0.0f;
     }
     g_entityFrameVertices.clear();
+    sSlimeShellVertices.clear();
+    sSlimeShellMotion.clear();
     g_localPlayerFrameVertices.clear();
     g_handFrameVertices.clear();
     g_entityFrameMotion.clear();
     g_localPlayerFrameMotion.clear();
     g_handFrameMotion.clear();
+    ++g_staticEntityCacheFrame;
+    g_touchedStaticGroupKeys.clear();
+    g_buildingCachedGroup = false;
     g_entityFrameOpen = true;
 }
 
@@ -227,10 +771,13 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_uploadEntityBatch(
     {
         g_thirdPersonPlayerSeenThisFrame = true;
     }
-    std::vector<Vertex>& target = handBatch
+    // Only the outer slime model uses a block-atlas UV and gel profile 3.
+    const bool slimeShell = source[0].materialId == 2.3f && source[0].pad2 == 0.0f &&
+                            source[0].pad1 == 0.0f;
+    std::vector<Vertex>& target = slimeShell ? sSlimeShellVertices : handBatch
         ? g_handFrameVertices
         : (localPlayerProxy ? g_localPlayerFrameVertices : g_entityFrameVertices);
-    std::vector<float>& motionTarget = handBatch
+    std::vector<float>& motionTarget = slimeShell ? sSlimeShellMotion : handBatch
         ? g_handFrameMotion
         : (localPlayerProxy ? g_localPlayerFrameMotion : g_entityFrameMotion);
     const size_t oldSize = target.size();
@@ -253,7 +800,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_uploadEntityBatch(
         vertex.x += originX;
         vertex.y += originY;
         vertex.z += originZ;
-        vertex.materialId = 0.0f;
+        vertex.materialId = slimeShell ? 2.3f : 0.0f;
         if(handBatch)
         {
             vertex.pad1 = handEmissive ? -1.0f : 0.0f;
@@ -303,6 +850,53 @@ namespace
 // prevents all block-atlas entities (slot==0) from piling into a single 32K-tri world-spanning
 // BLAS (false = rollback to legacy textureSlot % 8).
 static constexpr bool kENTITY_SPATIAL_BUCKET_OPT = true;
+// 2026-12-21 高压城区无损优化：
+//   1) 取消依赖实时相机坐标的 36m 近/远分裂，全 16 桶按纯世界坐标 16m 网格稳定哈希，
+//      杜绝移动时静态 BlockEntity 跨近/远桶搬家触发双方全量 BLAS BUILD，且大城区单桶减半；
+//   2) 脏判哈希对经 (world - cam) + cam 还原的 x/y/z 做 1/1024 格（~0.98mm）量化防 ULP 假脏，
+//      其余 u/v/rgba/matId/pad1/pad2 按原始位精确哈希；命中变更时仍上传未量化的精确 float32 顶点。
+// 回退：置 false 恢复旧近/远 36m 切分与原始位哈希。
+static constexpr bool kENTITY_WORLD_STABLE_BUCKET_OPT = true;
+
+uint64_t hashEntityVerticesStable(const std::vector<Vertex>& payload)
+{
+    uint64_t h = 0xCBF29CE484222325ull ^
+        (static_cast<uint64_t>(payload.size()) * 0x9E3779B97F4A7C15ull);
+    constexpr uint64_t kPrime = 0x100000001B3ull;
+
+    for(const Vertex& v : payload)
+    {
+        const uint64_t qx = static_cast<uint64_t>(
+            static_cast<int64_t>(std::llround(static_cast<double>(v.x) * 1024.0)));
+        const uint64_t qy = static_cast<uint64_t>(
+            static_cast<int64_t>(std::llround(static_cast<double>(v.y) * 1024.0)));
+        const uint64_t qz = static_cast<uint64_t>(
+            static_cast<int64_t>(std::llround(static_cast<double>(v.z) * 1024.0)));
+
+        uint64_t tail0 = 0u, tail1 = 0u, tail2 = 0u, tail3 = 0u;
+        uint32_t tail4 = 0u;
+        const uint8_t* raw = reinterpret_cast<const uint8_t*>(&v.u);
+        std::memcpy(&tail0, raw + 0u, 8u);
+        std::memcpy(&tail1, raw + 8u, 8u);
+        std::memcpy(&tail2, raw + 16u, 8u);
+        std::memcpy(&tail3, raw + 24u, 8u);
+        std::memcpy(&tail4, raw + 32u, 4u);
+
+        h = (h ^ qx) * kPrime;
+        h = (h ^ qy) * kPrime;
+        h = (h ^ qz) * kPrime;
+        h = (h ^ tail0) * kPrime;
+        h = (h ^ tail1) * kPrime;
+        h = (h ^ tail2) * kPrime;
+        h = (h ^ tail3) * kPrime;
+        h = (h ^ static_cast<uint64_t>(tail4)) * kPrime;
+    }
+
+    h ^= h >> 33u;
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 33u;
+    return h;
+}
 
 uint32_t entityLayerBuckets()
 {
@@ -349,23 +943,16 @@ bool updateEntityLayerBucketed()
     const size_t motionCount = g_entityFrameMotion.size();
     const size_t triVertCount = (count / 3u) * 3u;
 
-    // 2026-12-16 4-Pack Opt #3: Split 16 entity buckets into
-    //   [0..7]: near entities (<= 36m from camera, 16m spatial cells, full 1:1 framerate)
-    //   [8..15]: far entities (> 36m from camera, 32m spatial cells, staggered 1 bucket/frame
-    //            across an 8-frame cycle -> 8x less far entity staging MB, CPU lock & GPU BLAS).
-    static constexpr bool kENTITY_STAGGER_DISTANT_OPT = true;
-    static constexpr bool kENTITY_FAR_8FRAME_STAGGER = true;
-    static uint32_t sFarEntityStaggerTick = 0u;
-    const uint32_t staggerMask = kENTITY_FAR_8FRAME_STAGGER ? 7u : 3u;
-    const uint32_t staggerSlot = (sFarEntityStaggerTick++) & staggerMask;
+    // Keep spatial locality, but publish both ranges from the same animation frame.
+    // The payload hash below still skips unchanged geometry.
     const bool useNearFarSplit =
-        kENTITY_SPATIAL_BUCKET_OPT && kENTITY_STAGGER_DISTANT_OPT && (buckets >= 16u);
+        kENTITY_SPATIAL_BUCKET_OPT && !kENTITY_WORLD_STABLE_BUCKET_OPT && buckets >= 16u;
     const uint32_t nearBuckets = useNearFarSplit ? (buckets / 2u) : buckets;
     const uint32_t farBuckets = useNearFarSplit ? (buckets - nearBuckets) : 0u;
     const float camX = g_dynamicCaptureCameraX;
     const float camY = g_dynamicCaptureCameraY;
     const float camZ = g_dynamicCaptureCameraZ;
-    constexpr float kNearEntityDistSq = kENTITY_FAR_8FRAME_STAGGER ? (36.0f * 36.0f) : (40.0f * 40.0f);
+    constexpr float kNearEntityDistSq = 36.0f * 36.0f;
 
     for(size_t i = 0u; i < triVertCount; i += 3u)
     {
@@ -415,7 +1002,7 @@ bool updateEntityLayerBucketed()
             dstVerts.push_back(g_entityFrameVertices[idx]);
 
             const size_t base = idx * 3u;
-            if(!isFarBucket && base + 2u < motionCount)
+            if(base + 2u < motionCount)
             {
                 dstMotion.push_back(g_entityFrameMotion[base + 0u]);
                 dstMotion.push_back(g_entityFrameMotion[base + 1u]);
@@ -438,16 +1025,9 @@ bool updateEntityLayerBucketed()
         const size_t size = sVerts[b].size();
         const auto it = g_chunkMeshes.find(key);
 
-        // Stagger far buckets (>36m) to 1 per frame (8-frame cycle) when both old & new are non-empty;
-        // empty <-> non-empty transitions always apply immediately (zero pop-in).
-        if(useNearFarSplit && b >= nearBuckets &&
-           size != 0u && it != g_chunkMeshes.end() &&
-           (((b - nearBuckets) & staggerMask) != staggerSlot))
-        {
-            continue;
-        }
-
-        const uint64_t hash = hashVertexPayload(sVerts[b]);
+        const uint64_t hash = kENTITY_WORLD_STABLE_BUCKET_OPT
+            ? hashEntityVerticesStable(sVerts[b])
+            : hashVertexPayload(sVerts[b]);
         const bool changed =
             it == g_chunkMeshes.end()
                 ? size != 0u
@@ -592,8 +1172,10 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_endEntityFrame(
     // 不超 = 该嫌疑排除。
     // 2026-11-12：分桶模式（>1）下实体层由 updateEntityLayerBucketed 全权处理：
     // 它自己按桶算哈希、按桶更新 g_chunkMeshes、按桶发 motion，所以这里跳过整层哈希。
+    const size_t dynVertsThisFrame = g_entityFrameVertices.size();
     const bool useBuckets = entityLayerBuckets() > 1u;
     const bool bucketChanged = useBuckets ? updateEntityLayerBucketed() : false;
+    const bool staticCacheChanged = updateStaticEntityCacheBucketsLocked(dynVertsThisFrame);
 
     uint64_t entityFrameHash = 0u;
     uint64_t localPlayerFrameHash = 0u;
@@ -720,8 +1302,31 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_endEntityFrame(
             handChanged
         );
 
+    // Publish separately so ordinary entities keep their opaque primary hit path.
+    const auto shell = g_chunkMeshes.find(SLIME_SHELL_LAYER_KEY);
+    const size_t shellCount = sSlimeShellVertices.size();
+    const bool shellChanged = shell == g_chunkMeshes.end()
+        ? shellCount != 0
+        : shellCount == 0 || shell->second.size() != shellCount ||
+          !sameVertexPayloadParallel(shell->second, sSlimeShellVertices);
+    if(shellChanged)
+    {
+        if(shellCount == 0)
+            g_chunkMeshes.erase(shell);
+        else
+            g_chunkMeshes[SLIME_SHELL_LAYER_KEY].swap(sSlimeShellVertices);
+    }
+    const bool shellMotionReset = (shellChanged || shellCount != 0) &&
+        publishDynamicLayerMotion(SLIME_SHELL_LAYER_KEY, sSlimeShellMotion, shellCount, shellChanged);
+    const bool shellDirty = shellChanged || shellMotionReset;
+    if(shellDirty)
+    {
+        g_dirtyDynamicClassKeys.insert(SLIME_SHELL_LAYER_KEY);
+        g_dirtySectionKeys.insert(SLIME_SHELL_LAYER_KEY & SPATIAL_SECTION_KEY_MASK);
+    }
+
     const bool changed =
-        bucketChanged ||
+        shellDirty || bucketChanged || staticCacheChanged ||
         entityChanged ||
         localPlayerChanged ||
         handChanged ||
@@ -813,11 +1418,11 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_endEntityFrame(
     }
 
     bool requestRebuild =
-        requestDynamicRTASRebuild(bucketChanged || entityChanged || entityMotionReset);
+        requestDynamicRTASRebuild(shellDirty || bucketChanged || staticCacheChanged || entityChanged || entityMotionReset);
     const bool handDirtyNow = handChanged || handMotionReset;
     const bool thirdPersonImmediate =
         g_thirdPersonPlayerSeenThisFrame &&
-        (bucketChanged || entityChanged || entityMotionReset);
+        (bucketChanged || staticCacheChanged || entityChanged || entityMotionReset);
 
     if(handDirtyNow)
     {

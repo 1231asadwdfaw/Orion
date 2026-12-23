@@ -10,8 +10,7 @@ layout(early_fragment_tests) in;
 // Orion Built-in Far-Field LOD Rasterizer - Fragment Shader (Phase 1)
 //
 // 1. Per-chunk exact vanilla cutout using 128x128 R8UI chunkOccupancyMask.
-// 2. Real resource-pack block atlas tiling via continuous dFdx/dFdy +
-//    textureGrad, smoothly blending to Mip4 macro tile average at 250-600m.
+// 2. Per-mip tile bounds for atlas filtering, blending to Mip4 at 220-480m.
 // 3. Outputs G-buffer 100% compatible with rgen_main_body.glsl mode=16.
 // ============================================================================
 
@@ -49,8 +48,49 @@ vec2 orionEncodeOctNormal(vec3 n)
     return clamp(p * 0.5 + 0.5, 0.0, 1.0);
 }
 
+// The voxel mesher omits short plants. Approximate their ground cover in
+// world space so merged quads and different LOD levels share the same pattern.
+float grassCoverNoise(vec2 p)
+{
+    vec2 cell = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    uvec4 x = uvec4(ivec4(int(cell.x)) + ivec4(0, 1, 0, 1));
+    uvec4 z = uvec4(ivec4(int(cell.y)) + ivec4(0, 0, 1, 1));
+    uvec4 h = x * 374761393u + z * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    vec4 v = vec4(h >> 16u) * (1.0 / 65535.0);
+    vec2 row = mix(v.xz, v.yw, f.x);
+    return mix(row.x, row.y, f.y);
+}
+
+// Clamp each bilinear footprint independently. At mip 4 the only safe
+// coordinate is the tile center. A shared coarse clamp would blur mip 3.
+vec4 sampleLodTile(vec2 origin, vec2 dx, vec2 dy)
+{
+    const float tileSize = 1.0 / 64.0;
+    const float texelScale = 16.0 * 0.60;
+    float rho2 = max(dot(dx, dx), dot(dy, dy)) * (texelScale * texelScale);
+    float lod = 0.5 * log2(clamp(rho2, 1.0, 256.0));
+    float level = floor(lod);
+    vec2 uv = fract(vLocalUv);
+    float inset = exp2(level) * (0.5 / 16.0);
+    vec2 fine = clamp(uv, vec2(inset), vec2(1.0 - inset));
+    vec4 a = textureLod(lodBlockAtlas, origin + fine * tileSize, level);
+    if (lod == level)
+        return a;
+    inset *= 2.0;
+    vec2 coarse = clamp(uv, vec2(inset), vec2(1.0 - inset));
+    vec4 b = textureLod(lodBlockAtlas, origin + coarse * tileSize, level + 1.0);
+    return mix(a, b, lod - level);
+}
+
 void main()
 {
+    // Evaluate continuous derivatives before divergent discard and distance tests.
+    vec2 tileDx = dFdx(vLocalUv);
+    vec2 tileDy = dFdy(vLocalUv);
+    vec2 footprint = fwidth(vWorldPos.xz);
 #ifndef ORION_LOD_SOLID_NO_DISCARD
     // 1. 精确逐区块原版视距裁剪 + 0.25 格接缝垫片（防 Halton 抖动闪露天空，绝不引发 Z-fighting）
     vec3 samplePos = vWorldPos - vNormal * 0.02;
@@ -90,9 +130,8 @@ void main()
 
     float linearDist = max(length(vRelPos), 0.5);
 
-    // 2. 真实资源包纹理平铺（连续导数防 fract 接缝黑线）+ 250~600m 平滑退化至 Mip4
+    // 2. 真实资源包纹理平铺，220~480m 平滑退化至 Mip4
     const float TILE_UV_SIZE = 1.0 / 64.0;
-    const float INSET_LOCAL = 0.5 / 16.0;
     vec3 albedo = vTint;
 
     if (vAtlasTileId < 4095u && floatBitsToUint(pc.jitterAndMeta.z) != 0u)
@@ -103,12 +142,7 @@ void main()
         vec4 texSample;
         if (linearDist < 480.0)
         {
-            vec2 dUvDx = dFdx(vLocalUv) * (TILE_UV_SIZE * 0.60);
-            vec2 dUvDy = dFdy(vLocalUv) * (TILE_UV_SIZE * 0.60);
-            vec2 localFrac = clamp(fract(vLocalUv), vec2(INSET_LOCAL), vec2(1.0 - INSET_LOCAL));
-            vec2 sampleUv = tileOrigin + localFrac * TILE_UV_SIZE;
-
-            vec4 texDetail = textureGrad(lodBlockAtlas, sampleUv, dUvDx, dUvDy);
+            vec4 texDetail = sampleLodTile(tileOrigin, tileDx, tileDy);
 #ifndef ORION_LOD_SOLID_NO_DISCARD
             if (vMatId == 2u && linearDist < 220.0 && texDetail.a < 0.20)
             {
@@ -136,12 +170,7 @@ void main()
         vec4 texSample = texMacro;
         if (linearDist < 480.0)
         {
-            vec2 dUvDx = dFdx(vLocalUv) * (TILE_UV_SIZE * 0.60);
-            vec2 dUvDy = dFdy(vLocalUv) * (TILE_UV_SIZE * 0.60);
-            vec2 localFrac = clamp(fract(vLocalUv), vec2(INSET_LOCAL), vec2(1.0 - INSET_LOCAL));
-            vec2 sampleUv = tileOrigin + localFrac * TILE_UV_SIZE;
-
-            vec4 texDetail = textureGrad(lodBlockAtlas, sampleUv, dUvDx, dUvDy);
+            vec4 texDetail = sampleLodTile(tileOrigin, tileDx, tileDy);
 #ifndef ORION_LOD_SOLID_NO_DISCARD
             if (vMatId == 2u && linearDist < 220.0 && texDetail.a < 0.20)
             {
@@ -162,6 +191,20 @@ void main()
         else
         {
             albedo = texSample.rgb * vTint;
+        }
+
+        // In the atlas path only grass has a biome tint on opaque top faces.
+        if (vMatId == 0u && vNormal.y > 0.5 && any(lessThan(vTint, vec3(0.99)))
+            && linearDist < 480.0)
+        {
+            float span = max(footprint.x, footprint.y);
+            float patchWeight = 1.0 - smoothstep(0.8, 2.8, span);
+            float tuftWeight = 1.0 - smoothstep(0.16, 0.65, span);
+            float cover = mix(0.5, grassCoverNoise(vWorldPos.xz * 0.32), patchWeight);
+            if (tuftWeight > 0.0)
+                cover += (grassCoverNoise(vWorldPos.xz * 1.55) - 0.5) * tuftWeight;
+            float shade = smoothstep(0.30, 0.80, cover);
+            albedo *= 1.0 - 0.24 * shade * (1.0 - smoothstep(220.0, 480.0, linearDist));
         }
     }
 

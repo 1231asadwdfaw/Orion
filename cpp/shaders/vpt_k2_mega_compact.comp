@@ -1,6 +1,8 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 // 2026-12-13 R8-2: 在 Mega-Compact 中按 Light Grid 空光格 + 动态光剔除 K2-Loc-NEE（0=回退）。
 #ifndef MEGA_COMPACT_LIGHTGRID_CULL
@@ -14,6 +16,49 @@
 // 2026-12-16 4-Pack Opt #2: 100% 逐比特精确剔除纯背光不透明像素的 K2-SunB 发射（0=回退）。
 #ifndef MEGA_COMPACT_SUNB_BACKFACE_CULL
 #define MEGA_COMPACT_SUNB_BACKFACE_CULL 1
+#endif
+// 2026-12-21 Phase 2 Batch 1 (§113): K2-Loc-NEE 距离分级抽稀（>32m 15%、>64m 7.5%）。
+// 2026-12-22 (§125) 实机回退（0=关闭）：32.0m 硬切导致 localSecondaryLight（80m 淡出）
+// 在 32m 外瞬间腰斩 50% + ReSTIR DI 水库老化衰减，在夜路高空降落视角出现清晰 32m 圆形亮暗分界线。
+#ifndef MEGA_COMPACT_NEE_DIST_THIN_OPT
+#define MEGA_COMPACT_NEE_DIST_THIN_OPT 0
+#endif
+// 2026-12-21 Phase 2 Batch 2 实机证伪（§114）：串行 32 步哈希体素 DDA 在 Region BLAS
+// 已压到 ~396 实例的 RTX 硬件上跑不过单条硬件 RT 可见性射线（k2sunb +1.83 ms），保持关闭。
+#ifndef MEGA_COMPACT_SUNB_UMBRA_CULL_OPT
+#define MEGA_COMPACT_SUNB_UMBRA_CULL_OPT 0
+#endif
+// 2026-12-21 Phase 2 Batch 3: Voxel-SHaRC 中远场纯 Compute 次级 GI 路由
+// （d_near=16m，[16m,24m] 蓝噪声平滑过渡，0 DDA/0 哈希查找，直接把 70-80% 中远场
+// 活跃 GI 像素从 K2-I-Trace 改派至 Wave 3 并发 k2i_voxel_sharc.comp；0=回退）。
+#ifndef MEGA_COMPACT_VOXEL_SHARC_GI_OPT
+#define MEGA_COMPACT_VOXEL_SHARC_GI_OPT 1
+#endif
+// 2026-12-21 §118 实机录屏证伪回退（0=关闭，保留 Voxel-SHaRC 16-24m 与路线 1 收益）。
+#ifndef MEGA_COMPACT_STGI_THIN_OPT
+#define MEGA_COMPACT_STGI_THIN_OPT 0
+#endif
+// 2026-12-21 Option 1 Batch 1: K2-SunB 纯 Compute rayQueryEXT 快路输入压缩（0=回退）。
+#ifndef MEGA_COMPACT_SUNB_INLINE_COMPUTE_OPT
+#define MEGA_COMPACT_SUNB_INLINE_COMPUTE_OPT 1
+#endif
+// 2026-12-21 Option 1 Batch 2A: 用 waterBiomeMaskMap(binding 70) 精确剔除干燥陆地/室内的
+// 误报 shorelineBandPossible 与 needWaterSun（根治海平面城区 K2-Loc-Glossy 暴涨至 62 万像素；0=回退）。
+#ifndef MEGA_COMPACT_WATER_MASK_EXACT_CULL
+#define MEGA_COMPACT_WATER_MASK_EXACT_CULL 1
+#endif
+// 2026-12-21 Option 1 Batch 2B: K2-Loc-NEE 纯 Compute rayQueryEXT 快路输入压缩（0=回退）。
+#ifndef MEGA_COMPACT_NEE_INLINE_COMPUTE_OPT
+#define MEGA_COMPACT_NEE_INLINE_COMPUTE_OPT 1
+#endif
+// 2026-12-21 Option 1 Batch 4: 绑定现成 512x512 顶视 terrainHeightMap (set=1, binding=0)，
+// 零历史依赖、零 RT 冷编实现两项精确裁剪：
+//   1) 雨天屋檐/室内屋顶下（hitPos.y < 5-tap minRoof - 2.0）与天花板朝下表面（normal.y < -0.5）
+//      保持 skipSparseSun + 关闭误报 wetPossible（根治雨天室内 sunB/glossy 双 63.6 万全屏暴涨）；
+//   2) 晴天 512x512 全城 needWaterSun 落点检查（5-tap minH > waterY + 2.0 => 陆地/建筑无开阔水面），
+//      消除 48x48 waterBiomeMaskMap 覆盖区外残余的 30–35 万 glWSun 误派。回退：置 0。
+#ifndef MEGA_COMPACT_TERRAIN_HEIGHT_CULL
+#define MEGA_COMPACT_TERRAIN_HEIGHT_CULL 1
 #endif
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -31,10 +76,38 @@ shared uint s_wgBase5;
 shared uint s_wgSkyMiss;
 shared uint s_wgGlassWater;
 shared uint s_wgSunlit;
+shared uint s_wgGlWSun;
+shared uint s_wgGlLvl0;
 shared uint s_wgSunProbeClaim0;
 shared uint s_wgSunProbeClaim1;
 shared uint s_wgSunProbeClaim2;
 shared uint s_wgSunProbeClaim3;
+#if MEGA_COMPACT_VOXEL_SHARC_GI_OPT
+shared uint s_wgCount6;
+shared uint s_wgBase6;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer VoxelCompactOutRef
+{
+    uint dispatchX;
+    uint dispatchY;
+    uint dispatchZ;
+    uint activeCount;
+    uint coords[];
+};
+#endif
+#if MEGA_COMPACT_SUNB_UMBRA_CULL_OPT
+shared uint s_wgUmbraTileState[16];
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SolidBitmaskRef
+{
+    uint words[];
+};
+#endif
+layout(push_constant) uniform MegaCompactPush
+{
+    uvec4 solidBitmaskInfo; // x=bdaLo, y=bdaHi, z=pageCapacity, w=flags (bit0=voxelSharc, bit1=stgi, bit2=sunBInline, bit3=neeInline, bit4=terrainHeight)
+    uvec4 compactInfo;      // x=voxelCompactBdaLo, y=voxelCompactBdaHi, z=width, w=height
+    uvec4 sunBCompactInfo;  // x=sunBInputBdaLo, y=sunBInputBdaHi, z=neeInputBdaLo, w=neeInputBdaHi
+    uvec4 terrainHeightInfo;// x=thCenterXBits, y=thCenterZBits, z=0, w=0
+} megaPush;
 
 layout(binding = 2, set = 0) uniform CameraProperties
 {
@@ -44,6 +117,34 @@ layout(binding = 2, set = 0) uniform CameraProperties
 #include "rgen_bsdf_lobe_select.glsl"
 
 layout(binding = 78, set = 0, r8ui) uniform readonly uimage2D sparseActiveMaskImage;
+#if MEGA_COMPACT_WATER_MASK_EXACT_CULL
+layout(binding = 70, set = 0) uniform sampler2D waterBiomeMaskMap;
+#endif
+#if MEGA_COMPACT_TERRAIN_HEIGHT_CULL
+layout(set = 1, binding = 0) uniform sampler2D megaTerrainHeightMap;
+
+// 5-tap conservative min height from 128x128 (±256 blocks, 4m/texel) roof height field.
+// Taking min(center, ±4m X, ±4m Z) guarantees outdoor sidewalks/eaves right next to a tall
+// building see ground height (never falsely treated as under-roof), and land/building waterHit
+// checks only cull when all 5 taps around waterHitXZ are strictly above waterY + 2.0.
+float sampleMinTerrainHeight5Tap(vec2 worldXZ, vec2 thCenterXZ, out bool valid)
+{
+    const vec2 uv = (worldXZ - thCenterXZ) * (1.0 / 512.0) + 0.5;
+    if(any(lessThan(uv, vec2(0.02))) || any(greaterThan(uv, vec2(0.98))))
+    {
+        valid = false;
+        return -1.0e30;
+    }
+    const float stepUv = 1.0 / 128.0;
+    float h = textureLod(megaTerrainHeightMap, uv, 0.0).r;
+    h = min(h, textureLod(megaTerrainHeightMap, uv + vec2(stepUv, 0.0), 0.0).r);
+    h = min(h, textureLod(megaTerrainHeightMap, uv - vec2(stepUv, 0.0), 0.0).r);
+    h = min(h, textureLod(megaTerrainHeightMap, uv + vec2(0.0, stepUv), 0.0).r);
+    h = min(h, textureLod(megaTerrainHeightMap, uv - vec2(0.0, stepUv), 0.0).r);
+    valid = (h > -1.0e10);
+    return h;
+}
+#endif
 
 struct PTLandingRecord
 {
@@ -59,6 +160,9 @@ layout(std430, binding = 88, set = 0) buffer PTLandingSSBO
 };
 
 layout(binding = 89, set = 0, rgba16f) uniform image2D k2DirectImage;
+#if MEGA_COMPACT_STGI_THIN_OPT
+layout(binding = 92, set = 0, rgba16f) uniform writeonly image2D k2GiTraceImage;
+#endif
 #if MEGA_COMPACT_SUNB_BACKFACE_CULL
 layout(binding = 107, set = 0, rgba16f) uniform writeonly image2D nrdDiffuseColorImage;
 layout(binding = 108, set = 0, rgba16f) uniform writeonly image2D nrdSpecularColorImage;
@@ -145,8 +249,6 @@ layout(std430, binding = 27, set = 0) buffer VPTDirectHistoryBuffer1Compact
 #endif
 #endif
 
-const float SOLAR_LATITUDE_35_SIN = 0.57357643635;
-const float SOLAR_LATITUDE_35_COS = 0.81915204429;
 
 vec3 ptOctDecode(vec2 e)
 {
@@ -196,8 +298,8 @@ vec3 getTimeDrivenSunDirection3D()
     const float dayAngle = fract(cam.historyParams.w) * TWO_PI;
     return vec3(
         cos(dayAngle),
-        SOLAR_LATITUDE_35_COS * sin(dayAngle),
-        SOLAR_LATITUDE_35_SIN * sin(dayAngle)
+        SOLAR_LATITUDE_COS * sin(dayAngle),
+        SOLAR_LATITUDE_SIN * sin(dayAngle)
     );
 }
 
@@ -443,6 +545,295 @@ bool vliVoxelSunReachableMega(vec3 hitPos, vec3 hitNormal, vec3 sunDir)
     }
     return true;
 }
+#if MEGA_COMPACT_NEE_DIST_THIN_OPT
+bool vptNeeDistThinnedOut(ivec2 pixelCoord, float primaryHitDistance, uint frameCount)
+{
+    if(primaryHitDistance <= 32.0)
+    {
+        return false;
+    }
+    const uint parity = uint(pixelCoord.x) * 3u + uint(pixelCoord.y) * 5u + frameCount;
+    if(primaryHitDistance > 64.0)
+    {
+        return (parity & 3u) != 0u;
+    }
+    return (parity & 1u) != 0u;
+}
+#endif
+
+#if MEGA_COMPACT_SUNB_UMBRA_CULL_OPT
+const uint VLI_SOLID_BITMASK_WORDS = 130u;
+
+vec3 vptGeoFaceNormalMega(vec3 hitPos, vec3 rayDirection)
+{
+    const vec3 direction = normalize(rayDirection);
+    const ivec3 blockOutside = ivec3(floor(hitPos - direction * 1.0e-3));
+    const ivec3 blockInside = ivec3(floor(hitPos + direction * 1.0e-3));
+    const ivec3 delta = blockInside - blockOutside;
+    const int crossCount = int(delta.x != 0) + int(delta.y != 0) + int(delta.z != 0);
+    if(crossCount == 0)
+    {
+        return vec3(0.0);
+    }
+    if(crossCount == 1)
+    {
+        if(delta.x != 0) return vec3(delta.x > 0 ? -1.0 : 1.0, 0.0, 0.0);
+        if(delta.y != 0) return vec3(0.0, delta.y > 0 ? -1.0 : 1.0, 0.0);
+        return vec3(0.0, 0.0, delta.z > 0 ? -1.0 : 1.0);
+    }
+    const vec3 f = fract(hitPos);
+    const vec3 dPlane = min(f, vec3(1.0) - f);
+    if(delta.x != 0 && (delta.y == 0 || dPlane.x <= dPlane.y) && (delta.z == 0 || dPlane.x <= dPlane.z))
+    {
+        return vec3(delta.x > 0 ? -1.0 : 1.0, 0.0, 0.0);
+    }
+    if(delta.y != 0 && (delta.z == 0 || dPlane.y <= dPlane.z))
+    {
+        return vec3(0.0, delta.y > 0 ? -1.0 : 1.0, 0.0);
+    }
+    return vec3(0.0, 0.0, delta.z > 0 ? -1.0 : 1.0);
+}
+
+bool sampleSolidBitmaskCachedMega(
+    SolidBitmaskRef bm,
+    uint pageCap,
+    ivec3 block,
+    inout ivec3 cachedSec,
+    inout uint cachedPage,
+    inout bool cachedValid)
+{
+    const ivec3 sec = block >> 4;
+    if(any(notEqual(sec, cachedSec)))
+    {
+        cachedSec = sec;
+        cachedValid = vliLookupSectionPageMega(sec, cachedPage) && (cachedPage < pageCap);
+    }
+    if(!cachedValid)
+    {
+        return false;
+    }
+    const ivec3 local = block & 15;
+    const uint idx = uint(local.x) + 16u * (uint(local.z) + 16u * uint(local.y));
+    const uint w = bm.words[cachedPage * VLI_SOLID_BITMASK_WORDS + (idx >> 5u)];
+    return (w & (1u << (idx & 31u))) != 0u;
+}
+
+bool isConservativeSunUmbraMega(
+    vec3 exactHitPos,
+    vec3 rayDirWorld,
+    vec3 hitNormal,
+    vec3 sunDir)
+{
+    const uint pageCap = megaPush.solidBitmaskInfo.z;
+    const uint64_t bda = uint64_t(megaPush.solidBitmaskInfo.x) |
+                         (uint64_t(megaPush.solidBitmaskInfo.y) << 32u);
+    if(pageCap == 0u || bda == 0ul)
+    {
+        return false;
+    }
+    SolidBitmaskRef bm = SolidBitmaskRef(bda);
+
+    const vec3 safeSun = normalize(sunDir);
+    const vec3 geoFace = vptGeoFaceNormalMega(exactHitPos, rayDirWorld);
+    const vec3 safeGeoN = (dot(geoFace, geoFace) > 0.25) ? geoFace : hitNormal;
+    const vec3 origin = exactHitPos + safeGeoN * 0.05;
+
+    const float solarSlope = tan(radians(0.5 * clamp(cam.skyParams0.z, 0.10, 2.0)));
+    const float tMin = 2.0;
+    const float tMax = 48.0;
+
+    const ivec3 stepDir = ivec3(
+        safeSun.x >= 0.0 ? 1 : -1,
+        safeSun.y >= 0.0 ? 1 : -1,
+        safeSun.z >= 0.0 ? 1 : -1);
+    const vec3 invAbsDir = vec3(
+        abs(safeSun.x) > 1.0e-5 ? (1.0 / abs(safeSun.x)) : 1.0e9,
+        abs(safeSun.y) > 1.0e-5 ? (1.0 / abs(safeSun.y)) : 1.0e9,
+        abs(safeSun.z) > 1.0e-5 ? (1.0 / abs(safeSun.z)) : 1.0e9);
+
+    float tCur = 1.85;
+    vec3 pCur = origin + safeSun * tCur;
+    ivec3 cell = ivec3(floor(pCur));
+    vec3 nextB = vec3(
+        stepDir.x > 0 ? float(cell.x + 1) : float(cell.x),
+        stepDir.y > 0 ? float(cell.y + 1) : float(cell.y),
+        stepDir.z > 0 ? float(cell.z + 1) : float(cell.z));
+    vec3 tMaxVec = vec3(
+        abs(safeSun.x) > 1.0e-5 ? (nextB.x - origin.x) / safeSun.x : 1.0e9,
+        abs(safeSun.y) > 1.0e-5 ? (nextB.y - origin.y) / safeSun.y : 1.0e9,
+        abs(safeSun.z) > 1.0e-5 ? (nextB.z - origin.z) / safeSun.z : 1.0e9);
+
+    ivec3 cachedSec = ivec3(0x7fffffff);
+    uint cachedPage = 0u;
+    bool cachedValid = false;
+    uint coarseLo = 0u;
+    uint coarseHi = 0u;
+    int faceAxis = -1;
+
+    for(int step = 0; step < 32; ++step)
+    {
+        if(tCur > tMax)
+        {
+            return false;
+        }
+        const ivec3 sec = cell >> 4;
+        if(any(notEqual(sec, cachedSec)))
+        {
+            cachedSec = sec;
+            cachedValid = vliLookupSectionPageMega(sec, cachedPage) && (cachedPage < pageCap);
+            if(cachedValid)
+            {
+                const uint base = cachedPage * VLI_SOLID_BITMASK_WORDS;
+                coarseLo = bm.words[base + 128u];
+                coarseHi = bm.words[base + 129u];
+            }
+        }
+        if(!cachedValid)
+        {
+            return false;
+        }
+
+        const ivec3 local = cell & 15;
+        const uint subIdx = (uint(local.x) >> 2u) +
+                            4u * ((uint(local.z) >> 2u) + 4u * (uint(local.y) >> 2u));
+        const bool subNonEmpty = (subIdx < 32u)
+            ? ((coarseLo & (1u << subIdx)) != 0u)
+            : ((coarseHi & (1u << (subIdx - 32u))) != 0u);
+
+        if(!subNonEmpty)
+        {
+            // Hierarchical 4x4x4 empty sub-block jump (0 memory reads)
+            const ivec3 subMin = cell & (~3);
+            const vec3 subExit = vec3(
+                stepDir.x > 0 ? float(subMin.x + 4) : float(subMin.x),
+                stepDir.y > 0 ? float(subMin.y + 4) : float(subMin.y),
+                stepDir.z > 0 ? float(subMin.z + 4) : float(subMin.z));
+            const vec3 tSub = vec3(
+                abs(safeSun.x) > 1.0e-5 ? (subExit.x - origin.x) / safeSun.x : 1.0e9,
+                abs(safeSun.y) > 1.0e-5 ? (subExit.y - origin.y) / safeSun.y : 1.0e9,
+                abs(safeSun.z) > 1.0e-5 ? (subExit.z - origin.z) / safeSun.z : 1.0e9);
+            const bool jumpX = (tSub.x <= tSub.y) && (tSub.x <= tSub.z);
+            const bool jumpY = !jumpX && (tSub.y <= tSub.z);
+            faceAxis = jumpX ? 0 : (jumpY ? 1 : 2);
+            const float tJump = jumpX ? tSub.x : (jumpY ? tSub.y : tSub.z);
+            if(tJump > tMax)
+            {
+                return false;
+            }
+            tCur = max(tJump, tCur);
+            cell = ivec3(floor(origin + safeSun * (tCur + 1.0e-4)));
+            nextB = vec3(
+                stepDir.x > 0 ? float(cell.x + 1) : float(cell.x),
+                stepDir.y > 0 ? float(cell.y + 1) : float(cell.y),
+                stepDir.z > 0 ? float(cell.z + 1) : float(cell.z));
+            tMaxVec = vec3(
+                abs(safeSun.x) > 1.0e-5 ? (nextB.x - origin.x) / safeSun.x : 1.0e9,
+                abs(safeSun.y) > 1.0e-5 ? (nextB.y - origin.y) / safeSun.y : 1.0e9,
+                abs(safeSun.z) > 1.0e-5 ? (nextB.z - origin.z) / safeSun.z : 1.0e9);
+            continue;
+        }
+
+        if(tCur >= tMin && faceAxis >= 0)
+        {
+            const uint idx = uint(local.x) + 16u * (uint(local.z) + 16u * uint(local.y));
+            const uint w = bm.words[cachedPage * VLI_SOLID_BITMASK_WORDS + (idx >> 5u)];
+            if((w & (1u << (idx & 31u))) != 0u)
+            {
+                // Exact entry-plane integer rectangle coverage proof:
+                // Every ray in the solar disk cone (+0.15m position tolerance) crosses the
+                // entry plane inside [pU - rPlane, pU + rPlane] x [pV - rPlane, pV + rPlane].
+                const float axisCos = (faceAxis == 0)
+                    ? abs(safeSun.x)
+                    : ((faceAxis == 1) ? abs(safeSun.y) : abs(safeSun.z));
+                if(axisCos < 0.28)
+                {
+                    return false;
+                }
+                const float rPlane = (tCur * solarSlope + 0.15) / axisCos;
+                if(rPlane > 0.85)
+                {
+                    return false;
+                }
+                const vec3 pHit = origin + safeSun * tCur;
+                if(faceAxis == 0)
+                {
+                    const int u0 = int(floor(pHit.y - rPlane));
+                    const int u1 = int(floor(pHit.y + rPlane));
+                    const int v0 = int(floor(pHit.z - rPlane));
+                    const int v1 = int(floor(pHit.z + rPlane));
+                    for(int dv = v0; dv <= v1; ++dv)
+                    {
+                        for(int du = u0; du <= u1; ++du)
+                        {
+                            if(!sampleSolidBitmaskCachedMega(bm, pageCap, ivec3(cell.x, du, dv), cachedSec, cachedPage, cachedValid))
+                                return false;
+                        }
+                    }
+                    return true;
+                }
+                else if(faceAxis == 1)
+                {
+                    const int u0 = int(floor(pHit.x - rPlane));
+                    const int u1 = int(floor(pHit.x + rPlane));
+                    const int v0 = int(floor(pHit.z - rPlane));
+                    const int v1 = int(floor(pHit.z + rPlane));
+                    for(int dv = v0; dv <= v1; ++dv)
+                    {
+                        for(int du = u0; du <= u1; ++du)
+                        {
+                            if(!sampleSolidBitmaskCachedMega(bm, pageCap, ivec3(du, cell.y, dv), cachedSec, cachedPage, cachedValid))
+                                return false;
+                        }
+                    }
+                    return true;
+                }
+                else
+                {
+                    const int u0 = int(floor(pHit.x - rPlane));
+                    const int u1 = int(floor(pHit.x + rPlane));
+                    const int v0 = int(floor(pHit.y - rPlane));
+                    const int v1 = int(floor(pHit.y + rPlane));
+                    for(int dv = v0; dv <= v1; ++dv)
+                    {
+                        for(int du = u0; du <= u1; ++du)
+                        {
+                            if(!sampleSolidBitmaskCachedMega(bm, pageCap, ivec3(du, dv, cell.z), cachedSec, cachedPage, cachedValid))
+                                return false;
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+
+        const bool takeX = (tMaxVec.x <= tMaxVec.y) && (tMaxVec.x <= tMaxVec.z);
+        const bool takeY = !takeX && (tMaxVec.y <= tMaxVec.z);
+        faceAxis = takeX ? 0 : (takeY ? 1 : 2);
+        tCur = takeX ? tMaxVec.x : (takeY ? tMaxVec.y : tMaxVec.z);
+        const bvec3 adv = bvec3(takeX, takeY, !(takeX || takeY));
+        cell = mix(cell, cell + stepDir, adv);
+        tMaxVec = mix(tMaxVec, tMaxVec + invAbsDir, adv);
+    }
+    return false;
+}
+#endif
+
+#if MEGA_COMPACT_STGI_THIN_OPT
+bool vptGiThinnedOut(ivec2 pixelCoord, float primaryHitDistance, uint frameCount)
+{
+    if(primaryHitDistance <= 4.0)
+    {
+        return false;
+    }
+    const uint p = uint(pixelCoord.x) * 3u + uint(pixelCoord.y) * 5u + frameCount;
+    if(primaryHitDistance > 16.0)
+    {
+        return (p & 3u) != 0u;
+    }
+    return (p & 1u) != 0u;
+}
+#endif
+
 void main()
 {
     findAperture();
@@ -453,14 +844,25 @@ void main()
         s_wgCount3 = 0u;
         s_wgCount4 = 0u;
         s_wgCount5 = 0u;
+#if MEGA_COMPACT_VOXEL_SHARC_GI_OPT
+        s_wgCount6 = 0u;
+#endif
         s_wgSkyMiss = 0u;
         s_wgGlassWater = 0u;
         s_wgSunlit = 0u;
+        s_wgGlWSun = 0u;
+        s_wgGlLvl0 = 0u;
         s_wgSunProbeClaim0 = 0u;
         s_wgSunProbeClaim1 = 0u;
         s_wgSunProbeClaim2 = 0u;
         s_wgSunProbeClaim3 = 0u;
     }
+#if MEGA_COMPACT_SUNB_UMBRA_CULL_OPT
+    if(gl_LocalInvocationIndex < 16u)
+    {
+        s_wgUmbraTileState[gl_LocalInvocationIndex] = 0u;
+    }
+#endif
     barrier();
 
     const uint mode1 = k2iCompact.headers[1].mode;
@@ -478,13 +880,25 @@ void main()
     bool active3 = false;
     bool active4 = false;
     bool active5 = false;
+    bool active6 = false;
+    bool thinnedActiveGi = false;
     bool visSkyMiss = false;
     bool visGlassWater = false;
     bool visSunlit = false;
+    bool glWSunOnly = false;
+    bool glLvl0Only = false;
     bool visSunProbeCand = false;
     float visSunProbeDist = 0.0;
     vec3 visSunProbeNormal = vec3(0.0, 1.0, 0.0);
     vec3 visSunProbeDir = vec3(0.0, 1.0, 0.0);
+#if MEGA_COMPACT_SUNB_UMBRA_CULL_OPT
+    bool umbraEligible = false;
+    bool umbraNeedSssCheck = false;
+    vec3 umbraExactHitPos = vec3(0.0);
+    vec3 umbraRayDir = vec3(0.0, 0.0, -1.0);
+    vec3 umbraHitNormal = vec3(0.0, 1.0, 0.0);
+    vec3 umbraSunDir = vec3(0.0, 1.0, 0.0);
+#endif
 
     if(inBounds)
     {
@@ -566,6 +980,17 @@ void main()
                                 : ((mode2 == 1u)
                                     ? (maskBitActive || (cam.sparseParams.x >= 0.5 && cam.sparseParams.z > 0.5))
                                     : true);
+#if MEGA_COMPACT_NEE_DIST_THIN_OPT
+                            if(active2 &&
+                               mode2 == 3u &&
+                               cam.sparseParams.x >= 1.5 &&
+                               cam.sparseParams.z > 0.5 &&
+                               !isGlassHandoff &&
+                               vptNeeDistThinnedOut(pixelCoord, primaryHitDistance, cam.frameCount))
+                            {
+                                active2 = false;
+                            }
+#endif
                         }
 
                         vec3 hitPosWorld = cam.viewInverse[3].xyz;
@@ -703,9 +1128,26 @@ void main()
                         bool halfSample = false;
                         bool quarterSample = false;
                         bool wetPossible = false;
+                        bool realWetPossible = false;
+                        bool rainCanReach = false;
+                        int actualGlossyLevel = 3;
 
                         const vec3 hitNormal = ptOctDecode(unpackSnorm2x16(mr.b.x));
                         const float rainStrength = overworldRainStrength();
+                        rainCanReach = (rainStrength > 0.01);
+#if MEGA_COMPACT_TERRAIN_HEIGHT_CULL
+                        const bool terrainHeightCullOn = ((megaPush.solidBitmaskInfo.w & 16u) != 0u);
+                        const vec2 thCenterXZ = vec2(
+                            uintBitsToFloat(megaPush.terrainHeightInfo.x),
+                            uintBitsToFloat(megaPush.terrainHeightInfo.y));
+                        if(rainCanReach && hitNormal.y < -0.5)
+                        {
+                            rainCanReach = false;
+                        }
+#else
+                        const bool terrainHeightCullOn = false;
+                        const vec2 thCenterXZ = vec2(0.0);
+#endif
                         const vec3 sunDir = getTimeDrivenSunDirection3D();
                         const vec3 directCelestialDir = (sunDir.y > 0.01) ? sunDir : -sunDir;
                         if(abs(cam.weatherParams.z - 1.0) < 0.25 &&
@@ -753,7 +1195,8 @@ void main()
 
                             float hitPosY = hitPosWorld.y;
                             bool hitPosYComputed = hitPosComputed;
-                            if(!hitPosYComputed && (needWaterSunCand || needShorelineCheck))
+                            const bool needRainHeightCheck = rainCanReach && terrainHeightCullOn;
+                            if(!hitPosYComputed && (needWaterSunCand || needShorelineCheck || needRainHeightCheck))
                             {
                                 if(isGlassHandoff)
                                 {
@@ -777,12 +1220,60 @@ void main()
                                 hitPosY = hitPosWorld.y;
                                 hitPosYComputed = true;
                             }
+#if MEGA_COMPACT_TERRAIN_HEIGHT_CULL
+                            if(needRainHeightCheck && hitPosYComputed)
+                            {
+                                bool roofValid = false;
+                                const float minRoofY =
+                                    sampleMinTerrainHeight5Tap(hitPosWorld.xz, thCenterXZ, roofValid);
+                                if(roofValid && hitPosY < minRoofY - 2.0)
+                                {
+                                    rainCanReach = false;
+                                }
+                            }
+#endif
 
                             needWaterSun =
                                 needWaterSunCand &&
                                 hitPosYComputed &&
                                 (hitPosY > waterY - 0.5) &&
                                 ((hitPosY - waterY) <= 64.0 * sunDir.y + 1.5);
+#if MEGA_COMPACT_WATER_MASK_EXACT_CULL
+                            if(needWaterSun && cam.glassCausticParams.w > 0.5)
+                            {
+                                const float tWaterPlane =
+                                    max((hitPosWorld.y - waterY) / max(sunDir.y, 0.02), 0.0);
+                                const vec2 waterHitXZ = hitPosWorld.xz + sunDir.xz * tWaterPlane;
+                                const vec2 wMaskUv =
+                                    (waterHitXZ - cam.glassCausticParams.xy) * cam.glassCausticParams.z;
+                                if(all(greaterThan(wMaskUv, vec2(0.05))) &&
+                                   all(lessThan(wMaskUv, vec2(0.95))))
+                                {
+                                    const float wStep = cam.glassCausticParams.z * 2.0;
+                                    float wMax = textureLod(waterBiomeMaskMap, wMaskUv, 0.0).a;
+                                    wMax = max(wMax, textureLod(waterBiomeMaskMap, wMaskUv + vec2(wStep, 0.0), 0.0).a);
+                                    wMax = max(wMax, textureLod(waterBiomeMaskMap, wMaskUv - vec2(wStep, 0.0), 0.0).a);
+                                    wMax = max(wMax, textureLod(waterBiomeMaskMap, wMaskUv + vec2(0.0, wStep), 0.0).a);
+                                    wMax = max(wMax, textureLod(waterBiomeMaskMap, wMaskUv - vec2(0.0, wStep), 0.0).a);
+                                    if(wMax < 0.02)
+                                    {
+                                        needWaterSun = false;
+                                    }
+                                }
+#if MEGA_COMPACT_TERRAIN_HEIGHT_CULL
+                                else if(terrainHeightCullOn)
+                                {
+                                    bool wThValid = false;
+                                    const float wMinH =
+                                        sampleMinTerrainHeight5Tap(waterHitXZ, thCenterXZ, wThValid);
+                                    if(wThValid && wMinH > waterY + 2.0)
+                                    {
+                                        needWaterSun = false;
+                                    }
+                                }
+#endif
+                            }
+#endif
 
                             const bool shorelineBandPossible =
                                 needShorelineCheck &&
@@ -791,6 +1282,41 @@ void main()
                                 (hitPosY < waterY + 1.70);
                             wetPossible =
                                 (rainStrength > 0.01) || shorelineBandPossible;
+#if MEGA_COMPACT_WATER_MASK_EXACT_CULL
+                            bool realShorelinePossible = false;
+                            if(shorelineBandPossible && cam.glassCausticParams.w > 0.5)
+                            {
+                                const vec2 sMaskUv =
+                                    (hitPosWorld.xz - cam.glassCausticParams.xy) * cam.glassCausticParams.z;
+                                if(all(greaterThan(sMaskUv, vec2(0.02))) &&
+                                   all(lessThan(sMaskUv, vec2(0.98))))
+                                {
+                                    float wProx = 0.0;
+                                    if(hitNormal.y > 0.35)
+                                    {
+                                        const float stepUv = cam.glassCausticParams.z * 0.90;
+                                        float mC = textureLod(waterBiomeMaskMap, sMaskUv, 0.0).a;
+                                        float mE = textureLod(waterBiomeMaskMap, sMaskUv + vec2(stepUv, 0.0), 0.0).a;
+                                        float mW = textureLod(waterBiomeMaskMap, sMaskUv - vec2(stepUv, 0.0), 0.0).a;
+                                        float mN = textureLod(waterBiomeMaskMap, sMaskUv + vec2(0.0, stepUv), 0.0).a;
+                                        float mS = textureLod(waterBiomeMaskMap, sMaskUv - vec2(0.0, stepUv), 0.0).a;
+                                        wProx = max(mC, max(max(mE, mW), max(mN, mS)));
+                                    }
+                                    else if(abs(hitNormal.y) < 0.65)
+                                    {
+                                        const vec2 outUv =
+                                            sMaskUv + hitNormal.xz * (cam.glassCausticParams.z * 0.55);
+                                        wProx = max(
+                                            textureLod(waterBiomeMaskMap, sMaskUv, 0.0).a,
+                                            textureLod(waterBiomeMaskMap, outUv, 0.0).a);
+                                    }
+                                    realShorelinePossible = (wProx > 0.12);
+                                }
+                            }
+                            realWetPossible = rainCanReach || realShorelinePossible;
+#else
+                            realWetPossible = rainCanReach || shorelineBandPossible;
+#endif
 
                             if(needGlossyBase)
                             {
@@ -814,12 +1340,28 @@ void main()
                                     dryRoughness,
                                     pbr2Strength);
                                 glossyCandidate = (glossySampleLevel < 3);
+#if MEGA_COMPACT_WATER_MASK_EXACT_CULL
+                                actualGlossyLevel = (realWetPossible == wetPossible)
+                                    ? glossySampleLevel
+                                    : orionComputeGlossySampleLevel(
+                                          primaryHitDistance,
+                                          tierScale,
+                                          glossyFullResDist,
+                                          cam.giHalfParams.w > 0.5f,
+                                          realWetPossible,
+                                          f0MetalCode,
+                                          dryRoughness,
+                                          pbr2Strength);
+#else
+                                actualGlossyLevel = glossySampleLevel;
+#endif
                             }
                         }
 
 #if MEGA_COMPACT_SUNB_BACKFACE_CULL
                         // Backlit opaque voxels can still transmit light without a LabPBR map.
-                        // Both skip paths must consult the same material and distance tests.
+                        // Only active pixels need the backface SSS exception. SunB
+                        // now masks all solar terms, including independent sky fill.
                         const bool skipSparseSun = mode1 == 2u && !maskBitActive &&
                             cam.sparseParams.y > 0.0 && cam.sparseParams.y < 100.0;
                         const bool skipBackfaceSun =
@@ -828,14 +1370,16 @@ void main()
                            hitClass == 0u &&
                            abs(cam.weatherParams.z - 1.0) < 0.25 &&
                            sunDir.y > 0.04 &&
-                           rainStrength <= 0.01 &&
-                           !wetPossible &&
+                           !rainCanReach &&
+                           !realWetPossible &&
                            cam.waterSimState.w == 0u &&
                            primaryHitDistance < 160.0 * tierScale &&
                            (mr.a.y & ((1u << 16u) | (1u << 18u) | (1u << 20u))) == 0u &&
                            !(((mr.a.y & (1u << 23u)) != 0u) && (((mr.a.y >> 24u) & 0xFFu) >= 65u)) &&
                            dot(hitNormal, sunDir) <= -0.02;
-                        if(active1 && rainStrength <= 0.01 && (skipSparseSun || skipBackfaceSun))
+                        if(skipSparseSun && !rainCanReach)
+                            active1 = false;
+                        if(active1 && skipBackfaceSun)
                         {
                             bool canCullSunB = false;
                             const bool isFoliage = (mr.a.y & (1u << 18u)) != 0u;
@@ -888,6 +1432,45 @@ void main()
                                 imageStore(nrdSpecularColorImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
                             }
                         }
+#if MEGA_COMPACT_SUNB_UMBRA_CULL_OPT
+                        else if(active1 &&
+                                !isGlassHandoff &&
+                                mode3 != 0u &&
+                                hitClass == 0u &&
+                                abs(cam.weatherParams.z - 1.0) < 0.25 &&
+                                sunDir.y > 0.04 &&
+                                rainStrength <= 0.01 &&
+                                !wetPossible &&
+                                cam.waterSimState.w == 0u &&
+                                primaryHitDistance < 160.0 * tierScale &&
+                                (mr.a.y & ((1u << 16u) | (1u << 18u) | (1u << 20u) | (1u << 13u))) == 0u &&
+                                !(((mr.a.y & (1u << 23u)) != 0u) && (((mr.a.y >> 24u) & 0xFFu) >= 65u)) &&
+                                dot(hitNormal, sunDir) > -0.02)
+                        {
+                            const uint rawAlphaByteU = (mr.b.w >> 16u) & 0xFFu;
+                            const bool skinPossibleU = (rawAlphaByteU > 152u && rawAlphaByteU < 236u);
+                            if(!skinPossibleU || primaryHitDistance >= 40.0 || f0MetalCode >= 230)
+                            {
+                                const vec2 jitterU = cam.cloudLightParams.xy;
+                                const vec2 inUVu = (vec2(pixelCoord) + vec2(0.5) + jitterU) / vec2(size);
+                                vec2 ndcu = inUVu * 2.0 - 1.0;
+                                ndcu.y = -ndcu.y;
+                                const vec4 targetu = cam.projInverse * vec4(ndcu.x, ndcu.y, 1.0, 1.0);
+                                const vec3 viewTargetu = abs(targetu.w) > 1.0e-6 ? (targetu.xyz / targetu.w) : targetu.xyz;
+                                const float vtLenSqu = dot(viewTargetu, viewTargetu);
+                                const vec3 rayDirViewu = vtLenSqu > 1.0e-12
+                                    ? viewTargetu * inversesqrt(vtLenSqu)
+                                    : vec3(0.0, 0.0, -1.0);
+                                const vec3 rayDirWorldu = (cam.viewInverse * vec4(rayDirViewu, 0.0)).xyz;
+                                umbraExactHitPos = cam.viewInverse[3].xyz + rayDirWorldu * primaryHitDistance;
+                                umbraRayDir = rayDirWorldu;
+                                umbraHitNormal = hitNormal;
+                                umbraSunDir = sunDir;
+                                umbraNeedSssCheck = (primaryHitDistance < 40.0) && (f0MetalCode < 230);
+                                umbraEligible = true;
+                            }
+                        }
+#endif
 #endif
 
                         const bool perfBandDisabled =
@@ -948,7 +1531,19 @@ void main()
 
                         if(mode3 != 0u)
                         {
+#if MEGA_COMPACT_WATER_MASK_EXACT_CULL
+                            const bool keepGlossyExact = keepGlossy &&
+                                ((actualGlossyLevel == 0) ||
+                                 (actualGlossyLevel == 1 && halfSample) ||
+                                 (actualGlossyLevel == 2 && quarterSample));
+                            active3 = needWaterSun || keepGlossyExact;
+                            glWSunOnly = needWaterSun && !keepGlossyExact;
+                            glLvl0Only = keepGlossyExact && (actualGlossyLevel == 0);
+#else
                             active3 = needWaterSun || keepGlossy;
+                            glWSunOnly = needWaterSun && !keepGlossy;
+                            glLvl0Only = keepGlossy && (glossySampleLevel == 0);
+#endif
                             if(!active3)
                             {
                                 const float rrSpecDist = (cam.ssHybridParams.z >= 0.5f)
@@ -958,35 +1553,135 @@ void main()
                             }
                         }
                         active4 = keepDiffuseGi;
+#if MEGA_COMPACT_STGI_THIN_OPT
+                        if(active4 &&
+                           ((megaPush.solidBitmaskInfo.w & 2u) != 0u) &&
+                           !isGlassHandoff &&
+                           hitClass == 0u &&
+                           ((mr.a.y & ((1u << 16u) | (1u << 20u) | (1u << 13u))) == 0u) &&
+                           vptGiThinnedOut(pixelCoord, primaryHitDistance, cam.frameCount))
+                        {
+                            active4 = false;
+                            thinnedActiveGi = true;
+                        }
+#endif
+#if MEGA_COMPACT_VOXEL_SHARC_GI_OPT
+                        if(active4 &&
+                           ((megaPush.solidBitmaskInfo.w & 1u) != 0u) &&
+                           !isGlassHandoff &&
+                           hitClass == 0u &&
+                           primaryHitDistance > 16.0 &&
+                           ((mr.a.y & ((1u << 16u) | (1u << 20u) | (1u << 13u))) == 0u))
+                        {
+                            const float pVoxel = smoothstep(16.0, 24.0, primaryHitDistance);
+                            uint routeRng =
+                                (uint(pixelCoord.x) * 2654435761u) ^
+                                (uint(pixelCoord.y) * 2246822519u) ^
+                                (cam.frameCount * 3266489917u);
+                            const float uRoute = float(pcgHash(routeRng) >> 8u) * (1.0 / 16777216.0);
+                            if(uRoute < pVoxel)
+                            {
+                                active4 = false;
+                                active6 = true;
+                            }
+                        }
+#endif
                     }
                 }
             }
         }
     }
 
+#if MEGA_COMPACT_SUNB_UMBRA_CULL_OPT
+    // 2-Stage 4x4 Tile Pre-Check inside 16x16 WG:
+    // Stage 1: Only 1 elected active pixel per 4x4 tile probes the L2-resident 1-bit solid bitmask.
+    // Stage 2: Remaining active pixels in that 4x4 tile verify only if Stage 1 confirmed solid umbra.
+    {
+        const uint umbraTileIdx =
+            ((gl_LocalInvocationID.y >> 2u) << 2u) | (gl_LocalInvocationID.x >> 2u);
+        bool umbraSelfChecked = false;
+        bool umbraCulled = false;
+        if(umbraEligible)
+        {
+            if(atomicCompSwap(s_wgUmbraTileState[umbraTileIdx], 0u, 1u) == 0u)
+            {
+                umbraSelfChecked = true;
+                if(isConservativeSunUmbraMega(
+                       umbraExactHitPos, umbraRayDir, umbraHitNormal, umbraSunDir))
+                {
+                    atomicExchange(s_wgUmbraTileState[umbraTileIdx], 2u);
+                    if(!umbraNeedSssCheck ||
+                       vliVoxelProvablyNonSssMega(ivec3(floor(umbraExactHitPos - umbraHitNormal * 0.004))))
+                    {
+                        umbraCulled = true;
+                    }
+                }
+            }
+        }
+        barrier();
+        if(umbraEligible && !umbraSelfChecked && s_wgUmbraTileState[umbraTileIdx] == 2u)
+        {
+            if((!umbraNeedSssCheck ||
+                vliVoxelProvablyNonSssMega(ivec3(floor(umbraExactHitPos - umbraHitNormal * 0.004)))) &&
+               isConservativeSunUmbraMega(
+                   umbraExactHitPos, umbraRayDir, umbraHitNormal, umbraSunDir))
+            {
+                umbraCulled = true;
+            }
+        }
+        if(umbraCulled)
+        {
+            active1 = false;
+            if(cam.perfSerAb.w != 0u)
+            {
+                imageStore(k2DirectImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
+            }
+            imageStore(nrdDiffuseColorImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(nrdSpecularColorImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
+        }
+    }
+#endif
+
+#if MEGA_COMPACT_STGI_THIN_OPT
+    if(inBounds && ((megaPush.solidBitmaskInfo.w & 2u) != 0u) && !(active4 || active6))
+    {
+        imageStore(
+            k2GiTraceImage,
+            pixelCoord,
+            vec4(0.0, 0.0, 0.0, thinnedActiveGi ? -200.0 : -100.0));
+    }
+#endif
+
     const uvec4 ballot1 = subgroupBallot(active1);
     const uvec4 ballot2 = subgroupBallot(active2);
     const uvec4 ballot3 = subgroupBallot(active3);
     const uvec4 ballot4 = subgroupBallot(active4);
     const uvec4 ballot5 = subgroupBallot(active5);
+    const uvec4 ballot6 = subgroupBallot(active6);
     const uvec4 ballotSky = subgroupBallot(visSkyMiss);
     const uvec4 ballotGW = subgroupBallot(visGlassWater);
     const uvec4 ballotSun = subgroupBallot(visSunlit);
+    const uvec4 ballotGlWSun = subgroupBallot(glWSunOnly);
+    const uvec4 ballotGlLvl0 = subgroupBallot(glLvl0Only);
 
     uint wgSgOff1 = 0u;
     uint wgSgOff2 = 0u;
     uint wgSgOff3 = 0u;
     uint wgSgOff4 = 0u;
     uint wgSgOff5 = 0u;
+    uint wgSgOff6 = 0u;
     {
         const uint sg1 = subgroupBallotBitCount(ballot1);
         const uint sg2 = subgroupBallotBitCount(ballot2);
         const uint sg3 = subgroupBallotBitCount(ballot3);
         const uint sg4 = subgroupBallotBitCount(ballot4);
         const uint sg5 = subgroupBallotBitCount(ballot5);
+        const uint sg6 = subgroupBallotBitCount(ballot6);
         const uint sgSky = subgroupBallotBitCount(ballotSky);
         const uint sgGW = subgroupBallotBitCount(ballotGW);
         const uint sgSun = subgroupBallotBitCount(ballotSun);
+        const uint sgGlWSun = subgroupBallotBitCount(ballotGlWSun);
+        const uint sgGlLvl0 = subgroupBallotBitCount(ballotGlLvl0);
         if(subgroupElect())
         {
             if(sg1 > 0u) wgSgOff1 = atomicAdd(s_wgCount1, sg1);
@@ -994,15 +1689,21 @@ void main()
             if(sg3 > 0u) wgSgOff3 = atomicAdd(s_wgCount3, sg3);
             if(sg4 > 0u) wgSgOff4 = atomicAdd(s_wgCount4, sg4);
             if(sg5 > 0u) wgSgOff5 = atomicAdd(s_wgCount5, sg5);
+#if MEGA_COMPACT_VOXEL_SHARC_GI_OPT
+            if(sg6 > 0u) wgSgOff6 = atomicAdd(s_wgCount6, sg6);
+#endif
             if(sgSky > 0u) atomicAdd(s_wgSkyMiss, sgSky);
             if(sgGW > 0u) atomicAdd(s_wgGlassWater, sgGW);
             if(sgSun > 0u) atomicAdd(s_wgSunlit, sgSun);
+            if(sgGlWSun > 0u) atomicAdd(s_wgGlWSun, sgGlWSun);
+            if(sgGlLvl0 > 0u) atomicAdd(s_wgGlLvl0, sgGlLvl0);
         }
         wgSgOff1 = subgroupBroadcastFirst(wgSgOff1);
         wgSgOff2 = subgroupBroadcastFirst(wgSgOff2);
         wgSgOff3 = subgroupBroadcastFirst(wgSgOff3);
         wgSgOff4 = subgroupBroadcastFirst(wgSgOff4);
         wgSgOff5 = subgroupBroadcastFirst(wgSgOff5);
+        wgSgOff6 = subgroupBroadcastFirst(wgSgOff6);
     }
     barrier();
 
@@ -1039,21 +1740,57 @@ void main()
     }
     barrier();
 
+#if MEGA_COMPACT_SUNB_INLINE_COMPUTE_OPT
+    const uint64_t sunBInputBda =
+        ((megaPush.solidBitmaskInfo.w & 4u) != 0u)
+            ? (uint64_t(megaPush.sunBCompactInfo.x) | (uint64_t(megaPush.sunBCompactInfo.y) << 32u))
+            : 0ul;
+#else
+    const uint64_t sunBInputBda = 0ul;
+#endif
     if(gl_LocalInvocationIndex == 0u && s_wgCount1 > 0u)
     {
-        s_wgBase1 = atomicAdd(k2iCompact.headers[1].activeCount, s_wgCount1);
-        const uint compactH = max(k2iCompact.headers[1].height, 1u);
-        const uint end1 = s_wgBase1 + s_wgCount1;
-        const uint cols1 = (compactH == 1u) ? end1 : ((end1 + compactH - 1u) / compactH);
-        atomicMax(k2iCompact.headers[1].width, cols1);
+        if(sunBInputBda != 0ul)
+        {
+            VoxelCompactOutRef sOut = VoxelCompactOutRef(sunBInputBda);
+            s_wgBase1 = atomicAdd(sOut.activeCount, s_wgCount1);
+            const uint end1 = s_wgBase1 + s_wgCount1;
+            atomicMax(sOut.dispatchX, (end1 + 63u) >> 6u);
+        }
+        else
+        {
+            s_wgBase1 = atomicAdd(k2iCompact.headers[1].activeCount, s_wgCount1);
+            const uint compactH = max(k2iCompact.headers[1].height, 1u);
+            const uint end1 = s_wgBase1 + s_wgCount1;
+            const uint cols1 = (compactH == 1u) ? end1 : ((end1 + compactH - 1u) / compactH);
+            atomicMax(k2iCompact.headers[1].width, cols1);
+        }
     }
+#if MEGA_COMPACT_NEE_INLINE_COMPUTE_OPT
+    const uint64_t neeInputBda =
+        ((megaPush.solidBitmaskInfo.w & 8u) != 0u)
+            ? (uint64_t(megaPush.sunBCompactInfo.z) | (uint64_t(megaPush.sunBCompactInfo.w) << 32u))
+            : 0ul;
+#else
+    const uint64_t neeInputBda = 0ul;
+#endif
     if(gl_LocalInvocationIndex == 1u && s_wgCount2 > 0u)
     {
-        s_wgBase2 = atomicAdd(k2iCompact.headers[2].activeCount, s_wgCount2);
-        const uint compactH = max(k2iCompact.headers[2].height, 1u);
-        const uint end2 = s_wgBase2 + s_wgCount2;
-        const uint cols2 = (compactH == 1u) ? end2 : ((end2 + compactH - 1u) / compactH);
-        atomicMax(k2iCompact.headers[2].width, cols2);
+        if(neeInputBda != 0ul)
+        {
+            VoxelCompactOutRef nOut = VoxelCompactOutRef(neeInputBda);
+            s_wgBase2 = atomicAdd(nOut.activeCount, s_wgCount2);
+            const uint end2 = s_wgBase2 + s_wgCount2;
+            atomicMax(nOut.dispatchX, (end2 + 63u) >> 6u);
+        }
+        else
+        {
+            s_wgBase2 = atomicAdd(k2iCompact.headers[2].activeCount, s_wgCount2);
+            const uint compactH = max(k2iCompact.headers[2].height, 1u);
+            const uint end2 = s_wgBase2 + s_wgCount2;
+            const uint cols2 = (compactH == 1u) ? end2 : ((end2 + compactH - 1u) / compactH);
+            atomicMax(k2iCompact.headers[2].width, cols2);
+        }
     }
     if(gl_LocalInvocationIndex == 2u && s_wgCount3 > 0u)
     {
@@ -1093,23 +1830,63 @@ void main()
     {
         atomicAdd(k2iCompact.headers[5].pad0, s_wgSunlit);
     }
+    if(gl_LocalInvocationIndex == 9u && s_wgGlWSun > 0u)
+    {
+        atomicAdd(k2iCompact.headers[5].pad1, s_wgGlWSun);
+    }
+    if(gl_LocalInvocationIndex == 10u && s_wgGlLvl0 > 0u)
+    {
+        atomicAdd(k2iCompact.headers[2].pad0, s_wgGlLvl0);
+    }
+#if MEGA_COMPACT_VOXEL_SHARC_GI_OPT
+    const uint64_t voxelCompactBda = uint64_t(megaPush.compactInfo.x) |
+                                     (uint64_t(megaPush.compactInfo.y) << 32u);
+    if(gl_LocalInvocationIndex == 8u && s_wgCount6 > 0u && voxelCompactBda != 0ul)
+    {
+        VoxelCompactOutRef vOut = VoxelCompactOutRef(voxelCompactBda);
+        s_wgBase6 = atomicAdd(vOut.activeCount, s_wgCount6);
+        const uint end6 = s_wgBase6 + s_wgCount6;
+        atomicMax(vOut.dispatchX, (end6 + 63u) >> 6u);
+    }
+    if((s_wgCount1 | s_wgCount2 | s_wgCount3 | s_wgCount4 | s_wgCount5 | s_wgCount6) == 0u)
+        return;
+#else
     // Preserve visibility counters above even for tiles without trace work.
     // All five counts are stable since the post-ballot workgroup barrier.
     if((s_wgCount1 | s_wgCount2 | s_wgCount3 | s_wgCount4 | s_wgCount5) == 0u)
         return;
+#endif
     barrier();
 
     const uint packedCoord =
         (uint(pixelCoord.x) & 0xFFFFu) | ((uint(pixelCoord.y) & 0xFFFFu) << 16u);
     if(active1)
     {
-        const uint slot = k2iCompact.headers[1].baseElemOffset + s_wgBase1 + wgSgOff1 + subgroupBallotExclusiveBitCount(ballot1);
-        k2iCompact.activeCoords[slot] = packedCoord;
+        if(sunBInputBda != 0ul)
+        {
+            VoxelCompactOutRef sOut = VoxelCompactOutRef(sunBInputBda);
+            const uint slot = s_wgBase1 + wgSgOff1 + subgroupBallotExclusiveBitCount(ballot1);
+            sOut.coords[slot] = packedCoord;
+        }
+        else
+        {
+            const uint slot = k2iCompact.headers[1].baseElemOffset + s_wgBase1 + wgSgOff1 + subgroupBallotExclusiveBitCount(ballot1);
+            k2iCompact.activeCoords[slot] = packedCoord;
+        }
     }
     if(active2)
     {
-        const uint slot = k2iCompact.headers[2].baseElemOffset + s_wgBase2 + wgSgOff2 + subgroupBallotExclusiveBitCount(ballot2);
-        k2iCompact.activeCoords[slot] = packedCoord;
+        if(neeInputBda != 0ul)
+        {
+            VoxelCompactOutRef nOut = VoxelCompactOutRef(neeInputBda);
+            const uint slot = s_wgBase2 + wgSgOff2 + subgroupBallotExclusiveBitCount(ballot2);
+            nOut.coords[slot] = packedCoord;
+        }
+        else
+        {
+            const uint slot = k2iCompact.headers[2].baseElemOffset + s_wgBase2 + wgSgOff2 + subgroupBallotExclusiveBitCount(ballot2);
+            k2iCompact.activeCoords[slot] = packedCoord;
+        }
     }
     if(active3)
     {
@@ -1126,4 +1903,12 @@ void main()
         const uint slot = k2iCompact.headers[5].baseElemOffset + s_wgBase5 + wgSgOff5 + subgroupBallotExclusiveBitCount(ballot5);
         k2iCompact.activeCoords[slot] = packedCoord;
     }
+#if MEGA_COMPACT_VOXEL_SHARC_GI_OPT
+    if(active6 && voxelCompactBda != 0ul)
+    {
+        VoxelCompactOutRef vOut = VoxelCompactOutRef(voxelCompactBda);
+        const uint slot = s_wgBase6 + wgSgOff6 + subgroupBallotExclusiveBitCount(ballot6);
+        vOut.coords[slot] = packedCoord;
+    }
+#endif
 }

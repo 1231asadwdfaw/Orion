@@ -21,6 +21,14 @@ layout(push_constant) uniform VolRestirSpatialPush
 
 const int SPATIAL_MAX_CANDIDATES = 9;
 
+// 2026-12-20 Lossless Perf Opt: Single-pass streaming WRS over the 9 spatial
+// neighbors. Eliminates both SPIR-V Function array spills (fnArr: 2 -> 0) with
+// mathematically identical selection probabilities w_i / sum(w).
+// Rollback: -DVOL_RESTIR_SPATIAL_ZERO_SPILL=0.
+#ifndef VOL_RESTIR_SPATIAL_ZERO_SPILL
+#define VOL_RESTIR_SPATIAL_ZERO_SPILL 1
+#endif
+
 void main()
 {
     ivec3 restirCoord = ivec3(gl_GlobalInvocationID);
@@ -31,6 +39,66 @@ void main()
         return;
     }
 
+#if VOL_RESTIR_SPATIAL_ZERO_SPILL
+    uint randomState = volRestirSeed(restirCoord,
+        cam.frameCount + uint(pc.spatialParams.w));
+    VolReservoir merged;
+    merged.lightIndex = 0u;
+    merged.flags = 0u;
+    merged.age = 0u;
+    merged.weightSum = 0.0;
+    merged.weight = 0.0;
+    merged.sampleCount = 0u;
+
+    int candidateCount = 0;
+    float weightTotal = 0.0;
+
+    for(int slot = 0; slot < SPATIAL_MAX_CANDIDATES; ++slot)
+    {
+        ivec3 offset = ivec3(0);
+        if(slot > 0)
+        {
+            const int bitIndex = slot - 1;
+            offset = ivec3(
+                ((bitIndex & 1) != 0) ? 1 : -1,
+                ((bitIndex & 2) != 0) ? 1 : -1,
+                ((bitIndex & 4) != 0) ? 1 : -1);
+        }
+
+        ivec3 sampleCoord = restirCoord + offset;
+        if(any(lessThan(sampleCoord, ivec3(0))) ||
+           any(greaterThanEqual(sampleCoord, restirSize)))
+        {
+            continue;
+        }
+
+        VolReservoir reservoir = volRestirUnpack(
+            imageLoad(volReservoirIn, sampleCoord));
+
+        if(reservoir.sampleCount == 0u || reservoir.lightIndex == 0u)
+        {
+            continue;
+        }
+
+        float weight = max(reservoir.weightSum, 0.0);
+        weightTotal += weight;
+        if(candidateCount == 0 || (weight > 0.0 && volRestirRand(randomState) * weightTotal <= weight))
+        {
+            merged = reservoir;
+        }
+        ++candidateCount;
+    }
+
+    if(candidateCount == 0 || weightTotal <= 1.0e-6)
+    {
+        imageStore(volReservoirOut, restirCoord, uvec4(0u, 0u, 0u, 0u));
+        return;
+    }
+
+    merged.weightSum = weightTotal;
+    merged.weight = weightTotal / float(max(merged.sampleCount, 1u));
+    imageStore(volReservoirOut, restirCoord, volRestirPack(merged));
+#else
     VolReservoir candidates[SPATIAL_MAX_CANDIDATES];
     float candidateWeight[SPATIAL_MAX_CANDIDATES];
     int candidateCount = 0;
@@ -98,4 +166,5 @@ void main()
     merged.weight = weightTotal / float(max(merged.sampleCount, 1u));
 
     imageStore(volReservoirOut, restirCoord, volRestirPack(merged));
+#endif
 }

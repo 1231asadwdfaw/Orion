@@ -367,7 +367,7 @@ uint64_t atmoMediumParamHash(const CameraUBO* ubo)
         hash = fnvFoldBytes(hash, &ubo->atmoParams0[2], sizeof(float));
         const float phase = ubo->historyParamsPadding1;
         const float angle = (phase - std::floor(phase)) * 6.28318530718f;
-        const float sunEl = 0.81915204429f * std::sin(angle);
+        const float sunEl = solarLatitudeCos() * std::sin(angle);
         const int32_t qSunEl = static_cast<int32_t>(std::lround(sunEl * 180.0f));
         const float cc = (ubo->cloudParams[7] >= 0.5f)
             ? std::clamp(ubo->cloudParams[2], 0.0f, 1.0f) : 0.0f;
@@ -428,7 +428,7 @@ bool skyLutNeedsRebuild(const CameraUBO* ubo)
     // 避免 auroraFlowSpeed/coldBiomeFactor 导致大白天每帧强制重烘天空 LUT。
     const float phase = ubo->historyParamsPadding1;
     const float angle = (phase - std::floor(phase)) * 6.28318530718f;
-    const float sunEl = 0.81915204429f * std::sin(angle);
+    const float sunEl = solarLatitudeCos() * std::sin(angle);
     const bool isOverworld = (std::fabs(ubo->weatherParams[2] - 1.0f) < 0.25f);
     const float auroraStrength = ubo->auroraParams[0] * ubo->auroraParams[1];
     const bool auroraVisible = isOverworld && (auroraStrength > 1.0e-3f) && (sunEl < 0.06f);
@@ -1049,8 +1049,133 @@ void recordSkyAtmosphere(VkCommandBuffer cmd)
     recordAerialLutInternal(cmd);
 }
 
+// End-only display-resolution pass. The original miss path remains
+// authoritative for indirect rays, transparent hits and silhouette pixels.
+namespace {
+struct EndNativePass {
+    VkDescriptorSetLayout bindings{};
+    VkDescriptorPool pool{};
+    VkDescriptorSet set{};
+    VkPipelineLayout layout{};
+    VkPipeline pipeline{};
+    VkImageView target{}, marker{}, atlas{};
+    VkSampler sampler{};
+    VkBuffer camera{};
+    bool failed{};
+};
+EndNativePass endNative;
+
+void destroyEndNative() {
+    auto& p=endNative;
+    if(p.pipeline) vkDestroyPipeline(g_device,p.pipeline,nullptr);
+    if(p.layout) vkDestroyPipelineLayout(g_device,p.layout,nullptr);
+    if(p.pool) vkDestroyDescriptorPool(g_device,p.pool,nullptr);
+    if(p.bindings) vkDestroyDescriptorSetLayout(g_device,p.bindings,nullptr);
+    p={};
+}
+
+void createEndNative() {
+    auto& p=endNative;
+    VkDescriptorSetLayoutBinding entries[]={
+        {0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
+        {1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
+        {2,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
+        {3,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}
+    };
+    VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    setInfo.bindingCount=4;
+    setInfo.pBindings=entries;
+    check(vkCreateDescriptorSetLayout(g_device,&setInfo,nullptr,&p.bindings),"End sky layout");
+    VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,2}};
+    VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pool.maxSets=1;
+    pool.poolSizeCount=3;
+    pool.pPoolSizes=sizes;
+    check(vkCreateDescriptorPool(g_device,&pool,nullptr,&p.pool),"End sky pool");
+    VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    alloc.descriptorPool=p.pool;
+    alloc.descriptorSetCount=1;
+    alloc.pSetLayouts=&p.bindings;
+    check(vkAllocateDescriptorSets(g_device,&alloc,&p.set),"End sky set");
+    VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layout.setLayoutCount=1;
+    layout.pSetLayouts=&p.bindings;
+    check(vkCreatePipelineLayout(g_device,&layout,nullptr,&p.layout),"End sky pipeline layout");
+    auto shader=createShaderModule(g_device,loadSpv("shaders/end_native.comp.spv"));
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.layout=p.layout;
+    ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module=shader;
+    ci.stage.pName="main";
+    auto result=vkCreateComputePipelines(g_device,getSharedPipelineCache(),1,&ci,nullptr,&p.pipeline);
+    vkDestroyShaderModule(g_device,shader,nullptr);
+    check(result,"End sky compute");
+}
+}
+
+void recordEndNativeSky(VkCommandBuffer cmd) {
+    auto& p=endNative;
+    if(std::fabs(g_cameraUboHost.weatherParams[2]-3.f)>=.25f || p.failed ||
+       !g_cameraUboBuffer || !g_endSkyAtlasView || !g_endSkyAtlasSampler ||
+       !g_hitOffsetView || !g_dlssOutputView || g_dlssOutputLayout!=VK_IMAGE_LAYOUT_GENERAL ||
+       g_hitOffsetWidth!=g_rtOutputWidth || g_hitOffsetHeight!=g_rtOutputHeight) return;
+    if(!p.pipeline) {
+        try { createEndNative(); }
+        catch(...) {
+            destroyEndNative();
+            p.failed=true;
+            RTLog("[END NATIVE] initialization failed, using RT sky");
+            return;
+        }
+    }
+    if(p.target!=g_dlssOutputView || p.marker!=g_hitOffsetView ||
+       p.atlas!=g_endSkyAtlasView || p.sampler!=g_endSkyAtlasSampler || p.camera!=g_cameraUboBuffer) {
+        // Only on resource replacement. Never rewrite a live set each frame.
+        if(p.target) check(vkDeviceWaitIdle(g_device),"End sky descriptor refresh");
+        VkDescriptorBufferInfo camera{g_cameraUboBuffer,0,sizeof(CameraUBO)};
+        VkDescriptorImageInfo images[]={
+            {g_endSkyAtlasSampler,g_endSkyAtlasView,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {VK_NULL_HANDLE,g_hitOffsetView,VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE,g_dlssOutputView,VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet writes[4]{};
+        for(uint32_t i=0;i<4;i++){
+            auto& w=writes[i];
+            w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet=p.set;
+            w.dstBinding=i;
+            w.descriptorCount=1;
+            w.descriptorType=i==0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER :
+                i==1 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            if(i==0) w.pBufferInfo=&camera;
+            else w.pImageInfo=&images[i-1];
+        }
+        vkUpdateDescriptorSets(g_device,4,writes,0,nullptr);
+        p.target=g_dlssOutputView;
+        p.marker=g_hitOffsetView;
+        p.atlas=g_endSkyAtlasView;
+        p.sampler=g_endSkyAtlasSampler;
+        p.camera=g_cameraUboBuffer;
+        RTLog("[END NATIVE] sky="+std::to_string(g_dlssOutputWidth)+"x"+std::to_string(g_dlssOutputHeight)
+              +" mask="+std::to_string(g_hitOffsetWidth)+"x"+std::to_string(g_hitOffsetHeight));
+    }
+    VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+    ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0,1,&ready,0,nullptr,0,nullptr);
+    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,p.pipeline);
+    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,p.layout,0,1,&p.set,0,nullptr);
+    vkCmdDispatch(cmd,(g_dlssOutputWidth+7)/8,(g_dlssOutputHeight+7)/8,1);
+    // Subsequent post passes read HDR. Next frame's primary rays reuse the marker.
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0,1,&ready,0,nullptr,0,nullptr);
+}
+
 void destroySkyAtmosphereResources()
 {
+    destroyEndNative();
     destroyHillaireLutResources();
     if(g_skyNeuralWeightsBuffer) vkDestroyBuffer(g_device, g_skyNeuralWeightsBuffer, nullptr);
     if(g_skyNeuralWeightsMemory) vkFreeMemory(g_device, g_skyNeuralWeightsMemory, nullptr);

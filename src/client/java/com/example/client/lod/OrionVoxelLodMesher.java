@@ -1166,6 +1166,9 @@ public final class OrionVoxelLodMesher {
         final ByteArrayOutputStream opaOut = new ByteArrayOutputStream(8192);
         final ByteArrayOutputStream watOut = new ByteArrayOutputStream(2048);
         final ByteArrayOutputStream allQuads = new ByteArrayOutputStream(32768);
+        final OrionLodBrickBuilder.Collector brickCollector = new OrionLodBrickBuilder.Collector();
+        boolean buildBricks = false;
+        boolean skipQuads = false;
     }
 
     public static ColumnQuadMesh mesh3DColumnQuads(
@@ -1367,6 +1370,17 @@ public final class OrionVoxelLodMesher {
             if (globalVisMin > minY) {
                 minY = globalVisMin;
             }
+        } else if (dimKind == 0 && !isFlat && fallbackSurfY32 != null) {
+            // 程序化 L1 同样构建地表+树冠天际线高度，使悬崖底与树冠下获得真实 Sky AO（而非全图 1.0）
+            final int[] procHorizon = new int[1024];
+            for (int i = 0; i < 1024; i++) {
+                int hy = fallbackSurfY32[i];
+                if (fallbackCanopyMaxY32 != null && fallbackCanopyVis32 != null && fallbackCanopyVis32[i] != null) {
+                    hy = Math.max(hy, fallbackCanopyMaxY32[i]);
+                }
+                procHorizon[i] = (hy > -32000) ? hy : minY;
+            }
+            skyHorizonY = procHorizon;
         }
 
         final int sliceSpan = dim * yStep;
@@ -1378,6 +1392,9 @@ public final class OrionVoxelLodMesher {
         final List<Integer> sliceWat = new ArrayList<>(8);
         final MesherScratch sc = (scratch != null) ? scratch : new MesherScratch();
         sc.allQuads.reset();
+        if (sc.buildBricks) {
+            sc.brickCollector.reset();
+        }
         final ByteArrayOutputStream allQuads = sc.allQuads;
 
         final OrionLodBlockAtlas.BlockVisual[] grid = sc.grid;
@@ -1531,6 +1548,19 @@ public final class OrionVoxelLodMesher {
                     System.arraycopy(gridLightColorTmp, 0, gridLightColor, 0, 32 * 32 * 32);
                     if (!changed) break;
                 }
+            }
+
+            if (sc.buildBricks) {
+                sc.brickCollector.collect3DSlice(
+                        sliceBaseY, xzStep, yStep, seaLevel,
+                        grid, gridLight, gridLightColor, skyHorizonY,
+                        chunks, chunksPerSide,
+                        grassRgb, foliageRgb, waterRgb,
+                        fallbackGrassRgb32, fallbackFoliageRgb32, fallbackWaterRgb32
+                );
+            }
+            if (sc.skipQuads) {
+                continue;
             }
 
             opaOut.reset();

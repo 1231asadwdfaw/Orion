@@ -865,6 +865,13 @@ fn weather_build_inner(
                     continue;
                 }
                 let streak_scale = p.rain_scale * near_fade;
+                // Match ParticleRtCapture: keep the wind-tilted top fixed and
+                // stop the lower endpoint at the precipitation height.
+                let trim = 0.5f32 * (streak_scale - (p.eye_y + y - column_top as f32)).max(0.0);
+                let streak_scale = streak_scale - trim;
+                let y = y + trim;
+                let x = x + p.wind_x * trim;
+                let z = z + p.wind_z * trim;
                 let variant = hash32(seed ^ 0x51ed270b) & 15;
                 let u0 = (variant & 3) as f32 * 0.25f32;
                 let v0 = ((variant >> 2) as f32) * 0.125f32;

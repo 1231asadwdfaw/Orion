@@ -42,7 +42,9 @@
     vec4 cloudParams7;
     vec4 cloudParams8;
     vec4 cloudParams9;
-    vec4 skyParams0;
+    vec4 skyParams0; // y = signed sine of solar latitude
+#define SOLAR_LATITUDE_SIN (cam.skyParams0.y)
+#define SOLAR_LATITUDE_COS (sqrt(1.0 - SOLAR_LATITUDE_SIN * SOLAR_LATITUDE_SIN))
     vec4 skyParams1;
 
     // godRayParams1 = 贴地薄雾四车道（2026-11-04 复活，消费方 volumetric_fog.glsl）：
@@ -69,7 +71,7 @@
     vec4 highCloudParams1;
     vec4 highCloudParams2;
     vec4 highCloudParams3;
-    vec4 highCloudParams4;
+    vec4 surfacePrecipitation; // Reused std140 slot: x liquid rain, y snowfall at camera. weatherParams.x is total precipitation.
 
     vec4 cloudMsParams;
     vec4 cloudMarchParams;
@@ -265,3 +267,8 @@ vec4 atmoParams2;
 //   z = 随机上限（固定 5.0），w = 保留
 // 消费方：cloud_neural_core.glsl / cloud_dynamic_core.glsl
 vec4 cloudDensityRandParams;
+
+// EndBelt.h, std140 offsets 3248 / 3264 / 3392.
+vec4 endSun;
+vec4 endBody[8];
+vec4 endPhoto[8];

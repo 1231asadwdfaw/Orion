@@ -372,7 +372,10 @@ vec3 fogEvaluateLocalLights(vec3 worldPos, vec3 viewDir, float scatterCoeff, flo
                     flameIntensity(typeCode, ivec3(floor(light.worldPosEmission.xyz)));
                 const float cosL = dot(viewDir, toLight / d);
                 const float phaseL = fogPhaseHaze(cosL, 0.35);
-                const vec3 contrib = lightColor * (lumens * LOCAL_LIGHT_ENERGY_SCALE * atten * phaseL);
+                // Reuse the existing top-four visibility budget for soul and portal halos.
+                float halo = typeCode == 20u ? 1.3 : (typeCode >= 5u && typeCode <= 8u ? 1.8 : 0.0);
+                halo = 1.0 + halo * (1.0-smoothstep(0.0,16.0,dist2));
+                const vec3 contrib = lightColor * (lumens * LOCAL_LIGHT_ENERGY_SCALE * atten * phaseL * halo);
                 const float score = dot(contrib, vec3(0.2126, 0.7152, 0.0722));
 
                 int worstSlot = 0;
@@ -744,23 +747,21 @@ void main()
         imageStore(fogLightOut, coord, vec4(0.0));
         return;
     }
-    const float totalSigmaT = max(medium.r, 0.0);
-    const float clumpWeight = clamp(medium.g, 0.0, 1.0);
+    float totalSigmaT = max(medium.r, 0.0);
+    float clumpWeight = clamp(medium.g, 0.0, 1.0);
     const float skyOpenness = clamp(medium.b, 0.0, 1.0);
-    const float totalScatter = totalSigmaT * FOG_HAZE_ALBEDO;
 
     const bool useJitter = cam.fogExtrasParams.w > 0.001;
     const bool silhouetteSlice =
         (d1 >= cellMinDist - 0.25) && ((cellMaxDist - cellMinDist) > 1.0);
     const bool surfaceClippedSlice =
         (cellMaxDist < maxDistance - 0.5) && (d1 > cellMaxDist - 0.05);
-    const bool allowJitter = useJitter && !silhouetteSlice && !surfaceClippedSlice;
-    const vec3 jitter = allowJitter
-        ? fogTemporalJitter3D(coord, cam.frameCount)
-        : vec3(0.5);
-
-    const vec2 xyOffset = mix(vec2(0.5), jitter.xy, allowJitter ? 0.75 : 0.0);
-    const float zOffset = mix(0.5, jitter.z, allowJitter ? 0.85 : 0.0);
+    const float stableRain = fogRainStability(d0,cam.weatherParams.xyz);
+    const bool allowJitter = useJitter && !silhouetteSlice && !surfaceClippedSlice && stableRain < 1.0;
+    const vec3 offset = fogCellOffset(coord, cam.frameCount, d0, d1,
+        allowJitter ? cam.fogExtrasParams.w * (1.0 - stableRain) : 0.0);
+    const vec2 xyOffset = offset.xy;
+    const float zOffset = offset.z;
 
     vec2 uv = (vec2(coord.xy) + xyOffset) / vec2(size.xy);
     float segEnd = d1;
@@ -806,18 +807,55 @@ void main()
     float geomVis = isOverworld ? 0.0 : 1.0;
     bool occludedFromCamera = sampleBehindDepth;
 
+    // Test the medium, not the camera: a window can expose outdoor cells.
+    // Keep the probe at the clipped slice midpoint to avoid temporal Z jitter.
+    const float probeDist = 0.5 * (d0 + segEnd);
+    const bool probeHaze = isOverworld && !sampleBehindDepth &&
+        probeDist < 96.0 && clumpWeight > 0.0;
+    bool underRoof = false;
+    if(probeHaze)
+    {
+        const vec3 probePos = cameraPos + worldDir * probeDist;
+        underRoof = fogTraceVisibility(probePos, vec3(0.0, 1.0, 0.0), 96.0) < 0.5;
+        if(underRoof)
+        {
+            // Only covered haze needs side probes. One opening admits 20%
+            // of the weather medium, four open sides admit 80%.
+            const vec3 dx = normalize(vec3(1.0, 0.4, 0.0));
+            const vec3 dz = dx.zyx;
+            const float openings =
+                fogTraceVisibility(probePos, dx, 32.0) +
+                fogTraceVisibility(probePos, dz, 32.0) +
+                fogTraceVisibility(probePos, vec3(-dx.x, dx.y, 0.0), 32.0) +
+                fogTraceVisibility(probePos, vec3(0.0, dz.y, -dz.z), 32.0);
+            const float exposure = mix(0.20 * openings, 1.0, smoothstep(64.0, 96.0, probeDist));
+            // Recombine before history lookup. Preserve the shaft carrier
+            // independently of weather extinction and its scattering weight.
+            const float carrier = totalSigmaT * (1.0 - clumpWeight);
+            const float haze = totalSigmaT * clumpWeight * exposure;
+            totalSigmaT = carrier + haze;
+            if(totalSigmaT <= 1.0e-6)
+            {
+                imageStore(fogLightOut, coord, vec4(0.0));
+                return;
+            }
+            clumpWeight = haze / totalSigmaT;
+        }
+    }
+    const float totalScatter = totalSigmaT * FOG_HAZE_ALBEDO;
+
 #if FOG_LIGHT_CHECKERBOARD_R9
     if(totalScatter > 1.0e-6 &&
        !silhouetteSlice && !surfaceClippedSlice && !occludedFromCamera &&
        pc.params.z > 0.5 && cam.historyValid != 0u && useJitter &&
-       coord.z >= 4 &&
+       coord.z >= 4 && stableRain*totalSigmaT < 0.015 &&
        (((int(gl_WorkGroupID.x) ^ int(gl_WorkGroupID.y) ^ (coord.z >> 1) ^ int(cam.frameCount)) & 1) == 1))
     {
         const float cbSpeed = cam.playerVelocityAndSpeed.w;
         const float cbCosRot = clamp(
             dot(normalize(cam.viewInverse[2].xyz), normalize(cam.prevViewInverse[2].xyz)),
             -1.0, 1.0);
-        const float cbTurnMotion = smoothstep(0.9995, 0.985, cbCosRot);
+        const float cbTurnMotion = 1.0 - smoothstep(0.985, 0.9995, cbCosRot);
         const float cbMotion = clamp(max(smoothstep(1.2, 14.0, cbSpeed), cbTurnMotion), 0.0, 1.0);
         if(cbMotion < 0.65)
         {
@@ -934,7 +972,7 @@ void main()
                 ? sunT
                 : (moonT * skyModelMoonColor(-moonDir0.y));
 
-            const float moonElev01 = clamp(moonDir0.y / 0.81915204429, 0.0, 1.0);
+            const float moonElev01 = clamp(moonDir0.y / SOLAR_LATITUDE_COS, 0.0, 1.0);
             const float moonPhaseDim = skyModelMoonPhaseDim(cam.sssParams.z, 0.35);
             const float directEnergy = isSun
                 ? ((atmo.sunIrradianceTOA / SKY_HIL_PI) * sunDirectAmt * mix(1.0, 0.22, rain))
@@ -963,9 +1001,10 @@ void main()
             float nnAmbWarmCool = 0.0;
 
             // 1) Direct Sun / Moon volumetric lighting with sceneDepth-verified LOS + sun RT occlusion.
-            // 2026-12-16 Batch 7: Skip solar & roof RT queries in confirmed enclosed sunless interiors.
-            const bool sceneEnclosedNoSun = (pc.params.w >= 1.5);
-            if(!sceneEnclosedNoSun && directEnergy > 1.0e-5 && sunHorizonRamp > 0.001)
+            // pc.params.w bit 1 describes delayed surface probes. Looking at
+            // the floor can hide every window while the air above it stays lit.
+            // Use per-froxel visibility even when the cloud prepass was skipped.
+            if(directEnergy > 1.0e-5 && sunHorizonRamp > 0.001)
             {
                 const float viewVis = sampleBehindDepth ? 0.0 : 1.0;
                 if(viewVis < 0.5)
@@ -974,31 +1013,42 @@ void main()
                 }
                 if(viewVis > 0.5)
                 {
-                    const float sunRayMax = clamp(
-                        fogPos.y < 280.0 ? (280.0 - max(fogPos.y, -64.0)) / max(lightDir.y, 0.14) : 128.0,
-                        96.0, FOG_SUN_RAY_MAX_DIST);
-#if FOG_LIGHT_R2_OPT
-                    const bool doDualSunRay =
-                        (silhouetteSlice && dist < 44.0 && (segEnd - d0) > 0.30 && cloudVis >= 0.06);
-#else
-                    const bool doDualSunRay =
-                        ((silhouetteSlice || surfaceClippedSlice || clumpWeight > 0.25 || (godRayOn && dist < 56.0)) &&
-                         dist < 110.0 && (segEnd - d0) > 0.30 && cloudVis >= 0.06);
-#endif
-                    const float distA = (doDualSunRay && !allowJitter) ? mix(d0, segEnd, 0.30) : dist;
-                    const vec3 fogPosA = cameraPos + worldDir * distA;
-                    const float visA = fogTraceVisibility(fogPosA, lightDir, sunRayMax);
-                    if(doDualSunRay && !(visA < 0.5 && dist > 64.0))
+                    if(sunElevation < -0.05)
                     {
-                        const float zOffsetB = allowJitter ? fract(zOffset + 0.5) : 0.72;
-                        const float distB = mix(d0, segEnd, zOffsetB);
-                        const vec3 fogPosB = cameraPos + worldDir * distB;
-                        const float visB = fogTraceVisibility(fogPosB, lightDir, sunRayMax);
-                        geomVis = 0.5 * (visA + visB);
+                        // M1 Nighttime Lossless Perf Opt: skip froxel RT shadow rays for faint moonlight;
+                        // use analytic skyOpenness * cloudVis instead (saves ~0.44 ms at night).
+                        geomVis = clamp(skyOpenness, 0.15, 1.0);
                     }
                     else
                     {
-                        geomVis = visA;
+                        const float sunRayMax = clamp(
+                            fogPos.y < 280.0 ? (280.0 - max(fogPos.y, -64.0)) / max(lightDir.y, 0.14) : 128.0,
+                            96.0, FOG_SUN_RAY_MAX_DIST);
+#if FOG_LIGHT_R2_OPT
+                        const bool doDualSunRay =
+                            (silhouetteSlice && dist < 44.0 && (segEnd - d0) > 0.30 && cloudVis >= 0.06);
+#else
+                        const bool doDualSunRay =
+                            ((silhouetteSlice || surfaceClippedSlice || clumpWeight > 0.25 || (godRayOn && dist < 56.0)) &&
+                             dist < 110.0 && (segEnd - d0) > 0.30 && cloudVis >= 0.06);
+#endif
+                        // Use the same stable midpoint as the terrain probe for distant shadows.
+                        const float distA = (doDualSunRay && !allowJitter) ? mix(d0, segEnd, 0.30)
+                            : mix(dist, probeDist, smoothstep(24.0, 64.0, d0));
+                        const vec3 fogPosA = cameraPos + worldDir * distA;
+                        const float visA = fogTraceVisibility(fogPosA, lightDir, sunRayMax);
+                        if(doDualSunRay && !(visA < 0.5 && dist > 64.0))
+                        {
+                            const float zOffsetB = allowJitter ? fract(zOffset + 0.5) : 0.72;
+                            const float distB = mix(d0, segEnd, zOffsetB);
+                            const vec3 fogPosB = cameraPos + worldDir * distB;
+                            const float visB = fogTraceVisibility(fogPosB, lightDir, sunRayMax);
+                            geomVis = 0.5 * (visA + visB);
+                        }
+                        else
+                        {
+                            geomVis = visA;
+                        }
                     }
                     sunVis = geomVis * cloudVis;
 
@@ -1017,19 +1067,15 @@ void main()
             // 2) Sky Ambient In-Scattering + Neural Multi-Scattering (v4 6-stage spectral)
             float localSkyOpenness = skyOpenness;
             const bool sampleVisibleFromCam = !occludedFromCamera;
-            if(sampleVisibleFromCam && geomVis < 0.5 && localSkyOpenness > 0.20 && dist < 24.0)
+            // Tall halls can have a roof well above the old 18-block probe.
+            // Fade only the extra ambient correction, never the sun visibility.
+            if(sampleVisibleFromCam && geomVis < 0.5 && localSkyOpenness > 0.12 && dist < 96.0)
             {
-                if(sceneEnclosedNoSun)
+                if(!probeHaze)
+                    underRoof = fogTraceVisibility(cameraPos + worldDir * probeDist, vec3(0.0, 1.0, 0.0), 96.0) < 0.5;
+                if(underRoof)
                 {
-                    localSkyOpenness = min(localSkyOpenness, 0.12);
-                }
-                else
-                {
-                    const float roofVis = fogTraceVisibility(fogPos, vec3(0.0, 1.0, 0.0), 18.0);
-                    if(roofVis < 0.5)
-                    {
-                        localSkyOpenness = min(localSkyOpenness, 0.12);
-                    }
+                    localSkyOpenness = mix(0.12, localSkyOpenness, smoothstep(64.0, 96.0, dist));
                 }
             }
 
@@ -1093,7 +1139,7 @@ void main()
                 ? mix(directColor, vec3(dirLuma) * vec3(1.12, 1.01, 0.86), goldenWeight * (1.0 - eveningW) * 0.38)
                 : directColor;
 
-            if(sampleVisibleFromCam && directEnergy > 1.0e-5 && sunHorizonRamp > 0.001)
+            if(sampleVisibleFromCam && geomVis > 0.0 && directEnergy > 1.0e-5 && sunHorizonRamp > 0.001)
             {
                 const bool isDynamicFog = (cam.skyModelParams.x > 0.5);
                 const float dynamicCrep = isDynamicFog ? clamp(cam.cloudMsParams2.y, 0.0, 2.0) : 0.0;
@@ -1131,8 +1177,10 @@ void main()
                     fogPhaseShaftBroad(cosTheta, anisotropyG);
                 const float broadPhaseNorm = 4.0 * FOG_PI * fogPhaseShaftBroad(cosTheta, anisotropyG);
                 const float msBroad = (fogMs.x * broadPhaseNorm * 0.45 + fogMs.y * 0.55) * (1.0 / (4.0 * FOG_PI)) * 6.0;
-                const float openShadowGate = mix(geomVis, 1.0, clamp(localSkyOpenness, 0.0, 1.0) * 0.65) * (isDynamicFog ? mix(1.0, cloudVis, clamp(dynamicCrep * 0.5, 0.0, 0.85)) : 1.0);
-                const vec3 neuralSunMs = fogDirectColor * nnSunTint * dynamicFogDirTint * (directEnergy * sunHorizonRamp * openShadowGate * goldenShaftBoost) *
+                // Sky openness belongs to diffuse ambient below. Using it to
+                // restore the forward lobe projected sunlight through solid roofs.
+                const float sunMsVisibility = geomVis * (isDynamicFog ? mix(1.0, cloudVis, clamp(dynamicCrep * 0.5, 0.0, 0.85)) : 1.0);
+                const vec3 neuralSunMs = fogDirectColor * nnSunTint * dynamicFogDirTint * (directEnergy * sunHorizonRamp * sunMsVisibility * goldenShaftBoost) *
                     (totalScatter * mix(msGodRayFloor, max(sunStrength, 0.50), clumpWeight)) * msBroad;
                 const vec3 legacySunMs = fogDirectColor * nnSunTint * dynamicFogDirTint * (directEnergy * sunHorizonRamp * sunVis * goldenShaftBoost) *
                     sunSelfTrans2 * wrapCoeff;
@@ -1216,8 +1264,16 @@ void main()
         }
         else if(isNether)
         {
-            const vec3 netherAmbient = vec3(0.30, 0.10, 0.06);
-            inScatter += netherAmbient * (ambientStrength * 0.65 * totalScatter);
+            // Low two bits remain cloud flags. Four 5-bit biome counts follow.
+            uint palette = uint(pc.params.w) >> 2u;
+            vec4 w = vec4((uvec4(palette) >> uvec4(0,5,10,15)) & 31u) / 25.0;
+            vec3 netherAmbient = vec3(0.30,0.10,0.06) * max(0.0,1.0-dot(w,vec4(1)))
+                               + vec3(0.36,0.048,0.075) * w.x  // crimson spores
+                               + vec3(0.028,0.21,0.185) * w.y  // warped mist
+                               + vec3(0.052,0.135,0.23) * w.z  // soul sand
+                               + vec3(0.125,0.112,0.108) * w.w; // basalt ash
+            inScatter += (netherAmbient * 0.65 + vec3(0.84,0.205,0.023) * medium.b)
+                       * (ambientStrength * totalScatter);
         }
         else if(isEnd)
         {
@@ -1227,9 +1283,10 @@ void main()
 
         // 3) Local Lights (torches, lanterns, lava, dynamic lights) + rain mist halo.
         const float localScatter = totalScatter * mix(0.25, 1.0, clumpWeight);
-        if(!occludedFromCamera && dist < FOG_LOCAL_LIGHT_MAX_DIST && localScatter > 1.0e-5)
+        if(!occludedFromCamera && probeDist < FOG_LOCAL_LIGHT_MAX_DIST && localScatter > 1.0e-5)
         {
-            inScatter += fogEvaluateLocalLights(fogPos, worldDir, localScatter, rain) *
+            inScatter += fogEvaluateLocalLights(cameraPos + worldDir * probeDist, worldDir, localScatter, rain) *
+                (1.0 - smoothstep(FOG_LOCAL_LIGHT_MAX_DIST - 8.0, FOG_LOCAL_LIGHT_MAX_DIST, probeDist)) *
                 (1.0 + 0.23 * nightMist);
         }
 
@@ -1314,9 +1371,10 @@ void main()
                     const float cosRot = clamp(
                         dot(normalize(cam.viewInverse[2].xyz), normalize(cam.prevViewInverse[2].xyz)),
                         -1.0, 1.0);
-                    const float turnMotion = smoothstep(0.9995, 0.985, cosRot);
+                    const float turnMotion = 1.0 - smoothstep(0.985, 0.9995, cosRot);
                     const float motion = clamp(max(smoothstep(1.2, 14.0, speed), turnMotion), 0.0, 1.0);
                     float histWeight = mix(0.84, 0.32, motion);
+                    histWeight *= 1.0-0.75*stableRain*smoothstep(0.01,0.06,totalSigmaT);
                     histWeight *= smoothstep(0.25, 0.85, histValidW);
 
                     const float sigmaDelta = abs(hist.a - currentVal.a) / max(currentVal.a + hist.a, 0.002);

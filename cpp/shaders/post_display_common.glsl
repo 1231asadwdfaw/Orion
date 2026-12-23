@@ -510,7 +510,11 @@ vec3 postGrade(vec3 displayColor, ivec2 p, ivec2 size)
         }
     }
 
+#if POST_FRAME_CACHE_OPT
+    displayColor = postTimeOfDayGradeCached(displayColor);
+#else
     displayColor = postTimeOfDayGrade(displayColor);
+#endif
     return rrGamutCompress(displayColor, post.outputParams.z);
 }
 
@@ -792,6 +796,97 @@ vec3 postAddFusedLensFlare(vec3 sceneRgb, ivec2 p, ivec2 size)
     return postAddFusedLensFlareCached(sceneRgb, p, size, postEvalFusedLensFlareSun(size));
 }
 
+// 2026-12-20 Lossless Perf Opt (v2): Lean workgroup-shared frame constants
+// (only 84 bytes in shared, read directly without by-value struct copy into
+// per-thread registers, preserving 16x16 2D locality & 48 warps/SM occupancy).
+// Hoists exp2(exposure)*wbMat, invGamma, invSize, and ToD 10x smoothstep.
+// Rollback: -DPOST_FRAME_CACHE_OPT=0.
+#ifndef POST_FRAME_CACHE_OPT
+#define POST_FRAME_CACHE_OPT 1
+#endif
+
+#if POST_FRAME_CACHE_OPT
+shared mat3 s_postExpWbMat;
+shared vec4 s_postScalars; // x=gamma, y=invGamma, z=invSize.x, w=invSize.y
+shared vec4 s_postTodSh;   // rgb=todShTint, w=todVib
+shared vec4 s_postTodHi;   // rgb=todHiTint, w=todContrast
+
+void postInitSharedFrameCache(ivec2 size)
+{
+    const float expScale = exp2(exposureEV + post.exposureParams.x);
+    s_postExpWbMat = mat3(post.wbColumn0.xyz, post.wbColumn1.xyz, post.wbColumn2.xyz) * expScale;
+    const float gamma = max(post.tonemapParams.z, 1.0e-3);
+    const vec2 invSize = 1.0 / vec2(max(size, ivec2(1)));
+    s_postScalars = vec4(gamma, 1.0 / gamma, invSize.x, invSize.y);
+
+    if(post.gradeAtmosB.z >= 0.5)
+    {
+        float sunEl = post.gradeLift.w;
+        float eveningW = clamp(post.gradeGamma.w, 0.0, 1.0);
+        float clearW = 1.0 - clamp(post.gradeGain.w, 0.0, 1.0) * 0.65;
+        float wBlue  = smoothstep(-0.16, -0.05, sunEl) * (1.0 - smoothstep(-0.04, 0.04, sunEl)) * clearW;
+        float wDawn  = (1.0 - eveningW) * smoothstep(-0.04, 0.02, sunEl) * (1.0 - smoothstep(0.08, 0.22, sunEl)) * clearW;
+        float wDusk  = eveningW * smoothstep(-0.04, 0.03, sunEl) * (1.0 - smoothstep(0.10, 0.28, sunEl)) * clearW;
+        float wAft   = smoothstep(0.20, 0.30, sunEl) * (1.0 - smoothstep(0.42, 0.56, sunEl)) * clearW;
+        float wMid   = smoothstep(0.28, 0.56, sunEl) * clearW;
+        float wNight = smoothstep(-0.08, -0.20, sunEl) * clearW;
+
+        vec3 shTint = wBlue  * vec3(-0.042, -0.010, 0.062)
+                    + wDawn  * vec3(-0.022,  0.004, 0.034)
+                    + wDusk  * vec3(-0.030, -0.018, 0.048)
+                    + wAft   * vec3(-0.010,  0.000, 0.016)
+                    + wNight * vec3(-0.024, -0.008, 0.038);
+        vec3 hiTint = wBlue  * vec3( 0.024, -0.008,  0.036)
+                    + wDawn  * vec3( 0.048,  0.018, -0.028)
+                    + wDusk  * vec3( 0.068,  0.014, -0.052)
+                    + wAft   * vec3( 0.024,  0.010, -0.016)
+                    + wMid   * vec3( 0.006,  0.008,  0.012)
+                    + wNight * vec3(-0.008,  0.006,  0.024);
+        float vib = 0.10 * wBlue + 0.12 * wDawn + 0.16 * wDusk + 0.05 * wAft + 0.04 * wMid;
+        float todContrast = 1.0 + 0.09 * wBlue + 0.05 * wDawn + 0.10 * wDusk + 0.04 * wMid;
+        s_postTodSh = vec4(shTint, vib);
+        s_postTodHi = vec4(hiTint, todContrast);
+    }
+    else
+    {
+        s_postTodSh = vec4(0.0);
+        s_postTodHi = vec4(0.0, 0.0, 0.0, 1.0);
+    }
+}
+
+vec3 postTimeOfDayGradeCached(vec3 c)
+{
+    if(post.gradeAtmosB.z < 0.5)
+    {
+        return c;
+    }
+    const float luma = dot(max(c, vec3(0.0)), GRADE_LUMA);
+    const float shadowM = (1.0 - smoothstep(0.0, 0.50, luma)) * smoothstep(0.003, 0.04, luma);
+    const float highM = smoothstep(0.45, 0.96, luma);
+    c = max(c + s_postTodSh.rgb * shadowM + s_postTodHi.rgb * highM, vec3(0.0));
+
+    const float vib = s_postTodSh.w;
+    if(vib > 1.0e-4)
+    {
+        const float vl = dot(c, GRADE_LUMA);
+        const float mx = max(c.r, max(c.g, c.b));
+        const float mn = min(c.r, min(c.g, c.b));
+        const float chroma = max(mx - mn, 0.0);
+        const float amount = vib * (1.0 - smoothstep(0.0, 0.7, chroma));
+        c = mix(vec3(vl), c, clamp(1.0 + amount, 0.0, 2.0));
+    }
+
+    const float todContrast = s_postTodHi.w;
+    if(abs(todContrast - 1.0) > 1.0e-4)
+    {
+        c = vec3(postBoundedContrastChannel(c.r, todContrast, 0.45),
+                 postBoundedContrastChannel(c.g, todContrast, 0.45),
+                 postBoundedContrastChannel(c.b, todContrast, 0.45));
+    }
+    return c;
+}
+#endif
+
 vec3 postDisplayTransform(vec3 sceneRgb, ivec2 p, ivec2 size)
 {
     // 1. 净化
@@ -799,6 +894,11 @@ vec3 postDisplayTransform(vec3 sceneRgb, ivec2 p, ivec2 size)
     scene = mix(scene, vec3(0.0), isinf(scene));
     scene = max(scene, vec3(0.0));
 
+#if POST_FRAME_CACHE_OPT
+    // 2-4. 合并曝光×白平衡（直接读 shared，零寄存器结构拷贝）+ 通道增益
+    vec3 exposed = max(s_postExpWbMat * scene, vec3(0.0)) * post.exposureParams.yzw;
+    const vec2 ltmUv = (vec2(p) + vec2(0.5)) * s_postScalars.zw;
+#else
     // 2. 曝光
     vec3 exposed = scene * exp2(exposureEV + post.exposureParams.x);
 
@@ -808,16 +908,18 @@ vec3 postDisplayTransform(vec3 sceneRgb, ivec2 p, ivec2 size)
 
     // 4. 通道增益
     exposed *= post.exposureParams.yzw;
+    const vec2 ltmUv = (vec2(p) + vec2(0.5)) / vec2(max(size, ivec2(1)));
+#endif
 
     // 4b. 低分辨率神经局部色调映射（32x18 双边网格，纯亮度标量缩放保持色相/饱和度）
     {
-        const vec2 ltmUv = (vec2(p) + vec2(0.5)) / vec2(max(size, ivec2(1)));
         const vec4 ltm = textureLod(localToneMapTex, ltmUv, 0.0);
         if(all(equal(ltm, ltm)) && (abs(ltm.r) + abs(ltm.g) + abs(ltm.b)) > 1.0e-5)
         {
             const float yEx = dot(exposed, GRADE_LUMA);
             const float logY = log2(max(yEx, 1.0e-4));
-            const float bilatW = exp(-pow(logY - ltm.a, 2.0) * 0.18);
+            const float dLog = logY - ltm.a;
+            const float bilatW = exp(-(dLog * dLog) * 0.18);
             const float localEv = clamp(ltm.r, -0.45, 0.55) * bilatW;
             const float shadowGain = 1.0 + clamp(ltm.g, 0.0, 0.35)
                 * (1.0 - smoothstep(0.01, 0.22, yEx)) * bilatW;
@@ -834,8 +936,13 @@ vec3 postDisplayTransform(vec3 sceneRgb, ivec2 p, ivec2 size)
     vec3 displayLinear = max(postTonemap(exposed), vec3(0.0));
 
     // 6. 分级空间
+#if POST_FRAME_CACHE_OPT
+    const float gamma = s_postScalars.x;
+    vec3 graded = pow(displayLinear, vec3(s_postScalars.y));
+#else
     const float gamma = max(post.tonemapParams.z, 1.0e-3);
     vec3 graded = pow(displayLinear, vec3(1.0 / gamma));
+#endif
 
     // 7-8. 分级 + 色域压缩
     graded = max(postGrade(graded, p, size), vec3(0.0));

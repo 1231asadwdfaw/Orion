@@ -14,13 +14,13 @@ vec2 directionToEquirect(vec3 dir)
 // =====================================================
 // 星空日周自转
 //
-// 日月/大气/云走的是 getTimeDrivenSunDirection() 的"北纬 35° 赤道仪"：
-// 轨道平面由 东=(1,0,0) 与 (0, cos35, sin35) 张成，自转轴即北纬 35° 天极
-// P = (0, sin35, -cos35)。星空必须绕同一条轴转，否则一天下来星空相对日月会
+// 日月、大气、云共用所选纬度 φ 的春分日轨。
+// 轨道平面由 东=(1,0,0) 与 (0, cosφ, sinφ) 张成，自转轴即天极
+// P = (0, sinφ, -cosφ)。星空必须绕同一条轴转，否则一天下来星空相对日月会
 // 漂移几十度（哈希噪声看不出来，真实星图的银河带会像天花板一样绕头顶转）。
 //
-// 做法：先把世界方向转进"天极朝上"的星图坐标系（Rx(55°) 把 P 送到
-// (0,1,0)，55° = 90° - 35°），再绕新的 +Y 轴自转。自转角取 -dayAngle，使
+// 做法：先把世界方向转进"天极朝上"的星图坐标系（Rx(90° - φ) 把 P 送到
+// (0,1,0)），再绕新的 +Y 轴自转。自转角取 -dayAngle，使
 // 太阳在星图上的采样点恒为 (1,0,0)，即星空与日月刚性绑定。
 //
 // rate：自转速率（圈/周期）。主世界传 1.0（`w * 1.0` 会被常量折叠成 `w`，
@@ -37,8 +37,8 @@ vec3 starSphereSampleDirectionRate(vec3 dir, float rate)
 
     vec3 poleUp = vec3(
         dir.x,
-        dir.y * SOLAR_LATITUDE_35_SIN - dir.z * SOLAR_LATITUDE_35_COS,
-        dir.y * SOLAR_LATITUDE_35_COS + dir.z * SOLAR_LATITUDE_35_SIN
+        dir.y * SOLAR_LATITUDE_SIN - dir.z * SOLAR_LATITUDE_COS,
+        dir.y * SOLAR_LATITUDE_COS + dir.z * SOLAR_LATITUDE_SIN
     );
 
     return vec3(

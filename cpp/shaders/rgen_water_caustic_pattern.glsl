@@ -94,6 +94,44 @@ float waterCausticMapLodFromProj(
         maxLod);
 }
 
+// Reverse-project the sun through the actual low-frequency wave field.
+// Three slope samples give a local refraction Jacobian, without view parallax.
+vec3 solarSwell(vec2 p,mat2 axes,float spacing,float gain,float t)
+{
+    vec3 field=tdmField((p/spacing)*axes,t,0.10/spacing,3,true);
+    vec4 wave=swellSample(field,axes,gain);
+    return vec3(wave.x*spacing,wave.yz);
+}
+vec2 solarOffset(vec3 w,vec3 light,vec3 flatSun,float depth)
+{
+    vec3 n=normalize(vec3(-w.y,1.0,-w.z));
+    vec3 ray=-refract(-light,n,1.0/1.33);
+    vec2 shift=ray.xz/max(ray.y,0.45)*max(depth+w.x,0.02)
+                 -flatSun.xz*(depth/flatSun.y);
+    return shift*inversesqrt(1.0+dot(shift,shift)*0.45);
+}
+vec3 projectSolarSwell(inout vec2 source,float height,float depth,vec3 light,vec3 flatSun,float dispersion)
+{
+    float spacing=swellSpacing();
+    float gain=1.17*swellIntensity(swellExposure(vec3(source.x,height,source.y)))/spacing;
+    if(gain<0.001) return vec3(1.0);
+    vec2 wind=windDirXZ();
+    mat2 axes=mat2(wind,vec2(-wind.y,wind.x));
+    float t=swellTimeSeconds();
+    // Measure convergence across a broader patch to reject tiny folds.
+    float stepSize=0.21*spacing;
+    vec2 a=solarOffset(solarSwell(source,axes,spacing,gain,t),light,flatSun,depth);
+    vec2 b=solarOffset(solarSwell(source+vec2(stepSize,0),axes,spacing,gain,t),light,flatSun,depth);
+    vec2 c=solarOffset(solarSwell(source+vec2(0,stepSize),axes,spacing,gain,t),light,flatSun,depth);
+    source+=a;
+    // Approximate wavelength-dependent bending with the same three slope samples.
+    // det(I - kJ) = 1 - k trace(J) + k^2 det(J). Green keeps the original focus.
+    mat2 J=mat2(b-a,c-a)/stepSize;
+    vec3 k=vec3(1.0)+vec3(-0.095,0.0,0.095)*dispersion;
+    vec3 area=1.0-k*(J[0].x+J[1].y)+k*k*determinant(J);
+    return clamp(inversesqrt(area*area+0.09)*1.04403,0.48,2.7);
+}
+
 vec3 evaluateWaterCausticModulation(
     vec3 receiverWorldPos,
     vec3 receiverNormal,
@@ -136,27 +174,22 @@ vec3 evaluateWaterCausticModulation(
         receiverWorldPos.xz +
         receiverToSun.xz *
         (waterDepth / max(receiverToSun.y, 0.06));
-#if WATER_HEIGHT_OPTICS
-    // Project along the refracted sun, independent of the viewer's wave normal.
-    // Do not displace the receiver through the bed or shift deep-water caustics.
-    if(waterDepth < 8.0 && receiverRayDistance < 24.0)
-    {
-        float crest = waterOpticalHeight(flatProjectedWaterXZ, receiverRayDistance);
-        float response = smoothstep(0.12, 0.65, waterDepth)
-                       * (1.0 - smoothstep(3.0, 8.0, waterDepth));
-        flatProjectedWaterXZ += receiverToSun.xz * (0.55 * response * crest / receiverToSun.y);
-    }
-#endif
     const float causticTilePeriod = max(cam.waterFftParams.x, 1.0e-3);
-    const bool hpCausticMode = (causticTilePeriod >= 24.0);
-    const float causticRefDepth = hpCausticMode ? 2.35 : 1.0;
+    const float safeRayDistance = max(receiverRayDistance, 1.0e-3);
+    const float dispersionEnd = 48.0;
+    const float dispersion = clamp(cam.waterParams.y, 0.0, 1.0) *
+        (1.0 - smoothstep(0.75 * dispersionEnd, dispersionEnd, safeRayDistance));
+    vec3 swellFocus=vec3(1.0);
+    if(cam.waterFftParams.y>0.0 && cam.waterStyleParams0.x>0.0)
+        swellFocus=projectSolarSwell(flatProjectedWaterXZ,waterSurfaceY,waterDepth,L,receiverToSun,dispersion);
+    // water_caustic_map.comp normalizes the flat-ray displacement to one block.
+    const float causticRefDepth = 1.0;
     vec2 causticReceiverPlaneXZ =
         flatProjectedWaterXZ -
         receiverToSun.xz * (causticRefDepth / max(receiverToSun.y, 0.06));
 
     float projScale = float(rtLaunchSize().y) /
         (2.0 * max(tan(cam.cameraParams.z * 0.5), 0.05));
-    float safeRayDistance = max(receiverRayDistance, 1.0e-3);
     float causticMapLod = waterCausticMapLodFromProj(
         receiverWorldPos,
         safeRayDistance,
@@ -170,16 +203,15 @@ vec3 evaluateWaterCausticModulation(
 #endif
     const float depthDiffusion = clamp(cam.waterParams.z, 0.0, 1.0);
 #if WATER_CAUSTIC_DEPTH_FOCUS
-    float depthFocusLodBoost = hpCausticMode
-        ? smoothstep(3.2, 14.0, waterDepth) * (1.15 + 0.95 * depthDiffusion)
-        : smoothstep(4.5, 14.0, waterDepth) * 1.35;
+    float depthFocusLodBoost = smoothstep(2.5, 12.0, waterDepth) *
+        (1.15 + 1.35 * depthDiffusion);
     causticMapLod = min(causticMapLod + depthFocusLodBoost, 6.5);
 #endif
 
     vec3 naturalDensity3 = vec3(1.0);
-    const float causticDispKnob = clamp(cam.waterParams.y, 0.0, 1.0);
+    const float causticDispKnob = 0.72 * dispersion;
 
-    if(cam.waterFftParams.y > 0.0 && cam.waterFftParams2.w > 0.5)
+    if(cam.waterStyleParams0.x > 0.0 && cam.waterFftParams.y > 0.0 && cam.waterFftParams2.w > 0.5)
     {
 #if WATER_CAUSTIC_DRIFT_AND_DEPTH_SYNC
         const float causticWaveTime =
@@ -190,20 +222,14 @@ vec3 evaluateWaterCausticModulation(
 #ifndef WATER_R2_PERF_OPT
 #define WATER_R2_PERF_OPT 1
 #endif
-#if WATER_R2_PERF_OPT
-        if(causticDispKnob > 0.001 && safeRayDistance < (hpCausticMode ? 48.0 : 36.0))
-#else
         if(causticDispKnob > 0.001)
-#endif
         {
             const float horizLen = length(receiverToSun.xz);
             const vec2 sunHorizDir = horizLen > 1.0e-3
                 ? (receiverToSun.xz / horizLen)
                 : vec2(0.70710678, 0.70710678);
 #if WATER_CAUSTIC_HP_DISPERSION
-            const float dispTexels = hpCausticMode
-                ? (clamp(waterDepth * 2.1, 0.85, 5.5) * causticDispKnob)
-                : (0.42 * clamp(waterDepth * 0.28, 0.12, 1.05) * causticDispKnob);
+            const float dispTexels = clamp(waterDepth * 2.1, 0.85, 5.5) * causticDispKnob;
             const vec2 dispersionUv = sunHorizDir * (dispTexels * causticTexelUv);
 #else
             const float depthDispScale = clamp(waterDepth * 0.28, 0.12, 1.05);
@@ -264,6 +290,15 @@ vec3 evaluateWaterCausticModulation(
 #endif
     }
 
+    // Add signed detail around unit density instead of multiplying peaks.
+    // Where swell is absent, keep the shallow-water ripple pattern visible.
+    float deep = smoothstep(2.5, 11.0, waterDepth);
+    float fineWeight = mix(0.30, 0.085, deep) *
+        smoothstep(0.0, 0.8, cam.waterStyleParams0.x) *
+        (1.0 - 0.45 * smoothstep(1.05, 2.0, swellFocus.g));
+    vec3 detail = naturalDensity3 - 1.0;
+    detail /= 1.0 + 0.24 * max(detail, vec3(0.0));
+    naturalDensity3 = swellFocus + fineWeight * detail;
 #if WATER_CAUSTIC_FAST_INTERACTION_LENS
 #if WATER_R2_PERF_OPT
     if(safeRayDistance < 48.0 && cam.waterSimState.y != 0u && cam.waterSimSurfaceAndOrigin.w > 0.0)
@@ -276,7 +311,7 @@ vec3 evaluateWaterCausticModulation(
             1.50,
             abs(waterSurfaceY - cam.waterSimSurfaceAndOrigin.x)
         );
-        if(interactionElevationMatch > 0.0)
+        if(interactionElevationMatch > 0.0 && cam.waterWaveParams.y > 0.0)
         {
             const float worldTexel = cam.waterSimSurfaceAndOrigin.w;
             const float simWorldSpan = worldTexel * 512.0;
@@ -298,7 +333,7 @@ vec3 evaluateWaterCausticModulation(
                     const float hU = textureLod(waterSimulationState, vec3(simUv + vec2(0.0, uvStep.y), stateLayer), 0.0).r;
                     const float calibration = clamp(cam.waterWaveParams.x, 0.0, 1.0);
                     const float simStrength = clamp(cam.waterWaveParams.y, 0.0, 2.0);
-                    const float interactionScale = mix(0.19, 0.5, calibration) * simStrength;
+                    const float interactionScale = 1.8 * mix(0.19, 0.5, calibration) * simStrength;
 #if WATER_CAUSTIC_HP_INTERACTION
                     // 2026-12-14 交互波真聚焦焦散（1 步逆折射追踪 + 2x2 Hessian 雅可比 + RGB 折射色散环）：
                     // 平水（5 点和 < 1e-5）立即早退，零额外开销；有涟漪/尾迹/落水波时按真实折射透镜聚焦。
@@ -334,7 +369,7 @@ vec3 evaluateWaterCausticModulation(
                         const float Hzz = (sD + sU - 2.0 * sC) * invDx2;
                         const float Hxz = (sUR - sUL - sDR + sDL) * (0.25 * invDx2);
 
-                        const float dispFrac = 0.16 * clamp(causticDispKnob * 2.0, 0.0, 1.0);
+                        const float dispFrac = 0.144 * dispersion;
                         const float aR = baseAlpha * (1.0 - dispFrac);
                         const float aG = baseAlpha;
                         const float aB = baseAlpha * (1.0 + dispFrac);
@@ -355,7 +390,8 @@ vec3 evaluateWaterCausticModulation(
                             rawG > 1.0 ? (1.0 + 3.4 * (1.0 - exp(-(rawG - 1.0) / 3.4))) : max(rawG, 0.28),
                             rawB > 1.0 ? (1.0 + 3.4 * (1.0 - exp(-(rawB - 1.0) / 3.4))) : max(rawB, 0.28));
 
-                        const float interactMask = simBorderMask * interactionElevationMatch;
+                        const float interactMask = simBorderMask * interactionElevationMatch *
+                            (1.0 - smoothstep(38.0, 48.0, safeRayDistance));
                         const vec3 interactMod = mix(vec3(1.0), interactDensity3, interactMask);
                         naturalDensity3 = naturalDensity3 * interactMod
                                         + max(interactMod - vec3(1.0), vec3(0.0)) * 0.35;
@@ -394,16 +430,15 @@ vec3 evaluateWaterCausticModulation(
 #endif
     }
 
-    float densityLuminance = dot(
-        naturalDensity3,
-        vec3(0.2126, 0.7152, 0.0722));
-    const float dispSatWeight = hpCausticMode
-        ? clamp(causticDispKnob * 2.2, 0.0, 1.0)
-        : (causticDispKnob * 0.55);
-    naturalDensity3 = mix(
-        vec3(densityLuminance),
-        naturalDensity3,
-        dispSatWeight);
+    // Keep the unsplit center sample as the brightness reference. Restrict
+    // chroma to filament shoulders so troughs and bright cores stay neutral.
+    const float center = naturalDensity3.g;
+    const float shoulder = smoothstep(1.0, 1.28, center) *
+        (1.0 - smoothstep(1.65, 2.65, center));
+    const vec3 chroma = naturalDensity3 -
+        vec3(dot(naturalDensity3, vec3(0.2126, 0.7152, 0.0722)));
+    naturalDensity3 = vec3(center) + clamp(chroma * 1.45, vec3(-0.48), vec3(0.48))
+        * (shoulder * smoothstep(0.0, 0.18, dispersion));
 
     const float distFade = 1.0 - smoothstep(maxDist * 0.72, maxDist, safeRayDistance);
     const float shallowRamp = smoothstep(0.06, 0.45, waterDepth);
@@ -413,7 +448,9 @@ vec3 evaluateWaterCausticModulation(
         clamp(naturalDensity3, vec3(0.25), vec3(1.0)),
         troughEffect);
 
-    const vec3 rawExcess = max(naturalDensity3 - vec3(0.90), vec3(0.0));
+    const vec3 rawExcess = max(naturalDensity3 - vec3(1.0), vec3(0.0));
+    // No positive focusing contribution: skip tint lookup, pow and exp.
+    if(all(lessThanEqual(naturalDensity3,vec3(1.0)))) return troughMod;
     const float focusSweetSpot =
         smoothstep(0.35, 1.2, waterDepth) * (1.0 - smoothstep(4.5, 10.0, waterDepth));
     const float focusGamma = mix(1.15, 1.38, focusSweetSpot);

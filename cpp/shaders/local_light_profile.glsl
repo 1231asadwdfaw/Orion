@@ -52,6 +52,15 @@ const uint LOCAL_LIGHT_PROFILE_MASK = 31u;
 // The same world cell drives the visible emitter, surface and fog lighting.
 float flameIntensity(uint kind, ivec3 cell)
 {
+    if(kind == 11u || kind == 20u)
+    {
+        // Low-frequency travelling pulses. No new light records or shadow queries.
+        float t = uintBitsToFloat(cam.padding);
+        float phase = kind == 11u ? dot(vec2(cell.xz),vec2(0.113,-0.079))+t*0.135
+                                  : float(cell.y)*0.065-t*0.23;
+        float wave = abs(fract(phase)*2.0-1.0);
+        return 1.0+(wave*wave*(3.0-2.0*wave)-0.5)*(kind==11u ? 0.22 : 0.31);
+    }
     if (kind != 1u && kind != 5u && kind != 23u &&
         kind != 3u && kind != 4u && kind != 7u && kind != 8u) return 1.0;
     uint h = uint(cell.x)*0x8da6b343u ^ uint(cell.y)*0xd8163841u ^ uint(cell.z)*0xcb1ab31fu;

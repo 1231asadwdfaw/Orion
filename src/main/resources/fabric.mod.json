@@ -32,6 +32,10 @@
 		{
 			"config": "orion.dh.mixins.json",
 			"environment": "client"
+		},
+		{
+			"config": "orion.indigo.mixins.json",
+			"environment": "client"
 		}
 	],
 	"depends": {

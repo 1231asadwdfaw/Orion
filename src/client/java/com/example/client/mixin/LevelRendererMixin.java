@@ -207,6 +207,9 @@ public class LevelRendererMixin {
         long rtx$t2 = System.nanoTime();
         VoxyLodManager.perfAdd(VoxyLodManager.PERF_FFG, rtx$t2 - rtx$t1);
         EntityRtCapture.endHandPhase();
+        if (cameraState != null && cameraState.pos != null) {
+            EntityRtCapture.syncCameraOriginDouble(cameraState.pos.x, cameraState.pos.y, cameraState.pos.z);
+        }
         EntityRtCapture.beginEarlyFrame();
         ParticleRtCapture.beginFrame();
         DynamicLightCapture.submitFrame();

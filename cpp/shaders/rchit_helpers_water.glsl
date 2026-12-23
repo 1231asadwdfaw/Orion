@@ -15,9 +15,9 @@ struct WaterWaveSurface {
 vec2 rainImpactRippleGradient(vec2 worldXZ, float cameraDistance)
 {
     if(getRayPurpose(payload.state) != RT_PURPOSE_PRIMARY_SKY ||
-       abs(cam.weatherParams.z-1.0) >= 0.25 || cam.weatherParams.x <= 0.01 ||
+       abs(cam.weatherParams.z-1.0) >= 0.25 || cam.surfacePrecipitation.x <= 0.01 ||
        cameraDistance >= 52.0) return vec2(0.0);
-    return rainWavePacket(worldXZ,clamp(cam.weatherParams.x,0.0,1.0),
+    return rainWavePacket(worldXZ,clamp(cam.surfacePrecipitation.x,0.0,1.0),
         cam.godRayParams2.w,uintBitsToFloat(cam.padding))
         * (0.21 * (1.0-smoothstep(15.0,52.0,cameraDistance)));
 }
@@ -194,14 +194,7 @@ vec3 getTimeDrivenSunDirection()
         fract(cam.historyParams.w) * TWO_PI;
 
 #if END_ORB_ENABLE
-    // 末地光源球：固定天顶（只自转、不公转）（endOrbDirection，见
-    // sky_model_common.glsl；本文件不 include 那个头，字面量内联）。
-    // ⚠ 六个方向副本必须同一向量，否则可见球与直射光方向分家。
-    if(abs(cam.weatherParams.z - 3.0) < 0.25)
-    {
-        // 2026-10-18：光源球固定在末地天顶（只自转、不公转）。
-        return vec3(0.0, 1.0, 0.0);
-    }
+    if(abs(cam.weatherParams.z - 3.0) < 0.25) return cam.endSun.xyz;
 #endif
 
     return normalize(
@@ -217,17 +210,15 @@ float getTimeDrivenSunElevation()
 {
     const float TWO_PI = 6.28318530718;
 #if END_ORB_ENABLE
-    // 末地恒"白天"（光源球固定天顶），与 rgen/rmiss 同一份判据。
-    if(abs(cam.weatherParams.z - 3.0) < 0.25)
-    {
-        return 1.0;
-    }
+    // Select solar lighting even below the island. No lunar fallback in vacuum.
+    if(abs(cam.weatherParams.z - 3.0) < 0.25) return 1.0;
 #endif
     return sin(fract(cam.historyParams.w) * TWO_PI);
 }
 
 float getTimeDrivenSkyLightRadianceScale()
 {
+    if(abs(cam.weatherParams.z - 3.0) < 0.25) return cam.endSun.w;
     float elevation = getTimeDrivenSunElevation();
     if(elevation >= 0.0)
     {

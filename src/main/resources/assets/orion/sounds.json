@@ -1,0 +1,15 @@
+{
+  "end.distant_thunder": {
+    "sounds": [
+      {
+        "name": "orion:end/roll_1"
+      },
+      {
+        "name": "orion:end/roll_2"
+      },
+      {
+        "name": "orion:end/roll_3"
+      }
+    ]
+  }
+}

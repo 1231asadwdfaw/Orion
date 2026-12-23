@@ -3,7 +3,9 @@
 // 函数体保持逐字不变；共享声明见 OrionInternal.h。
 
 #include "OrionInternal.h"
+#include "LavaFlow.h"
 #include "TrackingHooks.h"
+#include "EndBelt.h"
 #include <filesystem>
 
 // 2026-11-14：卡死探针 —— 当前帧录制阶段（0=帧外 2=几何重建前 3=几何重建后）。
@@ -114,12 +116,29 @@ static void orionMat4SelfCheck(const float *forward, const float *inverse) {
   std::fflush(stderr);
 }
 
+// Publish both corners together. Fifteen bits per coordinate represent
+// the inclusive [0,16384] atlas grid. Bias keeps the two floats normalized.
+static std::atomic<uint64_t> endStoneRegion{0};
 extern "C" JNIEXPORT void JNICALL
-Java_com_example_vulkan_NativeVulkan_updateCamera(
+Java_com_example_vulkan_NativeVulkan_updateEndStoneRegion(
+    JNIEnv *, jclass, jfloat u0, jfloat v0, jfloat u1, jfloat v1) {
+  auto corner = [](float u, float v) {
+    auto grid = [](float x) {
+      return uint32_t(std::clamp(x, 0.0f, 1.0f) * 16384.0f + 0.5f);
+    };
+    return 0x08000000u + grid(u) + (grid(v) << 15);
+  };
+  endStoneRegion.store(uint64_t(corner(u0,v0)) | (uint64_t(corner(u1,v1)) << 32));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_vulkan_NativeVulkan_updateCameraWithWeather(
     JNIEnv *env, jclass clazz, jfloatArray viewInvArray,
     jfloatArray projInvArray, jint frameCount, jfloat cameraNear,
     jfloat cameraFar, jfloat cameraFov, jfloat overworldTimePhase, jfloat lunarOrbitPhase,
-    jfloat rainLevel, jfloat thunderLevel, jfloat dimensionCode, jfloat playerX,
+    jfloat precipitation, jfloat thunderLevel, jfloat liquidRain, jfloat snowfall,
+    jfloat weatherWind, jfloat presetCoverage, jfloat presetWeight,
+    jfloat fogMultiplier, jfloat dust, jfloat dimensionCode, jfloat playerX,
     jfloat playerY, jfloat playerZ, jfloat playerVelocityX,
     jfloat playerVelocityY, jfloat playerVelocityZ, jfloat playerInWater,
     jfloat waterSurfaceY, jfloat cameraInWater) {
@@ -650,28 +669,32 @@ Java_com_example_vulkan_NativeVulkan_updateCamera(
   // The world clock survives reloads, sleep and time commands. One phase
   // drives the visible disk, atmospheric scattering and direct moonlight.
   ubo->sssParams[2] = lunarOrbitPhase;
+  double endDays = 0.0;
 
-  double sunPhaseForThisDimension = static_cast<double>(overworldTimePhase);
-  {
-    static double endDayAccumulator = 0.0;
-    static double previousEndPhase = -1.0;
-    if (std::fabs(static_cast<double>(dimensionCode) - 3.0) < 0.25) {
-      if (previousEndPhase >= 0.0) {
-        double delta =
-            static_cast<double>(overworldTimePhase) - previousEndPhase;
-        if (delta < -0.5)
-          delta += 1.0;
-        else if (delta > 0.5)
-          delta -= 1.0;
-        endDayAccumulator += delta;
-      }
-      previousEndPhase = static_cast<double>(overworldTimePhase);
-      double slow = endDayAccumulator / 29.5;
-      slow -= std::floor(slow);
-      sunPhaseForThisDimension = slow;
-    } else {
-      previousEndPhase = -1.0;
-    }
+  double sunPhaseForThisDimension = overworldTimePhase;
+  if (std::fabs(dimensionCode - 3.0f) < 0.25f) {
+    // The End has no moon. JNI sends integer world days in its phase slot.
+    // Match the original session-local epoch, including on existing saves.
+    const double now = double(lunarOrbitPhase) + double(overworldTimePhase);
+    static const double firstEndVisit = now;
+    ubo->sssParams[2] = 0.0f;
+    // Keep the tracking orbit, planet, moon and rings on one clock.
+    // iceSurface advances weather at 11 times this rate.
+    endDays = (now - firstEndVisit) * (3.0 / 44.0);
+    const bool endHistory = cameraHistoryValid &&
+        std::fabs(ubo->weatherParams[2] - 3.0f) < 0.25f;
+    const float previousTime = ubo->galaxyParams[1];
+    float previousPole[3]{}, previousMeridian[3]{};
+    std::memcpy(previousPole, &ubo->endPhoto[3][1], sizeof(previousPole));
+    std::memcpy(previousMeridian, &ubo->endPhoto[4][1], sizeof(previousMeridian));
+    sunPhaseForThisDimension = EndBelt::update(endDays,
+        ubo->endSun, ubo->endBody, ubo->endPhoto);
+    // Saturn and Neptune use only .x for point flux in iceSpace().
+    // Preserve the preceding orientation for primary sky motion vectors.
+    const double elapsed = std::remainder(endDays * 1200.0 - previousTime, 4800.0);
+    const bool continuous = endHistory && std::fabs(elapsed) < 0.25;
+    std::memcpy(&ubo->endPhoto[5][1], continuous ? previousPole : &ubo->endPhoto[3][1], sizeof(previousPole));
+    std::memcpy(&ubo->endPhoto[7][1], continuous ? previousMeridian : &ubo->endPhoto[4][1], sizeof(previousMeridian));
   }
   ubo->historyParamsPadding1 = std::clamp(
       static_cast<float>(sunPhaseForThisDimension), 0.0f, 0.99999994f);
@@ -746,8 +769,10 @@ Java_com_example_vulkan_NativeVulkan_updateCamera(
   ubo->glassCausticParams[0] = maskOriginXSnapshot;
   ubo->glassCausticParams[1] = maskOriginZSnapshot;
   ubo->glassCausticParams[2] = 1.0f / static_cast<float>(WATER_SIM_MASK_EXTENT);
-  ubo->glassCausticParams[3] =
-      (maskValidSnapshot && (nowInWater || nearbyWaterSurfaceOk)) ? 1.0f : 0.0f;
+  // 0.25 keeps only the regional biome grid live in flight. The existing
+  // >= 0.5 tests still require a nearby surface for tint, wakes and shore.
+  ubo->glassCausticParams[3] = !maskValidSnapshot ? 0.0f :
+      ((nowInWater || nearbyWaterSurfaceOk) ? 1.0f : 0.25f);
   const bool camInWaterNow = cameraInWater > 0.5f;
   const float underwaterSkyFactor =
       camInWaterNow ? std::clamp(cameraInWater - 1.0f, 0.0f, 1.0f) : 1.0f;
@@ -764,8 +789,12 @@ Java_com_example_vulkan_NativeVulkan_updateCamera(
   ubo->waterBiomeTintB = g_waterBiomeTintB.load();
   ubo->waterBiomeTintValid = g_waterBiomeTintValid.load() ? 1.0f : 0.0f;
 
-  ubo->weatherParams[0] = std::clamp(static_cast<float>(rainLevel), 0.0f, 1.0f);
-  g_waterWeatherRain.store(ubo->weatherParams[0]);
+  ubo->weatherParams[0] = std::clamp(static_cast<float>(precipitation), 0.0f, 1.0f);
+  std::fill_n(ubo->highCloudParams, 16, 0.0f);
+  ubo->surfacePrecipitation[0] = std::clamp(liquidRain, 0.0f, 1.0f);
+  ubo->surfacePrecipitation[1] = std::clamp(snowfall, 0.0f, 1.0f);
+  ubo->surfacePrecipitation[2] = ubo->surfacePrecipitation[3] = 0.0f;
+  g_waterWeatherRain.store(ubo->surfacePrecipitation[0]);
   ubo->weatherParams[1] =
       std::clamp(static_cast<float>(thunderLevel), 0.0f, 1.0f);
   ubo->weatherParams[2] = static_cast<float>(dimensionCode);
@@ -775,17 +804,7 @@ Java_com_example_vulkan_NativeVulkan_updateCamera(
   ubo->auroraParams[0] = std::clamp(g_auroraStrength.load(), 0.0f, 1.0f);
   ubo->auroraParams[1] = std::clamp(g_auroraBrightness.load(), 0.0f, 3.0f);
   ubo->auroraParams[2] = std::clamp(g_auroraFlowSpeed.load(), 0.0f, 4.0f);
-  // 2026-12-06 Item 13: auroraParams.w carries smoothed cold/snow biome factor
-  // [0..1] for height-aware snow & frost accumulation (EMA avoids hard pop on
-  // biome borders).
-  static float s_smoothedBiomeCold = 0.0f;
-  const float targetBiomeCold =
-      std::clamp(g_biomeColdFactor.load(), 0.0f, 1.0f);
-  s_smoothedBiomeCold += (targetBiomeCold - s_smoothedBiomeCold) * 0.08f;
-  if (std::fabs(targetBiomeCold - s_smoothedBiomeCold) < 1.0e-3f) {
-    s_smoothedBiomeCold = targetBiomeCold;
-  }
-  ubo->auroraParams[3] = std::clamp(s_smoothedBiomeCold, 0.0f, 1.0f);
+  ubo->auroraParams[3] = 0.0f;
 
   ubo->rtSampleParams[0] = std::clamp(g_perfRtSpp.load(), 0.5f, 4.0f);
 
@@ -823,6 +842,12 @@ Java_com_example_vulkan_NativeVulkan_updateCamera(
     g_volumetricCloudHistoryNeedsClear.store(true);
   }
   populateCloudParams(ubo->cloudParams);
+  // The End has no atmosphere. Override only the frame copy so returning
+  // to another dimension restores the user's fog settings immediately.
+  if (std::fabs(dimensionCode - 3.0f) < 0.25f) {
+    ubo->cloudParams[28] = 0.0f; // cloudParams7.x: froxel and analytic fog
+    ubo->cloudParams[29] = 0.0f; // cloudParams7.y: base extinction
+  }
   populateSkyParams(ubo->skyParams);
   populateSkyModelParams(ubo->skyModelParams);
   populateAtmoParams(ubo->atmoParams0, ubo->atmoParams1, ubo->atmoParams2);
@@ -840,91 +865,30 @@ Java_com_example_vulkan_NativeVulkan_updateCamera(
   }
   populateWindParams(ubo->windParams);
   populateGalaxyParams(ubo->galaxyParams);
+  if (std::fabs(dimensionCode - 3.0f) < 0.25f) {
+    // The retired galaxy yaw/mix lanes are unused in the End sky.
+    const uint64_t rect = endStoneRegion.load();
+    std::memcpy(&ubo->galaxyParams[2], &rect, sizeof(rect));
+    const double radius = std::asin(695700.0 / (149597870.7 * ubo->endPhoto[6][3]));
+    ubo->skyParams[2] = float(radius * 360.0 / 3.141592653589793);
+    ubo->sssParams[1] = float(std::tan(radius));
+    // Stable simulation time. Flow, veil and storm periods divide 4800 s.
+    ubo->galaxyParams[1] = float((endDays - 4.0 * std::floor(endDays / 4.0)) * 1200.0);
+    ubo->galaxyParams[0] = float(std::remainder(endDays / 25.38, 1.0) * 6.28318530718);
+  }
   populateGodRayParams(ubo->godRayParams);
   populateGroundMistParams(ubo->godRayParams + 4);
 
-  // ── 2026-12-07 Item 5: UE5 Ultra Dynamic Weather (UDW) 13-Preset Smooth
-  // Transition ──
-  {
-    struct UdwPresetSpec {
-      float cov, fog, rain, snow, dust, thunder, wind;
-    };
-    static constexpr UdwPresetSpec kUdwPresets[14] = {
-        {0.46f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.20f}, // 0: Follow MC World
-        {0.10f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.20f}, // 1: Clear_Skies
-        {0.38f, 0.10f, 0.00f, 0.00f, 0.00f, 0.00f, 0.20f}, // 2: Partly_Cloudy
-        {0.50f, 0.10f, 0.00f, 0.00f, 0.00f, 0.00f, 0.25f}, // 3: Cloudy
-        {0.75f, 0.15f, 0.00f, 0.00f, 0.00f, 0.00f, 0.30f}, // 4: Overcast
-        {0.35f, 1.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.10f}, // 5: Foggy
-        {0.60f, 0.15f, 0.30f, 0.00f, 0.00f, 0.10f, 0.20f}, // 6: Rain_Light
-        {0.75f, 0.30f, 0.70f, 0.00f, 0.00f, 0.40f, 0.30f}, // 7: Rain
-        {0.80f, 0.65f, 1.00f, 0.00f, 0.00f, 1.00f,
-         1.00f}, // 8: Rain_Thunderstorm
-        {0.60f, 0.30f, 0.00f, 0.30f, 0.00f, 0.00f, 0.10f}, // 9: Snow_Light
-        {0.85f, 0.50f, 0.00f, 0.60f, 0.00f, 0.00f, 0.40f}, // 10: Snow
-        {1.00f, 1.00f, 0.00f, 1.00f, 0.00f, 0.00f, 1.00f}, // 11: Snow_Blizzard
-        {0.08f, 0.10f, 0.00f, 0.00f, 1.00f, 0.00f, 0.10f}, // 12: Sand_Dust_Calm
-        {0.10f, 0.10f, 0.00f, 0.00f, 1.00f, 0.00f,
-         1.00f}, // 13: Sand_Dust_Storm
-    };
-    static UdwPresetSpec s_udw = kUdwPresets[0];
-    static float s_udwBlend = 0.0f;
-    static std::chrono::steady_clock::time_point s_udwLastTick{};
-    static bool s_udwHasTick = false;
-
-    const auto nowTick = std::chrono::steady_clock::now();
-    float udwDt =
-        s_udwHasTick
-            ? std::chrono::duration<float>(nowTick - s_udwLastTick).count()
-            : 0.016f;
-    s_udwLastTick = nowTick;
-    s_udwHasTick = true;
-    udwDt = std::clamp(udwDt, 0.0f, 0.25f);
-
-    const int reqPreset = std::clamp(g_udwWeatherPreset.load(), 0, 13);
-    const float transSec = std::max(g_udwTransitionSeconds.load(), 0.5f);
-    const float alpha =
-        1.0f - std::exp(-udwDt / std::max(transSec * 0.33f, 0.1f));
-
-    const UdwPresetSpec &tgt = kUdwPresets[reqPreset];
-    const float tgtBlend = (reqPreset > 0) ? 1.0f : 0.0f;
-    if (reqPreset > 0) {
-      s_udw.cov += (tgt.cov - s_udw.cov) * alpha;
-      s_udw.fog += (tgt.fog - s_udw.fog) * alpha;
-      s_udw.rain += (tgt.rain - s_udw.rain) * alpha;
-      s_udw.snow += (tgt.snow - s_udw.snow) * alpha;
-      s_udw.dust += (tgt.dust - s_udw.dust) * alpha;
-      s_udw.thunder += (tgt.thunder - s_udw.thunder) * alpha;
-      s_udw.wind += (tgt.wind - s_udw.wind) * alpha;
-    }
-    s_udwBlend += (tgtBlend - s_udwBlend) * alpha;
-    if (s_udwBlend < 1.0e-3f && reqPreset == 0) {
-      s_udwBlend = 0.0f;
-    }
-
-    if (s_udwBlend > 0.001f && dimensionCode == 1) {
-      const float b = std::clamp(s_udwBlend, 0.0f, 1.0f);
-      const float precip = std::max(s_udw.rain, s_udw.snow);
-      ubo->weatherParams[0] = ubo->weatherParams[0] * (1.0f - b) + precip * b;
-      g_waterWeatherRain.store(ubo->weatherParams[0]);
-      ubo->weatherParams[1] =
-          ubo->weatherParams[1] * (1.0f - b) + s_udw.thunder * b;
-      if (s_udw.snow > 0.001f) {
-        ubo->auroraParams[3] = std::clamp(
-            ubo->auroraParams[3] * (1.0f - b) + s_udw.snow * b, 0.0f, 1.0f);
-      }
-      ubo->skyModelParams[1] = std::clamp(s_udw.dust * b, 0.0f, 1.0f);
+  // ClientWeather advances once before camera effects and both particle paths.
+  // Coverage is preweighted so the live user slider still works in world mode.
+  ubo->skyModelParams[1] = 0.0f;
+  if (dimensionCode == 1.0f) {
+    ubo->windParams[1] = std::clamp(weatherWind, 0.0f, 2.5f);
+    if (presetWeight > 0.0f) {
+      ubo->skyModelParams[1] = dust;
       ubo->cloudParams[2] = std::clamp(
-          ubo->cloudParams[2] * (1.0f - b) + s_udw.cov * b, 0.05f, 0.96f);
-      const float fogMul = 1.0f + (s_udw.fog * 4.5f + s_udw.dust * 2.5f) * b;
-      ubo->cloudParams[29] *= fogMul;
-      if (ubo->windParams[3] > 0.5f) {
-        const float targetWind = 0.30f + s_udw.wind * 2.20f;
-        ubo->windParams[1] = std::clamp(
-            ubo->windParams[1] * (1.0f - b) + targetWind * b, 0.0f, 2.5f);
-      }
-    } else {
-      ubo->skyModelParams[1] = 0.0f;
+          ubo->cloudParams[2] * (1.0f - presetWeight) + presetCoverage, 0.0f, 1.0f);
+      ubo->cloudParams[29] *= fogMultiplier;
     }
   }
 
@@ -958,7 +922,6 @@ Java_com_example_vulkan_NativeVulkan_updateCamera(
   }
   populateRainWallParams(ubo->rainWallParams);
   populateWaterStyleParams(ubo->waterStyleParams);
-  populateHighCloudParams(ubo->highCloudParams);
   populateCloudMsParams(ubo->cloudMsParams);
   populateCloudMarchParams(ubo->cloudMarchParams);
   populateWaterParams(ubo->waterParams);
@@ -2565,6 +2528,12 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     }
   }
 
+  if (g_asBuilt && hasPendingRegionBlasMerges() &&
+      !g_worldGeometryDirty.load(std::memory_order_acquire)) {
+    g_worldGeometryDirty.store(true, std::memory_order_release);
+    g_nextSectionRebuildFrame = 0u;
+  }
+
   if (g_worldGeometryDirty.load(std::memory_order_acquire) ||
       g_handRebuildRequested.load(std::memory_order_acquire) ||
       g_entityRebuildRequested.load(std::memory_order_acquire)) {
@@ -2577,7 +2546,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     if (entityReq || handReq) {
       static const uint32_t dynRebuildInterval = []() {
         const char *raw = std::getenv("ORION_DYN_REBUILD_INTERVAL");
-        const long parsed = raw ? std::strtol(raw, nullptr, 10) : 2L;
+        const long parsed = raw ? std::strtol(raw, nullptr, 10) : 1L;
         if (parsed < 1L)
           return 1u;
         if (parsed > 60L)
@@ -2729,9 +2698,8 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       g_cameraUboHost.glassCausticParams[1] = maskOriginZNow;
       g_cameraUboHost.glassCausticParams[2] =
           1.0f / static_cast<float>(WATER_SIM_MASK_EXTENT);
-      g_cameraUboHost.glassCausticParams[3] =
-          (maskValidNow && (nowInWaterNow || nearbyWaterSurfaceNow)) ? 1.0f
-                                                                     : 0.0f;
+      g_cameraUboHost.glassCausticParams[3] = !maskValidNow ? 0.0f :
+          ((nowInWaterNow || nearbyWaterSurfaceNow) ? 1.0f : 0.25f);
       const bool hasWaterSectionsNow =
           !g_tlasWaterSectionCountValid.load(std::memory_order_relaxed) ||
           g_tlasWaterSectionCount.load(std::memory_order_relaxed) > 0u;
@@ -4087,6 +4055,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   // 全部删除：真实在跑的是 recordWaterCausticMap（water_caustic_map.comp）。
   recordWaterCausticMap(cmd);
   recordWaterVolumeLut(cmd);
+  LavaFlow::record(cmd);
 
   perfL10CpuPhaseAdvance(PERF_L10_CPU_P_RT);
 
@@ -4432,6 +4401,17 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   rtCheckpoint(cmd, "frame:post-ssh-copy");
 
   const bool volumeWritten = recordVolumeRestirScreenComposite(cmd);
+  // Report actual recorded work separately from the underwater god-ray gate.
+  const unsigned volumeState = (volRestirEnabled() ? 1u : 0u) |
+      (g_localLightGpuCount ? 2u : 0u) | (volumeWritten ? 4u : 0u);
+  static unsigned lastVolumeState = ~0u;
+  if (volumeState != lastVolumeState) {
+    lastVolumeState = volumeState;
+    RTLog("[VOL RESTIR STATE] enabled=" + std::to_string(volumeState & 1u) +
+          " lights=" + std::to_string(g_localLightGpuCount) +
+          " gridCells=" + std::to_string(g_localLightGridCellCount) +
+          " compositeRecorded=" + std::to_string(volumeWritten ? 1 : 0));
+  }
 
   rtCheckpoint(cmd, "frame:post-volrestir");
 
@@ -5705,6 +5685,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
     // 2026-11-16：远带云在 RR 之后按显示分辨率合成。
     recordCloudFarBandComposite(cmd);
+    if(dlssResult==sl::Result::eOk) recordEndNativeSky(cmd);
 
     rtCheckpoint(cmd, "frame:cloud-farband");
 
@@ -5982,7 +5963,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
               g_cameraUboHost.historyParamsPadding1 -
               std::floor(g_cameraUboHost.historyParamsPadding1);
           const float sunEl =
-              0.81915204429f * std::sin(phaseFrac * 6.28318530718f);
+              solarLatitudeCos() * std::sin(phaseFrac * 6.28318530718f);
           const float tNight = std::clamp(
               (0.04f - sunEl) / (0.04f - (-0.14f)), 0.0f, 1.0f);
           const float nightBlend = tNight * tNight * (3.0f - 2.0f * tNight);
@@ -6331,8 +6312,8 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
               camUbo->historyParamsPadding1 - std::floor(camUbo->historyParamsPadding1);
           const float angle = phase * kTwoPi;
           float sx = std::cos(angle);
-          float sy = 0.81915204429f * std::sin(angle);
-          float sz = 0.57357643635f * std::sin(angle);
+          float sy = solarLatitudeCos() * std::sin(angle);
+          float sz = solarLatitudeSin() * std::sin(angle);
           const float sLen = std::sqrt(sx * sx + sy * sy + sz * sz);
           if (sLen > 1.0e-6f) {
             sx /= sLen;

@@ -10,7 +10,7 @@
 //
 // 闭环（全部在 applied 域，与旧 "EV / strength" 域逐位等价）：
 //     rawTarget = clamp(keyEV - avgLogLuma, minEV, maxEV)   理想 EV（strength = 1）
-//     target    = rawTarget * exposureStrength              实际施加 EV
+//     base      = rawTarget * exposureStrength              实际施加 EV
 //     |Δ| ≥ transition：线性段，每秒 adaptUp / adaptDown EV
 //     |Δ| < transition：指数段，alpha = 1 - exp(-(rate / transition) · dt)
 //     |Δ| ≤ 0.015·strength：死区，防噪点呼吸
@@ -37,6 +37,7 @@ buffer AeState
     float avgLogLuma;
     uint sampleCount;
     float cloudWhite;
+    float roomDetail; // Sixth word already allocated by createAeStateBuffers().
 };
 
 layout(binding = 2, set = 0, r32f)
@@ -123,6 +124,7 @@ void main()
         clearBins();
 
         exposureEV = 0.0;
+        roomDetail = 0.0;
         targetEV = 0.0;
         avgLogLuma = 0.0;
         sampleCount = 0u;
@@ -132,6 +134,7 @@ void main()
     }
 
     uint total = 0u;
+    float brightSamples = 0.0;
     float rawSum = 0.0;
     float rawSumSq = 0.0;
     uint band0 = 0u, band1 = 0u, band2 = 0u, band3 = 0u;
@@ -140,11 +143,12 @@ void main()
     {
         uint c = bins[i];
         total += c;
-#if RR_AE_NEURAL_RESIDUAL
+        brightSamples += float(c) * smoothstep(-3.0, -2.0, binCenter(i));
         float fc = float(c);
         float bc = binCenter(i);
         rawSum += fc * bc;
         rawSumSq += fc * bc * bc;
+#if RR_AE_NEURAL_RESIDUAL
         uint b = i >> 5u;
         if(b == 0u) band0 += c;
         else if(b == 1u) band1 += c;
@@ -178,8 +182,8 @@ void main()
     float sunAngle = fract(cam.historyParams.w) * 6.28318530718;
     vec3 sunRaw = vec3(
         cos(sunAngle),
-        0.81915204429 * sin(sunAngle),
-        0.57357643635 * sin(sunAngle));
+        SOLAR_LATITUDE_COS * sin(sunAngle),
+        SOLAR_LATITUDE_SIN * sin(sunAngle));
     float sunElev = clamp(sunRaw.y / max(length(sunRaw), 1.0e-5), -1.0, 1.0);
 
 #if RR_AE_NEURAL_RESIDUAL
@@ -265,14 +269,14 @@ void main()
     // 否则 strength=0.3 时 +1 EV 补偿实际只有 +0.3 EV（滑条名义值与实际不符）。
     // 2026-12-11 暗视觉压缩：avgLogLum < -3.0 时平滑压低目标 key，防止暗部/黑夜被
     // 1:1 硬拉回白天的 18% 灰阶；白天正常室外（avgLogLum > -3.0）严格为 0。
-    float darkT = smoothstep(-3.0, -8.0, avgLogLum);
+    float darkT = smoothstep(3.0, 8.0, -avgLogLum);
     float nightFactor = (abs(cam.weatherParams.z - 1.0) < 0.25)
-        ? smoothstep(0.04, -0.14, sunElev)
+        ? smoothstep(-0.04, 0.14, -sunElev)
         : 0.0;
     float darkKeyDrop = darkT * (0.55 + 0.55 * nightFactor);
     // 暗场景中禁止神经残差反向叠加正向提亮（防止黄昏/室内被 MLP 额外抬亮）。
     float clampedDeltaKeyEV = (darkT > 0.0)
-        ? min(aeDeltaKeyEV, mix(aeDeltaKeyEV, 0.0, smoothstep(-3.0, -4.5, avgLogLum)))
+        ? min(aeDeltaKeyEV, mix(aeDeltaKeyEV, 0.0, smoothstep(3.0, 4.5, -avgLogLum)))
         : aeDeltaKeyEV;
 
     // 2026-12-14 亮天空光适应保护（与暗视觉压缩对称）：
@@ -297,6 +301,30 @@ void main()
 
     float effectiveKeyEV = ae.keyEV + clampedDeltaKeyEV - darkKeyDrop + brightKeyLift;
     float autoTarget = clamp(effectiveKeyEV - avgLogLum, ae.minEV, ae.maxEV) * strength;
+    // Daytime interior: only extend the ceiling when the trimmed meter
+    // actually asks for more light. Window coverage affects only this reserve.
+    const float roomReserveEV = 2.0;
+    float dimView = smoothstep(3.0, 5.5, -avgLogLum);
+    float brightShare = brightSamples / float(total);
+    float window = smoothstep(0.0, 0.14, brightShare);
+    float mean = rawSum / float(total);
+    float spread = sqrt(max(rawSumSq / float(total) - mean * mean, 0.0));
+    // Smooth only the detail cue. Never feed last frame's target back into AE.
+    float daylight = dayFactor * float(cam.waterSimState.w == 0u);
+    float baseCeiling = ae.maxEV * strength + ae.manualEV;
+    bool history = sampleCount > 0u && !isnan(targetEV) && !isinf(targetEV);
+    float dt = clamp(ae.dtSec, 0.0, 0.1);
+    float evidence = smoothstep(0.06, 0.22, spread);
+    bool keepDetail = history && daylight > 0.0 && dimView > 0.0
+        && !isnan(roomDetail) && !isinf(roomDetail);
+    roomDetail = keepDetail ? mix(roomDetail, evidence, 1.0 - exp(-dt / 0.60)) : evidence;
+    float detail = smoothstep(0.05, 0.40, roomDetail);
+    float room = daylight * dimView * (1.0 - window)
+        * mix(1.0, detail, smoothstep(5.0, 6.5, -avgLogLum))
+        * (1.0 - smoothstep(10.0, 11.8, -avgLogLum));
+    float excess = max(ae.keyEV - avgLogLum - ae.maxEV, 0.0);
+    float reserve = roomReserveEV * smoothstep(0.0, 3.0, excess);
+    autoTarget += room * reserve * strength;
     float target = autoTarget + ae.manualEV;
 
     // ---- 线性 + 指数两段适应 -------------------------------------------------
@@ -308,7 +336,12 @@ void main()
         rate *= mix(1.0, 0.65, brightT * dayFactor);
     }
 #endif
-    float step = max(rate, 0.0) * max(ae.dtSec, 0.0);
+    // Blend back to normal rates continuously at the outdoor ceiling.
+    float roomAdapt = smoothstep(0.0, 0.25, max(target, exposureEV) - baseCeiling);
+    float exitLight = smoothstep(-4.0, -1.5, avgLogLum);
+    float roomRate = delta < 0.0 ? mix(2.0, 4.0, exitLight) : 2.0;
+    rate = mix(rate, roomRate, roomAdapt);
+    float step = max(rate, 0.0) * dt;
     float transition = max(ae.transitionDistance, 0.05);
 
     if(abs(delta) <= AE_DEADZONE_EV * strength)
@@ -322,14 +355,16 @@ void main()
     else
     {
         float k = max(rate, 1.0e-3) / transition;
-        float alpha = 1.0 - exp(-k * max(ae.dtSec, 0.0));
+        float alpha = 1.0 - exp(-k * dt);
         exposureEV = mix(exposureEV, target, clamp(alpha, 0.0, 1.0));
     }
 
     exposureEV = clamp(
         exposureEV,
         ae.minEV * strength + ae.manualEV,
-        ae.maxEV * strength + ae.manualEV);
+        // Do not snap back to the outdoor ceiling when a window enters view.
+        // The target still obeys the original ceiling outside the room.
+        (ae.maxEV + roomReserveEV) * strength + ae.manualEV);
 
     targetEV = target;
     avgLogLuma = avgLogLum;

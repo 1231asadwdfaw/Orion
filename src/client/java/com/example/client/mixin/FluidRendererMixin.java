@@ -17,8 +17,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public class FluidRendererMixin {
 
     @Unique
-    private static final ThreadLocal<Boolean> vulkan$isWater =
-            ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static final ThreadLocal<Integer> vulkan$fluidMarker =
+            ThreadLocal.withInitial(() -> 0);
 
     @ModifyVariable(
             method = "tesselate",
@@ -28,9 +28,9 @@ public class FluidRendererMixin {
     private FluidState vulkan$captureFluidState(
             FluidState fluidState
     ) {
-        vulkan$isWater.set(
-                fluidState.is(FluidTags.WATER)
-        );
+        // High byte of packed light, decoded by Geometry.cpp.
+        vulkan$fluidMarker.set(fluidState.is(FluidTags.WATER) ? 1
+                : fluidState.is(FluidTags.LAVA) ? 27 : 0);
 
         return fluidState;
     }
@@ -62,17 +62,14 @@ public class FluidRendererMixin {
     private void vulkan$clearFluidState(
             CallbackInfo ci
     ) {
-        vulkan$isWater.remove();
+        vulkan$fluidMarker.remove();
     }
 
     @Unique
     private static int vulkan$tagLight(
             int lightCoords
     ) {
-        int materialId =
-                Boolean.TRUE.equals(vulkan$isWater.get())
-                        ? 1
-                        : 0;
+        int materialId = vulkan$fluidMarker.get();
 
         return
                 (lightCoords & 0x00FFFFFF) |
@@ -154,7 +151,7 @@ public class FluidRendererMixin {
                 int u,
                 int v
         ) {
-            delegate.setUv2(u, v);
+            delegate.setUv2(u, (v & 0xFF) | (vulkan$fluidMarker.get() << 8));
             return this;
         }
 

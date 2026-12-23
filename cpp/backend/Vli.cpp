@@ -144,7 +144,8 @@ VkDeviceSize vliPoolBytesForCapacity(uint32_t capacity) {
          pages * VPT_RELATED_EMITTERS_PER_SECTION *
              sizeof(VPTRelatedEmitterGPU) +
          pages * VPT_SOURCE_DIRECTORY_ENTRIES_PER_PAGE *
-             sizeof(VPTSourceDirectoryEntryGPU);
+             sizeof(VPTSourceDirectoryEntryGPU) +
+         pages * VLI_SOLID_BITMASK_WORDS * sizeof(uint32_t);
 }
 
 // =====================================================
@@ -607,13 +608,12 @@ void createRtDescriptorRing()
     }
 
     const VkDescriptorPoolSize ps[5] = {
-        { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1 * RT_DESCRIPTOR_RING_SIZE },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16 * RT_DESCRIPTOR_RING_SIZE },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * RT_DESCRIPTOR_RING_SIZE },
+        { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 2 * RT_DESCRIPTOR_RING_SIZE },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32 * RT_DESCRIPTOR_RING_SIZE },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * RT_DESCRIPTOR_RING_SIZE },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512 * RT_DESCRIPTOR_RING_SIZE },
-        // 2026-11-17 P2：binding 94 跨腿材质复用中转 buffer（仅复用开关打开时写）；
-        // 池容量 20 -> 24 留头，避免复用臂下 STORAGE_BUFFER 描述符超池。
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24 * RT_DESCRIPTOR_RING_SIZE }
+        // 2026-12-20 Far-Field Voxel RT (Phase 2): +4 SSBO / +1 AS / +1 UBO (bindings 112..117).
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 48 * RT_DESCRIPTOR_RING_SIZE }
     };
     VkDescriptorPoolCreateInfo pi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     pi.maxSets = RT_DESCRIPTOR_RING_SIZE;
@@ -780,7 +780,7 @@ void orionTrackedUpdateDescriptorSets(
 void createRayTracingDescriptorPoolAndSet() {
   VkDescriptorPoolSize ps[5] = {
       {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
-       1u * RT_DESCRIPTOR_RING_SIZE},
+       2u * RT_DESCRIPTOR_RING_SIZE},
       // 2026-11-04 A1：+2 = GI 时域历史 binding 86/87（20 →
       // 22，原配额恰好用满）。 2026-11-05 ③：+1 = K2-D/K2-I 直射级交接图
       // binding 89（22 → 23）。 2026-11-19 rasterLod：+2 = DH LOD 光栅
@@ -790,14 +790,11 @@ void createRayTracingDescriptorPoolAndSet() {
       // 2026-11-21 P0-1：+1 = 主命中世界位移旁路槽 binding 98（25 → 26），+1 =
       // binding 101 Orion LOD normalMat。
       {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32u * RT_DESCRIPTOR_RING_SIZE},
-      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u * RT_DESCRIPTOR_RING_SIZE},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u * RT_DESCRIPTOR_RING_SIZE},
       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
        512u * RT_DESCRIPTOR_RING_SIZE},
-      // 2026-11-05 B：+1 = K1/K2 landing SSBO（binding 88，21 → 22）。
-      // 2026-11-16：+1 = RT 阶段三计数器 SSBO（binding 93，22 →
-      // 23；仅总闸开时写）。 2026-11-24：+1 = K2-I 紧凑间接调度 SSBO binding
-      // 100 / k2GiTraceImage binding 92。
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 42u * RT_DESCRIPTOR_RING_SIZE}};
+      // 2026-12-20 Far-Field Voxel RT (Phase 2): +4 SSBO / +1 AS / +1 UBO (bindings 112..117).
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 48u * RT_DESCRIPTOR_RING_SIZE}};
   VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   pi.maxSets = RT_DESCRIPTOR_RING_SIZE;
   pi.poolSizeCount = 5;
@@ -883,6 +880,8 @@ void createRayTracingDescriptorPoolAndSet() {
 
   ensureSharcBuffers();
   updateSharcDescriptors();
+
+  updateFarVoxelRtMainRtDescriptors();
 }
 
 // 2026-10-07: one formula for the eight capacity-sized pool buffers, shared by
@@ -913,6 +912,8 @@ VkDeviceSize poolByteSizeForCapacity(uint32_t capacity, uint32_t poolIndex) {
   case 7u:
     return pages * VPT_SOURCE_DIRECTORY_ENTRIES_PER_PAGE *
            sizeof(VPTSourceDirectoryEntryGPU);
+  case 8u:
+    return pages * VLI_SOLID_BITMASK_WORDS * sizeof(uint32_t);
   default:
     return 0u;
   }
@@ -1017,6 +1018,16 @@ void createVLIPoolBuffers() {
                    sizeof(VPTSourceDirectoryEntryGPU),
                storageUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                g_vptSourceDirectoryBuffer, g_vptSourceDirectoryMemory);
+
+  createBuffer(g_device, g_physicalDevice,
+               pageCapacity * VLI_SOLID_BITMASK_WORDS * sizeof(uint32_t),
+               storageUsage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+               g_vliSolidBitmaskBuffer, g_vliSolidBitmaskMemory);
+  g_vliSolidBitmaskAddress =
+      (g_vliSolidBitmaskBuffer != VK_NULL_HANDLE)
+          ? getBufferDeviceAddress(g_device, g_vliSolidBitmaskBuffer)
+          : 0ull;
 }
 
 // Destroys the capacity-sized pool buffers.  Only the device allocations are
@@ -1032,6 +1043,8 @@ void destroyVLIPoolBuffers() {
     memory = VK_NULL_HANDLE;
   };
 
+  g_vliSolidBitmaskAddress = 0ull;
+  destroyBuffer(g_vliSolidBitmaskBuffer, g_vliSolidBitmaskMemory);
   destroyBuffer(g_vliWorkListBuffer, g_vliWorkListMemory);
   destroyBuffer(g_vptSourceDirectoryBuffer, g_vptSourceDirectoryMemory);
   destroyBuffer(g_vptCandidateBuffer, g_vptCandidateMemory);
@@ -1158,19 +1171,21 @@ void growVLIPageCapacityLocked(uint32_t requiredPages) {
   const uint32_t previousCapacity = g_vliPageCapacity;
   const size_t livePages = g_vliSections.size();
 
-  VkBuffer oldBuffers[8];
-  VkDeviceMemory oldMemories[8];
-  VkBuffer *const newBuffers[8] = {
+  VkBuffer oldBuffers[9];
+  VkDeviceMemory oldMemories[9];
+  VkBuffer *const newBuffers[9] = {
       &g_vliPageBuffer,         &g_vliScratchBuffer,
       &g_vptSurfaceCacheBuffer, &g_vliWorkListBuffer,
       &g_vptEmitterIndexBuffer, &g_vptEmitterAliasBuffer,
-      &g_vptCandidateBuffer,    &g_vptSourceDirectoryBuffer};
-  VkDeviceMemory *const newMemories[8] = {
+      &g_vptCandidateBuffer,    &g_vptSourceDirectoryBuffer,
+      &g_vliSolidBitmaskBuffer};
+  VkDeviceMemory *const newMemories[9] = {
       &g_vliPageMemory,         &g_vliScratchMemory,
       &g_vptSurfaceCacheMemory, &g_vliWorkListMemory,
       &g_vptEmitterIndexMemory, &g_vptEmitterAliasMemory,
-      &g_vptCandidateMemory,    &g_vptSourceDirectoryMemory};
-  const VkDeviceSize oldPoolBytes[8] = {
+      &g_vptCandidateMemory,    &g_vptSourceDirectoryMemory,
+      &g_vliSolidBitmaskMemory};
+  const VkDeviceSize oldPoolBytes[9] = {
       static_cast<VkDeviceSize>(previousCapacity) * VLI_PAGE_WORDS *
           sizeof(uint32_t),
       VPT_DIRECTIONAL_CACHE_WORDS > 0u
@@ -1188,13 +1203,16 @@ void growVLIPageCapacityLocked(uint32_t requiredPages) {
           VPT_RELATED_EMITTERS_PER_SECTION * sizeof(VPTRelatedEmitterGPU),
       static_cast<VkDeviceSize>(previousCapacity) *
           VPT_SOURCE_DIRECTORY_ENTRIES_PER_PAGE *
-          sizeof(VPTSourceDirectoryEntryGPU)};
-  for (size_t pool = 0; pool < 8u; ++pool) {
+          sizeof(VPTSourceDirectoryEntryGPU),
+      static_cast<VkDeviceSize>(previousCapacity) * VLI_SOLID_BITMASK_WORDS *
+          sizeof(uint32_t)};
+  for (size_t pool = 0; pool < 9u; ++pool) {
     oldBuffers[pool] = *newBuffers[pool];
     oldMemories[pool] = *newMemories[pool];
     *newBuffers[pool] = VK_NULL_HANDLE;
     *newMemories[pool] = VK_NULL_HANDLE;
   }
+  g_vliSolidBitmaskAddress = 0ull;
 
   g_vliPageCapacity = newCapacity;
   g_vliPageSectionKeys.resize(newCapacity, VLI_INVALID_SECTION_KEY);
@@ -1217,7 +1235,7 @@ void growVLIPageCapacityLocked(uint32_t requiredPages) {
   check(vkBeginCommandBuffer(migrateCmd, &migrateBeginInfo),
         "begin VLI pool migration command buffer failed");
 
-  for (size_t pool = 0; pool < 8u; ++pool) {
+  for (size_t pool = 0; pool < 9u; ++pool) {
     VkBufferCopy region{};
     region.srcOffset = 0u;
     region.dstOffset = 0u;
@@ -1259,7 +1277,7 @@ void growVLIPageCapacityLocked(uint32_t requiredPages) {
 
   vkFreeCommandBuffers(g_device, g_rtCommandPool, 1u, &migrateCmd);
 
-  for (size_t pool = 0; pool < 8u; ++pool) {
+  for (size_t pool = 0; pool < 9u; ++pool) {
     if (oldBuffers[pool] != VK_NULL_HANDLE) {
       vkDestroyBuffer(g_device, oldBuffers[pool], nullptr);
     }
@@ -2734,6 +2752,9 @@ void recordVLIUpdates(VkCommandBuffer cmd, bool deferComputeSolve) {
     vkCmdFillBuffer(cmd, g_vptEmitterAliasBuffer, 0, VK_WHOLE_SIZE, 0u);
     vkCmdFillBuffer(cmd, g_vptCandidateBuffer, 0, VK_WHOLE_SIZE, 0u);
     vkCmdFillBuffer(cmd, g_vptSourceDirectoryBuffer, 0, VK_WHOLE_SIZE, 0u);
+    if (g_vliSolidBitmaskBuffer != VK_NULL_HANDLE) {
+      vkCmdFillBuffer(cmd, g_vliSolidBitmaskBuffer, 0, VK_WHOLE_SIZE, 0u);
+    }
     g_vliNeedsInitialClear = false;
   }
 
@@ -2800,6 +2821,12 @@ void recordVLIUpdates(VkCommandBuffer cmd, bool deferComputeSolve) {
   for (const VliUploadRef &upload : sourceUploads) {
     totalStagingBytes +=
         align16(static_cast<VkDeviceSize>(upload.wordCount) * sizeof(uint32_t));
+    if (g_vliSolidBitmaskBuffer != VK_NULL_HANDLE &&
+        upload.wordCount == VLI_PAGE_WORDS) {
+      totalStagingBytes +=
+          align16(static_cast<VkDeviceSize>(VLI_SOLID_BITMASK_WORDS) *
+                  sizeof(uint32_t));
+    }
   }
   for (const VliUploadRef &upload : emitterUploads) {
     if (upload.wordCount == VPT_EMITTER_PAGE_WORDS) {
@@ -2853,19 +2880,76 @@ void recordVLIUpdates(VkCommandBuffer cmd, bool deferComputeSolve) {
                       tableCopies.data());
     }
 
+    auto packSolidBitmaskPage = [](const uint32_t *srcWords,
+                                   uint32_t outWords[VLI_SOLID_BITMASK_WORDS]) {
+      std::memset(outWords, 0, VLI_SOLID_BITMASK_WORDS * sizeof(uint32_t));
+      uint64_t coarseMask = 0ull;
+      for (uint32_t y = 0u; y < 16u; ++y) {
+        const uint32_t cy = (y >> 2u) << 4u;
+        const uint32_t yBase = y * 256u;
+        for (uint32_t z = 0u; z < 16u; ++z) {
+          const uint32_t cyz = cy | ((z >> 2u) << 2u);
+          const uint32_t idxBase = yBase + z * 16u;
+          const uint32_t wordIdx = idxBase >> 5u;
+          const uint32_t bitShift = idxBase & 31u;
+          uint32_t rowBits = 0u;
+          uint32_t nonAirBits = 0u;
+          for (uint32_t x = 0u; x < 16u; ++x) {
+            const uint32_t vCls = srcWords[idxBase + x] & 3u;
+            if (vCls != 0u) {
+              nonAirBits |= (1u << x);
+              if (vCls == 1u) {
+                rowBits |= (1u << x);
+              }
+            }
+          }
+          if (rowBits != 0u) {
+            outWords[wordIdx] |= (rowBits << bitShift);
+          }
+          if (nonAirBits != 0u) {
+            if ((nonAirBits & 0x000Fu) != 0u) coarseMask |= (1ull << (cyz | 0u));
+            if ((nonAirBits & 0x00F0u) != 0u) coarseMask |= (1ull << (cyz | 1u));
+            if ((nonAirBits & 0x0F00u) != 0u) coarseMask |= (1ull << (cyz | 2u));
+            if ((nonAirBits & 0xF000u) != 0u) coarseMask |= (1ull << (cyz | 3u));
+          }
+        }
+      }
+      outWords[128u] = static_cast<uint32_t>(coarseMask & 0xFFFFFFFFull);
+      outWords[129u] = static_cast<uint32_t>(coarseMask >> 32u);
+    };
+
     std::vector<VkBufferCopy> sourceCopies;
+    std::vector<VkBufferCopy> solidBitmaskCopies;
     sourceCopies.reserve(sourceUploads.size());
+    solidBitmaskCopies.reserve(sourceUploads.size());
+    uint32_t solidPageWords[VLI_SOLID_BITMASK_WORDS];
     for (const VliUploadRef &upload : sourceUploads) {
-      stageCopy(g_vliUploadArena.data() + upload.wordOffset,
+      const uint32_t *pageSrc = g_vliUploadArena.data() + upload.wordOffset;
+      stageCopy(pageSrc,
                 static_cast<VkDeviceSize>(upload.wordCount) * sizeof(uint32_t),
                 static_cast<VkDeviceSize>(upload.pageIndex) * VLI_PAGE_WORDS *
                     sizeof(uint32_t),
                 sourceCopies);
+      if (g_vliSolidBitmaskBuffer != VK_NULL_HANDLE &&
+          upload.wordCount == VLI_PAGE_WORDS) {
+        packSolidBitmaskPage(pageSrc, solidPageWords);
+        stageCopy(solidPageWords,
+                  static_cast<VkDeviceSize>(VLI_SOLID_BITMASK_WORDS) *
+                      sizeof(uint32_t),
+                  static_cast<VkDeviceSize>(upload.pageIndex) *
+                      VLI_SOLID_BITMASK_WORDS * sizeof(uint32_t),
+                  solidBitmaskCopies);
+      }
     }
     if (!sourceCopies.empty()) {
       vkCmdCopyBuffer(cmd, staging->buffer, g_vliPageBuffer,
                       static_cast<uint32_t>(sourceCopies.size()),
                       sourceCopies.data());
+    }
+    if (!solidBitmaskCopies.empty()) {
+      vkCmdCopyBuffer(cmd, staging->buffer, g_vliSolidBitmaskBuffer,
+                      static_cast<uint32_t>(solidBitmaskCopies.size()),
+                      solidBitmaskCopies.data());
     }
 
     std::vector<VkBufferCopy> emitterCopies;
@@ -2952,12 +3036,56 @@ void recordVLIUpdates(VkCommandBuffer cmd, bool deferComputeSolve) {
     }
 
     for (const VliUploadRef &upload : sourceUploads) {
+      const uint32_t *pageSrc = g_vliUploadArena.data() + upload.wordOffset;
       vkCmdUpdateBuffer(cmd, g_vliPageBuffer,
                         static_cast<VkDeviceSize>(upload.pageIndex) *
                             VLI_PAGE_WORDS * sizeof(uint32_t),
                         static_cast<VkDeviceSize>(upload.wordCount) *
                             sizeof(uint32_t),
-                        g_vliUploadArena.data() + upload.wordOffset);
+                        pageSrc);
+      if (g_vliSolidBitmaskBuffer != VK_NULL_HANDLE &&
+          upload.wordCount == VLI_PAGE_WORDS) {
+        uint32_t solidPageWords[VLI_SOLID_BITMASK_WORDS]{};
+        uint64_t coarseMask = 0ull;
+        for (uint32_t y = 0u; y < 16u; ++y) {
+          const uint32_t cy = (y >> 2u) << 4u;
+          const uint32_t yBase = y * 256u;
+          for (uint32_t z = 0u; z < 16u; ++z) {
+            const uint32_t cyz = cy | ((z >> 2u) << 2u);
+            const uint32_t idxBase = yBase + z * 16u;
+            const uint32_t wordIdx = idxBase >> 5u;
+            const uint32_t bitShift = idxBase & 31u;
+            uint32_t rowBits = 0u;
+            uint32_t nonAirBits = 0u;
+            for (uint32_t x = 0u; x < 16u; ++x) {
+              const uint32_t vCls = pageSrc[idxBase + x] & 3u;
+              if (vCls != 0u) {
+                nonAirBits |= (1u << x);
+                if (vCls == 1u) {
+                  rowBits |= (1u << x);
+                }
+              }
+            }
+            if (rowBits != 0u) {
+              solidPageWords[wordIdx] |= (rowBits << bitShift);
+            }
+            if (nonAirBits != 0u) {
+              if ((nonAirBits & 0x000Fu) != 0u) coarseMask |= (1ull << (cyz | 0u));
+              if ((nonAirBits & 0x00F0u) != 0u) coarseMask |= (1ull << (cyz | 1u));
+              if ((nonAirBits & 0x0F00u) != 0u) coarseMask |= (1ull << (cyz | 2u));
+              if ((nonAirBits & 0xF000u) != 0u) coarseMask |= (1ull << (cyz | 3u));
+            }
+          }
+        }
+        solidPageWords[128u] = static_cast<uint32_t>(coarseMask & 0xFFFFFFFFull);
+        solidPageWords[129u] = static_cast<uint32_t>(coarseMask >> 32u);
+        vkCmdUpdateBuffer(cmd, g_vliSolidBitmaskBuffer,
+                          static_cast<VkDeviceSize>(upload.pageIndex) *
+                              VLI_SOLID_BITMASK_WORDS * sizeof(uint32_t),
+                          static_cast<VkDeviceSize>(VLI_SOLID_BITMASK_WORDS) *
+                              sizeof(uint32_t),
+                          solidPageWords);
+      }
     }
 
     for (const VliUploadRef &upload : emitterUploads) {
@@ -4699,9 +4827,30 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd, bool deferComputeBuild) {
   // 且不再中途打断已在进行的紧急构建。回退：置 kVptLightGridUrgentSmoothR12Opt = false。
   constexpr bool kVptLightGridR11SmoothSlices = true;
   constexpr bool kVptLightGridUrgentSmoothR12Opt = true;
-  constexpr uint32_t kVptLightGridSlices = kVptLightGridR11SmoothSlices ? 64u : 32u;
-  constexpr uint32_t kVptLightGridUrgentSlices =
-      kVptLightGridUrgentSmoothR12Opt ? 16u : (kVptLightGridR11SmoothSlices ? 8u : 4u);
+  constexpr bool kVptLightGridDenseUrgentCapOpt = true;
+  // 2026-12-21 高压密灯城区无损消峰：高灯场景（>500 活跃 VLI 页或 >2500 局部光）
+  // 常态流式/移心改走 128 切片（250 格/帧）、紧急改走 64 切片（500 格/帧），
+  // 把 k1p 中 VPT-LightGrid-Build 周期尖峰（1.85ms）腰斩至隐藏在 K1-Primary 后面。回退：置 false。
+  constexpr bool kVptLightGridDense128SliceOpt = true;
+  const bool denseCityLightScene =
+      kVptLightGridDense128SliceOpt &&
+      (g_vliNextPage > 500u ||
+       g_totalLocalLights > 2500u ||
+       g_vptTotalEmitterCount.load(std::memory_order_relaxed) > 40000u);
+  const uint32_t kVptLightGridSlices =
+      denseCityLightScene ? 128u : (kVptLightGridR11SmoothSlices ? 64u : 32u);
+  const bool denseEmitterScene =
+      kVptLightGridDenseUrgentCapOpt &&
+      (g_vptTotalEmitterCount.load(std::memory_order_relaxed) > 40000u ||
+       g_vliNextPage > 900u);
+  const uint32_t kVptLightGridUrgentSlices =
+      denseCityLightScene
+          ? 64u
+          : (denseEmitterScene
+                 ? 32u
+                 : (kVptLightGridUrgentSmoothR12Opt
+                        ? 16u
+                        : (kVptLightGridR11SmoothSlices ? 8u : 4u)));
   const bool hasAnySceneEmitters =
       (g_vptTotalEmitterCount.load(std::memory_order_relaxed) > 0u) ||
       (g_totalLocalLights > 0u);
@@ -4797,18 +4946,20 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd, bool deferComputeBuild) {
     const uint32_t splitCount =
         (s_vptLightGridSplitCount == 4u || s_vptLightGridSplitCount == 8u ||
          s_vptLightGridSplitCount == 16u || s_vptLightGridSplitCount == 32u ||
-         s_vptLightGridSplitCount == 64u)
+         s_vptLightGridSplitCount == 64u || s_vptLightGridSplitCount == 128u)
             ? s_vptLightGridSplitCount
             : kVptLightGridSlices;
     const uint32_t offset = s_vptLightGridSplitPhase;
-    sliceMode = (splitCount == 64u)
-                    ? (65u + offset)
-                    : ((splitCount == 16u)
-                           ? (49u + offset)
-                           : ((splitCount == 8u)
-                                  ? (41u + offset)
-                                  : ((splitCount == 4u) ? (33u + offset)
-                                                        : (1u + offset))));
+    sliceMode = (splitCount == 128u)
+                    ? (129u + offset)
+                    : ((splitCount == 64u)
+                           ? (65u + offset)
+                           : ((splitCount == 16u)
+                                  ? (49u + offset)
+                                  : ((splitCount == 8u)
+                                         ? (41u + offset)
+                                         : ((splitCount == 4u) ? (33u + offset)
+                                                               : (1u + offset)))));
     dispatchGroups = (VPT_LIGHT_GRID_CELLS > offset)
                          ? ((VPT_LIGHT_GRID_CELLS - 1u - offset) / splitCount +
                             1u)

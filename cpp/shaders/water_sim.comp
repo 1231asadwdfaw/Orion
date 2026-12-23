@@ -153,7 +153,7 @@ float gaussianWaveSource(vec2 delta, float radius)
     return exp(-r * r / max(2.0 * sigma * sigma, 1.0e-6));
 }
 
-// One radial player source, measured in simulation texels.
+// One moving footprint, measured in simulation texels.
 // Entry/exit and motion share this source, even on a transition step.
 float playerWave(vec2 worldPosition, float depth)
 {
@@ -162,12 +162,31 @@ float playerWave(vec2 worldPosition, float depth)
     vec2 center = pushData.updateAndImpulse.yz;
     vec2 pixels = (worldPosition - center) / cam.waterSimSurfaceAndOrigin.w;
     float rr = dot(pixels, pixels);
-    if(rr >= 25.0) return 0.0;
     if(transition)
-        return clamp(pushData.updateAndImpulse.w * 0.12, -0.05, 0.05) * exp(-rr / 8.0);
+        return rr < 25.0 ? clamp(pushData.updateAndImpulse.w * 0.12, -0.05, 0.05) * exp(-rr / 8.0) : 0.0;
 
-    // Water.cpp advances the stroke by distance once for the entire grid.
-    return pushData.updateAndImpulse.w * depth * exp(-rr / 4.0);
+    // Water.cpp supplies the path midpoint and a signed, distance-paced stroke.
+    // Use horizontal motion (blocks/tick), independent of camera yaw and stroke sign.
+    if(rr >= 225.0) return 0.0;
+    vec2 velocity = cam.playerVelocityAndSpeed.xz;
+    float speed = length(velocity);
+    float motion = clamp((speed * 20.0 - 0.1) / 1.4, 0.0, 1.0);
+    if(motion <= 0.0) return 0.0;
+    vec2 forward = velocity / speed;
+    float along = dot(pixels, forward);
+    float across = dot(pixels, vec2(-forward.y, forward.x));
+    float width = 1.55 + 0.22 * clamp(-along, 0.0, 7.0);
+    float axial = (along + 1.4) / 3.1;
+    float q = (across * across) / (width * width);
+    float r2 = axial * axial + q;
+    // A trough along the path displaces water to both sides. The untruncated
+    // transverse profile integrates to zero at every width.
+    float wake = r2 < 9.0 ? 0.020 * motion * (1.55 / width) *
+        (2.0 * q - 1.0) * exp(-r2) : 0.0;
+    float stroke = rr < 25.0 ? pushData.updateAndImpulse.w * exp(-rr / 4.0) : 0.0;
+    // Preserve slow footsteps. At swimming speed let lateral flow dominate.
+    float strokeWeight = 1.0 - 0.32 * clamp((speed * 20.0 - 2.25) / 1.25, 0.0, 1.0);
+    return depth * (wake + strokeWeight * stroke);
 }
 
 // Explicit source parameters keep the five wind orbits out of local arrays.
@@ -252,7 +271,10 @@ void main()
     float change = c.y * retention + coeff * lap;
     // Slow/shallow cells clear the footprint more slowly. Scale their input
     // relative to the default deep-water coefficient to avoid piling up height.
-    change += playerWave(worldPosition, depth) * spongeRetention * min(1.0, coeff / 0.185);
+    float playerSource = playerWave(worldPosition, depth);
+    change += playerSource * spongeRetention * min(1.0, coeff / 0.185);
+    // Only local impacts entrain air. A propagating ring is not a breaker.
+    float aeration = smoothstep(0.012,0.046,abs(playerSource));
     float height = current + change;
     // Other effects are direct height displacements, not sustained acceleration.
     float centerMask = 1.0;
@@ -263,7 +285,7 @@ void main()
     {
         float slope = dot(sampleFftSlopeForShore(worldPosition), bank);
         height += clamp(slope, -0.45, 0.45) * cam.waterSimSurfaceAndOrigin.w *
-                  (1.35 * dt * g) * spongeRetention;
+                  (0.675 * dt * g) * spongeRetention;
     }
 #endif
     if((255 - code) / 3 == 9)
@@ -288,7 +310,9 @@ void main()
             float profile = sourceMode > 0.5
                 ? exp(-3.0*rr) * w * (2.0*rr + (3.0*rr - 1.0)*w)
                 : w*w * (4.0*rr - 1.0);
-            height += entityImpulse.z * 0.52 * profile * spongeRetention;
+            float impulse = entityImpulse.z * 0.52 * profile * spongeRetention;
+            height += impulse;
+            aeration = max(aeration,smoothstep(0.022,0.11,abs(impulse)));
         }
     }
 
@@ -432,6 +456,7 @@ void main()
     }
     float limit = 0.40 * depth;
     if(abs(height) >= limit && height * change > 0.0) change = 0.0;
+    float bubbles = max(aeration, c.z * exp(-7.0*pushData.updateAndImpulse.x));
     imageStore(waterStateOutput, ivec3(texel, int(pushData.layersAndFlags.y)),
-               vec4(clamp(height, -limit, limit), change, 0.0, depth));
+               vec4(clamp(height, -limit, limit), change, bubbles, depth));
 }

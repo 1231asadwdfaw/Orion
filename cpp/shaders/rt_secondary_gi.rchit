@@ -163,6 +163,9 @@ vec3 materialRayDirection = vec3(0.0, 0.0, -1.0);
 
 #include "rchit_helpers_atlas.glsl"
 
+#include "lava.glsl"
+#include "nether_surface.glsl"
+
 void main()
 {
     #ifdef ORION_RT_STAGE_COUNTERS
@@ -395,6 +398,12 @@ void main()
         return;
     }
 
+    if(abs(materialId - 7.0) < 0.5)
+    {
+        resolveLava(payload, rayOrigin + rayDirection * hitT, geoNormal, rayDirection, hitT);
+        return;
+    }
+
     // 2) Entity / Particle / Weather Rain
     if(isEntityMaterial || isParticleMaterial)
     {
@@ -493,6 +502,9 @@ void main()
 
     const vec2 safeMin = min(spriteMin + atlasTexel * 0.5, spriteCenter);
     const vec2 safeMax = max(spriteMax - atlasTexel * 0.5, spriteCenter);
+
+if(abs(materialId-6.0)<0.5 && hitT<32.0)
+    texCoord = netherPortalUV(texCoord,safeMin,safeMax,rayOrigin+rayDirection*hitT,hitT);
 
     const bool isExactReceiver = (payload.state & RT_STATE_EXACT_RECEIVER_BIT) != 0u;
     const float spriteTexels = max(spriteSpan.x * atlasSize.x, 1.0);
@@ -672,4 +684,6 @@ void main()
     payload.roughness = roughness;
     payload.f0Metal = f0Metal;
     payload.emission = albedoColor.rgb * (emission * 10.0);
+if(materialId > 0.02 && materialId < 0.14)
+    netherSurface(payload,materialId,rayOrigin+rayDirection*hitT,geoNormal,rayDirection,true);
 }

@@ -828,13 +828,17 @@ void rtLogSectionBucketStats()
 // =====================================================
 int visibleSectionCullMode()
 {
+    // 2026-12-21 高压城区无损优化：默认启用原版可见性图主射线掩码剔除（mode=2），
+    // 仅对 >64m 且不在原版可见性图中的地形段清 bit0，次级射线（GI/反射/阴影/玻璃）逐位不变。
+    // 环境变量 ORION_VIS_CULL=0/1 仍可覆盖供 A/B 对照；回退：置 false 恢复默认 1（仅统计）。
+    static constexpr bool kVIS_PRIMARY_MASK_CULL_DEFAULT_OPT = true;
     static const int mode = []()
     {
         const char* raw = std::getenv("ORION_VIS_CULL");
 
         if(raw == nullptr || raw[0] == '\0')
         {
-            return 1;
+            return kVIS_PRIMARY_MASK_CULL_DEFAULT_OPT ? 2 : 1;
         }
 
         return std::atoi(raw);
@@ -1277,15 +1281,12 @@ void geometryCaptureSectionLocked(
 
             if(leafVertexCount == 0u && glassVertexCount == 0u)
             {
+                // Keep cutouts separate from double-sided alpha even without OMM data.
+                geometryAppendSectionVertices(split.ommCutout, layer, 3);
                 if(validOmm)
                 {
-                    geometryAppendSectionVertices(split.ommCutout, layer, 3);
                     split.ommInput = ommIt->second;
                     split.hasOmmInput = true;
-                }
-                else
-                {
-                    geometryAppendSectionVertices(split.alpha, layer, 1);
                 }
             }
             else
@@ -1298,13 +1299,10 @@ void geometryCaptureSectionLocked(
                 const size_t nonLeafVertCount = nonLeafTriCount * 3u;
 
                 split.ommLeaves.reserve(split.ommLeaves.size() + leafVertexCount);
-                split.alpha.reserve(
-                    split.alpha.size() +
-                    glassVertexCount +
-                    (validOmm ? 0u : nonLeafVertCount));
+                split.alpha.reserve(split.alpha.size() + glassVertexCount);
+                split.ommCutout.reserve(split.ommCutout.size() + nonLeafVertCount);
                 if(validOmm)
                 {
-                    split.ommCutout.reserve(split.ommCutout.size() + nonLeafVertCount);
                     split.ommInput.data.reserve(nonLeafTriCount * kOmmBytesPerTri);
                     split.ommLeavesInput.data.reserve(leafTriCount * kOmmBytesPerTri);
                 }
@@ -1347,9 +1345,8 @@ void geometryCaptureSectionLocked(
                     }
                     else
                     {
-                        std::vector<Vertex>& dst = validOmm ? split.ommCutout : split.alpha;
-                        dst.insert(
-                            dst.end(),
+                        split.ommCutout.insert(
+                            split.ommCutout.end(),
                             layer.begin() + base,
                             layer.begin() + base + 3u
                         );
@@ -2613,6 +2610,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_setVisibleSections(
     }
 
     g_visibleSectionKeyCount.store(keyCount);
+    g_visibleSectionKeysRevision.fetch_add(1u, std::memory_order_release);
 }
 uint64_t packSectionKey(int x, int y, int z, int layerId) {
     return (static_cast<uint64_t>(layerId & 0xF) << 60) |
@@ -2980,7 +2978,9 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_uploadChunk(
             const float glassConnectMask =
                 static_cast<float>((rawLightCoords >> 8) & 0x1Fu);
 
-            const bool rainPuddleCandidate = materialMarker == 23u;
+            // Solid Nether blocks keep the rain flag when placed in the Overworld.
+            const bool netherRock = materialMarker >= 28u && materialMarker <= 31u;
+            const bool rainPuddleCandidate = materialMarker == 23u || netherRock;
             rainPuddleMarkedVertices += rainPuddleCandidate ? 1u : 0u;
 
 
@@ -3012,6 +3012,16 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_uploadChunk(
                         0.1f *
                         static_cast<float>(materialMarker - 18u);
                 }
+            }
+            else if(netherRock)
+            {
+                // Opaque subtypes below foliage (0.2). Exact binary fractions.
+                quadVerts[v].materialId = float(materialMarker - 27u) / 32.0f;
+            }
+            else if(materialMarker == 27u)
+            {
+                // FluidRendererMixin: opaque lava, independent of water and glass.
+                quadVerts[v].materialId = 7.0f;
             }
             else if(materialMarker == 25u)
             {

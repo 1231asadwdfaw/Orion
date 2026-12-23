@@ -25,6 +25,7 @@ layout(set = 0, binding = 0) uniform CameraProperties
 } cam;
 
 layout(set = 0, binding = 5) uniform sampler2D sceneDepth;
+layout(set = 0, binding = 7) uniform sampler2D terrainHeightMap;
 layout(set = 0, binding = 11) uniform sampler2D cloudAtlas;
 layout(set = 0, binding = 14) uniform sampler2D cloudShadowMap;
 layout(set = 0, binding = 16) uniform accelerationStructureEXT fogTlas;
@@ -55,6 +56,10 @@ layout(push_constant) uniform FogFroxelPush
 #include "sky_model_common.glsl"
 #include "wind_common.glsl"
 #include "fog_neural_mlp_common.glsl"
+#include "rain_ground_common.glsl"
+#include "rain_ground_integrate.glsl"
+#include "terrain_height.glsl"
+#include "rain_ground_far.glsl"
 
 // 2026-12-13: Hardware CullNoOpaque fast trace for screen god rays.
 // Eliminates 16-iter software rayQueryProceedEXT loop on glass/water/grass
@@ -356,7 +361,7 @@ vec3 evaluateCrispScreenGodRays(
     }
 
     SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
-    const float moonElev01 = clamp(moonDir0.y / 0.81915204429, 0.0, 1.0);
+    const float moonElev01 = clamp(moonDir0.y / SOLAR_LATITUDE_COS, 0.0, 1.0);
     const float moonPhaseDim = skyModelMoonPhaseDim(cam.sssParams.z, 0.35);
     const float directEnergy = isSun
         ? ((atmo.sunIrradianceTOA / SKY_HIL_PI) * sunDirectAmt * mix(1.0, 0.22, rain))
@@ -485,7 +490,7 @@ void main()
             const float godRayIntensity = clamp(cam.godRayParams0.w, 0.0, 4.0);
             const float godRayGain = godRayIntensity * (1.0 - rain * 0.78);
             SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
-            const float moonElev01 = clamp(moonDir0.y / 0.81915204429, 0.0, 1.0);
+            const float moonElev01 = clamp(moonDir0.y / SOLAR_LATITUDE_COS, 0.0, 1.0);
             const float moonPhaseDim = skyModelMoonPhaseDim(cam.sssParams.z, 0.35);
             const float directEnergy = isSun
                 ? ((atmo.sunIrradianceTOA / SKY_HIL_PI) * sunDirectAmt * mix(1.0, 0.22, rain))
@@ -790,7 +795,7 @@ void main()
             const vec3 sunT = mix(sunTHigh, sunTLow, goldenWeight * 0.30);
             const float sunAmt = skyDirectSunAmount(sunElev);
             const float moonDirectAmt = skyDirectMoonAmount(sunElev);
-            const float moonElev01 = clamp(moonDir0.y / 0.81915204429, 0.0, 1.0);
+            const float moonElev01 = clamp(moonDir0.y / SOLAR_LATITUDE_COS, 0.0, 1.0);
             const float moonPhaseDim = skyModelMoonPhaseDim(cam.sssParams.z, 0.35);
 
             vec4 lodFogMs = vec4(0.0, 0.0, 1.0, 0.0);
@@ -899,6 +904,31 @@ void main()
             pixel, uv, sceneDistance, maxDistance, startDistance, fog.a);
     }
 #endif
+
+    if(isOverworld && cam.surfacePrecipitation.x>0.001 && startDistance<56.0) {
+        int bank = int(imageLoad(fogDensityMeta,ivec3(0,0,layers-1)).a)-2;
+        if(bank>=0 && bank<2) {
+            vec3 dir = fogWorldRayDirection(uv,cam.projInverse,cam.viewInverse);
+            vec3 eye = cam.viewInverse[3].xyz;
+            float seconds = uintBitsToFloat(cam.padding);
+            vec2 wind = windDirXZ()*windStrength()*0.42;
+            float tau = rainGroundTau(bank,eye,dir,startDistance,evalDistance,seconds,wind)
+                      + rainFarTau(eye,dir,startDistance,evalDistance,seconds,wind);
+            if(tau>0.00001) {
+                float rain = clamp(cam.surfacePrecipitation.x,0.0,1.0);
+                float boost = clamp(1.0+0.45*(cam.cloudParams9.z-1.0),1.0,1.5);
+                const float groundMistDensity = 1.10;
+                float trans = exp(-tau*groundMistDensity*rain*rain*boost);
+                float day = smoothstep(-0.12,0.18,sunDirection().y);
+                vec3 sky = textureLod(skyScatteringLut,skyLutDirectionToUv(vec3(0,1,0)),0.0).rgb;
+                vec3 ambient = max(sky,mix(vec3(0.008,0.011,0.018),vec3(0.065,0.078,0.098),day));
+                float strength = max(cam.cloudParams8.z,0.0);
+                ambient *= strength/(1.0+max(strength-1.0,0.0)*0.45);
+                fog.rgb = mix(ambient,fog.rgb,trans);
+                fog.a *= trans;
+            }
+        }
+    }
 
     if(farT >= 0.9999 && fog.a >= 0.9999 && dot(fog.rgb, vec3(1.0)) <= 1.0e-5)
     {

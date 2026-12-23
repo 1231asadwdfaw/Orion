@@ -16,7 +16,7 @@ import java.util.stream.Stream;
 
 
 public final class NativeVulkan {
-    public static native void updateCamera(
+    public static native void updateCameraWithWeather(
             float[] viewInvArray,
             float[] projInvArray,
             int frameCount,
@@ -25,8 +25,10 @@ public final class NativeVulkan {
             float cameraFov,
             float overworldTimePhase,
             float lunarOrbitPhase,
-            float rainLevel,
-            float thunderLevel,
+            float precipitation, float thunderLevel,
+            float liquidRain, float snowfall,
+            float weatherWind, float presetCoverage, float presetWeight,
+            float fogMultiplier, float dust,
             float dimensionCode,
             float playerX,
             float playerY,
@@ -84,6 +86,8 @@ public final class NativeVulkan {
      * （mip4 时约 16 个原 texel ≈ 1/8 个方格），表现就是"方块与方块之间的分界线"。
      * 传空数组 / 0 组时 native 退回原来的整图 blit 行为（逐位同旧档）。</p>
      */
+    public static native void updateEndStoneRegion(float u0, float v0, float u1, float v1);
+
     public static native void uploadPBRAtlases(
             long normalPointer,
             long specularPointer,
@@ -106,6 +110,12 @@ public final class NativeVulkan {
      * 会把该段的位移补 0（而不是沿用上一帧的旧值）。</p>
      */
     public static native void uploadEntityBatch(int textureSlot, long vertexPointer, int vertexCount, int vertexStride, long motionPointer);
+    public static native void beginCachedEntityGroup(long groupKey);
+    public static native void appendCachedEntityGroupBatch(long groupKey, int textureSlot, long vertexPointer, int vertexCount, int vertexStride);
+    public static native boolean commitCachedEntityGroup(long groupKey);
+    public static native void discardCachedEntityGroup(long groupKey);
+    public static native boolean touchCachedEntityGroup(long groupKey, int[] expectedSlots, int slotCount);
+    public static native void clearCachedEntityGroups();
     public static native void endEntityFrame();
     public static native void updateEntityTexture(int textureSlot, long imageView, long sampler);
 
@@ -159,11 +169,7 @@ public final class NativeVulkan {
      * 的乘数）。0 = 凝固，1 = 现网观感。
      */
     public static native boolean setAuroraFlowSpeed(float value);
-    /**
-     * 2026-12-06 Item 13: 寒冷/雪地群系低温系数 [0,1]，写入 CameraUBO.auroraParams.w，
-     * 驱动高度场填缝积雪与结霜覆层（热源自动融化）。
-     */
-    public static native boolean setBiomeColdFactor(float value);
+    public static native void setNetherFog(int density, int palette);
     /**
      * 2026-12-06 原版视觉效果：本帧原版 {@code FogRenderer.setupFog} 的环境雾。
      * mode 0 无 / 1 岩浆 / 2 细雪 / 3 失明·黑暗；start/end 单位格（FogData.environmentalStart/End）；
@@ -408,7 +414,9 @@ public final class NativeVulkan {
 
     public static native boolean setSunVisualSettings(
             float diskLuminance,
-            float angularDiameterDegrees
+            float angularDiameterDegrees,
+            int hemisphere,
+            float diffuseStrength
     );
 
     public static native boolean setPhysicalAtmosphereSettings(
@@ -544,13 +552,6 @@ public final class NativeVulkan {
 
     public static native float getFogNeuralMsStrength();
 
-    /** 卷云冰晶 22° 日晕 / 幻日强度（0 = 关，1 = 默认，2 = 增强）。 */
-    public static native boolean setCirrusHaloStrength(
-            float value
-    );
-
-    public static native float getCirrusHaloStrength();
-
     /** 云底雨幡强度（0 = 关，1 = 默认，2 = 强）。 */
     public static native boolean setCloudVirgaStrength(float value);
     public static native float getCloudVirgaStrength();
@@ -566,7 +567,6 @@ public final class NativeVulkan {
     public static native int getCloudMorphMode();
     public static native boolean setDynamicSkyCloudMode(int value);
     public static native int getDynamicSkyCloudMode();
-    public static native boolean setUdwWeatherParams(int preset, float transitionSeconds);
     public static native boolean setCloudAnvilStrength(float value);
     public static native float getCloudAnvilStrength();
     public static native boolean setCloudWaveDeckStrength(float value);
@@ -586,10 +586,6 @@ public final class NativeVulkan {
     public static native boolean setCloudConvectionSpeed(float value);
     public static native float getCloudConvectionSpeed();
 
-    /** 高空卷云形态混合（0 = 纯丝状，0.35 = 默认混合，1 = 鱼鳞卷积云）。 */
-    public static native boolean setCirrusMorphMix(float value);
-    public static native float getCirrusMorphMix();
-
     /** 云分帧渲染模式：0 = 全像素(原画) / 1 = 1/2棋盘 / 2 = 1/4四帧(最快)。 */
     public static native boolean setCloudTemporalMode(
             int mode
@@ -602,8 +598,6 @@ public final class NativeVulkan {
     public static native boolean setCloudCurvature(float value);
 
     public static native float getCloudCurvature();
-
-    public static native boolean setCloudLayer2Params(float coverage, float density, float startH, float scale);
 
     public static native boolean setCloudBacklitSilverLining(float value);
 
@@ -758,14 +752,6 @@ public final class NativeVulkan {
     public static native boolean getCloudHpParams(float[] out);
 
     public static native boolean setCloudMsParams(float[] params);
-
-    /**
- * 平面云：9 个分量一次下发
-     * （启用 / 高度偏移 / 尺度 / 速度 / 密度 / 覆盖率 / 八度数 / 淡出距离 / 亮度）。
-     * 见 RTXSettingsConfig.PlaneCloudSettings.toParamArray() 与
-     * CameraUBO.highCloudParams（偏移 944）。
-     */
-    public static native boolean setPlaneCloudParams(float[] params);
 
     /**
      * 参考重构（2026-10-02）：phi_fwd 四件套（边界受光置信度 / MSBuildScale /
@@ -1243,6 +1229,15 @@ public final class NativeVulkan {
             int[] sliceTys, int[] opaqueCounts, int[] waterCounts,
             byte[] quadBytes
     );
+
+    /** Far-Field Voxel RT (Phase 1): 提交 8x8x8 空心化表层 Brick 到硬件 AABB BLAS + Bitmask DDA 后端。 */
+    public static native void submitOrionLodColumnBricks(
+            int lodLevel, int colX, int colZ,
+            byte[] brickMetaBytes, byte[] brickMaskBytes, int[] voxelMats
+    );
+
+    /** Far-Field Voxel RT (Phase 1.5): 同步草方块顶面/侧面图集编号，用于草方块立面叠加与短草盖度压暗。 */
+    public static native void setOrionLodGrassTiles(int grassTopTileId, int grassSideTileId);
 
     /** Phase 1: 更新 128x128 逐区块原版视距占用掩码（1=原版已加载，0=未加载）。 */
     public static native void updateOrionLodChunkMask(
@@ -2183,7 +2178,9 @@ public final class NativeVulkan {
                 RTXSettingsConfig.getSunVisualSettings();
         if(!setSunVisualSettings(
                 sunVisuals.diskLuminance(),
-                sunVisuals.angularDiameterDegrees()
+                sunVisuals.angularDiameterDegrees(),
+                sunVisuals.preset().hemisphere,
+                sunVisuals.diffuseStrength()
         )) {
             System.err.println("[RTX CONFIG] Failed to restore sun visual settings");
         }
@@ -2330,11 +2327,6 @@ public final class NativeVulkan {
         )) {
             System.err.println("[RTX CONFIG] Failed to restore fog neural MS strength");
         }
-        if(!setCirrusHaloStrength(
-                RTXSettingsConfig.getCirrusHaloStrength()
-        )) {
-            System.err.println("[RTX CONFIG] Failed to restore cirrus halo strength");
-        }
         if(!setCloudVirgaStrength(
                 RTXSettingsConfig.getCloudVirgaStrength()
         )) {
@@ -2359,12 +2351,6 @@ public final class NativeVulkan {
                 RTXSettingsConfig.getDynamicSkyCloudMode()
         )) {
             System.err.println("[RTX CONFIG] Failed to restore DYNAMIC sky/cloud mode");
-        }
-        if(!setUdwWeatherParams(
-                RTXSettingsConfig.getUdwWeatherPreset(),
-                RTXSettingsConfig.getUdwTransitionSeconds()
-        )) {
-            System.err.println("[RTX CONFIG] Failed to restore UDW weather params");
         }
         if(!setCloudAnvilStrength(
                 RTXSettingsConfig.getCloudAnvilStrength()
@@ -2406,11 +2392,6 @@ public final class NativeVulkan {
         )) {
             System.err.println("[RTX CONFIG] Failed to restore cloud convection speed");
         }
-        if(!setCirrusMorphMix(
-                RTXSettingsConfig.getCirrusMorphMix()
-        )) {
-            System.err.println("[RTX CONFIG] Failed to restore cirrus morph mix");
-        }
         if(!setCloudTemporalMode(
                 RTXSettingsConfig.getCloudTemporalMode()
         )) {
@@ -2425,14 +2406,6 @@ public final class NativeVulkan {
                 RTXSettingsConfig.getCloudCurvature()
         )) {
             System.err.println("[RTX CONFIG] Failed to restore cloud curvature");
-        }
-        if(!setCloudLayer2Params(
-                RTXSettingsConfig.getCloudLayer2Coverage(),
-                RTXSettingsConfig.getCloudLayer2Density(),
-                RTXSettingsConfig.getCloudLayer2StartH(),
-                RTXSettingsConfig.getCloudLayer2Scale()
-        )) {
-            System.err.println("[RTX CONFIG] Failed to restore cloud layer2 params");
         }
         if(!setCloudBacklitSilverLining(
                 RTXSettingsConfig.getCloudBacklitSilverLining()
@@ -2597,10 +2570,6 @@ public final class NativeVulkan {
         RTXSettingsConfig.CloudHpSettings cloudHp = RTXSettingsConfig.getCloudHpSettings();
         if(!setCloudHpParams(cloudHp.toParamArray()))
             System.err.println("[RTX CONFIG] Failed to restore cloud hp settings");
-        RTXSettingsConfig.PlaneCloudSettings planeCloud =
-                RTXSettingsConfig.getPlaneCloudSettings();
-        if(!setPlaneCloudParams(planeCloud.toParamArray()))
-            System.err.println("[RTX CONFIG] Failed to restore plane cloud settings");
         RTXSettingsConfig.CloudPhiSettings cloudPhi = RTXSettingsConfig.getCloudPhiSettings();
         if(!setCloudPhiParams(cloudPhi.toParamArray()))
             System.err.println("[RTX CONFIG] Failed to restore cloud phi settings");

@@ -121,7 +121,7 @@ vec3 traceTransparentLowCostGI(
                 cam.cameraParams.w,
                 0.0,
                 1.0
-            )) + endGalaxyAmbientLift();
+            )) + endPlanetLight(payload.normal);
 
 
         if(secondaryMaterialId <= 0.5)

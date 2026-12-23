@@ -60,6 +60,9 @@ struct PreviewCamStub
 };
 const PreviewCamStub cam =
     PreviewCamStub(vec4(0.0), vec4(0.0), vec4(0.0, 1.0, 1.0, 1.0), 0.0);
+// Standalone preview has no game settings. Keep its original lighting.
+#define SOLAR_LATITUDE_COS 0.81915204429
+#define SOLAR_LATITUDE_SIN 0.57357643635
 #include "sky_model_common.glsl"
 #include "clear_sky_aerial.glsl"
 #include "water_noise_wave.glsl"
@@ -82,7 +85,7 @@ vec3 previewSky(vec3 dir, vec3 sunDir, vec3 tint)
     float sunElevation = sunDir.y;
     vec3 lightDirection = sunElevation >= 0.0 ? sunDir : -sunDir;
     float dayAmount = smoothstep(-0.03, 0.03, sunElevation);
-    float elevationMagnitude = abs(sunElevation) / 0.81915204429;
+    float elevationMagnitude = abs(sunElevation) / SOLAR_LATITUDE_COS;
 
     vec3 directLightColor = mix(vec3(0.46, 0.56, 1.00),
         skyModelSunColor(lightDirection, 0.5), dayAmount);
@@ -362,7 +365,7 @@ void main()
     cfg.sunGlow = clamp(params.flags.y, 0.0, 1.0);
     cfg.sunDir = sunDir;
     float sunUp = clamp(sunDir.y, 0.0, 1.0);
-    float elevMagMain = abs(sunDir.y) / 0.81915204429;
+    float elevMagMain = abs(sunDir.y) / SOLAR_LATITUDE_COS;
     float dayAmountMain = smoothstep(-0.03, 0.03, sunDir.y);
     float gameEnergy = mix(0.75 * (0.05 / 1.22077458876) * elevMagMain, 0.75, dayAmountMain) *
         clamp(params.sunDirection.w, 0.0, 3.0);

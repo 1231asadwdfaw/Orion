@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 // 360-degree Octahedral Neural Cloud Reflection Sky-Dome (384x384 RGBA16F).
-// Renders v13 physics-conditioned clouds + cirrus on a 4-frame stripe slice (96 rows/frame),
+// March a subset of directions and interpolate the full sky every frame,
 // replacing the heavy 20-step march inside rt_test.rmiss with a 1-tap lookup.
 // ZERO local arrays (`funcArr=0`), ZERO signed modulo (`OpSMod=0`).
 
@@ -20,16 +20,7 @@ layout(set = 0, binding = 4) uniform sampler2D skyScatteringLut;
 layout(set = 0, binding = 5) uniform sampler2D skyTransmittanceLut;
 layout(set = 0, binding = 6) uniform sampler3D froxelLight0;
 layout(set = 0, binding = 7) uniform sampler3D froxelLight1;
-layout(rgba16f, set = 0, binding = 8) uniform writeonly image2D cloudReflDomeOut;
-layout(std140, set = 0, binding = 9) uniform CloudCirrusNeuralWeights
-{
-    uvec4 W0[64];
-    uvec4 b0[4];
-    uvec4 W1[128];
-    uvec4 b1[4];
-    uvec4 W2[32];
-    uvec4 b2[1];
-} cirrusNn;
+layout(rgba16f, set = 0, binding = 8) uniform image2DArray cloudReflDomeOut;
 layout(set = 0, binding = 10) uniform sampler2D dynamicProfile2dTex;
 #define DYNAMIC_PROFILE_2D_LUT 1
 
@@ -37,8 +28,8 @@ layout(push_constant) uniform CloudReflDomePush
 {
     uint rowStart;
     uint rowCount;
-    uint pad0;
-    uint pad1;
+    uint phase;
+    uint phaseCount;
 } pc;
 
 #include "sky_hillaire_lut.glsl"
@@ -46,9 +37,6 @@ layout(push_constant) uniform CloudReflDomePush
 #include "sky_sun_common.glsl"
 #include "wind_common.glsl"
 #include "cloud_neural_core.glsl"
-#include "cloud_cirrus_mlp_common.glsl"
-const float TYNDALL_RADIUS = NC_PLANET_RADIUS;
-#include "cloud_cirrus_v5.glsl"
 
 vec3 octUvToDir(vec2 uv)
 {
@@ -60,21 +48,47 @@ vec3 octUvToDir(vec2 uv)
     return normalize(n);
 }
 
+// Each invocation owns one direction across all three layers. A reset or
+// fast sweep seeds both endpoints immediately, including empty sky.
+void publishDome(ivec2 pixel, vec4 target)
+{
+    vec4 start = target;
+    if(pc.phaseCount != 0u)
+        start = imageLoad(cloudReflDomeOut, ivec3(pixel, 2));
+    imageStore(cloudReflDomeOut, ivec3(pixel, 1), start);
+    imageStore(cloudReflDomeOut, ivec3(pixel, 2), target);
+    float t = 1.0 / float(max(pc.phaseCount, 1u));
+    imageStore(cloudReflDomeOut, ivec3(pixel, 0), mix(start, target, t));
+}
+
 void main()
 {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 size = imageSize(cloudReflDomeOut);
+    ivec2 size = imageSize(cloudReflDomeOut).xy;
     int py = int(pc.rowStart) + gid.y;
     if(gid.x >= size.x || gid.y >= int(pc.rowCount) || py >= size.y)
     {
         return;
     }
     ivec2 pixel = ivec2(gid.x, py);
+    if(pc.phaseCount != 0u)
+    {
+        uint stripe = gl_WorkGroupID.y % pc.phaseCount;
+        uint age = (pc.phase + pc.phaseCount - stripe) % pc.phaseCount;
+        if(age != 0u)
+        {
+            vec4 start = imageLoad(cloudReflDomeOut, ivec3(pixel, 1));
+            vec4 target = imageLoad(cloudReflDomeOut, ivec3(pixel, 2));
+            float t = float(age + 1u) / float(pc.phaseCount);
+            imageStore(cloudReflDomeOut, ivec3(pixel, 0), mix(start, target, t));
+            return;
+        }
+    }
 
     const bool overworldDimension = abs(cam.weatherParams.z - 1.0) < 0.25;
     if(!overworldDimension || cam.cloudParams1.w < 0.5)
     {
-        imageStore(cloudReflDomeOut, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        publishDome(pixel, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
 
@@ -97,12 +111,11 @@ void main()
 
     float effViewDist = ncEffectiveViewDistance(p);
     float totalDist = hasShellHit ? min(marchEnd - marchStart, effViewDist - marchStart) : 0.0;
-    bool hasCirrus = (cam.highCloudParams0.x >= 0.5 && rayDir.y > 0.008);
     // 2026-12-10 Round 2B #3: 下半球八面体像素既不交云壳也无卷云，入口直接早退，
     // 跳过整套 Hillaire Transmittance / Sky LUT / TOD 光照计算（砍掉近半数线程）。
-    if(totalDist <= 0.0 && !hasCirrus)
+    if(totalDist <= 0.0)
     {
-        imageStore(cloudReflDomeOut, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        publishDome(pixel, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
 
@@ -114,7 +127,7 @@ void main()
     float moonDirectAmount = skyDirectMoonAmount(sunElevation);
     bool sunIsDirectLight = skyDirectIsSun(sunElevation);
     vec3 lightDirection = sunIsDirectLight ? lightDir0 : moonLightDir0;
-    float moonElevationMagnitude = clamp(moonLightDir0.y / 0.81915204429, 0.0, 1.0);
+    float moonElevationMagnitude = clamp(moonLightDir0.y / SOLAR_LATITUDE_COS, 0.0, 1.0);
 
     SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
     float cloudBotKm = clamp((p.bottomHeight + p.thickness * 0.12) * 0.001, 0.2, 10.0);
@@ -447,46 +460,8 @@ void main()
         }
     }
 
-    if(cam.highCloudParams0.x >= 0.5 && rayDir.y > 0.008 && transmittance > 0.01)
-    {
-        float cirrusAltKm = clamp((max(cam.cloudParams0.x, 96.0) + max(cam.cloudParams0.y, 256.0) + max(cam.highCloudParams0.y, 800.0)) * 0.001, 1.0, 18.0);
-        float cirrusLightAltKm = clamp(cirrusAltKm * 0.48, 4.5, 8.0);
-        float rCirrusLightKm = SKY_HIL_BOTTOM_KM + cirrusLightAltKm;
-        vec3 cSunTHigh = skyHilTransmittanceToSun(skyTransmittanceLut, rCirrusLightKm, lightDir0.y);
-        vec3 cSunTLow  = skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + 2.8, lightDir0.y);
-        vec3 cSunT = mix(cSunTHigh, cSunTLow, smoothstep(0.28, 0.0, sunElevation) * 0.35);
-        vec3 cMoonT = skyHilTransmittanceToSun(skyTransmittanceLut, rCirrusLightKm, moonLightDir0.y);
-        float sunlightMul = clamp(cam.cloudParams5.z, 0.0, 3.0);
-        vec3 cirrusDirect = sunIsDirectLight
-            ? (cSunT * weatherScale * ((atmo.sunIrradianceTOA / SKY_HIL_PI) * sunDirectAmount * sunlightMul))
-            : (cMoonT * skyModelMoonColor(-moonLightDir0.y) * weatherScale *
-               ((atmo.moonIrradianceTOA / SKY_HIL_PI) * moonDirectAmount * moonStrength * clamp(moonPhase, 0.0, 1.0) * moonPhaseDim * 4.0 * sunlightMul));
-        vec3 afterglowSunColor = cSunT * weatherScale *
-            ((atmo.sunIrradianceTOA / SKY_HIL_PI) * smoothstep(-0.14, -0.02, sunElevation) * 0.60 * sunlightMul);
-        vec3 cirrusZenith = skyZenithColor + nightAmbientFloor;
-        vec3 cirrusSunSide = skySunSideColor + nightAmbientFloor;
-        vec3 cirrusAntiSun = skyAntiSunColor + nightAmbientFloor;
-        vec3 cirrusSkyRay = skyRayColor * skyLightIntensity + moonSkyAmbient + nightAmbientFloor;
-        const float cirrusBoltEnv = 0.0; // Local cloud cores only, no sky-wide pulse.
-        float highDistance = 1.0e6;
-        vec4 highCloud = sampleCirrusV5(cameraPosition, rayDir, lightDirection,
-            sunElevation, cirrusSkyRay, cirrusZenith, cirrusDirect,
-            cirrusSunSide, cirrusAntiSun, afterglowSunColor, cirrusAltKm,
-            0.003, p.sunsetWarmth, 1.0e30, sunIsDirectLight, cirrusBoltEnv, highDistance);
-        if(isDynamicGlobal)
-        {
-            float wispGoldW = smoothstep(-0.075, 0.015, sunElevation) * (1.0 - smoothstep(0.14, 0.30, sunElevation)) * (1.0 - p.rain * 0.65);
-            vec3 wispTint = mix(vec3(1.0), mix(vec3(1.28, 0.86, 0.78), vec3(1.44, 0.74, 0.52), eveningW), wispGoldW)
-                * mix(vec3(1.0), vec3(0.86, 0.93, 1.08), dynamicTod.nightW);
-            highCloud.rgb *= wispTint;
-        }
-        highCloud.rgb = mix(highCloud.rgb, vec3(0.0), bvec3(isnan(highCloud.rgb.x), isnan(highCloud.rgb.y), isnan(highCloud.rgb.z)));
-        highCloud.rgb = min(max(highCloud.rgb, vec3(0.0)), vec3(64.0));
-        scattering += transmittance * highCloud.rgb;
-        transmittance *= highCloud.a;
-    }
 
     scattering = min(max(scattering, vec3(0.0)), vec3(64.0));
     transmittance = clamp(transmittance, 0.0, 1.0);
-    imageStore(cloudReflDomeOut, pixel, vec4(scattering, transmittance));
+    publishDome(pixel, vec4(scattering, transmittance));
 }

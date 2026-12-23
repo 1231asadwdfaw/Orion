@@ -50,10 +50,11 @@ const uint SUN_SHADOW_CULL_MASK = 0x18u;
 // 引用全局 PI 会踩到"用到时还没声明"的坑。
 vec3 sunShadowLightDirection()
 {
+    if(abs(cam.weatherParams.z - 3.0) < 0.25) return cam.endSun.xyz;
     const float TWO_PI = 6.28318530718;
     float angle = fract(cam.historyParams.w) * TWO_PI;
-    vec3 direction = normalize(vec3(cos(angle), 0.81915204429 * sin(angle),
-        0.57357643635 * sin(angle)));
+    vec3 direction = normalize(vec3(cos(angle), SOLAR_LATITUDE_COS * sin(angle),
+        SOLAR_LATITUDE_SIN * sin(angle)));
     if(direction.y >= 0.0)
     {
         return direction;
@@ -64,8 +65,8 @@ vec3 sunShadowLightDirection()
     // 同一向量。⚠ 与 sky_model_common.glsl 的 moonEclipticDirectionAt 同式。
     float moonAngle = fract(
         fract(cam.historyParams.w) + cam.sssParams.z + 0.5) * TWO_PI;
-    return normalize(vec3(cos(moonAngle), 0.81915204429 * sin(moonAngle),
-        0.57357643635 * sin(moonAngle)));
+    return normalize(vec3(cos(moonAngle), SOLAR_LATITUDE_COS * sin(moonAngle),
+        SOLAR_LATITUDE_SIN * sin(moonAngle)));
 }
 
 // 正交盒中心：跟着相机，但量化到纹素尺寸以抑制移动时的"游泳"。

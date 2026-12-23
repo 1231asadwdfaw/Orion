@@ -12,6 +12,7 @@ import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.Vec3;
 import com.example.client.EntityRtCapture;
@@ -20,6 +21,7 @@ import org.joml.Matrix4fc;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
+import com.example.client.ClientWeather;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
@@ -45,6 +47,12 @@ public class VulkanCameraMixin {
     private final float[] projInvArray = new float[16];
     private final float[] viewRotArray = new float[16];
 
+    // Interpolate only observed one-tick clock steps. Sleep, /time and a
+    // stopped daylight cycle must not extrapolate the End sky.
+    private long orionEndGameTick = Long.MIN_VALUE;
+    private long orionEndClock;
+    private boolean orionEndClockStep;
+
     private final Matrix4f tempViewInv = new Matrix4f();
     private final Matrix4f tempProjInv = new Matrix4f();
     private final Matrix4f tempView = new Matrix4f();
@@ -61,6 +69,56 @@ public class VulkanCameraMixin {
     // 2026-12-06 镜头效果状态（自动对焦 / 热浪 / 雨镜），逐帧平滑
     private float camFxFocusSmooth = 24.0f;
     private float camFxHeatSmooth = 0.0f;
+    private long netherSampleTick = Long.MIN_VALUE;
+    private int netherGridX, netherGridZ;
+
+    private void orion$sampleNether(net.minecraft.client.multiplayer.ClientLevel level, BlockPos eye) {
+        if (!Level.NETHER.equals(level.dimension())) {
+            if (netherSampleTick != Long.MIN_VALUE) NativeVulkan.setNetherFog(0, 0);
+            netherSampleTick = Long.MIN_VALUE;
+            return;
+        }
+        int gx = eye.getX() >> 3, gz = eye.getZ() >> 3;
+        long tick = level.getGameTime();
+        if (gx == netherGridX && gz == netherGridZ && tick >= netherSampleTick
+                && netherSampleTick != Long.MIN_VALUE && tick - netherSampleTick < 5) return;
+        netherGridX = gx;
+        netherGridZ = gz;
+        netherSampleTick = tick;
+        var probe = new BlockPos.MutableBlockPos();
+        // A world-aligned 4x4 mask of exposed vanilla Nether lava sea samples.
+        int mask = 0;
+        for (int i = 0; i < 16; ++i) {
+            probe.set((gx + (i & 3) - 1) * 8 + 4, 31, (gz + (i >> 2) - 1) * 8 + 4);
+            if (level.getFluidState(probe).is(FluidTags.LAVA) && level.isEmptyBlock(probe.above()))
+                mask |= 1 << i;
+        }
+        // 25 samples fit four 5-bit counters. Unmatched biomes use Nether wastes.
+        int crimson = 0, warped = 0, soul = 0, basalt = 0;
+        for (int z = -8; z <= 8; z += 4) for (int x = -8; x <= 8; x += 4) {
+            var biome = level.getBiome(probe.set(eye.getX()+x, eye.getY(), eye.getZ()+z));
+            if (biome.is(net.minecraft.world.level.biome.Biomes.CRIMSON_FOREST)) ++crimson;
+            else if (biome.is(net.minecraft.world.level.biome.Biomes.WARPED_FOREST)) ++warped;
+            else if (biome.is(net.minecraft.world.level.biome.Biomes.SOUL_SAND_VALLEY)) ++soul;
+            else if (biome.is(net.minecraft.world.level.biome.Biomes.BASALT_DELTAS)) ++basalt;
+        }
+        // Upper byte: 4-bit density increase and one nearby vertical boundary.
+        // 1..8 = roof in 2-block steps, 9..15 = soul sand floor in single steps.
+        boolean valley = soul >= 13;
+        int layer = 0;
+        for (int i=1; i<=(valley ? 7 : 16); ++i) {
+            probe.set(eye.getX(), eye.getY() + (valley ? -i : i), eye.getZ());
+            if (level.getBlockState(probe).isSolidRender()) {
+                layer = valley ? 8+i : (i+1)/2;
+                break;
+            }
+        }
+        float storm = basalt == 0 ? 0 : com.example.client.AmbientParticles.ashGust(tick,eye.getX(),eye.getZ());
+        int density = Math.round((crimson + 2*warped + soul + (4+2*storm)*basalt) * 0.1f);
+        NativeVulkan.setNetherFog(mask | (density << 16) | (layer << 20),
+                crimson | (warped << 5) | (soul << 10) | (basalt << 15));
+    }
+
     private float camFxWetSmooth = 0.0f;
     private float camFxLavaProbe = 0.0f;
     private long camFxLavaProbeAt = 0L;
@@ -70,15 +128,8 @@ public class VulkanCameraMixin {
 
     private int frameCount = 0;
 
-    private static final int WATER_ENTITY_MAX_BOATS = 8;
-    private static final double WATER_ENTITY_RANGE_SQR = 24.0 * 24.0;
-    private final java.util.Map<Integer, Boolean> waterEntityWasInWater =
-            new java.util.HashMap<>();
-    private Level waterEntityLastLevel = null;
-    private final float[] waterBoatData = new float[WATER_ENTITY_MAX_BOATS * 5];
-
-    // Boat velocities are sent to the shallow-water solver in blocks per second.
-    private static final double WATER_TRAIL_TICKS_TO_SECONDS = 20.0;
+    private final com.example.client.WaterEntityWakes waterEntityWakes =
+            new com.example.client.WaterEntityWakes();
 
     // 2026-11-21 水体掩码：玩家周围 48×48 块在水面 Y 平面逐块查流体
     // 2026-11-22 Round 2：升级为 48×48 RGBA8（RGB = BiomeColors.getAverageWaterColor，
@@ -111,6 +162,11 @@ public class VulkanCameraMixin {
             new int[WATER_SIM_MASK_COARSE_GRID * WATER_SIM_MASK_COARSE_GRID];
     private final BlockPos.MutableBlockPos waterSimMaskCursor =
             new BlockPos.MutableBlockPos();
+    // Direct-mapped cache of world-aligned samples. Scrolling refreshes
+    // only newly exposed rows/columns, plus a periodic loaded-chunk check.
+    private final long[] swellSampleKeys = new long[WATER_SIM_MASK_EXTENT * WATER_SIM_MASK_EXTENT];
+    private final byte[] swellSampleKinds = new byte[WATER_SIM_MASK_EXTENT * WATER_SIM_MASK_EXTENT];
+    private long nextSwellRefresh;
     private long lastWaterSimMaskUploadNanos = 0L;
     private int lastWaterSimMaskPlayerX = Integer.MIN_VALUE;
     private int lastWaterSimMaskPlayerZ = Integer.MIN_VALUE;
@@ -203,6 +259,9 @@ public class VulkanCameraMixin {
     private static final int NEARBY_WATER_PROBE_DOWN_BLOCKS = 32;
     private static final long NEARBY_WATER_PROBE_INTERVAL_NANOS = 250_000_000L;
     private static final long NEARBY_WATER_PROBE_DRY_INTERVAL_NANOS = 500_000_000L;
+    private java.lang.ref.WeakReference<net.minecraft.client.multiplayer.ClientLevel> waterProbeLevel =
+            new java.lang.ref.WeakReference<>(null);
+    private Vec3 lastWaterProbePosition;
     private long lastNearbyWaterProbeNanos = 0L;
     private float cachedNearbyWaterSurfaceY = 0.0f;
     private boolean cachedNearbyWaterValid = false;
@@ -269,6 +328,7 @@ public class VulkanCameraMixin {
             return cachedNearbyWaterSurfaceY;
         }
         lastNearbyWaterProbeNanos = now;
+        lastWaterProbePosition = playerPosition;
         cachedNearbyWaterValid = true;
         cachedNearbyWaterFound = false;
         // 默认哨兵：没找到水 ⇒ 后端 |playerY - surfaceY| = 1000 > 32 ⇒ 门关。
@@ -768,13 +828,10 @@ public class VulkanCameraMixin {
             );
         }
 
-        float rainLevel = 0.0f;
-        float thunderLevel = 0.0f;
+        var weather = ClientWeather.advance(this.minecraft.level, BlockPos.containing(pos));
         float dimensionCode = 0.0f;
         if (this.minecraft.level != null) {
             Level level = this.minecraft.level;
-            rainLevel = level.getRainLevel(1.0f);
-            thunderLevel = level.getThunderLevel(1.0f);
 
             if (level.dimension().equals(Level.OVERWORLD)) {
                 dimensionCode = 1.0f;
@@ -782,9 +839,23 @@ public class VulkanCameraMixin {
                 dimensionCode = 2.0f;
             } else if (level.dimension().equals(Level.END)) {
                 dimensionCode = 3.0f;
+                long tick = level.getGameTime();
+                if (tick != orionEndGameTick || worldTicks != orionEndClock) {
+                    orionEndClockStep = tick == orionEndGameTick + 1L
+                            && worldTicks == orionEndClock + 1L;
+                    orionEndGameTick = tick;
+                    orionEndClock = worldTicks;
+                }
+                long baseTick = orionEndClockStep ? worldTicks - 1L : worldTicks;
+                double fraction = orionEndClockStep
+                        ? Math.clamp(this.minecraft.getDeltaTracker().getGameTimeDeltaPartialTick(false), 0.0f, 1.0f) : 0.0;
+                overworldTimePhase = (float) ((Math.floorMod(baseTick, 24000L) + fraction) / 24000.0);
+                lunarOrbitPhase = (float) Math.floorDiv(baseTick, 24000L);
             }
         }
 
+        com.example.client.EndThunder.update(this.minecraft, dimensionCode == 3.0f,
+                (double) lunarOrbitPhase + overworldTimePhase);
         Vec3 playerPosition = this.minecraft.player == null
                 ? Vec3.ZERO : this.minecraft.player.position();
         Vec3 playerVelocity = this.minecraft.player == null
@@ -794,11 +865,29 @@ public class VulkanCameraMixin {
         // 2026-11-16：玩家在水里走原探针（水柱顶面）；不在水里走近水探针
         //（96 格网格找水面，找不到喂哨兵）—— 供后端焦散近水门使用，详见
         // findNearbyWaterSurfaceY 的注释。
+        // Invalidate both caches together. A teleport can land at the same
+        // elevation, and a new world can even reuse the same XYZ.
+        boolean levelChanged = waterProbeLevel.get() != this.minecraft.level;
+        if (levelChanged || lastWaterProbePosition == null ||
+                lastWaterProbePosition.distanceToSqr(playerPosition) >= 16.0 * 16.0) {
+            if (levelChanged) {
+                waterProbeLevel = new java.lang.ref.WeakReference<>(this.minecraft.level);
+                java.util.Arrays.fill(swellSampleKinds, (byte) 0);
+                nextSwellRefresh = 0L;
+            }
+            cachedNearbyWaterValid = false;
+            cachedNearbyWaterFound = false;
+            lastWaterSimMaskSurfaceY = Float.NaN;
+            lastWaterSimMaskPlayerX = Integer.MIN_VALUE;
+            lastWaterSimMaskPlayerZ = Integer.MIN_VALUE;
+        }
         float waterSurfaceY =
                 playerInWaterRaw
                         ? findPlayerWaterSurfaceY(playerPosition)
                         : findNearbyWaterSurfaceY(playerPosition);
         if (playerInWaterRaw) {
+            lastWaterProbePosition = playerPosition;
+            cachedNearbyWaterFound = waterSurfaceY > -500.0f;
             cachedNearbyWaterSurfaceY = waterSurfaceY;
             cachedNearbyWaterValid = true;
             lastNearbyWaterProbeNanos = System.nanoTime();
@@ -838,7 +927,7 @@ public class VulkanCameraMixin {
         // 2026-11-24: update mask before updateCamera so CameraUBO receives matching origin same frame.
         updateWaterSimMask(waterSurfaceY);
 
-        NativeVulkan.updateCamera(
+        NativeVulkan.updateCameraWithWeather(
                 viewInvArray,
                 projInvArray,
                 frameCount,
@@ -847,8 +936,10 @@ public class VulkanCameraMixin {
                 cameraFov,
                 overworldTimePhase,
                 lunarOrbitPhase,
-                rainLevel,
-                thunderLevel,
+                weather.total(), weather.thunder(),
+                ClientWeather.liquid(), ClientWeather.frozen(),
+                weather.wind(), weather.coverage(), weather.overrideWeight(),
+                weather.fogMultiplier(), weather.dust(),
                 dimensionCode,
                 (float) playerPosition.x,
                 (float) playerPosition.y,
@@ -869,6 +960,7 @@ public class VulkanCameraMixin {
             // 本 mappings（26.x）里 BiomeColors 在 client.renderer 包，
             // getAverageWaterColor(BlockAndTintGetter, BlockPos)。
             final BlockPos playerBlockPos = BlockPos.containing(playerPosition);
+            orion$sampleNether(tintLevel, BlockPos.containing(this.minecraft.gameRenderer.mainCamera().position()));
             final int tintRgb = net.minecraft.client.renderer.BiomeColors.getAverageWaterColor(
                     tintLevel,
                     playerBlockPos);
@@ -877,15 +969,8 @@ public class VulkanCameraMixin {
                     ((tintRgb >> 8) & 0xFF) / 255.0f,
                     (tintRgb & 0xFF) / 255.0f,
                     true);
-            // 2026-12-06 Item 13: 群系低温/积雪系数 [0,1]（含海拔降温，平滑滤波防边界跳变）
-            final float baseTemp = tintLevel.getBiome(playerBlockPos).value().getBaseTemperature();
-            final float altitudeDrop = Math.max(0.0f, ((float) playerPosition.y - 80.0f) * 0.00125f);
-            final float effTemp = baseTemp - altitudeDrop;
-            final float targetCold = net.minecraft.util.Mth.clamp((0.30f - effTemp) / 0.20f, 0.0f, 1.0f);
-            NativeVulkan.setBiomeColdFactor(targetCold);
         } else {
             NativeVulkan.updateWaterBiomeTint(0.0f, 0.0f, 0.0f, false);
-            NativeVulkan.setBiomeColdFactor(0.0f);
         }
 
         // 2026-11-19 rasterLod：把本引擎相机矩阵交给 EntityRtCapture（mode=14
@@ -897,25 +982,15 @@ public class VulkanCameraMixin {
                 projInvArray
         );
 
-        tickWaterInteractionEntities();
+        waterEntityWakes.tick(minecraft.level, minecraft.player, waterSurfaceY,
+                waterSimMaskData, lastWaterSimMaskPlayerX, lastWaterSimMaskPlayerZ,
+                WATER_SIM_MASK_EXTENT);
 
         frameCount++;
 
 
     }
 
-    /**
-     * 2026-10-17 实体交互波。每帧在 updateCamera 之后扫一遍可见实体：
-     * <ul>
-     *   <li>掉落物：入水沿（id 状态机）→ {@code queueWaterImpulse} 一次性脉冲；</li>
-     *   <li>船（AbstractBoat 全家：船/木筏/运输船）：在水中且距玩家 ≤24 格 →
-     *       {@code updateWaterBoats} 持续移动波源，入水/离水沿另发脉冲；
-     *       2026-11-21 起再沿路径按 0.75 格间隔 stamp 尾迹脉冲（半径 0.60）。</li>
-     *   <li>2026-11-21：徒步玩家（非载具）同样沿路径 stamp 尾迹（半径 0.55）；
-     *       水体掩码在本轮末尾按 {@code waterSurfaceY} 平面扫描上传。</li>
-     * </ul>
-     * 24 格 = 水模拟盒（48×48，玩家居中）的半宽——盒外的源本来就落不进波场。
-     */
     /**
      * 2026-12-06 镜头效果状态（rr_camera_fx.comp 的对焦 / 热浪 / 雨镜输入）。
      *
@@ -1022,9 +1097,11 @@ public class VulkanCameraMixin {
                 }
                 heatTarget = this.camFxLavaProbe;
                 if (level.dimension().equals(Level.OVERWORLD)
-                        && level.getRainLevel(1.0f) < 0.2f
+                        && ClientWeather.current().total() < 0.2f
                         && level.canSeeSky(center)) {
-                    final float sunY = 0.819152f * (float) Math.sin(overworldTimePhase * (Math.PI * 2.0));
+                    final float noonY = RTXSettingsConfig.getSunVisualSettings().preset() == RTXSettingsConfig.SolarPreset.EQUATOR
+                            ? 1.0f : 0.91747714f;
+                    final float sunY = noonY * (float) Math.sin(overworldTimePhase * (Math.PI * 2.0));
                     if (sunY > 0.25f) {
                         final float temp = level.getBiome(center).value().getBaseTemperature();
                         if (temp >= 1.8f) {
@@ -1041,9 +1118,14 @@ public class VulkanCameraMixin {
         }
 
         if (wetOn && !camInWater) {
-            float rainLevel = level.getRainLevel(1.0f);
-            float wetTarget = rainLevel > 0.01f && level.canSeeSky(center)
-                    && this.minecraft.level.getPrecipitationAt(center) == net.minecraft.world.level.biome.Biome.Precipitation.RAIN
+            float rainLevel = ClientWeather.liquid();
+            // Skylight passes through glass. Use the same precipitation ceiling
+            // as ParticleRtCapture at the actual camera, including third person.
+            float wetTarget = rainLevel > 0.01f
+                    && level.hasChunk(center.getX() >> 4, center.getZ() >> 4)
+                    && center.getY() >= level.getHeight(Heightmap.Types.MOTION_BLOCKING,
+                            center.getX(), center.getZ())
+                    && level.canSeeSky(center)
                     ? rainLevel : 0.0f;
             final float wetAlpha = 1.0f - (float) Math.exp(-dt * 5.0f);
             this.camFxWetSmooth += (wetTarget - this.camFxWetSmooth) * wetAlpha;
@@ -1057,79 +1139,6 @@ public class VulkanCameraMixin {
                 this.camFxWetSmooth);
     }
 
-    private void tickWaterInteractionEntities() {
-        final Level level = this.minecraft == null ? null : this.minecraft.level;
-        if (level == null) {
-            return;
-        }
-        if (level != waterEntityLastLevel) {
-            waterEntityLastLevel = level;
-            waterEntityWasInWater.clear();
-        }
-
-        final net.minecraft.world.phys.Vec3 playerPosition =
-                this.minecraft.player == null
-                        ? net.minecraft.world.phys.Vec3.ZERO
-                        : this.minecraft.player.position();
-
-        final net.minecraft.client.multiplayer.ClientLevel clientLevel =
-                (net.minecraft.client.multiplayer.ClientLevel) level;
-        int boatCount = 0;
-        for (net.minecraft.world.entity.Entity entity : clientLevel.entitiesForRendering()) {
-            final boolean isBoat =
-                    entity instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat;
-            final boolean isItem =
-                    entity instanceof net.minecraft.world.entity.item.ItemEntity;
-            if (!isBoat && !isItem) {
-                continue;
-            }
-
-            final boolean inWater = entity.isInWater();
-            final Integer entityId = entity.getId();
-            final Boolean previous = waterEntityWasInWater.get(entityId);
-            if (previous != null && inWater != previous.booleanValue()) {
-                if (inWater) {
-                    final double speed = entity.getDeltaMovement().length();
-                    final float strength = isBoat
-                            ? (float) (0.50 + 0.06 * Math.min(speed, 4.0))
-                            : (float) (0.24 + 0.10 * Math.min(speed, 4.0));
-                    NativeVulkan.queueWaterImpulse(
-                            (float) entity.getX(),
-                            (float) entity.getZ(),
-                            strength,
-                            0.0f
-                    );
-                } else if (isBoat) {
-                    NativeVulkan.queueWaterImpulse(
-                            (float) entity.getX(),
-                            (float) entity.getZ(),
-                            -0.30f,
-                            0.0f
-                    );
-                }
-            }
-            waterEntityWasInWater.put(entityId, inWater);
-
-            if (isBoat && inWater
-                    && boatCount < WATER_ENTITY_MAX_BOATS
-                    && entity.distanceToSqr(playerPosition) <= WATER_ENTITY_RANGE_SQR) {
-                final int base = boatCount * 5;
-                waterBoatData[base] = (float) entity.getX();
-                waterBoatData[base + 1] = (float) entity.getZ();
-                // 2026-11-22 Round 2 (Item C): velocity in blocks/sec for continuous dipole wake
-                waterBoatData[base + 2] = (float) (entity.getDeltaMovement().x * WATER_TRAIL_TICKS_TO_SECONDS);
-                waterBoatData[base + 3] = (float) (entity.getDeltaMovement().z * WATER_TRAIL_TICKS_TO_SECONDS);
-                waterBoatData[base + 4] = 1.5f;
-                boatCount++;
-            }
-        }
-
-        if (waterEntityWasInWater.size() > 1024) {
-            waterEntityWasInWater.clear();
-        }
-        NativeVulkan.updateWaterBoats(waterBoatData, boatCount);
-    }
-
     /**
      * 2026-11-21 水体掩码上传：玩家周围 48×48 块、在 {@code waterSurfaceY}
      * 平面（向下 0.01 格取整确定探针层）逐块查流体 —— 水 = 255、陆地/未加载
@@ -1139,18 +1148,15 @@ public class VulkanCameraMixin {
      * UV 越界回落到无掩码旧档，不会产生垃圾数据）。
      */
     private void updateWaterSimMask(float waterSurfaceY) {
-        if (Float.isNaN(waterSurfaceY) || waterSurfaceY < -500.0f) {
-            return;
-        }
         if (this.minecraft == null ||
                 !(this.minecraft.level instanceof net.minecraft.client.multiplayer.ClientLevel clientLevel) ||
                 this.minecraft.player == null) {
             return;
         }
         final var player = this.minecraft.player;
-        if (!player.isInWater() && Math.abs(player.getY() - waterSurfaceY) > 32.0) {
-            return;
-        }
+        boolean regionalOnly = !Float.isFinite(waterSurfaceY) || waterSurfaceY < -500.0f ||
+                (!player.isInWater() && Math.abs(player.getY() - waterSurfaceY) > 32.0);
+        if (regionalOnly) waterSurfaceY = -1000.0f;
 
         final BlockPos playerBlock = BlockPos.containing(player.position());
         final boolean firstMask =
@@ -1179,6 +1185,11 @@ public class VulkanCameraMixin {
 
         final int originX = playerBlock.getX() - WATER_SIM_MASK_EXTENT / 2;
         final int originZ = playerBlock.getZ() - WATER_SIM_MASK_EXTENT / 2;
+        if (regionalOnly) {
+            java.util.Arrays.fill(waterSimMaskData, (byte) 0);
+            uploadWaterMaskWithBiomes(clientLevel, originX, originZ);
+            return;
+        }
         final int probeY = (int) Math.floor(waterSurfaceY - 0.01);
 
         java.util.Arrays.fill(waterSimTileHasWater, false);
@@ -1254,12 +1265,7 @@ public class VulkanCameraMixin {
                 waterSimMaskData[offset + 1] = gB;
                 waterSimMaskData[offset + 2] = bB;
             }
-            NativeVulkan.updateWaterSimMask(
-                    waterSimMaskData,
-                    WATER_SIM_MASK_EXTENT,
-                    originX,
-                    originZ
-            );
+            uploadWaterMaskWithBiomes(clientLevel, originX, originZ);
             return;
         }
 
@@ -1395,6 +1401,44 @@ public class VulkanCameraMixin {
                     waterSimMaskData[offset + 1] = (byte) ((waterSimMaskData[offset + 1] & 254) | ((code >> 1) & 1));
                     waterSimMaskData[offset + 2] = (byte) ((waterSimMaskData[offset + 2] & 254) | (code & 1));
                 }
+            }
+        }
+        uploadWaterMaskWithBiomes(clientLevel, originX, originZ);
+    }
+
+    private void uploadWaterMaskWithBiomes(net.minecraft.client.multiplayer.ClientLevel clientLevel,
+                                           int originX, int originZ) {
+        // Cover 384x384 blocks independently of the local surface probe.
+        // Bit 1 in R/B carries biome type. Alpha and the skylight LSBs survive.
+        final int size = WATER_SIM_MASK_EXTENT;
+        final int gridX = Math.floorDiv(originX + size / 2, 8) - size / 2;
+        final int gridZ = Math.floorDiv(originZ + size / 2, 8) - size / 2;
+        final int sampleY = clientLevel.getSeaLevel() - 1;
+        final long now = System.nanoTime();
+        boolean refresh = nextSwellRefresh == 0L || now - nextSwellRefresh >= 0;
+        if (refresh) nextSwellRefresh = now + 1_000_000_000L;
+        for (int z = 0; z < size; z++) {
+            int gz = gridZ + z;
+            int row = Math.floorMod(gz, size) * size;
+            for (int x = 0; x < size; x++) {
+                int gx = gridX + x;
+                int slot = row + Math.floorMod(gx, size);
+                long key = ((long) gx << 32) | (gz & 0xffffffffL);
+                boolean same = swellSampleKeys[slot] == key;
+                int type = same ? swellSampleKinds[slot] : 0;
+                if (refresh || !same) {
+                    int wx = gx * 8, wz = gz * 8;
+                    if (clientLevel.hasChunk(wx >> 4, wz >> 4)) {
+                        var biome = clientLevel.getBiome(waterSimMaskCursor.set(wx, sampleY, wz));
+                        type = biome.is(net.minecraft.tags.BiomeTags.IS_OCEAN) ? 3
+                                : biome.is(net.minecraft.tags.BiomeTags.IS_RIVER) ? 1 : 2;
+                    }
+                    swellSampleKinds[slot] = (byte) type;
+                    swellSampleKeys[slot] = key;
+                }
+                int index = (z * size + x) * 4;
+                waterSimMaskData[index] = (byte) ((waterSimMaskData[index] & 253) | (type & 2));
+                waterSimMaskData[index+2] = (byte) ((waterSimMaskData[index+2] & 253) | ((type & 1) << 1));
             }
         }
         NativeVulkan.updateWaterSimMask(

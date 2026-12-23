@@ -371,7 +371,7 @@ vec4 sampleHighCloud(vec3 origin, vec3 direction, out float distance)
     opacity *= 1.0 - smoothstep(70000.0, 120000.0, t);
     if(opacity < 0.001) return vec4(0, 0, 0, 1);
     distance = t;
-    float elevation = sin(fract(cam.historyParams.w) * 6.2831853) * 0.819152;
+    float elevation = sin(fract(cam.historyParams.w) * 6.2831853) * SOLAR_LATITUDE_COS;
     vec3 tint = mix(vec3(1.0, 0.66, 0.40), vec3(0.91, 0.95, 1.0),
                     smoothstep(0.0, 0.5, elevation));
     float daylight = mix(0.012, 1.0, smoothstep(-0.10, 0.15, elevation));

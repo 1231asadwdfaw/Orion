@@ -10,6 +10,13 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+// 2026-12-21 Phase 2 Batch 1 (§113): Must match MEGA_COMPACT_NEE_DIST_THIN_OPT in
+// vpt_k2_mega_compact.comp 1:1.
+// 2026-12-22 (§125) 实机回退（0=关闭）：见 vpt_k2_mega_compact.comp 32.0m 分界线说明。
+#ifndef VPT_CARRY_NEE_DIST_THIN_OPT
+#define VPT_CARRY_NEE_DIST_THIN_OPT 0
+#endif
+
 layout(binding = 2, set = 0) uniform CameraProperties
 {
     #include "camera_ubo.glsl"
@@ -397,6 +404,22 @@ float vptJitterCompensatedPositionEpsilon(vec3 hitPosition, float renderH)
         (jitterPixels + VPT_SCREEN_JITTER_MATCH_PIXELS) * hitViewDepth / max(focalPixels, 1.0);
 }
 
+#if VPT_CARRY_NEE_DIST_THIN_OPT
+bool vptNeeDistThinnedOut(ivec2 pixelCoord, float primaryHitDistance, uint frameCount)
+{
+    if(primaryHitDistance <= 32.0)
+    {
+        return false;
+    }
+    const uint parity = uint(pixelCoord.x) * 3u + uint(pixelCoord.y) * 5u + frameCount;
+    if(primaryHitDistance > 64.0)
+    {
+        return (parity & 3u) != 0u;
+    }
+    return (parity & 1u) != 0u;
+}
+#endif
+
 void main()
 {
     const ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
@@ -421,11 +444,19 @@ void main()
     const ivec2 blockCoord = ivec2(pixelCoord.x >> 2, pixelCoord.y >> 1);
     const uint bitIndex = (uint(pixelCoord.y & 1) << 2u) | uint(pixelCoord.x & 3);
     const uint maskVal = imageLoad(sparseActiveMaskImage, blockCoord).r;
-    if(((maskVal >> bitIndex) & 1u) != 0u)
+    const bool maskBitActive = (((maskVal >> bitIndex) & 1u) != 0u);
+#if !VPT_CARRY_NEE_DIST_THIN_OPT
+    if(maskBitActive)
     {
         // Active pixels are owned by K2-Loc-NEE.
         return;
     }
+#else
+    if(maskBitActive && cam.sparseParams.x < 1.5)
+    {
+        return;
+    }
+#endif
 
     const float rtUserSpp = clamp(cam.rtSampleParams.x, 0.5, 4.0);
     if(rtUserSpp < 1.0 &&
@@ -456,6 +487,20 @@ void main()
 
     const float primaryHitDistance = max(uintBitsToFloat(mr.a.x), 0.0);
     const bool isGlassHandoff = (mr.a.y & RT_STATE_GLASS_HANDOFF_BIT) != 0u;
+#if VPT_CARRY_NEE_DIST_THIN_OPT
+    const bool distThinnedActive =
+        maskBitActive &&
+        (cam.sparseParams.x >= 1.5) &&
+        !isGlassHandoff &&
+        vptNeeDistThinnedOut(pixelCoord, primaryHitDistance, cam.frameCount);
+    if(maskBitActive && !distThinnedActive)
+    {
+        // Active non-thinned pixels are owned by K2-Loc-NEE.
+        return;
+    }
+#else
+    const bool distThinnedActive = false;
+#endif
 
     vec3 rayOrigin;
     vec3 rayDir;
@@ -591,16 +636,20 @@ void main()
         }
     }
 
-    if(hasHistory)
+    if(hasHistory || distThinnedActive)
     {
-        float storedM = (hW > 0.0) ? min(hM, VPT_DIRECT_WRS_HISTORY_LENGTH) : min(hM, 2.0);
-        float storedAge = (hW > 0.0 && hEmission > 0u)
+        float storedM = hasHistory
+            ? ((hW > 0.0) ? min(hM, VPT_DIRECT_WRS_HISTORY_LENGTH) : min(hM, 2.0))
+            : 0.0;
+        float storedAge = (hasHistory && hW > 0.0 && hEmission > 0u)
             ? min(histSampleAge + 1.0, 32.0)
             : 0.0;
         VPTDirectHistory outHist;
-        outHist.radianceAndSampleCount = vec4(hSample, float((hEmission << 5u) | hTypeCode));
-        outHist.hitPositionAndValid = vec4(hW, storedM, hPackedTrans, 3.0);
-        outHist.normalAndPadding = vec4(hitPos, hTargetAtCurr);
+        outHist.radianceAndSampleCount = hasHistory
+            ? vec4(hSample, float((hEmission << 5u) | hTypeCode))
+            : vec4(0.0);
+        outHist.hitPositionAndValid = vec4(hasHistory ? hW : 0.0, storedM, hPackedTrans, hasHistory ? 3.0 : 2.0);
+        outHist.normalAndPadding = vec4(hitPos, hasHistory ? hTargetAtCurr : 0.0);
         outHist.reservoirNormalAndPadding = vec4(receiverNormal, storedAge);
         vptWriteCurrHistory(linearIdx, outHist);
 
@@ -612,7 +661,7 @@ void main()
             packedC.x = packUnorm4x8(vec4(clamp(albedo, 0.0, 1.0), clamp(roughness, 0.0, 1.0)));
             packedC.y = packUnorm4x8(vec4(clamp(max(f0, vec3(0.0)), 0.0, 1.0), clamp(metallic, 0.0, 1.0)));
             packedC.z = packSnorm2x16(ptOctEncode(safeN));
-            packedC.w = faceCode | 8u | (0x5au << 24u); // hasPbr=true, pixelActive=false
+            packedC.w = faceCode | 8u | (distThinnedActive ? 16u : 0u) | (0x5au << 24u);
             ptLandingRecords[landingIdx].c = packedC;
         }
         else

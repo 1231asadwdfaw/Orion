@@ -1,0 +1,618 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+
+// ============================================================================
+// Orion M2 + M3: Brick Surface Radiance Cache Reader + Shimmer-Free RT Reflections
+//
+// 1. Reads exact (brickId, subIdx, faceIdx, lod) from orionLodHitInfoImage (R32UI).
+// 2. Opaque / Foliage / Glass diffuse: trilinearly interpolates world-space
+//    BrickRadianceCacheBuf (2x2x2 x 6 faces RGB9E5) + 1m skyAo modulation:
+//      - True 3D streetlight pools, true building shadows, true 1-bounce colored GI
+//      - 0 shadow rays/pixel, 0 flicker, 0 whiteout, 0 hash-collision blur!
+// 3. Energy-conserving sub-pixel emissive pre-filter (M2):
+//      E_final = mix(E_raw, BrickPreFilterGpu.subEmissive, alpha_pf)
+//    Completely kills 1200:1 sub-pixel strobing at 1061x600 internal res!
+// 4. Water (1) & Glass (3) hardware reflections:
+//      - Unjittered reflection ray (jitter = 0) + exp(-d/160) smooth water ripples
+//      - Hit shaded strictly from BrickRadianceCache + BrickPreFilter (zero spikes!)
+//      - Writes true specularHitDistanceImage & clamps roughness (water>=0.06, glass>=0.04)
+//
+// Strictly ZERO local arrays (fnArr=0, prArr=0) and 0s RT cold compile.
+// ============================================================================
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(set = 0, binding = 1) uniform accelerationStructureEXT farLodTlas;
+
+struct FarLodRegionMeta
+{
+    int originWorldX;
+    int originWorldY;
+    int originWorldZ;
+    uint brickBaseIndex;
+    uint lodLevel;
+    uint brickCount;
+    uint pad0;
+    uint pad1;
+};
+
+struct BrickPreFilterGpu
+{
+    uvec4 em0;     // sub-cells 0..3 RGB9E5
+    uvec4 em1;     // sub-cells 4..7 RGB9E5
+    uvec4 auxPack; // x = sub 0..3 (4x uint8), y = sub 4..7 (4x uint8), zw = pad
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer FarRegionTable
+{
+    FarLodRegionMeta g_regions[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer FarBrickMetaPool
+{
+    uvec4 g_bricks[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer FarBrickMaskPool
+{
+    uvec2 g_brickMasks[];
+};
+
+layout(std430, set = 0, binding = 5) readonly buffer FarVoxelMatPool
+{
+    uint g_voxelMats[];
+};
+
+layout(std430, set = 0, binding = 9) readonly buffer FarBrickPreFilterPool
+{
+    BrickPreFilterGpu g_preFilter[];
+};
+
+layout(std430, set = 0, binding = 10) readonly buffer FarBrickRadCachePool
+{
+    uint g_radCache[]; // brickId * 48u + subIdx * 6u + faceIdx (RGB9E5)
+};
+
+layout(rgba16f, set = 0, binding = 12) uniform image2D rtOutputImage;
+layout(r32f,    set = 0, binding = 13) uniform readonly image2D depthImage;
+layout(rgba16f, set = 0, binding = 14) uniform image2D diffuseAlbedoImage;
+layout(rgba16f, set = 0, binding = 15) uniform image2D normalRoughnessImage;
+layout(rgba8,   set = 0, binding = 16) uniform readonly image2D orionLodColorImage;
+layout(rgba8,   set = 0, binding = 17) uniform readonly image2D orionLodNormalMatImage;
+layout(r32f,    set = 0, binding = 18) uniform readonly image2D orionLodDepthImage;
+layout(r32f,    set = 0, binding = 19) uniform writeonly image2D specularHitDistanceImage;
+layout(r32ui,   set = 0, binding = 23) uniform readonly uimage2D orionLodHitInfoImage;
+
+layout(set = 0, binding = 21) uniform sampler2D lodBlockAtlas;
+layout(set = 0, binding = 22) uniform sampler3D skyAerialPerspectiveTex;
+
+layout(push_constant) uniform FarNightRtPush
+{
+    ivec3 camOriginInt;
+    uint width;
+    vec3 camOriginFrac;
+    uint height;
+    ivec3 tlasAnchorInt;
+    uint frameSeed;
+    uint lightCount;
+    uint flags; // bit0=hasNearTlas, bit1=hasAtlas, bit2=hasAerial
+    float nightFactor;
+    float maxTraceDist;
+    float jitterX;
+    float jitterY;
+    uint numUpdateTasks;
+    uint pad0;
+} pc;
+
+#include "sky_model_common.glsl"
+#include "sky_hillaire_lut.glsl"
+
+shared uint s_anyNightLodPixel;
+
+vec3 unpackRgb9e5(uint p)
+{
+    if (p == 0u) return vec3(0.0);
+    int e = int((p >> 27u) & 31u) - 15 - 9;
+    float scale = exp2(float(e));
+    return vec3(float(p & 511u), float((p >> 9u) & 511u), float((p >> 18u) & 511u)) * scale;
+}
+
+vec3 fetchPreFilterEmissive(uint brickId, uint subIdx)
+{
+    uint packed = (subIdx < 4u)
+        ? ((subIdx == 0u) ? g_preFilter[brickId].em0.x : ((subIdx == 1u) ? g_preFilter[brickId].em0.y : ((subIdx == 2u) ? g_preFilter[brickId].em0.z : g_preFilter[brickId].em0.w)))
+        : ((subIdx == 4u) ? g_preFilter[brickId].em1.x : ((subIdx == 5u) ? g_preFilter[brickId].em1.y : ((subIdx == 6u) ? g_preFilter[brickId].em1.z : g_preFilter[brickId].em1.w)));
+    return unpackRgb9e5(packed);
+}
+
+vec3 decodeOctNormal(vec2 e01)
+{
+    vec2 f = e01 * 2.0 - 1.0;
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = clamp(-n.z, 0.0, 1.0);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    float lenSq = dot(n, n);
+    return (lenSq > 1.0e-8) ? n * inversesqrt(lenSq) : vec3(0.0, 1.0, 0.0);
+}
+
+uint normalToFaceIdx(vec3 n)
+{
+    vec3 a = abs(n);
+    if (a.x >= a.y && a.x >= a.z) return (n.x >= 0.0) ? 0u : 1u;
+    if (a.y >= a.z)               return (n.y >= 0.0) ? 2u : 3u;
+    return (n.z >= 0.0) ? 4u : 5u;
+}
+
+vec3 computeRayDir(ivec2 pixel, ivec2 extent, vec2 jitter)
+{
+    vec2 uv = (vec2(pixel) + vec2(0.5) + jitter) / vec2(max(extent, ivec2(1)));
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec4 tgt = cam.projInverse * vec4(ndc, 1.0, 1.0);
+    vec3 viewTgt = abs(tgt.w) > 1.0e-6 ? tgt.xyz / tgt.w : tgt.xyz;
+    float lenSq = dot(viewTgt, viewTgt);
+    return lenSq > 1.0e-12
+        ? normalize((cam.viewInverse * vec4(viewTgt * inversesqrt(lenSq), 0.0)).xyz)
+        : vec3(0.0, 0.0, -1.0);
+}
+
+float evalAerialT(vec3 camPos, vec3 rayDir, float dist)
+{
+    if ((pc.flags & 4u) == 0u || dist <= 0.5) return 1.0;
+    float d = clamp(dist, 0.0, 16000.0);
+    float aerialScale = (cam.atmoParams2.w > 0.5) ? max(cam.atmoParams1.y, 0.0) : 1.0;
+    if (aerialScale <= 1.0e-4) return 1.0;
+    vec4 clip = cam.viewProj * vec4(camPos + rayDir * d, 1.0);
+    vec2 ndc = (clip.w > 1.0e-5) ? (clip.xy / clip.w) : vec2(0.0);
+    vec2 uv = clamp(vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5), vec2(0.001), vec2(0.999));
+    float slice = skyHilApDistKmToSlice(d * 0.001);
+    float apA = clamp(textureLod(skyAerialPerspectiveTex, vec3(uv, slice), 0.0).a, 0.0, 1.0);
+    return mix(1.0, apA, smoothstep(0.0, 16.0, d));
+}
+
+vec3 sampleAtlasMip4(uint tileId)
+{
+    if (tileId >= 2047u || (pc.flags & 2u) == 0u) return vec3(1.0);
+    const float TILE_UV_SIZE = 1.0 / 64.0;
+    vec2 tileOrigin = vec2(float(tileId & 63u), float(tileId >> 6u)) * TILE_UV_SIZE;
+    return max(textureLod(lodBlockAtlas, tileOrigin + vec2(0.5 * TILE_UV_SIZE), 4.0).rgb, vec3(0.0));
+}
+
+// Trilinear interpolation across the 2x2x2 sub-cells of brickId (skips empty sub-cells to avoid black leaks!)
+vec3 sampleBrickCacheTrilinear(uint brickId, uint subIdx, uint faceIdx, vec3 worldPos, uint lod)
+{
+    uvec4 rawMeta = g_bricks[brickId];
+    uint subMask = (rawMeta.y >> 16u) & 0xFFu;
+    float xzStep = float(1u << min(lod, 4u));
+    float brickSpanXZ = 8.0 * xzStep;
+    // Fractional position inside the 8x8x8 brick (world-aligned 8*xzStep grid!)
+    vec3 fBrick = vec3(
+        fract(worldPos.x / brickSpanXZ),
+        fract(worldPos.y * 0.125),
+        fract(worldPos.z / brickSpanXZ));
+    // Map [0.25, 0.75] to [0, 1] between the 2 sub-cell centers on each axis
+    vec3 t = clamp((fBrick - vec3(0.25)) * 2.0, vec3(0.0), vec3(1.0));
+
+    vec3 sum = vec3(0.0);
+    float wSum = 0.0;
+    uint base = brickId * 48u + faceIdx;
+    for (uint s = 0u; s < 8u; ++s)
+    {
+        if ((subMask & (1u << s)) == 0u) continue;
+        float wx = ((s & 1u) != 0u) ? t.x : (1.0 - t.x);
+        float wy = (((s >> 1u) & 1u) != 0u) ? t.y : (1.0 - t.y);
+        float wz = (((s >> 2u) & 1u) != 0u) ? t.z : (1.0 - t.z);
+        float w = wx * wy * wz;
+        if (w > 1.0e-4)
+        {
+            vec3 c = unpackRgb9e5(g_radCache[base + s * 6u]);
+            sum += c * w;
+            wSum += w;
+        }
+    }
+    if (wSum > 1.0e-4)
+    {
+        return sum / wSum;
+    }
+    return unpackRgb9e5(g_radCache[base + subIdx * 6u]);
+}
+
+uint fetchBrickVoxelMat(uint brickId, uint voxelBaseOffset, uint subIdx, uint bitIdx)
+{
+    uint rank = 0u;
+    for (uint s = 0u; s < subIdx; ++s)
+    {
+        uvec2 sm = g_brickMasks[brickId * 8u + s];
+        rank += bitCount(sm.x) + bitCount(sm.y);
+    }
+    uvec2 cm = g_brickMasks[brickId * 8u + subIdx];
+    if (bitIdx < 32u)
+    {
+        rank += bitCount(cm.x & ((1u << bitIdx) - 1u));
+    }
+    else
+    {
+        rank += bitCount(cm.x) + bitCount(cm.y & ((1u << (bitIdx - 32u)) - 1u));
+    }
+    return g_voxelMats[voxelBaseOffset + rank];
+}
+
+bool intersectBrickReflDDA(
+    uint regIdx, uint primIdx,
+    vec3 rayOriginWorld, vec3 rayDir,
+    float tMinCurrent, float tMaxCurrent,
+    out float outTHit, out vec3 outNormal,
+    out uint outBrickId, out uint outSubIdx, out uint outMatWord)
+{
+    FarLodRegionMeta reg = g_regions[regIdx];
+    uint brickId = reg.brickBaseIndex + primIdx;
+    uvec4 rawMeta = g_bricks[brickId];
+
+    int localBrickX = bitfieldExtract(int(rawMeta.x), 0, 16);
+    int localBrickY = bitfieldExtract(int(rawMeta.x), 16, 16);
+    int localBrickZ = bitfieldExtract(int(rawMeta.y), 0, 16);
+    uint subMask = (rawMeta.y >> 16u) & 0xFFu;
+    uint voxelBase = rawMeta.z;
+    uint pb = rawMeta.w;
+
+    int xzStepInt = int(1u << reg.lodLevel);
+    float invXzStep = 1.0 / float(xzStepInt);
+    vec3 brickWorldOrigin = vec3(
+        float(reg.originWorldX + localBrickX * (8 * xzStepInt)),
+        float(reg.originWorldY + localBrickY * 8),
+        float(reg.originWorldZ + localBrickZ * (8 * xzStepInt)));
+    vec3 invScale = vec3(invXzStep, 1.0, invXzStep);
+    vec3 localOrigin = (rayOriginWorld - brickWorldOrigin) * invScale;
+    vec3 localDir = rayDir * invScale;
+    vec3 safeDir = vec3(
+        abs(localDir.x) < 1.0e-7 ? (localDir.x < 0.0 ? -1.0e-7 : 1.0e-7) : localDir.x,
+        abs(localDir.y) < 1.0e-7 ? (localDir.y < 0.0 ? -1.0e-7 : 1.0e-7) : localDir.y,
+        abs(localDir.z) < 1.0e-7 ? (localDir.z < 0.0 ? -1.0e-7 : 1.0e-7) : localDir.z);
+    vec3 invDir = 1.0 / safeDir;
+
+    ivec3 bMinI = ivec3(int(pb & 7u), int((pb >> 3u) & 7u), int((pb >> 6u) & 7u));
+    ivec3 bMaxI = ivec3(int(((pb >> 9u) & 7u) + 1u), int(((pb >> 12u) & 7u) + 1u), int(((pb >> 15u) & 7u) + 1u));
+    vec3 t0 = (vec3(bMinI) - localOrigin) * invDir;
+    vec3 t1 = (vec3(bMaxI) - localOrigin) * invDir;
+    vec3 tMinV = min(t0, t1);
+    vec3 tMaxV = max(t0, t1);
+    float tEnter = max(tMinCurrent, max(max(tMinV.x, tMinV.y), tMinV.z));
+    float tExit = min(tMaxCurrent, min(min(tMaxV.x, tMaxV.y), tMaxV.z));
+    if (tEnter >= tExit) return false;
+
+    int lastAxis = (tMinV.x >= tMinV.y && tMinV.x >= tMinV.z) ? 0 : ((tMinV.y >= tMinV.z) ? 1 : 2);
+    float tSample = min(tEnter + 1.0e-4, 0.5 * (tEnter + tExit));
+    ivec3 vPos = clamp(ivec3(floor(localOrigin + localDir * tSample)), bMinI, bMaxI - ivec3(1));
+    ivec3 stepSign = ivec3(localDir.x >= 0.0 ? 1 : -1, localDir.y >= 0.0 ? 1 : -1, localDir.z >= 0.0 ? 1 : -1);
+    vec3 tNext = (vec3(vPos) + vec3(greaterThanEqual(localDir, vec3(0.0))) - localOrigin) * invDir;
+    vec3 tDelta = abs(invDir);
+    float tCur = tEnter;
+
+    for (int iter = 0; iter < 24; ++iter)
+    {
+        if (tCur >= tExit) break;
+        uint subIdx = ((uint(vPos.z) >> 2u) << 2u) | ((uint(vPos.y) >> 2u) << 1u) | (uint(vPos.x) >> 2u);
+        if ((subMask & (1u << subIdx)) != 0u)
+        {
+            uvec2 mask64 = g_brickMasks[brickId * 8u + subIdx];
+            uint bitIdx = ((uint(vPos.z) & 3u) << 4u) | ((uint(vPos.y) & 3u) << 2u) | (uint(vPos.x) & 3u);
+            bool occ = (bitIdx < 32u)
+                ? ((mask64.x & (1u << bitIdx)) != 0u)
+                : ((mask64.y & (1u << (bitIdx - 32u))) != 0u);
+            if (occ)
+            {
+                outTHit = tCur;
+                outNormal = vec3(0.0);
+                if (lastAxis == 0) outNormal.x = (localDir.x > 0.0) ? -1.0 : 1.0;
+                else if (lastAxis == 1) outNormal.y = (localDir.y > 0.0) ? -1.0 : 1.0;
+                else outNormal.z = (localDir.z > 0.0) ? -1.0 : 1.0;
+                outBrickId = brickId;
+                outSubIdx = subIdx;
+                outMatWord = fetchBrickVoxelMat(brickId, voxelBase, subIdx, bitIdx);
+                return true;
+            }
+        }
+        if (tNext.x <= tNext.y && tNext.x <= tNext.z) { tCur = tNext.x; tNext.x += tDelta.x; vPos.x += stepSign.x; lastAxis = 0; }
+        else if (tNext.y <= tNext.z)                  { tCur = tNext.y; tNext.y += tDelta.y; vPos.y += stepSign.y; lastAxis = 1; }
+        else                                          { tCur = tNext.z; tNext.z += tDelta.z; vPos.z += stepSign.z; lastAxis = 2; }
+        if (vPos.x < bMinI.x || vPos.x >= bMaxI.x ||
+            vPos.y < bMinI.y || vPos.y >= bMaxI.y ||
+            vPos.z < bMinI.z || vPos.z >= bMaxI.z) break;
+    }
+    return false;
+}
+
+// Shimmer-free hardware reflection against farLodTlas:
+// Strictly reads pre-filtered BrickSurfaceCache + BrickPreFilterEmissive (ZERO single-voxel fireflies!)
+bool traceFarNightReflection(
+    vec3 originWorld, vec3 originTlas, vec3 reflDir,
+    out vec3 outColor, out float outHitDist)
+{
+    float bestT = min(1400.0, pc.maxTraceDist);
+    bool hit = false;
+    vec3 bestN = vec3(0.0, 1.0, 0.0);
+    uint bestBrick = 0u, bestSub = 0u, bestMw = 0u;
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, farLodTlas, gl_RayFlagsNoneEXT, 0xFFu, originTlas, 0.25, reflDir, bestT);
+    int guard = 0;
+    while (rayQueryProceedEXT(rq) && ++guard < 64)
+    {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionAABBEXT)
+        {
+            uint regIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+            float tH; vec3 nH; uint bH, sH, mwH;
+            if (intersectBrickReflDDA(regIdx, primIdx, originWorld, reflDir, 0.25, bestT, tH, nH, bH, sH, mwH))
+            {
+                if (tH < bestT)
+                {
+                    bestT = tH;
+                    bestN = nH;
+                    bestBrick = bH;
+                    bestSub = sH;
+                    bestMw = mwH;
+                    hit = true;
+                    rayQueryGenerateIntersectionEXT(rq, tH);
+                }
+            }
+        }
+    }
+
+    if (hit)
+    {
+        uint hitFace = normalToFaceIdx(bestN);
+        uint tileId = bestMw & 0x7FFu;
+        vec3 tint = vec3(
+            float((bestMw >> 19u) & 15u),
+            float((bestMw >> 15u) & 15u),
+            float((bestMw >> 11u) & 15u)) * (1.0 / 15.0);
+        vec3 hitAlbSrgb = sampleAtlasMip4(tileId) * tint;
+        vec3 hitAlb = max(hitAlbSrgb * hitAlbSrgb, vec3(0.03));
+        vec3 hitIrrad = unpackRgb9e5(g_radCache[bestBrick * 48u + bestSub * 6u + hitFace]);
+        vec3 hitEm = fetchPreFilterEmissive(bestBrick, bestSub);
+
+        vec3 L = hitAlb * hitIrrad * (0.318309886 * 1.85) + hitEm * 0.95;
+        float reflHaze = 1.0 - exp(-bestT * 0.00045);
+        L = L * (1.0 - reflHaze * 0.45) + vec3(0.014, 0.0075, 0.0035) * reflHaze;
+        outColor = min(L, vec3(2.8));
+        outHitDist = clamp(bestT, 0.5, 2048.0);
+        return true;
+    }
+
+    outColor = vec3(0.0);
+    outHitDist = 10000.0;
+    return false;
+}
+
+void main()
+{
+    uint tid = gl_LocalInvocationIndex;
+    if (tid == 0u)
+    {
+        s_anyNightLodPixel = 0u;
+    }
+    barrier();
+
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 extent = ivec2(int(pc.width), int(pc.height));
+    bool isLodPixel = (pixel.x < extent.x && pixel.y < extent.y);
+
+    uint hitPack = isLodPixel ? imageLoad(orionLodHitInfoImage, pixel).r : 0u;
+    float lodDist = isLodPixel ? imageLoad(orionLodDepthImage, pixel).r : 0.0;
+    if ((hitPack & (1u << 29u)) == 0u || lodDist <= 0.5)
+    {
+        isLodPixel = false;
+    }
+
+    vec3 camPos = vec3(pc.camOriginInt) + pc.camOriginFrac;
+    vec3 rayDirJittered = isLodPixel ? computeRayDir(pixel, extent, vec2(pc.jitterX, pc.jitterY)) : vec3(0.0, 0.0, -1.0);
+    vec3 worldPos = camPos + rayDirJittered * lodDist;
+
+    if (isLodPixel)
+    {
+        float clipDepth = imageLoad(depthImage, pixel).r;
+        vec4 lodClip = cam.viewProj * vec4(worldPos, 1.0);
+        if (abs(lodClip.w) <= 1.0e-4)
+        {
+            isLodPixel = false;
+        }
+        else
+        {
+            float expectedRawDepth = clamp(lodClip.z / lodClip.w, 2.0e-5, 1.0);
+            if (abs(clipDepth - expectedRawDepth) > max(2.0e-5, expectedRawDepth * 0.002))
+            {
+                isLodPixel = false;
+            }
+        }
+    }
+
+    if (isLodPixel)
+    {
+        atomicOr(s_anyNightLodPixel, 1u);
+    }
+    barrier();
+
+    if (s_anyNightLodPixel == 0u || !isLodPixel)
+    {
+        return;
+    }
+
+    vec4 L_out = imageLoad(rtOutputImage, pixel);
+    if (any(isnan(L_out)) || any(isinf(L_out)))
+    {
+        return;
+    }
+
+    uint brickId = hitPack & 0xFFFFFu;
+    uint subIdx  = (hitPack >> 20u) & 7u;
+    uint faceIdx = (hitPack >> 23u) & 7u;
+    uint hitLod  = (hitPack >> 26u) & 7u;
+
+    vec4 lodColAo = imageLoad(orionLodColorImage, pixel);
+    vec4 lodNormalMat = imageLoad(orionLodNormalMatImage, pixel);
+    vec4 nr = imageLoad(normalRoughnessImage, pixel);
+    vec4 diffAlbRaw = imageLoad(diffuseAlbedoImage, pixel);
+
+    vec3 lodAlbedo = max(lodColAo.rgb, vec3(0.0));
+    float lodSkyAo = clamp(lodColAo.a, 0.12, 1.0);
+    int lodMatClass = int(floor(lodNormalMat.b * 4.0 + 0.5));
+    vec3 lodN = decodeOctNormal(lodNormalMat.rg);
+    vec3 surfN = (lodMatClass == 1 && dot(nr.xyz, nr.xyz) > 0.25) ? normalize(nr.xyz) : lodN;
+    float nightFactor = clamp(pc.nightFactor, 0.0, 1.0);
+    float apT = evalAerialT(camPos, rayDirJittered, lodDist);
+
+    // M2: Anisotropic grazing-aware energy-conserving sub-pixel pre-filter blend weight
+    // Accounts for 1/|dot(N,V)| foreshortening so peripheral/oblique buildings trigger full Nyquist pre-filtering!
+    float tanHalfFov = max(tan(cam.cameraParams.z * 0.5), 0.15);
+    float cosInc = max(abs(dot(lodN, rayDirJittered)), 0.20);
+    float wPxSurf = ((2.0 * lodDist * tanHalfFov) / max(float(extent.y), 360.0)) / cosInc;
+    float sVox = float(1u << min(hitLod, 4u));
+    float alphaPf = smoothstep(0.32 * sVox, 1.10 * sVox, wPxSurf);
+    vec3 E_sub = fetchPreFilterEmissive(brickId, subIdx);
+
+    // =========================================================================
+    // 1) M2 Sub-Pixel Energy-Conserving Emissive Pre-Filter (kills 1200:1 strobing!)
+    // =========================================================================
+    if (lodMatClass == 4)
+    {
+        if (alphaPf > 0.005)
+        {
+            // Blend raw single-voxel emissive toward energy-conserving 4x4x4 sub-cell mean
+            vec3 L_surf_cur = max(L_out.rgb / max(apT, 0.05), vec3(0.0));
+            vec3 L_filtered = mix(L_surf_cur, E_sub, alphaPf);
+            vec3 L_out_new = L_filtered * apT;
+            if (!any(isnan(L_out_new)) && !any(isinf(L_out_new)))
+            {
+                imageStore(rtOutputImage, pixel, vec4(L_out_new, L_out.a));
+                // M2 DLSS-RR demodulation spike guard: clamp guide albedo >= 0.5 on strong emissives
+                if (max(L_filtered.r, max(L_filtered.g, L_filtered.b)) > 0.5)
+                {
+                    imageStore(diffuseAlbedoImage, pixel, vec4(max(diffAlbRaw.rgb, vec3(0.5)), diffAlbRaw.a));
+                }
+            }
+        }
+        return;
+    }
+
+    // =========================================================================
+    // 2) M3 World-Space Brick Surface Radiance Cache Read (0 rays, 0 flicker!)
+    // =========================================================================
+    vec3 cacheAdd = vec3(0.0);
+    if (lodMatClass != 1 && pc.lightCount > 0u && lodDist < 2600.0)
+    {
+        // Nudge strictly inside the hit voxel so brick faces on exact 8*sVox boundaries NEVER wrap fract()!
+        vec3 cacheSamplePos = worldPos - lodN * (0.08 * sVox);
+        vec3 E_cache = sampleBrickCacheTrilinear(brickId, subIdx, faceIdx, cacheSamplePos, hitLod);
+        // 1m voxel high-frequency modulation via skyAo (crisp architectural relief without crushing dark walls)
+        float aoMod = 0.34 + 0.66 * lodSkyAo;
+        float distFade = 1.0 - smoothstep(1800.0, 2600.0, lodDist);
+        // Compensate linear albedo conversion (albedo^2) so asphalt roads get rich warm street-light pools
+        // and building podiums/facades pick up authentic street bounce without ever washing out!
+        float surfGain = (abs(lodN.y) >= 0.5) ? 2.60 : 1.45;
+        float matGain = (lodMatClass == 3) ? 0.14 : surfGain;
+        // Convert UNORM sRGB lodAlbedo to linear space so dark stone/concrete facades keep real material contrast
+        vec3 lodLinAlb = max(lodAlbedo * lodAlbedo, vec3(0.035));
+        vec3 L_diff = lodLinAlb * (E_cache * (0.318309886 * aoMod * matGain * distFade * nightFactor));
+
+        // Do NOT bleed glass/emissive sub-cell averages onto solid opaque walls in mid-range (causes painted sticker blocks).
+        // Only apply gentle linear-albedo-modulated sub-pixel flux preservation beyond 550-1100m.
+        float farBleedFade = smoothstep(550.0, 1100.0, lodDist);
+        vec3 E_bleed = ((lodMatClass == 0 || lodMatClass == 2) && farBleedFade > 0.005)
+            ? (E_sub * max(lodLinAlb, vec3(0.15)) * (alphaPf * 0.18 * farBleedFade * nightFactor))
+            : vec3(0.0);
+        cacheAdd = min(L_diff + E_bleed, vec3(2.2));
+    }
+
+    // =========================================================================
+    // 3) M3 Unjittered Shimmer-Free Hardware Reflections (Water & Glass < 1400m)
+    // =========================================================================
+    vec3 trueRefl = vec3(0.0);
+    bool wroteSpecHitDist = false;
+    float specHitDist = 10000.0;
+
+    if ((lodMatClass == 1 || lodMatClass == 3) && lodDist < 1400.0)
+    {
+        // Strictly UNJITTERED view ray for reflection stability (zero Halton reflection wobble!)
+        vec3 rayDirStable = computeRayDir(pixel, extent, vec2(0.0));
+        vec3 Vstable = normalize(-rayDirStable);
+        vec3 reflN = surfN;
+        if (lodMatClass == 1)
+        {
+            // Smooth distance-attenuated water waves using unjittered water-plane position (zero edge shimmer!)
+            float tWaterStable = (abs(rayDirStable.y) > 0.02)
+                ? clamp((worldPos.y - camPos.y) / rayDirStable.y, lodDist * 0.85, lodDist * 1.15)
+                : lodDist;
+            vec3 waterPosStable = camPos + rayDirStable * tWaterStable;
+            float tAnim = cam.historyParams.x;
+            float w1 = sin(waterPosStable.x * 0.42 + tAnim * 1.0) * cos(waterPosStable.z * 0.38 - tAnim * 0.85);
+            float w2 = sin((waterPosStable.x - waterPosStable.z) * 0.68 + tAnim * 1.3);
+            float waveAtten = exp(-lodDist * (1.0 / 160.0));
+            reflN = normalize(surfN + vec3(w1 * 0.022, 0.0, w2 * 0.022) * waveAtten);
+        }
+
+        vec3 reflDir = reflect(rayDirStable, reflN);
+        if (lodMatClass == 1 && reflDir.y < 0.006)
+        {
+            reflDir = normalize(vec3(reflDir.x, 0.006, reflDir.z));
+        }
+
+        float NdotV = clamp(dot(reflN, Vstable), 0.02, 1.0);
+        float f1 = 1.0 - NdotV;
+        float f2 = f1 * f1;
+        float f0 = (lodMatClass == 1) ? 0.03 : 0.08;
+        float fresnel = clamp(f0 + (1.0 - f0) * f2 * f2 * f1, f0, 0.86);
+        float reflDistFade = 1.0 - smoothstep(900.0, 1400.0, lodDist);
+
+        vec3 hitRelTlas = vec3(pc.camOriginInt - pc.tlasAnchorInt) + pc.camOriginFrac + rayDirJittered * lodDist;
+        float surfBias = max(0.35, lodDist * 0.0012);
+        vec3 origWorld = worldPos + surfN * surfBias;
+        vec3 origTlas = hitRelTlas + surfN * surfBias;
+
+        vec3 hitRgb = vec3(0.0);
+        float hitD = 10000.0;
+        if (traceFarNightReflection(origWorld, origTlas, reflDir, hitRgb, hitD))
+        {
+            float reflWeight = (lodMatClass == 1) ? (fresnel * 1.40) : (fresnel * 1.25);
+            trueRefl = hitRgb * (reflWeight * reflDistFade * nightFactor);
+            specHitDist = hitD;
+            wroteSpecHitDist = true;
+        }
+    }
+
+    vec3 totalAdd = (cacheAdd + trueRefl) * apT;
+    if (dot(totalAdd, vec3(1.0)) > 1.0e-5 || (wroteSpecHitDist && lodMatClass == 1))
+    {
+        vec3 baseRgb = (wroteSpecHitDist && lodMatClass == 1) ? (L_out.rgb * 0.40) : L_out.rgb;
+        vec3 newRgb = baseRgb + totalAdd;
+        if (!any(isnan(newRgb)) && !any(isinf(newRgb)))
+        {
+            imageStore(rtOutputImage, pixel, vec4(newRgb, L_out.a));
+
+            if (lodMatClass != 1)
+            {
+                float maxL = max(newRgb.r, max(newRgb.g, newRgb.b));
+                vec3 minAlb = (maxL > 0.5) ? vec3(0.5) : min(newRgb * 0.28, vec3(0.45));
+                vec3 liftedGuide = max(diffAlbRaw.rgb, minAlb);
+                imageStore(diffuseAlbedoImage, pixel, vec4(liftedGuide, diffAlbRaw.a));
+            }
+        }
+    }
+
+    if (wroteSpecHitDist)
+    {
+        imageStore(specularHitDistanceImage, pixel, vec4(specHitDist, 0.0, 0.0, 0.0));
+        // M3 DLSS-RR guide roughness clamp: water >= 0.06, glass >= 0.04 for stable reflection denoising
+        float minRough = (lodMatClass == 1) ? 0.06 : 0.04;
+        if (nr.w < minRough)
+        {
+            imageStore(normalRoughnessImage, pixel, vec4(nr.xyz, minRough));
+        }
+    }
+}

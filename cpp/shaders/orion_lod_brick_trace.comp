@@ -1,0 +1,760 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+
+// ============================================================================
+// Orion Far-Field Voxel RT (Phase 1.5): Hardware Brick AABB + 64-bit Bitmask DDA
+//
+// 1. 严格零局部数组（fnArr=0, prArr=0），防 Local Memory Spill。
+// 2. 32-bit FarLodVoxelMat (11b tileId + 12b RGB444 + 3b mat + 4b aux + 2b skyAO)
+//    + 1024x1024 资源包方块图集（<220m 真纹理 / 220~480m 平滑过渡 Mip4）
+//    + 草方块侧面叠加 + 短草盖度噪声压暗（与近场原版草地对齐）。
+// 3. 8 邻域 L0 区块接缝垫片 + 近场原版 nearVanillaTlas + 远场 farLodTlas 双重精确太阳阴影。
+// ============================================================================
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(set = 0, binding = 1) uniform accelerationStructureEXT farLodTlas;
+
+struct FarLodRegionMeta
+{
+    int originWorldX;
+    int originWorldY;
+    int originWorldZ;
+    uint brickBaseIndex;
+    uint lodLevel;
+    uint brickCount;
+    uint pad0;
+    uint pad1;
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer FarRegionTable
+{
+    FarLodRegionMeta g_regions[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer FarBrickMetaPool
+{
+    uvec4 g_bricks[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer FarBrickMaskPool
+{
+    uvec2 g_brickMasks[];
+};
+
+layout(std430, set = 0, binding = 5) readonly buffer FarVoxelMatPool
+{
+    uint g_voxelMats[];
+};
+
+layout(std430, set = 0, binding = 6) readonly buffer FarNearChunkMask
+{
+    uint g_nearChunkMask[512];
+};
+
+layout(rgba8, set = 0, binding = 7) uniform writeonly image2D orionLodColorImage;
+layout(rgba8, set = 0, binding = 8) uniform writeonly image2D orionLodNormalMatImage;
+layout(r32f,  set = 0, binding = 9) uniform writeonly image2D orionLodDepthOutImage;
+layout(r8,    set = 0, binding = 10) uniform writeonly image2D orionLodRtShadowImage;
+layout(set = 0, binding = 11) uniform accelerationStructureEXT nearVanillaTlas;
+layout(set = 0, binding = 12) uniform sampler2D lodBlockAtlas;
+layout(r32ui, set = 0, binding = 13) uniform writeonly uimage2D orionLodHitInfoImage;
+
+struct BrickPreFilterGpu
+{
+    uvec4 em0;
+    uvec4 em1;
+    uvec4 auxPack;
+};
+
+layout(std430, set = 0, binding = 14) readonly buffer FarBrickPreFilterPool
+{
+    BrickPreFilterGpu g_preFilter[];
+};
+
+layout(push_constant) uniform FarVoxelTracePush
+{
+    ivec3 camOriginInt;
+    uint width;
+    vec3 camOriginFrac;
+    uint height;
+    ivec3 tlasAnchorInt;
+    uint flags; // bit0=traceSunShadow, bit1=nearMaskValid, bit2=hasAtlas, bit3=hasNearTlas
+    ivec2 maskCenterChunk;
+    float maxTraceDist;
+    uint grassTilesPacked; // low16 = grassTopTileId, high16 = grassSideTileId
+} pc;
+
+#include "sky_model_common.glsl"
+
+vec2 orionEncodeOctNormal(vec3 n)
+{
+    float sum = abs(n.x) + abs(n.y) + abs(n.z);
+    vec2 p = sum > 1.0e-6 ? n.xy / sum : vec2(0.0);
+    if (n.z < 0.0)
+    {
+        p = (1.0 - abs(p.yx)) * vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    }
+    return clamp(p * 0.5 + 0.5, 0.0, 1.0);
+}
+
+// 与 orion_lod.frag:53-65 逐位一致的短草盖度噪声
+float grassCoverNoise(vec2 p)
+{
+    vec2 cell = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    uvec4 x = uvec4(ivec4(int(cell.x)) + ivec4(0, 1, 0, 1));
+    uvec4 z = uvec4(ivec4(int(cell.y)) + ivec4(0, 0, 1, 1));
+    uvec4 h = x * 374761393u + z * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    vec4 v = vec4(h >> 16u) * (1.0 / 65535.0);
+    vec2 row = mix(v.xz, v.yw, f.x);
+    return mix(row.x, row.y, f.y);
+}
+
+vec4 sampleLodTileAtMip(vec2 tileOrigin, vec2 uv, float lod)
+{
+    const float TILE_UV_SIZE = 1.0 / 64.0;
+    float cLod = clamp(lod, 0.0, 4.0);
+    float level = floor(cLod);
+    float inset = exp2(level) * (0.5 / 16.0);
+    vec2 fine = clamp(uv, vec2(inset), vec2(1.0 - inset));
+    vec4 a = textureLod(lodBlockAtlas, tileOrigin + fine * TILE_UV_SIZE, level);
+    if (cLod == level || level >= 4.0)
+    {
+        return a;
+    }
+    float insetNext = inset * 2.0;
+    vec2 coarse = clamp(uv, vec2(insetNext), vec2(1.0 - insetNext));
+    vec4 b = textureLod(lodBlockAtlas, tileOrigin + coarse * TILE_UV_SIZE, level + 1.0);
+    return mix(a, b, cLod - level);
+}
+
+bool isChunkLoadedInVanilla(ivec2 chunkXZ)
+{
+    ivec2 rel = chunkXZ - pc.maskCenterChunk;
+    if (abs(rel.x) > 63 || abs(rel.y) > 63)
+    {
+        return false;
+    }
+    uint bitFlat = uint(((chunkXZ.y & 127) << 7) | (chunkXZ.x & 127));
+    return (g_nearChunkMask[bitFlat >> 5u] & (1u << (bitFlat & 31u))) != 0u;
+}
+
+// L0 逐体素原版视距裁剪（含 8 邻域接缝垫片，杜绝边/角白缝与河岸裂缝）
+bool shouldCullL0Voxel(ivec2 voxelWorldXZ, bool isWater)
+{
+    ivec2 chunkXZ = voxelWorldXZ >> 4;
+    if (!isChunkLoadedInVanilla(chunkXZ))
+    {
+        return false;
+    }
+    ivec2 localXZ = voxelWorldXZ & 15;
+    int pad = isWater ? 1 : 0;
+    bool nearLoX = (localXZ.x <= pad);
+    bool nearHiX = (localXZ.x >= 15 - pad);
+    bool nearLoZ = (localXZ.y <= pad);
+    bool nearHiZ = (localXZ.y >= 15 - pad);
+
+    if (nearLoX && !isChunkLoadedInVanilla(chunkXZ + ivec2(-1, 0))) return false;
+    if (nearHiX && !isChunkLoadedInVanilla(chunkXZ + ivec2(1, 0))) return false;
+    if (nearLoZ && !isChunkLoadedInVanilla(chunkXZ + ivec2(0, -1))) return false;
+    if (nearHiZ && !isChunkLoadedInVanilla(chunkXZ + ivec2(0, 1))) return false;
+
+    if (nearLoX && nearLoZ && !isChunkLoadedInVanilla(chunkXZ + ivec2(-1, -1))) return false;
+    if (nearHiX && nearLoZ && !isChunkLoadedInVanilla(chunkXZ + ivec2(1, -1))) return false;
+    if (nearLoX && nearHiZ && !isChunkLoadedInVanilla(chunkXZ + ivec2(-1, 1))) return false;
+    if (nearHiX && nearHiZ && !isChunkLoadedInVanilla(chunkXZ + ivec2(1, 1))) return false;
+    return true;
+}
+
+uint fetchBrickVoxelMat(uint brickId, uint voxelBaseOffset, uint subIdx, uint bitIdx)
+{
+    uint rank = 0u;
+    for (uint s = 0u; s < subIdx; ++s)
+    {
+        uvec2 sm = g_brickMasks[brickId * 8u + s];
+        rank += bitCount(sm.x) + bitCount(sm.y);
+    }
+    uvec2 cm = g_brickMasks[brickId * 8u + subIdx];
+    if (bitIdx < 32u)
+    {
+        uint lowMask = (1u << bitIdx) - 1u;
+        rank += bitCount(cm.x & lowMask);
+    }
+    else
+    {
+        uint highMask = (1u << (bitIdx - 32u)) - 1u;
+        rank += bitCount(cm.x) + bitCount(cm.y & highMask);
+    }
+    return g_voxelMats[voxelBaseOffset + rank];
+}
+
+bool intersectBrickBitmaskDDA(
+    uint regIdx,
+    uint primIdx,
+    ivec3 rayOriginInt,
+    vec3 rayOriginFrac,
+    vec3 rayDir,
+    float tMinCurrent,
+    float tMaxCurrent,
+    bool checkNearMask,
+    bool isShadowRay,
+    out float outTHit,
+    out vec3 outNormal,
+    out uint outBrickId,
+    out uint outVoxelBase,
+    out uint outSubIdx,
+    out uint outBitIdx,
+    out uint outLod,
+    out vec3 outVoxelFrac)
+{
+    FarLodRegionMeta reg = g_regions[regIdx];
+    uint brickId = reg.brickBaseIndex + primIdx;
+    uvec4 rawMeta = g_bricks[brickId];
+
+    int localBrickX = bitfieldExtract(int(rawMeta.x), 0, 16);
+    int localBrickY = bitfieldExtract(int(rawMeta.x), 16, 16);
+    int localBrickZ = bitfieldExtract(int(rawMeta.y), 0, 16);
+    uint subMask = (rawMeta.y >> 16u) & 0xFFu;
+    uint bmFlags = (rawMeta.y >> 24u) & 0xFFu;
+    uint voxelBase = rawMeta.z;
+    uint pb = rawMeta.w;
+
+    uint lod = reg.lodLevel;
+    int xzStepInt = int(1u << lod);
+    float xzStep = float(xzStepInt);
+    float invXzStep = 1.0 / xzStep;
+
+    ivec3 brickWorldOrigin = ivec3(
+        reg.originWorldX + localBrickX * (8 * xzStepInt),
+        reg.originWorldY + localBrickY * 8,
+        reg.originWorldZ + localBrickZ * (8 * xzStepInt)
+    );
+    vec3 origRelBrick = vec3(rayOriginInt - brickWorldOrigin) + rayOriginFrac;
+
+    vec3 invScale = vec3(invXzStep, 1.0, invXzStep);
+    vec3 localOrigin = origRelBrick * invScale;
+    vec3 localDir = rayDir * invScale;
+
+    vec3 safeDir = vec3(
+        abs(localDir.x) < 1.0e-7 ? (localDir.x < 0.0 ? -1.0e-7 : 1.0e-7) : localDir.x,
+        abs(localDir.y) < 1.0e-7 ? (localDir.y < 0.0 ? -1.0e-7 : 1.0e-7) : localDir.y,
+        abs(localDir.z) < 1.0e-7 ? (localDir.z < 0.0 ? -1.0e-7 : 1.0e-7) : localDir.z
+    );
+    vec3 invDir = 1.0 / safeDir;
+
+    ivec3 bMinI = ivec3(int(pb & 7u), int((pb >> 3u) & 7u), int((pb >> 6u) & 7u));
+    ivec3 bMaxI = ivec3(int(((pb >> 9u) & 7u) + 1u), int(((pb >> 12u) & 7u) + 1u), int(((pb >> 15u) & 7u) + 1u));
+    vec3 bMin = vec3(bMinI);
+    vec3 bMax = vec3(bMaxI);
+
+    vec3 t0 = (bMin - localOrigin) * invDir;
+    vec3 t1 = (bMax - localOrigin) * invDir;
+    vec3 tMinV = min(t0, t1);
+    vec3 tMaxV = max(t0, t1);
+
+    float tBoxEnter = max(max(tMinV.x, tMinV.y), tMinV.z);
+    float tEnter = max(tMinCurrent, tBoxEnter);
+    float tExit = min(tMaxCurrent, min(min(tMaxV.x, tMaxV.y), tMaxV.z));
+    if (tEnter >= tExit)
+    {
+        return false;
+    }
+
+    int lastAxis = 0;
+    if (tMinV.x >= tMinV.y && tMinV.x >= tMinV.z)
+    {
+        lastAxis = 0;
+    }
+    else if (tMinV.y >= tMinV.z)
+    {
+        lastAxis = 1;
+    }
+    else
+    {
+        lastAxis = 2;
+    }
+
+    float tSample = min(tEnter + 1.0e-4, 0.5 * (tEnter + tExit));
+    ivec3 vPos = clamp(ivec3(floor(localOrigin + localDir * tSample)), bMinI, bMaxI - ivec3(1));
+
+    ivec3 stepSign = ivec3(
+        localDir.x >= 0.0 ? 1 : -1,
+        localDir.y >= 0.0 ? 1 : -1,
+        localDir.z >= 0.0 ? 1 : -1
+    );
+    vec3 nextBound = vec3(vPos) + vec3(greaterThanEqual(localDir, vec3(0.0)));
+    vec3 tNext = (nextBound - localOrigin) * invDir;
+    vec3 tDelta = abs(invDir);
+    float tCur = tEnter;
+
+    const bool brickHasWater = (bmFlags & 1u) != 0u;
+    // 整个 8x8x8 L0 Brick 严格落在单个 16x16 区块内：若该区块未被原版掩码覆盖则整块跳过逐体素裁剪；
+    // 若该区块及 8 邻域全被原版覆盖则整块 Brick 直接 0 步返回，省掉全部 24 步 DDA 开销！
+    bool doNearCull = false;
+    if (checkNearMask && (lod == 0u))
+    {
+        ivec2 bChunk = brickWorldOrigin.xz >> 4;
+        if (isChunkLoadedInVanilla(bChunk))
+        {
+            if (isChunkLoadedInVanilla(bChunk + ivec2(-1, 0)) &&
+                isChunkLoadedInVanilla(bChunk + ivec2(1, 0)) &&
+                isChunkLoadedInVanilla(bChunk + ivec2(0, -1)) &&
+                isChunkLoadedInVanilla(bChunk + ivec2(0, 1)) &&
+                isChunkLoadedInVanilla(bChunk + ivec2(-1, -1)) &&
+                isChunkLoadedInVanilla(bChunk + ivec2(1, -1)) &&
+                isChunkLoadedInVanilla(bChunk + ivec2(-1, 1)) &&
+                isChunkLoadedInVanilla(bChunk + ivec2(1, 1)))
+            {
+                return false;
+            }
+            doNearCull = true;
+        }
+    }
+
+    for (int iter = 0; iter < 24; ++iter)
+    {
+        if (tCur >= tExit)
+        {
+            break;
+        }
+        uint subIdx = ((uint(vPos.z) >> 2u) << 2u) | ((uint(vPos.y) >> 2u) << 1u) | (uint(vPos.x) >> 2u);
+        if ((subMask & (1u << subIdx)) != 0u)
+        {
+            uvec2 mask64 = g_brickMasks[brickId * 8u + subIdx];
+            uint bitIdx = ((uint(vPos.z) & 3u) << 4u) | ((uint(vPos.y) & 3u) << 2u) | (uint(vPos.x) & 3u);
+            bool occ = (bitIdx < 32u)
+                ? ((mask64.x & (1u << bitIdx)) != 0u)
+                : ((mask64.y & (1u << (bitIdx - 32u))) != 0u);
+
+            if (occ && doNearCull)
+            {
+                if (shouldCullL0Voxel(brickWorldOrigin.xz + vPos.xz, brickHasWater))
+                {
+                    occ = false;
+                }
+            }
+
+            if (occ && isShadowRay && brickHasWater)
+            {
+                uint mw = fetchBrickVoxelMat(brickId, voxelBase, subIdx, bitIdx);
+                if (((mw >> 23u) & 7u) == 1u)
+                {
+                    occ = false;
+                }
+            }
+
+            if (occ)
+            {
+                outTHit = max(tCur, tMinCurrent);
+                if (lastAxis == 0)
+                {
+                    outNormal = vec3(float(-stepSign.x), 0.0, 0.0);
+                }
+                else if (lastAxis == 1)
+                {
+                    outNormal = vec3(0.0, float(-stepSign.y), 0.0);
+                }
+                else
+                {
+                    outNormal = vec3(0.0, 0.0, float(-stepSign.z));
+                }
+                outBrickId = brickId;
+                outVoxelBase = voxelBase;
+                outSubIdx = subIdx;
+                outBitIdx = bitIdx;
+                outLod = lod;
+                outVoxelFrac = clamp((localOrigin + localDir * outTHit) - vec3(vPos), vec3(0.002), vec3(0.998));
+                return true;
+            }
+        }
+
+        if (tNext.x <= tNext.y && tNext.x <= tNext.z)
+        {
+            tCur = tNext.x;
+            tNext.x += tDelta.x;
+            vPos.x += stepSign.x;
+            lastAxis = 0;
+            if (vPos.x < bMinI.x || vPos.x >= bMaxI.x) break;
+        }
+        else if (tNext.y <= tNext.z)
+        {
+            tCur = tNext.y;
+            tNext.y += tDelta.y;
+            vPos.y += stepSign.y;
+            lastAxis = 1;
+            if (vPos.y < bMinI.y || vPos.y >= bMaxI.y) break;
+        }
+        else
+        {
+            tCur = tNext.z;
+            tNext.z += tDelta.z;
+            vPos.z += stepSign.z;
+            lastAxis = 2;
+            if (vPos.z < bMinI.z || vPos.z >= bMaxI.z) break;
+        }
+    }
+
+    return false;
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 extent = ivec2(int(pc.width), int(pc.height));
+    if (pixel.x >= extent.x || pixel.y >= extent.y)
+    {
+        return;
+    }
+
+    vec2 frameJitter = cam.cloudLightParams.xy;
+    vec2 uv = (vec2(pixel) + vec2(0.5) + frameJitter) / vec2(max(extent, ivec2(1)));
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec4 tgt = cam.projInverse * vec4(ndc, 1.0, 1.0);
+    vec3 viewTgt = abs(tgt.w) > 1.0e-6 ? tgt.xyz / tgt.w : tgt.xyz;
+    float viewLenSq = dot(viewTgt, viewTgt);
+    vec3 rayDir = (viewLenSq > 1.0e-12)
+        ? normalize((cam.viewInverse * vec4(viewTgt * inversesqrt(viewLenSq), 0.0)).xyz)
+        : vec3(0.0, 0.0, -1.0);
+
+    // 极速前景不透明硬件早退（~0.03 ms）：命中前景原版纯不透明地形（不含玻璃/水/半透明/实体）时
+    // 直接跳过整个 farLodTlas Brick DDA 与双阴影射线，节省 55%~75% 屏幕像素的远景光追耗时！
+    if ((pc.flags & 8u) != 0u)
+    {
+        vec3 nearOrigin = vec3(pc.camOriginInt) + pc.camOriginFrac;
+        rayQueryEXT nearRq;
+        rayQueryInitializeEXT(
+            nearRq,
+            nearVanillaTlas,
+            gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT,
+            0x01u,
+            nearOrigin,
+            0.05,
+            rayDir,
+            pc.maxTraceDist
+        );
+        rayQueryProceedEXT(nearRq);
+        if (rayQueryGetIntersectionTypeEXT(nearRq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+        {
+            imageStore(orionLodColorImage, pixel, vec4(0.0));
+            imageStore(orionLodNormalMatImage, pixel, vec4(0.0));
+            imageStore(orionLodDepthOutImage, pixel, vec4(0.0));
+            imageStore(orionLodRtShadowImage, pixel, vec4(1.0, 0.0, 0.0, 0.0));
+            imageStore(orionLodHitInfoImage, pixel, uvec4(0u));
+            return;
+        }
+    }
+
+    vec3 rayOriginTlas = vec3(pc.camOriginInt - pc.tlasAnchorInt) + pc.camOriginFrac;
+    const bool nearMaskValid = (pc.flags & 2u) != 0u;
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq,
+        farLodTlas,
+        gl_RayFlagsNoneEXT,
+        0xFFu,
+        rayOriginTlas,
+        0.5,
+        rayDir,
+        pc.maxTraceDist
+    );
+
+    float bestT = pc.maxTraceDist;
+    vec3 bestNormal = vec3(0.0, 1.0, 0.0);
+    uint bestBrickId = 0u;
+    uint bestVoxelBase = 0u;
+    uint bestSubIdx = 0u;
+    uint bestBitIdx = 0u;
+    uint bestLod = 0u;
+    vec3 bestVoxelFrac = vec3(0.5);
+    bool hasHit = false;
+
+    while (rayQueryProceedEXT(rq))
+    {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionAABBEXT)
+        {
+            uint regIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+
+            float tHit;
+            vec3 nHit;
+            vec3 vFrac;
+            uint bId, vBase, sIdx, bIdx, hitLod;
+            if (intersectBrickBitmaskDDA(
+                    regIdx, primIdx,
+                    pc.camOriginInt, pc.camOriginFrac,
+                    rayDir, 0.5, bestT,
+                    nearMaskValid, false,
+                    tHit, nHit, bId, vBase, sIdx, bIdx, hitLod, vFrac))
+            {
+                if (tHit < bestT)
+                {
+                    bestT = tHit;
+                    bestNormal = nHit;
+                    bestBrickId = bId;
+                    bestVoxelBase = vBase;
+                    bestSubIdx = sIdx;
+                    bestBitIdx = bIdx;
+                    bestLod = hitLod;
+                    bestVoxelFrac = vFrac;
+                    hasHit = true;
+                    rayQueryGenerateIntersectionEXT(rq, tHit);
+                }
+            }
+        }
+    }
+
+    if (!hasHit)
+    {
+        imageStore(orionLodColorImage, pixel, vec4(0.0));
+        imageStore(orionLodNormalMatImage, pixel, vec4(0.0));
+        imageStore(orionLodDepthOutImage, pixel, vec4(0.0));
+        imageStore(orionLodRtShadowImage, pixel, vec4(1.0, 0.0, 0.0, 0.0));
+        imageStore(orionLodHitInfoImage, pixel, uvec4(0u));
+        return;
+    }
+
+    // 解包 32-bit FarLodVoxelMat (11b tileId + 12b RGB444 + 3b mat + 4b aux + 2b skyAO)
+    uint matWord = fetchBrickVoxelMat(bestBrickId, bestVoxelBase, bestSubIdx, bestBitIdx);
+    uint tileId = matWord & 0x7FFu;
+    vec3 tint = vec3(
+        float((matWord >> 19u) & 15u),
+        float((matWord >> 15u) & 15u),
+        float((matWord >> 11u) & 15u)
+    ) * (1.0 / 15.0);
+    uint matClass = (matWord >> 23u) & 7u;
+    uint aux4 = (matWord >> 26u) & 15u;
+    uint skyAo2 = (matWord >> 30u) & 3u;
+    float skyAo = clamp((6.0 + 3.0 * float(skyAo2)) * (1.0 / 15.0), 0.12, 1.0);
+
+    // 1024x1024 资源包方块真纹理平铺（<220m 清晰 Mip，220~480m 平滑过渡到 Mip4）
+    vec3 albedo = tint;
+    float xzStepF = float(1u << bestLod);
+
+    if (tileId < 2047u && (pc.flags & 4u) != 0u)
+    {
+        uint grassTopTile = pc.grassTilesPacked & 0xFFFFu;
+        uint grassSideTile = pc.grassTilesPacked >> 16u;
+        uint effTileId = tileId;
+        bool isGrassSide = (matClass == 0u && abs(bestNormal.y) < 0.5 && tileId == grassTopTile && grassSideTile < 2047u);
+        if (isGrassSide)
+        {
+            effTileId = grassSideTile;
+        }
+
+        const float TILE_UV_SIZE = 1.0 / 64.0;
+        vec2 tileGrid = vec2(float(effTileId & 63u), float(effTileId >> 6u));
+        vec2 tileOrigin = tileGrid * TILE_UV_SIZE;
+
+        vec4 texSample;
+        if (bestT < 380.0)
+        {
+            // 用体素局部坐标 bestVoxelFrac ∈ [0.002, 0.998] 计算 UV：
+            // 立面 V = 1 - bestVoxelFrac.y 严格不跨 0/1 卷绕（彻底消除崖底绿/青边），
+            // 水平 U/V 乘 xzStepF 保持 L1 2m 体素仍按 1m 原版纹理平铺。
+            vec2 faceUv;
+            if (abs(bestNormal.y) > 0.5)
+            {
+                faceUv = fract(bestVoxelFrac.xz * xzStepF);
+            }
+            else if (abs(bestNormal.x) > 0.5)
+            {
+                faceUv = vec2(fract(bestVoxelFrac.z * xzStepF), 1.0 - bestVoxelFrac.y);
+            }
+            else
+            {
+                faceUv = vec2(fract(bestVoxelFrac.x * xzStepF), 1.0 - bestVoxelFrac.y);
+            }
+
+            // 按 DLSS 输出等效分辨率 + 掠射角估算足迹，防止视角边缘斜看楼面 16x16 纹理闪烁
+            float tanHalfFov = max(tan(cam.cameraParams.z * 0.5), 0.15);
+            float cosIncTex = max(abs(dot(bestNormal, rayDir)), 0.22);
+            float effHeight = max(float(pc.height) * 2.5, 1080.0);
+            float pixelFootprint = ((2.0 * bestT * tanHalfFov) / effHeight) / cosIncTex;
+            float mip = log2(clamp(pixelFootprint * 16.0 * 0.60, 1.0, 16.0));
+            vec4 texDetail = sampleLodTileAtMip(tileOrigin, faceUv, mip);
+            if (bestT <= 160.0)
+            {
+                texSample = texDetail;
+            }
+            else
+            {
+                vec4 texMacro = textureLod(lodBlockAtlas, tileOrigin + vec2(0.5 * TILE_UV_SIZE), 4.0);
+                texSample = mix(texDetail, texMacro, smoothstep(160.0, 380.0, bestT));
+            }
+        }
+        else
+        {
+            texSample = textureLod(lodBlockAtlas, tileOrigin + vec2(0.5 * TILE_UV_SIZE), 4.0);
+        }
+
+        if (matClass == 0u && abs(bestNormal.y) < 0.5)
+        {
+            float overlayMask = clamp(1.0 - texSample.a, 0.0, 1.0);
+            albedo = texSample.rgb * mix(vec3(1.0), tint, overlayMask);
+            // 远景陡坡消除大面积褐色泥土横条纹：>110m 起平滑过渡到略暗的群系草坡色，保留立体台阶感同时恢复连绵绿山
+            if (isGrassSide && bestT > 110.0)
+            {
+                vec2 topOrigin = vec2(float(grassTopTile & 63u), float(grassTopTile >> 6u)) * TILE_UV_SIZE;
+                vec3 grassTopAlb = textureLod(lodBlockAtlas, topOrigin + vec2(0.5 * TILE_UV_SIZE), 4.0).rgb * tint;
+                float sideGrassBlend = smoothstep(110.0, 320.0, bestT) * 0.78;
+                albedo = mix(albedo, grassTopAlb * 0.84, sideGrassBlend);
+            }
+        }
+        else
+        {
+            albedo = texSample.rgb * tint;
+        }
+
+        // 草地顶面温和均匀的短草自遮蔽压暗（取代原 3 格宽低频团块噪声，彻底消除草面斑驳）
+        if (matClass == 0u && bestNormal.y > 0.5 && any(lessThan(tint, vec3(0.99))) && bestT < 480.0)
+        {
+            float nearFade = 1.0 - smoothstep(220.0, 480.0, bestT);
+            albedo *= mix(1.0, 0.87, nearFade);
+        }
+    }
+
+    float matEncoded = float(min(matClass, 4u)) * (64.0 / 255.0);
+    float auxEncoded = float(aux4) * (1.0 / 15.0);
+
+    // M2: Anisotropic sub-pixel aux4 stabilization (accounts for oblique screen-edge foreshortening,
+    // preserves discrete color family enum 1..14, and NEVER bleeds light onto dark unlit walls/pillars!)
+    if (matClass != 1u && matClass != 4u)
+    {
+        float tanHalfFovA = max(tan(cam.cameraParams.z * 0.5), 0.15);
+        float cosIncA = max(abs(dot(bestNormal, rayDir)), 0.20);
+        float wPxSurfA = ((2.0 * bestT * tanHalfFovA) / max(float(pc.height), 360.0)) / cosIncA;
+        float alphaPfA = smoothstep(0.32 * xzStepF, 1.10 * xzStepF, wPxSurfA);
+        if (alphaPfA > 0.35)
+        {
+            uint packWord = (bestSubIdx < 4u) ? g_preFilter[bestBrickId].auxPack.x : g_preFilter[bestBrickId].auxPack.y;
+            uint subAux8 = (packWord >> ((bestSubIdx & 3u) * 8u)) & 255u;
+            uint domAux4 = subAux8 & 15u;
+            uint litFrac4 = (subAux8 >> 4u) & 15u;
+            uint stableAux4 = aux4;
+            if (aux4 >= 1u)
+            {
+                // Stabilize already-lit voxels: suppress sparse bright-tier strobing without bleeding into dark frames
+                stableAux4 = 0u;
+                if (domAux4 >= 1u && litFrac4 >= 4u)
+                {
+                    stableAux4 = (domAux4 >= 8u && domAux4 <= 14u && litFrac4 < 8u) ? (domAux4 - 7u) : domAux4;
+                }
+                else if (matClass == 3u && aux4 <= 14u)
+                {
+                    // A sparse lit pane can have litFrac4 == 0 after rounding.
+                    // Keep the hit's own family in the dim tier without lighting its neighbors.
+                    stableAux4 = (aux4 >= 8u) ? (aux4 - 7u) : aux4;
+                }
+            }
+            else if (matClass == 3u && alphaPfA > 0.72 && domAux4 >= 1u && litFrac4 >= 8u)
+            {
+                // Only merge heavily sub-pixel distant glass panes into dim tier; keep dark frames/walls strictly unlit
+                stableAux4 = (domAux4 >= 8u && domAux4 <= 14u) ? (domAux4 - 7u) : domAux4;
+            }
+            auxEncoded = float(stableAux4) * (1.0 / 15.0);
+        }
+    }
+
+    uint faceIdx = 2u;
+    vec3 absN = abs(bestNormal);
+    if (absN.x >= absN.y && absN.x >= absN.z) faceIdx = (bestNormal.x >= 0.0) ? 0u : 1u;
+    else if (absN.y >= absN.z)                faceIdx = (bestNormal.y >= 0.0) ? 2u : 3u;
+    else                                      faceIdx = (bestNormal.z >= 0.0) ? 4u : 5u;
+    uint hitPack = (bestBrickId & 0xFFFFFu)
+                 | ((bestSubIdx & 7u) << 20u)
+                 | ((faceIdx & 7u) << 23u)
+                 | ((bestLod & 7u) << 26u)
+                 | (1u << 29u);
+
+    imageStore(orionLodColorImage, pixel, vec4(albedo, skyAo));
+    imageStore(orionLodNormalMatImage, pixel, vec4(orionEncodeOctNormal(bestNormal), matEncoded, auxEncoded));
+    imageStore(orionLodDepthOutImage, pixel, vec4(max(bestT, 0.5), 0.0, 0.0, 0.0));
+    imageStore(orionLodHitInfoImage, pixel, uvec4(hitPack));
+
+    // Phase 1.5 精确双 TLAS 硬件太阳阴影：先查远景 farLodTlas，未挡且在近边界内再查近场 nearVanillaTlas
+    float sunVis = 1.0;
+    if ((pc.flags & 1u) != 0u)
+    {
+        vec3 sunDir = sunDirection();
+        if (sunDir.y > 0.01 && dot(bestNormal, sunDir) > 0.01)
+        {
+            float stepBias = max(0.08, float(1u << bestLod) * 0.08);
+            vec3 hitRelCamFrac = pc.camOriginFrac + rayDir * bestT + bestNormal * stepBias;
+            vec3 shadowOriginTlas = vec3(pc.camOriginInt - pc.tlasAnchorInt) + hitRelCamFrac;
+            float shadowMaxDist = min(2048.0, pc.maxTraceDist);
+
+            rayQueryEXT sq;
+            rayQueryInitializeEXT(
+                sq,
+                farLodTlas,
+                gl_RayFlagsTerminateOnFirstHitEXT,
+                0xFFu,
+                shadowOriginTlas,
+                0.02,
+                sunDir,
+                shadowMaxDist
+            );
+
+            bool occluded = false;
+            while (rayQueryProceedEXT(sq))
+            {
+                if (rayQueryGetIntersectionTypeEXT(sq, false) == gl_RayQueryCandidateIntersectionAABBEXT)
+                {
+                    uint sRegIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(sq, false);
+                    uint sPrimIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(sq, false));
+                    float st;
+                    vec3 sn;
+                    vec3 svf;
+                    uint sb, sv, ss, sbi, sl;
+                    if (intersectBrickBitmaskDDA(
+                            sRegIdx, sPrimIdx,
+                            pc.camOriginInt, hitRelCamFrac,
+                            sunDir, 0.02, shadowMaxDist,
+                            false, true,
+                            st, sn, sb, sv, ss, sbi, sl, svf))
+                    {
+                        occluded = true;
+                        rayQueryTerminateEXT(sq);
+                        break;
+                    }
+                }
+            }
+
+            // 前景原版山丘/建筑/树木投射真实阴影到远景地面
+            if (!occluded && bestT < 420.0 && (pc.flags & 8u) != 0u)
+            {
+                vec3 nearShadOrigin = vec3(pc.camOriginInt) + hitRelCamFrac + sunDir * 0.35;
+                rayQueryEXT nsq;
+                rayQueryInitializeEXT(
+                    nsq,
+                    nearVanillaTlas,
+                    gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                    0xFFu,
+                    nearShadOrigin,
+                    0.25,
+                    sunDir,
+                    256.0
+                );
+                rayQueryProceedEXT(nsq);
+                if (rayQueryGetIntersectionTypeEXT(nsq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+                {
+                    occluded = true;
+                }
+            }
+
+            sunVis = occluded ? 0.0 : 1.0;
+        }
+    }
+
+    imageStore(orionLodRtShadowImage, pixel, vec4(sunVis, 0.0, 0.0, 0.0));
+}

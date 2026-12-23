@@ -59,8 +59,8 @@ vec3 sunDirection()
 {
     const float TWO_PI = 6.28318530718;
     float angle = fract(cam.historyParams.w) * TWO_PI;
-    return normalize(vec3(cos(angle), 0.81915204429 * sin(angle),
-        0.57357643635 * sin(angle)));
+    return normalize(vec3(cos(angle), SOLAR_LATITUDE_COS * sin(angle),
+        SOLAR_LATITUDE_SIN * sin(angle)));
 }
 
 // =============================================================================
@@ -73,7 +73,7 @@ vec3 sunDirection()
 //   望（满月）  黄经差 180°  ⇒ 太阳落下时升起
 // 也就是说**太阳在的时候月亮经常也在**，只是相位、方位、亮度不同。
 //
-// 本工程沿用同一条 35°N 春分日轨（忽略 5.1° 黄白交角），只沿日轨推移相位：
+// 本工程沿用同一条 所选纬度的春分日轨（忽略 5.1° 黄白交角），只沿日轨推移相位：
 //   月相 0   ⇒ 偏移 +0.5 圈 ⇒ 与太阳正对，与旧 `-sunDirection()` **逐位等价**
 //                              （cos(a+π) = -cos(a)、sin(a+π) = -sin(a)）
 //   月相 0.5 ⇒ 偏移 +0.0 圈 ⇒ 与太阳重合（新月）
@@ -89,8 +89,8 @@ vec3 moonEclipticDirectionAt(float phase01)
 {
     const float TWO_PI = 6.28318530718;
     float angle = fract(phase01) * TWO_PI;
-    return normalize(vec3(cos(angle), 0.81915204429 * sin(angle),
-        0.57357643635 * sin(angle)));
+    return normalize(vec3(cos(angle), SOLAR_LATITUDE_COS * sin(angle),
+        SOLAR_LATITUDE_SIN * sin(angle)));
 }
 
 // 月亮在日轨上的相位 = 太阳相位 + 月相 + 0.5
@@ -141,44 +141,12 @@ vec3 endEarthAxis()
 #define END_ORB_ENABLE 1
 #endif
 
-#if END_ORB_ENABLE
-const float END_ORB_ANGULAR_RADIUS = 0.4581;
-const vec3  END_ORB_GLOW_COLOR = vec3(1.0, 0.62, 0.2);
-const float END_ORB_HALO_STRENGTH = 0.9;
-const float END_ORB_AURA_STRENGTH = 1.5;
-const float END_ORB_HALO_SIGMA = 0.014;
-const float END_ORB_AURA_SIGMA = 0.087;
-const float END_ORB_IOR = 1.46;
-const float END_ORB_MILK = 0.008;
-const float END_ORB_PLASMA = 3.5;
-const float END_ORB_SMOKE = 0.0;
-const float END_ORB_GLYPH_GLOW = 6.0;
-const float END_ORB_RUNES = 18.0;
-const float END_ORB_BAND_R = 1.035;
-const float END_ORB_BAND_H = 0.17;
-const int   END_ORB_VOLUME_STEPS = 32;
-const float END_ORB_ANIM_RATE = 24.0;
-
-// 光源球方向：2026-10-18 用户定档"末地正中央上空，只自转不公转" ⇒ 固定天顶。
-// **六个方向副本（rgen/rmiss/rchit×2/water_caustics + 这里）必须同一向量**，
-// 否则可见球与直射光方向分家。球内部的自转仍由 tDay/spinA 驱动（见 rmiss）。
-vec3 endOrbDirection()
-{
-#if 0
-    const float TWO_PI = 6.28318530718;
-    float a = fract(cam.historyParams.w * 29.5) * TWO_PI;
-    return vec3(0.5 * cos(a), 0.86602540378, 0.5 * sin(a));
-#else
-    return vec3(0.0, 1.0, 0.0);
-#endif
-}
-#endif
 const float END_SUN_ANGULAR_RADIUS = 0.0046250;
 const float END_SUN_DIAMETER_DEGREES = 0.53;
 const float END_SPACE_STRENGTH = 1.25;
 const float END_STAR_STRENGTH = 0.15;
 const vec3 END_GALAXY_LIGHT_COLOR = vec3(0.62, 0.72, 1.00);
-const float END_GALAXY_AMBIENT_LIFT = 0.10;
+const float END_GALAXY_AMBIENT_LIFT = 0.003;
 const float END_EARTH_SRGB = 2.2;
 const float END_NIGHT_BASE = 0.006;
 const float END_NIGHT_LIGHTS_STRENGTH = 8.0;
@@ -251,7 +219,7 @@ vec3 twilightPalette(float sunElevation)
 // 口径：月亮越高越接近银白，越低越偏深蓝（低仰角大气消光 + 浦肯野效应）。
 // ⚠ 本函数**不得**引用 cam.sssParams 之类的"扩展字段"：cloud_bevy_preview.comp
 //   用的是裁剪版 camera block，引用不存在的字段会让它编译失败。
-// sunElevation 就是 sunDirection().y（0.819·sin(相位)），负值表示太阳在地平线下。
+// sunElevation 就是 sunDirection().y（cos(纬度)·sin(相位)），负值表示太阳在地平线下。
 // =============================================================================
 vec3 skyModelMoonColor(float sunElevation)
 {
@@ -329,7 +297,7 @@ vec3 skyModelSunColorDaylight(vec3 lightDirection, float goldenStrength)
     vec3 twilightTint = twilightPalette(lightDirection.y);
     color = mix(color, twilightTint, sunset * 0.78);
 #if SKY_DAY_PHASE
-    // 2026-11-16 午后暖光：12.6°..43° 之间的色温偏移（正午 55° 不受影响）。
+    // 2026-11-16 午后暖光：12.6°..43° 之间的色温偏移（正午不受影响）。
     // 必须在 goldenTint 之前 —— goldenTint 是贴地那一刻的强调，午后是它的
     // 前奏，顺序反了会让黄金时刻的饱和度被暖光乘子削弱。
     color = skySunAfternoonWarmth(color, lightDirection.y);

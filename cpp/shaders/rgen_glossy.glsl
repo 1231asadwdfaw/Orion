@@ -24,7 +24,7 @@ vec3 glossyLoadVertexPos(uint64_t baseAddr, uint stride, uint vertexIndex)
 //   base trace=16.12ms / noGlossy 9.64ms（-6.48，即反射链占 40%）
 //   noGi -1.11ms / noRtao +0.09ms / shadow1of2 -0.01ms
 // 而这条路径此前是**确定性跑满**：全文件没有 roulette（GI 路径有），
-// 层数只受用户设置 mirrorBounceLimit(1..8) 约束，与表面粗糙度/距离无关。
+// 层数只受用户设置 mirrorBounceLimit(1..32) 约束，与表面粗糙度/距离无关。
 //
 // 两个开关（都在 CameraUBO 里，运行时改，不需重编）：
 //   cam.giRayParams.w        > 0.5 ⇒ RR 生效      （ORION_GLOSSY_RR，默认开，=0 关）
@@ -172,10 +172,9 @@ const int MAX_OPAQUE_INDIRECT_CONTINUATIONS =
     1;
 
 // 2026-10-03 镜厅（用户要求）：**纯镜面**命中（LabPBR 金属 + 粗糙度 < 0.05）走
-// **确定性镜像续弹**（reflect 方向，无随机采样），层数由 UBO 控制（1..8，出厂
-// 1 = 现状）。非镜面命中走原有随机续弹（上限不变）。最坏路径：
-// 6 次水界面 + 8 层镜面续弹 + 1 次随机续弹 + 它的终点 ⇒ 16。
-const int MIRROR_BOUNCE_HARD_CAP = 8;
+// **确定性镜像续弹**（reflect 方向，无随机采样），层数由 UBO 控制（1..32）。
+// 非镜面命中走原有随机续弹（上限不变）。
+const int MIRROR_BOUNCE_HARD_CAP = 32;
 const int MAX_PATH_TRACE_STEPS =
     MAX_WATER_INTERFACE_STEPS +
     MIRROR_BOUNCE_HARD_CAP +
@@ -260,11 +259,8 @@ for(
 
         hit.state = makeTraceState(RT_PURPOSE_FULL) | packRayConeSpreadState(glossyConeSpread);
 
-        // 2026-11-09：反射路径的视差是"每条 glossy 路径、每一步"都要付的固定税
-        // （material_resolve 的 POM 判据里没有射线用途，最多 18 步 x 296 次
-        //  texelFetch）。这里沿用 GI 那条同源的 state 位，命中侧走既有早退分支。
-        // 关掉：ORION_POM_SECONDARY=0 ⇒ 逐位回到改动前。
-        if(secondaryRayPomSkipEnabled())
+        // Preserve primary POM and texel alignment through deterministic mirrors.
+        if(!trackMirror && secondaryRayPomSkipEnabled())
         {
             hit.state |= RT_STATE_GI_NO_POM_BIT;
         }
@@ -420,6 +416,23 @@ for(
 
         if(payload.hitDistance < 0.0)
 {
+#if ORION_FAR_VOXEL_RT_PHASE2 && !defined(ORION_K2I_COMPOSE_COMPUTE)
+    // Far-Field Voxel RT (Phase 2): 近场反射 miss 后命中 4km 真远景山体/森林/建筑（含水面/玻璃/金属倒影）
+    float farReflT = -1.0;
+    vec3 farReflRad = vec3(0.0);
+    if (farLodTraceRadiance(
+            currentOrigin, currentDirection, sunDirection,
+            4.0, min(glossyRayMaxDistance, 2048.0),
+            true, false,
+            farReflT, farReflRad))
+    {
+        if (pathStep == 0)
+        {
+            firstSpecularHitDistance = length((currentOrigin + currentDirection * farReflT) - primarySurfaceOrigin);
+        }
+        return accumulatedRadiance + throughput * farReflRad;
+    }
+#endif
     // The in-water segment is already Beer-Lambert attenuated in
     // throughput.  Preserve the environment term instead of producing a
     // black reflection fragment at a fluid-section boundary.
@@ -516,7 +529,11 @@ for(
         (payload.state & RT_STATE_PARTICLE_BIT) == 0u;
 if(hitMaterialId <= 0.5)
 {
+    // 2026-12-23 (§133): 设置里的「镜面弹射层数」(mirrorBounceLimit) 严格只作用于不透明金属镜面方块，
+    // 绝不触发于任何玻璃/半透明/粒子表面（玻璃走独立折射/反射优化路径）。
     const bool hitIsPureMirror =
+        getHitClass(payload.state) == RT_HIT_OPAQUE &&
+        (payload.state & RT_STATE_PARTICLE_BIT) == 0u &&
         decodeMetallicFromCode(decodeF0MetalCode(hitF0Metal)) > 0.5 &&
         hitRoughness < 0.05;
 

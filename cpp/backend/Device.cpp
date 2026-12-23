@@ -3,6 +3,7 @@
 // 函数体保持逐字不变；共享声明见 OrionInternal.h。
 
 #include "OrionInternal.h"
+#include "LavaFlow.h"
 #include "TrackingHooks.h"
 
 
@@ -363,6 +364,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_initDeviceHandlesNat
             << "[WATER VOLUME LUT] create neural multi-scattering 3D LUT"
             << std::endl;
         createWaterVolumeLutResources();
+        LavaFlow::create();
 
 #if 0
         std::cout

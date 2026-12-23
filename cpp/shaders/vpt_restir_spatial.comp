@@ -515,6 +515,8 @@ void vptEmitterVisibleFaceWeights(
     }
 }
 
+#include "mod_lamp.glsl"
+
 float vptLocalEmitterAngularWeight(
     ivec3 emitterBlock,
     uint typeCode,
@@ -523,7 +525,7 @@ float vptLocalEmitterAngularWeight(
     vec3 lightDirToEmitter
 )
 {
-    if(localLightProfilePointLike(typeCode))
+    if(localLightProfilePointLike(typeCode) || (typeCode == 0u && modLampAt(emitterBlock)))
     {
         return 1.0;
     }

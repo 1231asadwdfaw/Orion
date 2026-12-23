@@ -818,10 +818,10 @@ void populateCloudParams(float *params) {
 }
 void populateSkyParams(float *params) {
   params[0] = g_sunDiskLuminance.load();
-  params[1] = 0.0f;
+  params[1] = solarLatitudeSin();
   params[2] = g_sunAngularDiameterDegrees.load();
   params[3] = g_starIntensity.load();
-  params[4] = 1.0f;
+  params[4] = g_sunDiffuseStrength.load(); // skyParams1.x
   params[5] = 1.0f;
   params[6] = 1.0f;
   params[7] = g_atmoOzoneScale.load();
@@ -868,7 +868,7 @@ void applyTimeOfDayAtmoProfile(float *p0, float *p1, float sunPhase01,
   const float phaseFrac = sunPhase01 - std::floor(sunPhase01);
   const float qPhase = std::floor(phaseFrac * 360.0f + 0.5f) / 360.0f;
   const float angle = qPhase * 6.28318530718f;
-  const float sunEl = 0.81915204429f * std::sin(angle);
+  const float sunEl = solarLatitudeCos() * std::sin(angle);
   const float eveningW = smoothstepF(0.20f, -0.20f, std::cos(angle));
   const float clearW = 1.0f - std::clamp(rainLevel, 0.0f, 1.0f) * 0.70f;
 
@@ -1016,30 +1016,6 @@ void populateGroundMistParams(float *params) {
       (quantizeRain(g_puddleRippleStrength.load(),0.0f,6.0f) << 13u));
 }
 
-// 高层平面云（2026-10-02 清理）：该层已整层退役，参数侧全部移除 ⇒ 这里恒定写 0
-// （lane 作为 std140 布局占位保留，见上面原子量段的注释）。
-// 副作用：highCloudParams[0] = 0 ⇒ volumetric_clouds.comp 的 highCloudEnabled
-// 恒为 false ⇒ 云/雾全关时那一帧可以正常早退（旧默认是 true，会白跑一趟）。
-// 平面云。20 个 lane 写到 CameraUBO.highCloudParams
-// （偏移 944），与 camera_ubo.glsl / high_cloud_field.glsl 的 lane
-// 注释逐字对应。 只是预初始化：setPlaneCloudParams 会用 Java
-// 默认值覆盖一遍。hc3/hc4 恒 0。
-void populateHighCloudParams(float *params) {
-  for (int i = 0; i < 20; ++i) {
-    params[i] = 0.0f;
-  }
-  params[0] = g_planeCloudEnabled.load();
-  params[1] = g_planeCloudHeightOffset.load();
-  params[2] = g_planeCloudScale.load();
-  params[3] = g_planeCloudSpeed.load();
-  params[4] = g_planeCloudDensity.load();
-  params[5] = g_planeCloudCoverage.load();
-  params[6] = g_planeCloudOctaves.load();
-  params[7] = g_planeCloudFadeDistance.load();
-  params[8] = g_planeCloudBrightness.load();
-  params[9] = std::min(std::max(g_cirrusHaloStrength.load(), 0.0f), 2.0f);
-  params[10] = std::min(std::max(g_cirrusMorphMix.load(), 0.0f), 1.0f);
-}
 
 // phi_fwd 多重散射漫射场 + MS 残量尾巴（2026-10-02）。4 个 lane 写到
 // CameraUBO.cloudMsParams，与 volumetric_clouds.comp 的 cloudMsParams 注释
@@ -1061,17 +1037,8 @@ void populateCloudMarchParams(float *params) {
   params[3] = g_cloudMeanDepthReproject.load();
 }
 
-// 参考重构（2026-10-02）phi_fwd 四件套。4 个 lane 写到 CameraUBO.cloudPhiParams
-// （偏移 1072 尾块），与 volumetric_clouds.comp 的 cloudPhiParams
-// 注释逐字对应。
-// 允许负值：<0 表示"回落到着色器编译期宏"，供 A/B 用（BoundaryConfidence 除外，
-// 它被钳到 [0,1]，0 本身就是合法的"关闭"）。
 void populateCloudPhiParams(float *params) {
-  // 2026-12-08：复用无消费死块 CameraUBO.cloudPhiParams 下发 DYNAMIC 第二层高空云参数（零 RT 冷编）
-  params[0] = g_cloudLayer2Coverage.load();
-  params[1] = g_cloudLayer2Density.load();
-  params[2] = g_cloudLayer2StartH.load();
-  params[3] = g_cloudLayer2Scale.load();
+  std::fill_n(params, 4, 0.0f);
 }
 
 // 参考重构（2026-10-02）受光逻辑的三个尺度量。4 个 lane 写到

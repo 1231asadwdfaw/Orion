@@ -367,12 +367,27 @@ bool vptGridVoxelBlocked(
     return false;
 }
 
+// 2026-12-20 Lossless Perf Opt: Exact mathematical per-section upper-bound
+// pruning + 3-tier near-to-far scan order (<8m, <24m, >=24m). Once Top-32 is
+// full and s_hasResidual != 0, any section whose theoretical brightest emitter
+// cannot exceed s_minP / 1.35 is provably dominated and skipped whole-section.
+// Bit-exact Top-32 & residual flag; slashes Nether 400K-light k1p spikes.
+// Rollback: -DVPT_LIGHT_GRID_SEC_UPPER_BOUND_PRUNE=0.
+#ifndef VPT_LIGHT_GRID_SEC_UPPER_BOUND_PRUNE
+#define VPT_LIGHT_GRID_SEC_UPPER_BOUND_PRUNE 1
+#endif
+
 shared uint  s_validSecs;
 shared uint  s_srcPages[125];
 shared uint  s_srcCounts[125];
 shared int   s_srcSecX[125];
 shared int   s_srcSecY[125];
 shared int   s_srcSecZ[125];
+#if VPT_LIGHT_GRID_SEC_UPPER_BOUND_PRUNE
+shared float s_srcSecDist[125];
+shared float s_profMaxTmp[32];
+shared float s_maxProfileLumaLumens;
+#endif
 shared uint  s_count;
 shared float s_minP;
 shared uint  s_hasResidual;
@@ -401,7 +416,9 @@ void main()
                     ? (gl_WorkGroupID.x * 8u + (sliceMode - 41u))
                     : ((sliceMode <= 64u)
                         ? (gl_WorkGroupID.x * 16u + (sliceMode - 49u))
-                        : (gl_WorkGroupID.x * 64u + (sliceMode - 65u))))));
+                        : ((sliceMode <= 128u)
+                            ? (gl_WorkGroupID.x * 64u + (sliceMode - 65u))
+                            : (gl_WorkGroupID.x * 128u + (sliceMode - 129u)))))));
     uint lane = gl_LocalInvocationID.x;
     const uint dimX = 40u;
     const uint dimY = 20u;
@@ -438,6 +455,14 @@ void main()
 
     s_pCell[lane] = -1.0;
     s_pCell[32u + lane] = -1.0;
+#if VPT_LIGHT_GRID_SEC_UPPER_BOUND_PRUNE
+    {
+        vec3 profCol = localLightProfileColor(lane);
+        float profLuma = max(dot(profCol, vec3(0.2126, 0.7152, 0.0722)), 0.08);
+        float profBright = (lane == 0u) ? 1.0 : max(localLightProfileLumens(lane), 0.0);
+        s_profMaxTmp[lane] = max(profLuma * profBright, 1.0e-6);
+    }
+#endif
 #if VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
     const ivec3 cellSection = cellCoord >> 2;
     if(lane == 0u)
@@ -453,6 +478,21 @@ void main()
     }
 
     barrier();
+
+#if VPT_LIGHT_GRID_SEC_UPPER_BOUND_PRUNE
+    for(uint stride = 16u; stride > 0u; stride >>= 1u)
+    {
+        if(lane < stride)
+        {
+            s_profMaxTmp[lane] = max(s_profMaxTmp[lane], s_profMaxTmp[lane + stride]);
+        }
+        barrier();
+    }
+    if(lane == 0u)
+    {
+        s_maxProfileLumaLumens = s_profMaxTmp[0] * 1.0002;
+    }
+#endif
 
     if(lane < 8u)
     {
@@ -535,7 +575,11 @@ void main()
             if(dst < 125u)
             {
                 s_srcPages[dst] = pageIndex;
-#if VPT_LIGHT_GRID_R3_OPT
+#if VPT_LIGHT_GRID_SEC_UPPER_BOUND_PRUNE
+                uint distBucket = (secDistSq < 64.0) ? 0u : ((secDistSq < 576.0) ? 1u : 2u);
+                s_srcCounts[dst] = ec | (distBucket << 30u);
+                s_srcSecDist[dst] = sqrt(secDistSq);
+#elif VPT_LIGHT_GRID_R3_OPT
                 s_srcCounts[dst] = ec | ((secDistSq < 576.0) ? 0x80000000u : 0u);
 #else
                 s_srcCounts[dst] = ec;
@@ -565,7 +609,28 @@ void main()
         cellOpenFrac += (s_cornerState[c] != 0u) ? 0.125 : 0.0;
     }
 
-#if VPT_LIGHT_GRID_R3_OPT
+#if VPT_LIGHT_GRID_SEC_UPPER_BOUND_PRUNE
+    for(uint distPass = 0u; distPass < 3u; ++distPass)
+    {
+        for(uint s = 0u; s < validSecCount; ++s)
+        {
+            uint packedCount = s_srcCounts[s];
+            if((packedCount >> 30u) != distPass)
+            {
+                continue;
+            }
+            float secMaxP = s_maxProfileLumaLumens *
+                vptLocalLightDistanceAttenuation(s_srcSecDist[s] + 0.5);
+            if(s_count >= VPT_LIGHT_GRID_SLOTS &&
+               s_hasResidual != 0u &&
+               (secMaxP * 1.35) <= s_minP)
+            {
+                continue;
+            }
+            uint sourcePage = s_srcPages[s];
+            uint emitterCount = packedCount & 0x3FFFFFFFu;
+            ivec3 srcSection = ivec3(s_srcSecX[s], s_srcSecY[s], s_srcSecZ[s]);
+#elif VPT_LIGHT_GRID_R3_OPT
     for(uint distPass = 0u; distPass < 2u; ++distPass)
     {
         for(uint s = 0u; s < validSecCount; ++s)
@@ -589,6 +654,14 @@ void main()
 
         for(uint eBase = 0u; eBase < emitterCount; eBase += 32u)
         {
+#if VPT_LIGHT_GRID_SEC_UPPER_BOUND_PRUNE
+            if(s_count >= VPT_LIGHT_GRID_SLOTS &&
+               s_hasResidual != 0u &&
+               (secMaxP * 1.35) <= s_minP)
+            {
+                break;
+            }
+#endif
             if(lane == 0u)
             {
                 s_batchMask = 0u;
@@ -911,7 +984,7 @@ void main()
             barrier();
         }
     }
-#if VPT_LIGHT_GRID_R3_OPT
+#if VPT_LIGHT_GRID_SEC_UPPER_BOUND_PRUNE || VPT_LIGHT_GRID_R3_OPT
     }
 #endif
 

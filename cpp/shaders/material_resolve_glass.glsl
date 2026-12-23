@@ -15,6 +15,9 @@
 #ifndef MATERIAL_RESOLVE_GLASS_GLSL
 #define MATERIAL_RESOLVE_GLASS_GLSL
 
+#include "lava.glsl"
+#include "nether_surface.glsl"
+
 void resolveHitMaterialGlass(vec3 rayOrigin, vec3 rayDirection, vec3 barycentrics)
 {
     if(payload.hitDistance < 0.0)
@@ -502,6 +505,12 @@ bool isVoxyEmissive = isVoxyLod && (voxyLodMarker < -1.5);
     }
 #endif
 
+    if(abs(materialId - 7.0) < 0.5)
+    {
+        resolveLava(payload, rayOrigin + rayDirection * hitT, geoNormal, rayDirection, hitT);
+        return;
+    }
+
     // =====================================================
     // POM-C5
     // Stable orthonormal TBN.
@@ -952,6 +961,9 @@ if(
 
 
 // =====================================================
+if(abs(materialId-6.0)<0.5 && hitT<32.0)
+    texCoord = netherPortalUV(texCoord,safeMin,safeMax,rayOrigin+rayDirection*hitT,hitT);
+
 // Match the any-hit atlas bounds even when the connection mask is zero.
 if(isGlassSurface && !isVoxyLod && !isDhLod)
 {
@@ -1732,6 +1744,8 @@ payload.emission =
         : (t12IsGlass
             ? vec3(0.0)
             : albedoColor.rgb * emission * 10.0);
+if(materialId > 0.02 && materialId < 0.14)
+    netherSurface(payload,materialId,rayOrigin+rayDirection*hitT,geoNormal,rayDirection,hasNormalData);
 
 }
 

@@ -55,7 +55,6 @@ float hgPhase(float cosine, float g)
 #include "sky_sun_common.glsl"
 #include "clear_sky_aerial.glsl"
 #include "tyndall_cloud_field.glsl"
-#include "high_cloud_field.glsl"
 
 #define TERRAIN_HEIGHT_CONSUMER 1
 #include "terrain_height.glsl"
@@ -84,7 +83,6 @@ vec3 v3SunColorContinuous(vec3 lightDirection)
 const float V3_DAYLIGHT_UPPER = 0.25;
 const float V3_NIGHT_AMBIENT = 0.08;
 const float V3_MOON_LIGHT_SCALE = 6.0 * (0.05 / 1.22077458876);
-const float V3_SOLAR_LATITUDE_35_COS = 0.81915204429;
 
 void main()
 {
@@ -93,8 +91,7 @@ void main()
     if(any(greaterThanEqual(pixel, size))) return;
 
     bool cloudDeckEnabled = cam.cloudParams1.w >= 0.5;
-    bool highCloudEnabled = cam.highCloudParams0.x >= 0.5;
-    if((!cloudDeckEnabled && !highCloudEnabled) ||
+    if(!cloudDeckEnabled ||
        abs(cam.weatherParams.z - 1.0) >= 0.25)
     {
         storeEmpty(pixel);
@@ -138,20 +135,10 @@ void main()
     float sunDirectAmount = skyDirectSunAmount(sunElevation);
     float moonDirectAmount = skyDirectMoonAmount(sunElevation);
     float dayAmount = smoothstep(-0.03, 0.03, sunElevation);
-    float elevationMagnitude = abs(sunElevation) / V3_SOLAR_LATITUDE_35_COS;
+    float elevationMagnitude = abs(sunElevation) / SOLAR_LATITUDE_COS;
     float moonElevationMagnitude =
-        clamp(moonLightDir0.y / V3_SOLAR_LATITUDE_35_COS, 0.0, 1.0);
+        clamp(moonLightDir0.y / SOLAR_LATITUDE_COS, 0.0, 1.0);
     float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
-
-    float highPixelAngle = 2.0 * abs(cam.projInverse[1][1]) / float(size.y);
-    float highDistance;
-    vec4 highCloud = sampleHighCloud(
-        cameraPosition, worldDirection, lightDirection, highPixelAngle, highDistance);
-    if(highDistance > sceneDistance)
-    {
-        highCloud = vec4(0.0, 0.0, 0.0, 1.0);
-        highDistance = V3_EMPTY_DISTANCE;
-    }
 
     // 2026-11-13：夜间色改调共享的 skyModelMoonColor（原来硬编码）。
     // 2026-11-16：参数/能量改为月亮高度（见 volumetric_clouds_v5.comp 同段）。
@@ -275,17 +262,6 @@ void main()
     vec3 scattering = march.rgb * cloudOpacity * sunColor;
     scattering += skyColor * cloudOpacity * 0.55;
     float transmittance = 1.0 - cloudOpacity;
-
-    if(highDistance < cloudDistance)
-    {
-        scattering = highCloud.rgb + highCloud.a * scattering;
-    }
-    else
-    {
-        scattering += transmittance * highCloud.rgb;
-    }
-    transmittance *= highCloud.a;
-    cloudDistance = min(cloudDistance, highDistance);
 
     const vec3 fogAmbientLegacy =
         mix(vec3(0.055, 0.070, 0.125), vec3(0.62, 0.72, 0.92), dayAmount);

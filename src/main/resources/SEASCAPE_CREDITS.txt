@@ -1,0 +1,9 @@
+Seascape by Alexander Alekseev (TDM), 2014
+https://www.shadertoy.com/view/Ms2SD1
+Contact: tdmaav@gmail.com
+Creative Commons Attribution-NonCommercial-ShareAlike 3.0 Unported
+https://creativecommons.org/licenses/by-nc-sa/3.0/
+
+The adapted wave shader tdm_swell.glsl and its compiled wave implementation
+use the same license. Changes include mean-centered wave bands, filtered
+normals, bounded height intersections and biome-dependent wave strength.

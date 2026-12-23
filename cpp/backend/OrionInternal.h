@@ -506,7 +506,8 @@ struct CameraUBO {
 
     float sunShadowFarParams[4];
 
-    float highCloudParams[20];
+    float highCloudParams[16]; // reserved for std140 compatibility
+    float surfacePrecipitation[4]; // liquid rain, snow, reserved, reserved
 
     float cloudMsParams[4];
 
@@ -691,6 +692,9 @@ struct CameraUBO {
     // 消费方：cloud_neural_core.glsl / cloud_dynamic_core.glsl（视图、云影、云反射、
     // 云在线残差共用同一密度函数，自动一致）。
     float cloudDensityRandParams[4];
+    float endSun[4]; // xyz direction, w local sidereal rotation
+    float endBody[8][4]; // xyz direction, w angular radius (sin)
+    float endPhoto[8][4]; // flux, spin, observer and solar distance (AU)
 };
 static_assert(offsetof(CameraUBO, cloudParams) == 448,
     "cloudParams must stay at offset 448: shaders place it right after weatherParams");
@@ -723,20 +727,15 @@ static_assert(offsetof(CameraUBO, dhFarFieldMvp) == 864,
 static_assert(offsetof(CameraUBO, sunShadowFarParams) == 928,
     "sunShadowFarParams must start at 928, immediately after dhFarFieldMvp; "
     "rt_test.rgen and rt_sun_shadow_far.comp declare vec4 there in std140 order");
-static_assert(offsetof(CameraUBO, highCloudParams) == 944,
-    "highCloudParams must start at 944, immediately after sunShadowFarParams; "
-    "volumetric_clouds.comp and rt_test.rmiss declare the full tail chain down to "
-    "highCloudParams0..4 in std140 order, and a block may not skip a field");
-static_assert(offsetof(CameraUBO, cloudMsParams) == 1024,
-    "cloudMsParams must start at 1024, immediately after highCloudParams; "
-    "volumetric_clouds.comp declares it right after highCloudParams0..4 in "
-    "std140 order (rt_test.rmiss stops early at highCloudParams4, which is fine)");
+static_assert(offsetof(CameraUBO, highCloudParams) == 944);
+static_assert(offsetof(CameraUBO, surfacePrecipitation) == 1008);
+static_assert(offsetof(CameraUBO, cloudMsParams) == 1024);
 static_assert(offsetof(CameraUBO, cloudMarchParams) == 1040,
     "cloudMarchParams must start at 1040, immediately after cloudMsParams; "
     "volumetric_clouds.comp declares it right after cloudMsParams in std140 order");
 static_assert(offsetof(CameraUBO, waterParams) == 1056,
     "waterParams must start at 1056, immediately after cloudMarchParams; "
-    "rt_test.rgen declares the bridge lanes (highCloudParams0..4, cloudMsParams, "
+    "rt_test.rgen declares the bridge lanes (highCloudParams0..3, surfacePrecipitation, cloudMsParams, "
     "cloudMarchParams) and then waterParams in std140 order");
 static_assert(offsetof(CameraUBO, cloudPhiParams) == 1072,
     "cloudPhiParams must start at 1072, immediately after waterParams; "
@@ -912,9 +911,10 @@ static_assert(offsetof(CameraUBO, moonParams) == 3104,
     "2026-11-16 the two moonlight knobs (lane x = new-moon light floor, "
     "lane y = daylight moon dim, lane z = validity flag) are appended at the "
     "tail; rt_test.rgen and rt_test.rmiss read them via camera_ubo.glsl");
-static_assert(sizeof(CameraUBO) == 3248,
+static_assert(offsetof(CameraUBO, endSun) == 3248);
+static_assert(sizeof(CameraUBO) == 3520,
     "CameraUBO size must match the std140 size of the shaders' CameraProperties "
-    "block (3232 -> 3248 when 2026-12-10 cloudDensityRandParams was appended at the tail; "
+    "block (3248 -> 3520 for End ephemeris; 3232 -> 3248 when 2026-12-10 cloudDensityRandParams was appended at the tail; "
     "3184 -> 3232 when 2026-12-01 atmoParams0/1/2 were appended at the tail; "
     "3152 -> 3168 when 2026-11-17 matReuseAb was appended at the tail; "
     "3136 -> 3152 when 2026-11-16 visQueryAb was appended at the tail; "
@@ -1153,6 +1153,7 @@ struct RTSectionAS
 
     uint32_t vertexAddressSlot = 0;
     bool hasVertexAddressSlot = false;
+    uint64_t contentSerial = 0;
 
     VkBuffer ommDataBuffer = VK_NULL_HANDLE;
     OmmBufferBinding ommDataBinding;
@@ -1236,6 +1237,14 @@ static_assert(
     "GPUSectionVertexAddress must remain exactly 16 bytes (4 x uint32)"
 );
 inline constexpr uint32_t SECTION_VERTEX_ADDRESS_SLOT_LIMIT = 1u << 18;
+// 2026-12-21 Multi-Geometry Region BLAS contiguous slot arena:
+//   Individual sections allocate [1 .. REGION_BLAS_SLOT_BASE - 1] (196,607 slots).
+//   Region BLASes allocate 16-slot contiguous blocks from [196,608 .. 262,143] (4,096 blocks).
+//   Slots >= LOD_COVERAGE_SLOT_LIMIT (65,536) return LOD_ROLE_TERRAIN automatically in shaders.
+inline constexpr uint32_t REGION_BLAS_SLOT_BASE = 196608u;
+inline constexpr uint32_t REGION_BLAS_BLOCK_SLOTS = 16u;
+inline constexpr uint32_t REGION_BLAS_MAX_BLOCKS =
+    (SECTION_VERTEX_ADDRESS_SLOT_LIMIT - REGION_BLAS_SLOT_BASE) / REGION_BLAS_BLOCK_SLOTS;
 inline constexpr uint32_t SECTION_ROLE_TERRAIN  = 0u;
 inline constexpr uint32_t SECTION_ROLE_VOXY_LOD = 1u;
 inline constexpr uint32_t SECTION_ROLE_DH_FAR   = 2u;
@@ -1999,6 +2008,13 @@ inline constexpr uint64_t LOCAL_PLAYER_RT_LAYER_KEY =
 // （默认）时行为逐位不变。
 inline constexpr uint64_t ENTITY_RT_LAYER_INDEX = 5ull;
 inline constexpr uint32_t ENTITY_RT_LAYER_MAX_BUCKETS = 16u;
+// 2026-12-23 (§128): 8 个独立静态缓存物品分桶（与 16 个动态实体分桶完全隔离），
+// 避免少量移动生物/掉落物污染静态高模家具/展示框 BLAS。
+inline constexpr uint32_t ENTITY_RT_STATIC_CACHE_BUCKETS = 8u;
+// Dedicated dynamic instance after the regular + static-cache buckets, with the glass hit group.
+inline constexpr uint64_t SLIME_SHELL_LAYER_KEY =
+    (ENTITY_RT_LAYER_INDEX << 60ull) |
+    (ENTITY_RT_SPATIAL_KEY - (ENTITY_RT_LAYER_MAX_BUCKETS + ENTITY_RT_STATIC_CACHE_BUCKETS));
 
 inline bool isEntityRtLayerKey(uint64_t key)
 {
@@ -2012,6 +2028,13 @@ inline uint64_t entityRtBucketKey(uint32_t bucket)
         ? ENTITY_RT_LAYER_KEY
         : ((ENTITY_RT_LAYER_INDEX << 60ull) |
            (ENTITY_RT_SPATIAL_KEY - static_cast<uint64_t>(bucket)));
+}
+
+inline uint64_t entityRtStaticBucketKey(uint32_t staticBucket)
+{
+    return (ENTITY_RT_LAYER_INDEX << 60ull) |
+           (ENTITY_RT_SPATIAL_KEY -
+            static_cast<uint64_t>(ENTITY_RT_LAYER_MAX_BUCKETS + staticBucket));
 }
 // 2026-11-03：第一人称手部层（见 SECTION_AS_CLASS_HAND 处的说明）。
 inline constexpr uint64_t HAND_RT_LAYER_KEY =
@@ -2092,7 +2115,7 @@ inline bool isDynamicSpatialKey(uint64_t spatialKey)
 {
     const uint64_t s = spatialKey & SPATIAL_SECTION_KEY_MASK;
     return s <= ENTITY_RT_SPATIAL_KEY &&
-           s >= ENTITY_RT_SPATIAL_KEY - static_cast<uint64_t>(ENTITY_RT_LAYER_MAX_BUCKETS - 1u);
+           s >= (SLIME_SHELL_LAYER_KEY & SPATIAL_SECTION_KEY_MASK);
 }
 
 inline uint32_t nextDynamicTriangleBucket(uint32_t activeTris)
@@ -3347,7 +3370,6 @@ void populateWindParams(float* params);
 void populateGalaxyParams(float* params);
 void populateGodRayParams(float* params);
 void populateGroundMistParams(float* params);
-void populateHighCloudParams(float* params);
 void populateCloudMsParams(float* params);
 void populateCloudMarchParams(float* params);
 void populateCloudPhiParams(float* params);
@@ -4308,6 +4330,28 @@ uint64_t cloudSpvStampAll();
 void hotReloadVolumetricCloudPipelines();
 void maybeHotReloadVolumetricCloudShaders();
 void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten);
+struct CloudFogWaveOverlapContext
+{
+    bool active = false;
+    bool fogOverlapped = false;
+    bool fogHistoryValid = true;
+    bool useAltSlot = false;
+    uint32_t fogFroxelW = 0u;
+    uint32_t fogFroxelH = 0u;
+    float fogMaxDist = 0.0f;
+    uint64_t netherFog = 0u;
+    uint64_t frameSerial = 0u;
+    VkImage curResImg = VK_NULL_HANDLE;
+    VkImage curResDepthImg = VK_NULL_HANDLE;
+};
+extern CloudFogWaveOverlapContext g_cloudFogWaveCtx;
+void recordCloudFogPrepassesForK1(VkCommandBuffer cmd);
+bool prepareCloudFogWaveOverlap(VkCommandBuffer cmd, CloudFogWaveOverlapContext& ctx);
+void recordCloudFogWave1(VkCommandBuffer cmd, CloudFogWaveOverlapContext& ctx);
+void recordCloudFogWave1To2Barrier(VkCommandBuffer cmd, const CloudFogWaveOverlapContext& ctx);
+void recordCloudFogWave2(VkCommandBuffer cmd, CloudFogWaveOverlapContext& ctx);
+void recordCloudFogWave2To3Barrier(VkCommandBuffer cmd, const CloudFogWaveOverlapContext& ctx);
+void recordCloudFogWave3(VkCommandBuffer cmd, CloudFogWaveOverlapContext& ctx);
 void recordCloudPrepassForRt(VkCommandBuffer cmd);
 bool getCloudReflDomeSamplerView(VkSampler &outSampler, VkImageView &outView);
 uint32_t volRestirEnabled();
@@ -4399,6 +4443,7 @@ void createSkyAtmosphereResources();
 void createSkyAtmospherePipeline();
 void recordSkyAtmosphere(VkCommandBuffer cmd);
 void destroySkyAtmosphereResources();
+void recordEndNativeSky(VkCommandBuffer cmd);
 void createWaterCausticResources();
 void createWaterCausticPipeline();
 void populateWaterFftParams(float* params);
@@ -5240,6 +5285,9 @@ extern std::atomic_bool g_serEnabled;
 extern std::unordered_map<uint64_t, RTSectionAS>
     g_sectionBLAS;
 extern std::atomic<uint64_t> g_sectionBlasTopologyVersion;
+extern std::mutex g_tlasPrimaryChunksMutex;
+extern std::vector<uint64_t> g_tlasPrimaryTerrainChunkKeys;
+extern std::atomic<uint64_t> g_tlasPrimaryChunksVersion;
 extern std::unordered_set<uint64_t> g_nonResidentSections;
 extern uint64_t g_vramEvictedSections;
 extern uint64_t g_vramRehydratedSections;
@@ -5272,6 +5320,16 @@ extern void* g_lodCoverageMapped;
 extern uint32_t g_lodCoverageWordCount;
 void markLodCoverageDirty();
 void recordSectionTablesSync(VkCommandBuffer cmd);
+bool allocateRegionVertexAddressBlock(
+    const GPUSectionVertexAddress* entries,
+    uint32_t count,
+    uint32_t& outBaseSlot);
+void retireRegionVertexAddressBlock(uint32_t baseSlot, uint64_t retireFrame);
+void reapRetiredRegionVertexAddressBlocks();
+void resetRegionVertexAddressAllocator();
+bool hasPendingRegionBlasMerges();
+void destroyAllRegionBLASes();
+uint64_t nextSectionContentSerial();
 extern VkDeviceMemory g_blasScratchMemory;
 extern VkDeviceAddress g_blasScratchAddress;
 extern VkBuffer g_tlasBuffer;
@@ -5939,30 +5997,17 @@ extern std::atomic<float> g_cloudMsTailStrength;
 extern std::atomic<float> g_cloudSunReddening;
 extern std::atomic<float> g_cloudAdaptiveLightRange;
 extern std::atomic<float> g_cloudFarFadeDistance;
-extern std::atomic<float> g_planeCloudEnabled;
-extern std::atomic<float> g_planeCloudHeightOffset;
-extern std::atomic<float> g_planeCloudScale;
-extern std::atomic<float> g_planeCloudSpeed;
-extern std::atomic<float> g_planeCloudDensity;
-extern std::atomic<float> g_planeCloudCoverage;
-extern std::atomic<float> g_planeCloudOctaves;
-extern std::atomic<float> g_planeCloudFadeDistance;
-extern std::atomic<float> g_planeCloudBrightness;
 extern std::atomic<uint32_t> g_cloudResFloorPercent;
 extern std::atomic<float> g_cloudNeuralSrStrength;
 extern std::atomic<float> g_cloudFarBandSplitDistance;
 extern std::atomic<float> g_cloudFogCoupling;
 extern std::atomic<float> g_fogNeuralMsStrength;
-extern std::atomic<float> g_cirrusHaloStrength;
 extern std::atomic<float> g_cloudVirgaStrength;
 extern std::atomic<float> g_cloudAlpenglowContrast;
 extern std::atomic<float> g_cloudDriftSpeedMul;
 extern std::atomic<float> g_cloudConvectionSpeed;
-extern std::atomic<float> g_cirrusMorphMix;
 extern std::atomic<int> g_cloudMorphMode;
 extern std::atomic<int> g_dynamicSkyCloudMode;
-extern std::atomic<int> g_udwWeatherPreset;
-extern std::atomic<float> g_udwTransitionSeconds;
 void invalidateSkyLuts();
 extern std::atomic<float> g_cloudAnvilStrength;
 extern std::atomic<float> g_cloudWaveDeckStrength;
@@ -6069,15 +6114,16 @@ extern std::atomic<float> g_waterCausticDispersion;
 extern std::atomic<float> g_waterCausticDepthDiffusion;
 extern std::atomic<float> g_waterPhysicalPhase;
 extern std::atomic<float> g_sunDiskLuminance;
+extern std::atomic<float> g_sunDiffuseStrength;
 extern std::atomic<float> g_sunAngularDiameterDegrees;
+// Equinox paths at +23.44, 0 and -23.44 degrees. Minecraft +Z points south.
+extern std::atomic<int> g_solarHemisphere;
+inline float solarLatitudeSin() { return g_solarHemisphere.load() * 0.39778851f; }
+inline float solarLatitudeCos() { return g_solarHemisphere.load() == 0 ? 1.0f : 0.91747714f; }
 extern std::atomic<float> g_starIntensity;
 extern std::atomic<float> g_cloudPowderStrength;
 extern std::atomic<float> g_cloudClusterBreakup;
 extern std::atomic<float> g_cloudCurvature;
-extern std::atomic<float> g_cloudLayer2Coverage;
-extern std::atomic<float> g_cloudLayer2Density;
-extern std::atomic<float> g_cloudLayer2StartH;
-extern std::atomic<float> g_cloudLayer2Scale;
 extern std::atomic<float> g_cloudBacklitSilverLining;
 extern std::atomic<float> g_cloudOnlineResidual;
 
@@ -6100,7 +6146,6 @@ extern std::atomic<float> g_fogShapeStrength;
 extern std::atomic<float> g_auroraStrength;
 extern std::atomic<float> g_auroraBrightness;
 extern std::atomic<float> g_auroraFlowSpeed;
-extern std::atomic<float> g_biomeColdFactor;
 // 2026-12-06 原版视觉效果（Java 每帧照抄原版 FogRenderer / LightmapRenderState 的产物）。
 // RT 不走原版 lightmap 与 fog ⇒ 夜视 / 失明 / 黑暗 / 岩浆雾 / 细雪雾此前全部失效。
 //   雾：mode 0 无 / 1 岩浆 / 2 细雪 / 3 失明·黑暗；start/end = FogData.environmentalStart/End（格）；
@@ -6393,6 +6438,39 @@ void recordOrionLodPass(VkCommandBuffer cmd);
 void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth, uint32_t renderHeight);
 void destroyOrionLodResources();
 void clearOrionLodState();
+
+// 2026-12-20 Far-Field Voxel RT (Phase 1.5 + Phase 2 + Phase 2.5 纯 Brick RT 模式)
+inline constexpr bool kORION_LOD_BRICK_RT_PHASE1 = true;
+inline constexpr bool kORION_LOD_PURE_BRICK_RT = kORION_LOD_BRICK_RT_PHASE1;
+bool recordFarVoxelRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
+                          uint32_t renderHeight, double camX, double camY,
+                          double camZ, float outerRadiusBlocks,
+                          float vanillaBlocks, int32_t quality,
+                          const uint8_t *nearChunkMask128x128,
+                          int32_t maskCenterCx, int32_t maskCenterCz,
+                          bool nearMaskValid, VkImage lodColorImg,
+                          VkImageView lodColorView, VkImage lodNormalMatImg,
+                          VkImageView lodNormalMatView, VkImage lodDepthImg,
+                          VkImageView lodDepthView, VkImageView atlasView,
+                          VkImageView atlasFallbackView,
+                          VkSampler atlasSampler);
+void updateFarVoxelRtMainRtDescriptors();
+bool farVoxelRtRenderedThisFrame();
+void resetFarVoxelRtFrameFlag();
+int32_t getFarVoxelRtPendingCount();
+void drainFarVoxelRtEvictedKeys(std::vector<int64_t> &outKeys);
+bool getFarVoxelRtShadowSamplerView(VkSampler &outSampler,
+                                    VkImageView &outView);
+bool isFarVoxelNightRtActiveThisFrame();
+bool recordFarVoxelNightRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
+                               uint32_t renderHeight, VkImageView lodColorView,
+                               VkImageView lodNormalMatView,
+                               VkImageView lodDepthView, VkImageView atlasView,
+                               VkImageView atlasFallbackView,
+                               VkSampler atlasSampler,
+                               VkImageView skyAerialView, bool hasSkyAerial);
+void clearFarVoxelRtState();
+void destroyFarVoxelRtResources();
 extern float g_dhFarFieldNear;
 extern float g_dhFarFieldFar;
 extern bool  g_dhFarFieldMatrixValid;
@@ -6536,6 +6614,7 @@ extern float g_dynamicCaptureCameraY;
 extern float g_dynamicCaptureCameraZ;
 extern bool g_entityFrameOpen;
 extern bool g_particleFrameOpen;
+void clearStaticEntityGroupCacheLocked();
 extern std::atomic<bool> g_entityRebuildRequested;
 extern std::atomic<bool> g_handRebuildRequested;
 extern std::atomic<bool> g_thirdPersonImmediateRebuild;
@@ -6601,6 +6680,7 @@ inline void registerChunkColumnKeyLocked(uint64_t key)
 extern std::mutex g_visibleSectionKeysMutex;
 extern std::vector<uint64_t> g_visibleSectionKeys;
 extern std::atomic<uint32_t> g_visibleSectionKeyCount;
+extern std::atomic<uint64_t> g_visibleSectionKeysRevision;
 extern std::unordered_set<uint64_t> g_dirtySectionKeys;
 extern std::unordered_set<uint64_t> g_dirtyDynamicClassKeys;
 extern std::atomic<bool> g_forceSectionASReset;
@@ -6819,6 +6899,10 @@ extern VkBuffer g_vliPageTableBuffer;
 extern VkDeviceMemory g_vliPageTableMemory;
 extern VkBuffer g_vliPageBuffer;
 extern VkDeviceMemory g_vliPageMemory;
+inline constexpr uint32_t VLI_SOLID_BITMASK_WORDS = 130u; // 128 fine (4096 bits) + 2 coarse (64 4x4x4 bits)
+extern VkBuffer g_vliSolidBitmaskBuffer;
+extern VkDeviceMemory g_vliSolidBitmaskMemory;
+extern VkDeviceAddress g_vliSolidBitmaskAddress;
 extern VkBuffer g_vliScratchBuffer;
 extern VkDeviceMemory g_vliScratchMemory;
 extern VkBuffer g_vptSurfaceCacheBuffer;

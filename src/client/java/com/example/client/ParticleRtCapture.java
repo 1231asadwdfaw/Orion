@@ -50,6 +50,9 @@ public final class ParticleRtCapture {
     
 
     public static final int RT_SNOW_MARKER = -4;
+    // Weather atlas material, with billboard sizing independent of rain streak width.
+    private static final int RT_DROP_MARKER = -5;
+    private static final float WEATHER_V_SCALE = 32.0F / 33.0F;
     private static final int BASE_WEATHER_GRID_SIZE = 16;
     private static final float RT_RAIN_DENSITY_SCALE = 7.0F;
     private static final int WEATHER_GRID_SIZE =
@@ -71,7 +74,7 @@ public final class ParticleRtCapture {
         double angle = Math.toRadians(wind.angleDeg()) + wind.gust() * (0.22 * surge - 0.09 * flutter);
         double gust = 1.0 + wind.gust() * (0.55 * surge + 0.25 * flutter);
         // Positive lift is the top of the streak, upwind of the impact.
-        double tilt = -Math.min(0.82, 0.34 * wind.strength() * gust * (0.45 + 0.55 * rain + 0.24 * thunder));
+        double tilt = -Math.min(0.82, 0.34 * ClientWeather.current().wind() * gust * (0.45 + 0.55 * rain + 0.24 * thunder));
 
         // Compress highlights before packing RGB so bright rain retains its tint.
         float excess = Math.max(look.brightness() - 0.75F, 0.0F);
@@ -116,6 +119,9 @@ public final class ParticleRtCapture {
             "/assets/orion/textures/rt_end_atlas.png";
     private static final Quad[] nearest = createQuadArray(MAX_RT_PARTICLES);
     private static final Quad[] weatherQuads = createQuadArray(MAX_RT_WEATHER_QUADS);
+    private static final Quad[] dripQuads = createQuadArray(64 * 8);
+    private static int dripCount;
+    private static boolean buildingDrips;
     private static int nearestCount;
     private static int weatherQuadCount;
     private static final BlockPos.MutableBlockPos weatherProbe = new BlockPos.MutableBlockPos();
@@ -165,7 +171,6 @@ public final class ParticleRtCapture {
     private static final boolean RUST_WEATHER = Boolean.getBoolean("orion.rustWeather");
     private static boolean weatherRustSnapshotReady;
     private static int weatherRustSnapshotVLim;
-    private static int weatherRustSnapshotMLim;
     private static final ByteBuffer weatherParamsBuf = ByteBuffer
             .allocateDirect(37 * 4).order(ByteOrder.nativeOrder());
     private static final ByteBuffer weatherPlanBuf = ByteBuffer
@@ -189,12 +194,13 @@ public final class ParticleRtCapture {
      * 走空（它自身在无雨时直接 return，weatherQuadCount 已在调用点清零 ⇒ 粒子层
      * 随之清空）。
      */
+    private static int lastWeatherTypes;
+
     private static boolean shouldRebuildWeather() {
         Minecraft minecraft = Minecraft.getInstance();
         boolean raining = minecraft.level != null
                 && minecraft.player != null
-                && minecraft.level.isRaining()
-                && minecraft.level.getRainLevel(1.0F) > 0.01F;
+                && ClientWeather.current().total() > 0.01F;
         if (!raining) {
             weatherRainWasActive = false;
             nextEaveScan = 0;
@@ -202,7 +208,12 @@ public final class ParticleRtCapture {
             return true;
         }
         long now = System.nanoTime();
-        boolean firstFrameOfThisRain = !weatherRainWasActive;
+        var sample = ClientWeather.current();
+        int types = (sample.world() > 0.01f ? 1 : 0) | (sample.rain() > 0.01f ? 2 : 0)
+                | (sample.snow() > 0.01f ? 4 : 0);
+        boolean firstFrameOfThisRain = !weatherRainWasActive || types != lastWeatherTypes;
+        if (firstFrameOfThisRain) nextEaveScan = 0;
+        lastWeatherTypes = types;
         weatherRainWasActive = true;
         if (firstFrameOfThisRain
                 || now - weatherRainLastBuildNanos >= WEATHER_RAIN_REBUILD_INTERVAL_NANOS) {
@@ -419,18 +430,20 @@ public final class ParticleRtCapture {
             AmbientParticles.append(atlas,genericParticleBudget,genericParticleBudget-nearestCount);
         }
         final boolean rustWeather = RUST_WEATHER && weatherRustSnapshotReady;
-        if (rustWeather || weatherQuadCount + nearestCount > 0) {
+        updateDrips();
+        if (rustWeather || weatherQuadCount + nearestCount + dripCount > 0) {
             particleVertices.clear();
             particleMotion.clear();
+            for (int i = 0; i < dripCount; i++) emitQuad(particleVertices, dripQuads[i]);
+            int remaining = MAX_RT_WEATHER_QUADS - dripCount;
             if (rustWeather) {
                 // Rust 已在重建帧把天气顶点打包进快照；非重建帧也照搬快照（原 Java 路径
                 // 是每帧从 weatherQuads 重新 emit，这里改成逐字节拷贝，语义等价）
-                particleVertices.put(weatherRustSnapshotV.duplicate().position(0).limit(weatherRustSnapshotVLim));
-                particleVertices.position(weatherRustSnapshotVLim);
-                particleMotion.put(weatherRustSnapshotM.duplicate().position(0).limit(weatherRustSnapshotMLim));
-                particleMotion.position(weatherRustSnapshotMLim);
+                int vertices = Math.min(remaining * 6, weatherRustSnapshotVLim / BYTES_PER_VERTEX);
+                particleVertices.put(weatherRustSnapshotV.duplicate().position(0).limit(vertices * BYTES_PER_VERTEX));
+                particleMotion.put(weatherRustSnapshotM.duplicate().position(0).limit(vertices * 3 * Float.BYTES));
             } else {
-                for (int index = 0; index < weatherQuadCount; ++index) {
+                for (int index = 0; index < Math.min(remaining, weatherQuadCount); ++index) {
                     emitQuad(particleVertices, weatherQuads[index]);
                 }
             }
@@ -493,7 +506,7 @@ public final class ParticleRtCapture {
      * vertex budget.
      *
      * <p>2026-10-07: the lattice now carries the snow half too.  Each column
-     * is routed by its {@code getPrecipitationAt} answer -- RAIN columns emit
+     * is routed by {@code ClientWeather.precipitationAt} -- RAIN columns emit
      * the crossed streak pairs described above, SNOW columns emit
      * {@link #RT_SNOW_FLAKES_PER_CELL} camera-facing snowflake billboards per
      * cell ({@code appendWeatherSnow}) that sample the atlas's bottom half.
@@ -507,10 +520,10 @@ public final class ParticleRtCapture {
      */
     private static void buildRtWeatherRust() {
         Minecraft minecraft = Minecraft.getInstance();
-        if (minecraft.level == null || minecraft.player == null || !minecraft.level.isRaining()) {
+        if (minecraft.level == null || minecraft.player == null) {
             return;
         }
-        float rain = minecraft.level.getRainLevel(1.0F);
+        float rain = ClientWeather.current().total();
         if (rain <= 0.01F) {
             return;
         }
@@ -522,7 +535,7 @@ public final class ParticleRtCapture {
         RTXSettingsConfig.RainSettings rainLook = RTXSettingsConfig.getRainSettings();
         final float rainScale = rainLook.streakLength() * 0.5F;
         weatherRainHalfWidth = rainHalfWidthBlocks(rainLook);
-        final RainStyle style = rainStyle(rainLook, rain, minecraft.level.getThunderLevel(1.0F), seconds);
+        final RainStyle style = rainStyle(rainLook, rain, ClientWeather.current().thunder(), seconds);
         RTXSettingsConfig.SnowSettings snowLook = RTXSettingsConfig.getSnowSettings();
         int snowCellCount = Math.min(
                 (int)((64.0F + rain * 192.0F)
@@ -595,7 +608,7 @@ public final class ParticleRtCapture {
             weatherPlanBuf.getInt(); // flags（SNOW 判据已由 precipCode 决定，Java 只按它探雪片）
             weatherHeightBuf.putInt(minecraft.level.getHeight(
                     Heightmap.Types.MOTION_BLOCKING, probeBx, probeBz));
-            Biome.Precipitation precipitation = minecraft.level.getPrecipitationAt(
+            Biome.Precipitation precipitation = ClientWeather.precipitationAt(minecraft.level,
                     weatherProbe.set(probeBx, (int)eyeY, probeBz));
             final int precipCode = precipitation == Biome.Precipitation.NONE ? 0
                     : precipitation == Biome.Precipitation.RAIN ? 1 : 2;
@@ -622,11 +635,20 @@ public final class ParticleRtCapture {
             return;
         }
         weatherRustSnapshotVLim = quads * 6 * BYTES_PER_VERTEX;
-        weatherRustSnapshotMLim = quads * 6 * 3 * Float.BYTES;
+        // Rust emits UVs in the original atlas. Remap once per snapshot.
+        for (int v = 4 * Float.BYTES; v < weatherRustSnapshotVLim; v += BYTES_PER_VERTEX) {
+            weatherRustSnapshotV.putFloat(v, weatherRustSnapshotV.getFloat(v) * WEATHER_V_SCALE);
+        }
         weatherRustSnapshotReady = true;
     }
 
-    // Small camera-facing beads from the round half of the weather atlas.
+    private static void appendWaterDrop(Quaternionf camera, float x, float y, float z,
+                                        float size, int color, int tile) {
+        float u = tile * 0.0625F;
+        appendWeatherQuad(x, y, z, size, u, u + 0.0625F, WEATHER_V_SCALE, 1.0F,
+                camera.x, camera.y, camera.z, camera.w, color, RT_DROP_MARKER);
+    }
+
     // Four rising jets separate, fall under gravity and shrink before landing.
     private static void appendRainImpact(Quaternionf camera, float x, float y, float z,
             float age, int seed, float size, int color) {
@@ -641,11 +663,8 @@ public final class ParticleRtCapture {
             float scale = (0.016F + 0.014F * unitFromSeed(bits)) * size
                     * (1.0F - smoothstep(0.09F, 0.30F, age));
             if (scale < 0.005F) continue;
-            float u = (bits & 3) * 0.25F;
-            float v0 = RT_SNOW_TILE_V_BASE + ((bits >>> 2) & 3) * 0.125F;
-            appendWeatherQuad(x + radius * (float)Math.cos(a), y + h, z + radius * (float)Math.sin(a),
-                    scale, u, u + 0.25F, v0, v0 + 0.125F, camera.x, camera.y, camera.z, camera.w,
-                    color, RT_SNOW_MARKER);
+            appendWaterDrop(camera, x + radius * (float)Math.cos(a), y + h,
+                    z + radius * (float)Math.sin(a), scale, color, 0);
         }
     }
 
@@ -676,7 +695,7 @@ public final class ParticleRtCapture {
                 if (floor > top - 3) continue;
                 // Require an overhang, excluding vertical walls and ordinary cliffs.
                 if (!level.getBlockState(weatherProbe.set(x, top-2, z)).isAir()) continue;
-                if (level.getPrecipitationAt(weatherProbe.set(x, top, z)) != Biome.Precipitation.RAIN) continue;
+                if (ClientWeather.precipitationAt(level, weatherProbe.set(x, top, z)) != Biome.Precipitation.RAIN) continue;
                 var pos = weatherProbe.set(x, top-1, z);
                 var state = level.getBlockState(pos);
                 if (!state.getFluidState().isEmpty() || state.is(net.minecraft.tags.BlockTags.LEAVES)) continue;
@@ -686,55 +705,120 @@ public final class ParticleRtCapture {
                 if (box.getXsize() < 0.95 || box.getZsize() < 0.95) continue;
                 int seed = hashWeatherSeed(x * 0x9e3779b1 ^ z * 0x85ebca77 ^ side * 137 ^ top);
                 float offset = (unitFromSeed(seed) - 0.5F) * 0.72F;
-                eaves[eaveCount++] = new Eave(x + 0.5 + sx*0.535 + sz*offset,
-                        z + 0.5 + sz*0.535 + sx*offset, (float)(top-1+box.minY), floor, seed);
+                eaves[eaveCount++] = new Eave(x + 0.5 + sx*0.502 + sz*offset,
+                        z + 0.5 + sz*0.502 + sx*offset, (float)(top-1+box.minY), floor, seed);
                 if (eaveCount == eaves.length) return;
             }
         }
     }
 
-    private static void appendEaveDrips(Minecraft mc, Quaternionf camera, float eye, float seconds,
-            float rain, int color, float splash) {
+    // Keep the expensive weather grid at 20 Hz, but anchor drips to the
+    // interpolated camera every frame, even when the weather snapshot is reused.
+    private static void updateDrips() {
+        dripCount = 0;
+        Minecraft mc = Minecraft.getInstance();
+        if (!weatherRainWasActive || ClientWeather.liquid() <= 0.01F || mc.level == null || mc.player == null) return;
+        var look = RTXSettingsConfig.getRainSettings();
+        if (look.densityScale() <= 0 || look.opacity() <= 0) return;
+        var ripple = RTXSettingsConfig.getRainRippleSettings();
+        float splash = ripple.strength() > 0 ? 0.55F * Math.clamp((float)Math.sqrt(ripple.size()), 0.62F, 1.42F) : 0;
+        float brightness = Math.min(1.0F, look.brightness());
+        int color = ARGB.colorFromFloat(Math.min(1.0F,look.opacity()), brightness*0.52F,
+                brightness*0.72F, brightness);
+        buildingDrips = true;
+        try {
+            appendEaveDrips(mc, ClientWeather.liquid(), color, splash);
+        } finally {
+            buildingDrips = false;
+        }
+    }
+
+    private static void appendEaveDrips(Minecraft mc, float rain, int color, float splash) {
+        var view = mc.gameRenderer.mainCamera();
+        var pos = view.position();
+        Quaternionf camera = view.rotation();
+        float eye = (float)pos.y;
         long now = System.nanoTime();
+        float seconds = (now - WEATHER_EPOCH_NS) * 1.0e-9F;
         if (now >= nextEaveScan) {
-            scanEaves(mc, (int)Math.floor(mc.player.getX()), (int)Math.floor(mc.player.getZ()), eye);
+            scanEaves(mc, (int)Math.floor(pos.x), (int)Math.floor(pos.z), eye);
             nextEaveScan = now + 250_000_000L;
         }
         for (int i = 0; i < eaveCount; i++) {
             Eave e = eaves[i];
-            float x = (float)(e.x - mc.player.getX()), z = (float)(e.z - mc.player.getZ());
+            float x = (float)(e.x - pos.x), z = (float)(e.z - pos.z);
             float fade = 1 - smoothstep(36, 64, x*x + z*z);
-            if (fade <= 0 || unitFromSeed(hashWeatherSeed(e.seed ^ 17)) > rain) continue;
-            float period = 0.77F + 0.84F * unitFromSeed(hashWeatherSeed(e.seed ^ 31));
-            float age = fract(seconds / period + unitFromSeed(hashWeatherSeed(e.seed ^ 43))) * period;
-            float size = 0.048F * fade;
-            float bead = size * smoothstep(0, 0.38F, age);
-            if (bead > 0.006F)
-                appendWeatherQuad(x, e.lip-eye-bead*0.55F, z, bead, 0, 0.25F, 0.5F, 0.625F,
-                        camera.x, camera.y, camera.z, camera.w, color, RT_SNOW_MARKER);
+            if (fade <= 0 || rain <= 0.01F || unitFromSeed(hashWeatherSeed(e.seed ^ 17)) > rain) continue;
+            float period = (0.32F + 0.32F * unitFromSeed(hashWeatherSeed(e.seed ^ 31)))
+                    * (1.0F + 0.65F * (1.0F - rain));
+            float cycle = seconds / period + unitFromSeed(hashWeatherSeed(e.seed ^ 43));
+            float age = fract(cycle) * period;
+            float size = (0.018F + 0.009F * unitFromSeed(hashWeatherSeed(e.seed ^ 53))) * fade;
+            float phase = age / period;
+            float bead = size * (float)Math.sqrt(smoothstep(0.05F, 1.0F, phase));
+            float neck = smoothstep(0.82F, 1.0F, phase);
+            if (bead > 0.002F) {
+                float center = e.lip-eye-bead*(0.42F + 0.55F*neck);
+                appendWaterDrop(camera, x, center, z, bead, color, 2);
+                if (neck > 0.15F)
+                    appendWaterDrop(camera, x, e.lip-eye-bead*0.26F, z,
+                            bead*(0.50F-0.19F*neck), color, 1);
+            }
             // A previous drop may still be falling as the next bead forms.
-            for (int j = 0; j < 3; j++, age += period) {
-                float y = e.lip - 0.035F - 4.905F*age*age;
+            for (int j = 0; j < 7; j++, age += period) {
+                float release = e.lip - size*0.97F;
+                float y = release - 4.905F*age*age;
                 if (y <= e.floor) {
-                    float since = age - (float)Math.sqrt((e.lip - 0.035F - e.floor)/4.905F);
+                    float since = age - (float)Math.sqrt((release - e.floor)/4.905F);
                     if (splash > 0 && since < 0.28F)
                         appendRainImpact(camera, x, e.floor-eye, z, since, e.seed, splash*fade, color);
                     break;
                 }
                 if (y < eye - 8) break;
-                appendWeatherQuad(x, y-eye, z, size, 0, 0.25F, 0.5F, 0.625F,
-                        camera.x, camera.y, camera.z, camera.w, color, RT_SNOW_MARKER);
+                // Key the pour to this release, including when the next bead has started.
+                int event = hashWeatherSeed(e.seed ^ (((int)cycle - j) * 0x7feb352d));
+                boolean pour = unitFromSeed(event) < 0.28F * rain;
+                if (pour) {
+                    float duration = Math.min(0.85F * period,
+                            0.23F + 0.12F * unitFromSeed(hashWeatherSeed(event ^ 71)));
+                    appendEaveStream(camera, x, e.lip-eye, z, y-eye, age, duration, size, color);
+                }
+                appendWaterDrop(camera, x, y-eye, z, size, color,
+                        age < 0.055F || (pour && age < 0.45F) ? 2 : 0);
             }
+        }
+    }
+
+    // A short pour initially hangs from the lip. After release the tail falls
+    // behind its tip, thins and separates into smaller droplets.
+    private static void appendEaveStream(Quaternionf camera, float x, float lip, float z,
+                                         float tip, float age, float duration, float size, int color) {
+        float detached = Math.max(0.0F, age - duration);
+        if (detached >= 0.24F || size < 0.003F) return;
+        float tail = lip - 4.905F * detached * detached;
+        float length = tail - tip;
+        if (length <= size) return;
+        float split = smoothstep(0.04F, 0.20F, detached);
+        float width = size * (1.0F - split);
+        if (width > 0.002F && dripCount < dripQuads.length) {
+            appendWaterDrop(camera, x, (tail + tip) * 0.5F, z, width, color, 3);
+            dripQuads[dripCount - 1].streamHalfHeight = length * 0.5F;
+        }
+        float fragment = size * 0.75F * split * (1.0F - smoothstep(0.19F, 0.24F, detached));
+        if (fragment > 0.003F) {
+            appendWaterDrop(camera, x, tail, z, fragment, color, 2);
+            float middleAge = detached + duration * 0.54F;
+            appendWaterDrop(camera, x, lip - 4.905F * middleAge * middleAge, z, fragment, color, 0);
         }
     }
 
     private static void buildRtWeather() {
         Minecraft minecraft = Minecraft.getInstance();
-        if (minecraft.level == null || minecraft.player == null || !minecraft.level.isRaining()) {
+        if (minecraft.level == null || minecraft.player == null) {
             return;
         }
 
-        float rain = minecraft.level.getRainLevel(1.0F);
+        float rain = ClientWeather.current().total();
         if (rain <= 0.01F) {
             return;
         }
@@ -747,7 +831,7 @@ public final class ParticleRtCapture {
         RTXSettingsConfig.RainSettings rainLook = RTXSettingsConfig.getRainSettings();
         final float rainScale = rainLook.streakLength() * 0.5F;
         weatherRainHalfWidth = rainHalfWidthBlocks(rainLook);
-        final RainStyle style = rainStyle(rainLook, rain, minecraft.level.getThunderLevel(1.0F), seconds);
+        final RainStyle style = rainStyle(rainLook, rain, ClientWeather.current().thunder(), seconds);
         RTXSettingsConfig.SnowSettings snowLook = RTXSettingsConfig.getSnowSettings();
         int snowCellCount = Math.min(
                 (int)((64.0F + rain * 192.0F)
@@ -782,9 +866,6 @@ public final class ParticleRtCapture {
                 Math.min(1.0F, rainBrightness));
 
 
-        if (dropCount > 0) appendEaveDrips(minecraft, cameraRotation, eyeY, seconds, rain,
-                splashColor, ripple.strength() > 0 ? splashSize : 0);
-
         for (int cell = 0; cell < MAX_RT_RAIN_DROPS; ++cell) {
             int gridX = cell % WEATHER_GRID_SIZE;
             int gridZ = cell / WEATHER_GRID_SIZE;
@@ -808,7 +889,7 @@ public final class ParticleRtCapture {
             int columnTop = minecraft.level.getHeight(
                     Heightmap.Types.MOTION_BLOCKING, blockX, blockZ);
             Biome.Precipitation precipitation =
-                    minecraft.level.getPrecipitationAt(weatherProbe.set(blockX, (int)eyeY, blockZ));
+                    ClientWeather.precipitationAt(minecraft.level, weatherProbe.set(blockX, (int)eyeY, blockZ));
             if (precipitation == Biome.Precipitation.NONE) {
                 continue;
             }
@@ -856,7 +937,14 @@ public final class ParticleRtCapture {
             if (nearFade <= 0.02F) {
                 continue;
             }
+            // The crossed quads extend by +/- scale. Clip the lower endpoint
+            // at the same height as the splash, including on transparent roofs.
             float streakScale = rainScale * nearFade;
+            float trim = 0.5F * Math.max(0.0F, streakScale - (eyeY + y - columnTop));
+            streakScale -= trim;
+            y += trim;
+            x += style.tiltX() * trim;
+            z += style.tiltZ() * trim;
             int variant = hashWeatherSeed(seed ^ 0x51ed270b) & 15;
             float u0 = (variant & 3) * 0.25F;
             float v0 = (variant >>> 2) * 0.125F;
@@ -955,10 +1043,18 @@ public final class ParticleRtCapture {
             float u0, float u1, float v0, float v1,
             float xRot, float yRot, float zRot, float wRot, int color, int marker,
             float windX, float windZ) {
-        if (weatherQuadCount >= MAX_RT_WEATHER_QUADS) {
-            return;
+        Quad quad;
+        if (buildingDrips) {
+            if (dripCount >= dripQuads.length) return;
+            quad = dripQuads[dripCount++];
+        } else {
+            if (weatherQuadCount >= MAX_RT_WEATHER_QUADS) return;
+            quad = weatherQuads[weatherQuadCount++];
         }
-        Quad quad = weatherQuads[weatherQuadCount++];
+        if (marker != RT_DROP_MARKER) {
+            v0 *= WEATHER_V_SCALE;
+            v1 *= WEATHER_V_SCALE;
+        }
         quad.set(
                 x * x + y * y + z * z,
                 1,
@@ -995,6 +1091,11 @@ public final class ParticleRtCapture {
 
     private static Vector3f vertex(
             Quad q, Quaternionf rotation, float nx, float ny, Vector3f output) {
+        if (q.streamHalfHeight > 0.0F) {
+            // World vertical even when the player looks up at the roof.
+            float side = nx * q.scale / (float)Math.sqrt(Math.max(1.0e-8F, q.x*q.x + q.z*q.z));
+            return output.set(q.x - side*q.z, q.y + ny*q.streamHalfHeight, q.z + side*q.x);
+        }
         return output.set(nx, ny, 0.0F).rotate(rotation).mul(q.scale).add(q.x, q.y, q.z);
     }
 
@@ -1164,6 +1265,47 @@ public final class ParticleRtCapture {
         }
     }
 
+    private static NativeImage weatherAtlasWithDrops(NativeImage source) {
+        int w = source.getWidth(), h = source.getHeight(), side = h / 32;
+        NativeImage atlas = new NativeImage(NativeImage.Format.RGBA, w, h + side, true);
+        MemoryUtil.memCopy(source.getPointer(), atlas.getPointer(), 4L * w * h);
+        // Round drop, neck, pendant bead and a stream with a narrow highlight.
+        for (int tile = 0; tile < 4; tile++) {
+            for (int y = 0; y < side; y++) {
+                float py = (y + 0.5F) * 2 / side - 1;
+                float radius = switch (tile) {
+                    case 0 -> 0.57F;
+                    case 1 -> 0.27F + 0.19F*py*py;
+                    default -> 0.32F + 0.26F*smoothstep(-0.7F,0.29F,py);
+                };
+                float dy = py / (tile == 0 ? 0.60F : 0.89F);
+                for (int x = 0; x < side; x++) {
+                    if (tile == 3) {
+                        float u = (x + 0.5F) * 2 / side - 1;
+                        float edge = u / (0.48F - 0.11F * py + 0.05F * (float)Math.sin(8 * py));
+                        float shine = 1 - smoothstep(0.08F, 0.48F, Math.abs(edge + 0.38F));
+                        float alpha = (1 - smoothstep(0.78F, 1.0F, Math.abs(edge)))
+                                * (0.42F + 0.58F * shine);
+                        atlas.setPixel(tile*side+x, h+y, ARGB.colorFromFloat(alpha,
+                                0.64F + 0.36F*shine, 0.82F + 0.18F*shine, 1.0F));
+                        continue;
+                    }
+                    float dx = ((x + 0.5F) * 2 / side - 1) / radius;
+                    float r2 = dx*dx + dy*dy;
+                    float rim = smoothstep(0.57F,0.86F,r2)
+                            * (0.22F+0.70F*smoothstep(-0.4F,0.9F,dy-0.45F*dx));
+                    float glint = 1 - smoothstep(0.012F, 0.105F,
+                            (dx+0.38F)*(dx+0.38F) + 0.55F*(dy+0.38F)*(dy+0.38F));
+                    float alpha = (1 - smoothstep(0.84F, 1.0F, r2))
+                            * Math.max(glint, tile == 1 ? 0.48F : rim);
+                    atlas.setPixel(tile*side+x, h+y, ARGB.colorFromFloat(alpha,
+                            0.72F + 0.28F*glint, 0.90F + 0.10F*glint, 1.0F));
+                }
+            }
+        }
+        return atlas;
+    }
+
     /**
      * Uploads one of this mod's own textures straight off its class loader.
      *
@@ -1183,10 +1325,14 @@ public final class ParticleRtCapture {
      *         read; callers latch their own "attempted" flag so a failure is not
      *         retried every frame.
      */
+
     private static OwnTexture loadOwnTexture(
             String resourcePath, String logTag, String textureLabel) {
         long start = System.nanoTime();
-        try (NativeImage image = takeWorldImage(resourcePath, logTag)) {
+        try (NativeImage source = takeWorldImage(resourcePath, logTag);
+             NativeImage extended = source != null && RAIN_STREAK_RESOURCE_PATH.equals(resourcePath)
+                     ? weatherAtlasWithDrops(source) : null) {
+            NativeImage image = extended != null ? extended : source;
             if (image == null) return null;
             long ready = System.nanoTime();
             GpuDevice device = RenderSystem.getDevice();
@@ -1396,6 +1542,7 @@ public final class ParticleRtCapture {
         private int color;
         private int emissionMarker;
         private float windX, windZ;
+        private float streamHalfHeight;
         private float dx, dy, dz;
 
         private void set(double distanceSq, int atlasSlot,
@@ -1419,6 +1566,7 @@ public final class ParticleRtCapture {
             this.emissionMarker = emissionMarker;
             this.windX = 0.0F;
             this.windZ = 0.0F;
+            this.streamHalfHeight = 0.0F;
         }
     }
 }

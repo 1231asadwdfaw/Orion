@@ -206,7 +206,7 @@ vec3 evaluateDirectSunLightingInMedium(
     vec3 diffuseTerm =
         bsdf.kD *
         effHitAlbedo *
-        BSDF_SUN_DIFFUSE_SCALE *
+        BSDF_SUN_DIFFUSE_SCALE * sunDiffuseStrength() *
         evaluateBurleyDiffuseAngular(
             N,
             V,
@@ -330,7 +330,7 @@ vec3 evaluateDirectSunLightingDiffuseInMedium(
     float diffuseScale =
         metallic < 0.5 ? 0.96 : 0.25;
 
-    return sunLightColor * (hitAlbedo * diffuseScale * BSDF_SUN_DIFFUSE_SCALE * NdotL);
+    return sunLightColor * (hitAlbedo * diffuseScale * BSDF_SUN_DIFFUSE_SCALE * sunDiffuseStrength() * NdotL);
 }
 
 vec3 evaluateDirectSunLightingDiffuse(

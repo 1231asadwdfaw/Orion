@@ -195,11 +195,11 @@ void main()
         const vec3 lightDirection =
             sunIsDirectLight ? lightDir0 : moonLightDir0;
         const float dayAmount = smoothstep(-0.03, 0.03, sunElevation);
-        const float elevationMagnitude = abs(sunElevation) / 0.81915204429;
+        const float elevationMagnitude = abs(sunElevation) / SOLAR_LATITUDE_COS;
         // 月光能量必须用月亮自己的高度：月亮按月相移动后它与太阳下沉深度
         // 不再互为相反数（旧式 elevationMagnitude 是"太阳下沉深度"）。
         const float moonElevationMagnitude =
-            clamp(moonLightDir0.y / 0.81915204429, 0.0, 1.0);
+            clamp(moonLightDir0.y / SOLAR_LATITUDE_COS, 0.0, 1.0);
         const float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
 
         // 太阳侧用连续版：skyModelSunColor() 在 sun<0 处会提前变月蓝，交接带

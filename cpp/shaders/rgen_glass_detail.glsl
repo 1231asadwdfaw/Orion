@@ -88,7 +88,7 @@ bool glassRainBlocked(vec3 origin, vec3 direction, float reach)
 
 vec3 glassRainSlope(vec3 p, vec3 outward, float dist)
 {
-    float rain = getOverworldRainStrength()*(1.0-clamp(cam.auroraParams.w,0.0,1.0));
+    float rain = cam.surfacePrecipitation.x;
     float scale = rainWallDripSize();
     float range = min(16.0,min(12.0*sqrt(scale),rainWallDripDistance()));
     if(!rainWallEnabled() || rain<=0.01 || dist>=range || abs(outward.y)>0.01 ||
@@ -154,6 +154,62 @@ vec3 glassDetailNormal(vec3 p, vec3 n, vec3 ray, int profile, float dist)
     if(axis.y == 0.0) slope += glassRainSlope(p,axis,dist);
 #endif
     return normalize(n+slope*smoothstep(0.08,0.32,-dot(n,ray)));
+}
+
+// Shade the decorative cube without introducing another optical interface.
+// Return pigment density and bubble highlights along the same camera ray.
+vec2 glassGelInterior(vec3 hit, vec3 n, vec3 ray, int profile, float dist)
+{
+    bool honey = profile == 4;
+    vec3 cell = floor(hit - n * 0.01);
+    vec3 p = hit - cell - 0.5;
+    float halfSize = honey ? 7.0/16.0 : 5.0/16.0;
+    vec3 dir = mix(vec3(-1.0),vec3(1.0),greaterThanEqual(ray,vec3(0)));
+    vec3 inv = 1.0/max(abs(ray),vec3(1e-5));
+    vec3 nearT = (-halfSize - dir*p)*inv;
+    vec3 farT = (halfSize - dir*p)*inv;
+    float enter = max(0.0,max(nearT.x,max(nearT.y,nearT.z)));
+    float leave = min(farT.x,min(farT.y,farT.z));
+    float chord = max(0.0,leave-enter);
+    if(chord <= 0.0) return vec2(0);
+
+    // Soften grazing silhouettes, including the parallel-ray limit.
+    vec3 mid = abs(p + ray*(enter+0.5*chord));
+    float edge = halfSize - max(mid.x,max(mid.y,mid.z));
+    float aa = 0.009 + 0.003*dist;
+    float coverage = smoothstep(0.0,aa*2.0,edge);
+    vec3 face = abs(p + ray*enter);
+    vec3 w = smoothstep(vec3(halfSize-0.045),vec3(halfSize),face);
+    float top = -dir.y*w.y/max(dot(w,vec3(1)),0.001);
+    float density = (1.0-exp(-2.6*chord))*(honey ? 0.27 : 0.42);
+    float light = density*(0.62+0.32*top);
+
+    // One small inclusion per octant. Project onto the ray so the bubbles
+    // keep their depth as the eye moves across the block's edges.
+    if(dist < 10.0)
+    {
+        vec2 seed = cell.xy + cell.z*vec2(17,39);
+        vec3 scale = vec3(1.0,honey ? 0.72 : 1.0,1.0);
+        vec3 axis = normalize(ray*scale);
+        float bubbles = 0.0;
+        for(int i=0;i<8;++i)
+        {
+            vec2 k = seed + vec2(3.7,9.3)*float(i+1);
+            vec3 octant = vec3(ivec3(i,i>>1,i>>2)&1);
+            vec3 jitter = vec3(rainPuddleHash(k),rainPuddleHash(k+5.3),rainPuddleHash(k-9.1));
+            vec3 center = (octant-0.5+(jitter-0.5)*0.58)*halfSize;
+            vec3 v = (p-center)*scale;
+            vec3 radial = v-axis*dot(v,axis);
+            float radius = 0.018+0.026*rainPuddleHash(k+73.2);
+            float r = length(radial);
+            float mask = 1.0-smoothstep(radius-aa,radius+aa,r);
+            bubbles += mask*(0.08+0.30*smoothstep(-radius,radius,radial.y));
+        }
+        bubbles *= 1.0-smoothstep(4.0,10.0,dist);
+        light += bubbles;
+        density += 0.45*bubbles;
+    }
+    return vec2(min(density,0.75),light)*coverage*(1.0-smoothstep(12.0,24.0,dist));
 }
 
 // Anchored solid inclusions, sampled on a shallow plane inside the first body.

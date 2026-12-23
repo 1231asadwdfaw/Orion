@@ -149,9 +149,11 @@ vec3 sssSunEval(vec3 hitPos,vec3 shadingN,vec3 geomN,vec3 eyeDir,vec3 sunDir,
     float skinW=sssSkinWeight(glassAlpha,parallaxTravel);
     uint word=(skinW>0.01)?0u:vliReadSourceVoxel(ivec3(floor(hitPos-gn*0.004)));
     uint id=(skinW>0.01)?9u:sssClass(word);
-    float labW=smoothstep(0.02,0.18,lab);
-    if(id==0u && labW<=0.0) return vec3(0);
-    if(id==0u) id=10u;
+    // LabPBR B describes scattering strength, not the shape or thickness of
+    // the medium. A slab and a full block can share exactly the same texel.
+    const bool surfaceOnly = id == 0u;
+    if(surfaceOnly && lab<=0.02) return vec3(0);
+    if(surfaceOnly) id=10u;
     float strength=sssStrength(id,skinW,lab);
     if(strength<=1e-4) return vec3(0);
     vec3 faceN=((word&3u)==1u && id!=8u && id!=9u)?vptDominantBlockFaceNormal(gn):gn;
@@ -177,7 +179,7 @@ vec3 sssSunEval(vec3 hitPos,vec3 shadingN,vec3 geomN,vec3 eyeDir,vec3 sunDir,
         bool solid=(word&3u)==1u && id!=8u && id!=9u;
         float backAng=1.0-smoothstep(-0.42,0.28,rawNoL);
         if(solid) backAng*=smoothstep(0.0,0.14,-dot(faceN,sssL));
-        if(distFade>0.0 && backAng>0.0)
+        if(!surfaceOnly && distFade>0.0 && backAng>0.0)
         {
             float thickness=0.0;
             bool blocked=false;
@@ -346,9 +348,15 @@ vec3 sssLocal(vec3 direct,vec3 p,vec3 n,vec3 eyeDir,vec3 color,float lab,
     n=normalize(n);
     uint word=(skinW>0.01 || leaf)?0u:vliReadSourceVoxel(ivec3(floor(p-n*0.004)));
     uint id=(skinW>0.01)?9u:(leaf?8u:sssClass(word));
-    float labW=smoothstep(0.02,0.18,lab);
-    if(id==0u && labW<=0.0) return direct;
-    if(id==0u) id=10u;
+    if(id==0u)
+    {
+        // Reuse shadowed irradiance for unclassified LabPBR surfaces.
+        // A guessed exit point can land in the lamp voxel on just one side
+        // of a slab, bypassing visibility and producing a hard diagonal.
+        if(lab<=0.02) return direct;
+        float gain=0.16*sssStrength(10u,0.0,lab)*sssDistanceWeight(dist);
+        return direct + direct*sssChromaTint(10u,color)*gain;
+    }
     bool solid=(word&3u)==1u && id!=8u && id!=9u;
     if(solid) n=vptDominantBlockFaceNormal(n);
     SssLamp second;
