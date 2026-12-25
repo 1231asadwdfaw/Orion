@@ -113,7 +113,7 @@ public final class OrionLodBlockAtlas {
             if (sprite == null || sprite.contents() == null) {
                 continue;
             }
-            final NativeImage img = ((SpriteContentsAccessor) (Object) sprite.contents()).getOriginalImage();
+            final NativeImage img = ((SpriteContentsAccessor) (Object) sprite.contents()).orion$getOriginalImage();
             if (img == null || img.getWidth() <= 0 || img.getHeight() <= 0 || img.getPointer() == 0L) {
                 continue;
             }

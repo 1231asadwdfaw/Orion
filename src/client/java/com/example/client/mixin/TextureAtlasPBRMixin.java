@@ -915,7 +915,7 @@ public class TextureAtlasPBRMixin {
 
             NativeImage diffuseImg =
                     ((SpriteContentsAccessor) (Object) sprite.contents())
-                            .getOriginalImage();
+                            .orion$getOriginalImage();
 
             int atlasSpriteX =
                     Math.max(

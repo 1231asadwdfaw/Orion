@@ -72,7 +72,7 @@ public final class ItemEquipmentPbr {
                 if ((spec != null || synthetic) && specs == null) specs = new DynamicTexture("Orion specular " + location, w, h, true);
                 NativeImage normalAtlas = normal == null ? null : normals.getPixels();
                 NativeImage specAtlas = spec == null && !synthetic ? null : specs.getPixels();
-                NativeImage diffuse = synthetic ? ((SpriteContentsAccessor) contents).getOriginalImage() : null;
+                NativeImage diffuse = synthetic ? ((SpriteContentsAccessor) contents).orion$getOriginalImage() : null;
                 int dstX = Math.max(0, Math.min(w - 1, Math.round(sprite.getU0() * w)));
                 int dstY = Math.max(0, Math.min(h - 1, Math.round(sprite.getV0() * h)));
                 int width = Math.max(1, Math.min(w - dstX, Math.round((sprite.getU1() - sprite.getU0()) * w)));

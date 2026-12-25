@@ -129,7 +129,7 @@ public class SpriteLoaderMixin {
                 continue;
             }
 
-            final NativeImage orig = ((SpriteContentsAccessor) (Object) sprite).getOriginalImage();
+            final NativeImage orig = ((SpriteContentsAccessor) (Object) sprite).orion$getOriginalImage();
             if (orig == null || orig.format() != NativeImage.Format.RGBA || orig.getWidth() != w || orig.getHeight() != h) {
                 if (updated != null) {
                     updated.add(sprite);

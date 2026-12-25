@@ -3,15 +3,13 @@ package com.example.vulkan;
 import org.lwjgl.vulkan.VK;
 import com.example.client.config.RTXSettingsConfig;
 import net.minecraft.client.Minecraft;
-import net.fabricmc.loader.api.FabricLoader;
-import net.fabricmc.loader.api.ModContainer;
+import com.example.platform.OrionPlatform;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Locale;
-import java.util.stream.Stream;
 
 
 
@@ -1302,79 +1300,91 @@ public final class NativeVulkan {
      * 源目录固定为 `shaders/`，原 `-Drtx.shaderSet=shaders_deferred` 分支一并删除。
      * 找不到 `shaders/` 时仍按原逻辑报错、绝不静默回退。
      */
+    private static boolean contentMatches(
+            OrionPlatform.ResourceSource source,
+            Path target
+    ) throws IOException {
+        if (!Files.isRegularFile(target)) {
+            return false;
+        }
+        final Path srcPath = source.asPathOrNull();
+        if (srcPath != null) {
+            return Files.mismatch(srcPath, target) == -1L;
+        }
+        final byte[] bufA = new byte[8192];
+        final byte[] bufB = new byte[8192];
+        try (java.io.InputStream inA = source.open();
+             java.io.InputStream inB = Files.newInputStream(target)) {
+            if (inA == null) {
+                return false;
+            }
+            while (true) {
+                final int rA = inA.readNBytes(bufA, 0, bufA.length);
+                final int rB = inB.readNBytes(bufB, 0, bufB.length);
+                if (rA != rB) {
+                    return false;
+                }
+                if (rA == 0) {
+                    return true;
+                }
+                if (!java.util.Arrays.equals(bufA, 0, rA, bufB, 0, rB)) {
+                    return false;
+                }
+            }
+        }
+    }
+
     private static void extractBundledShaders(
             Path gameDir
     ) throws IOException {
-
-        final ModContainer mod =
-                FabricLoader
-                        .getInstance()
-                        .getModContainer(MOD_ID)
-                        .orElse(null);
-
-        if (mod == null) {
-            return;
-        }
 
         final Path targetDir =
                 gameDir.resolve("shaders");
 
         final String shaderSet = "shaders";
 
-        int copied = 0;
+        final int[] copied = { 0 };
 
-        boolean foundSet = false;
+        final boolean foundSet =
+                OrionPlatform.visitModDirectory(
+                        MOD_ID,
+                        shaderSet,
+                        (relative, source) -> {
+                            // 2026-12-15: 保留相对路径（shaders/uds/*.bin 等子目录）。
+                            // 原先用 getFileName() 平铺会把 uds/*.bin 解到 shaders/ 根，
+                            // C++ 读取 shaders/dynamic/... 失败 ⇒ DYNAMIC 云天气回退旧 Orion。
+                            final Path target =
+                                    targetDir.resolve(relative);
 
+                            boolean needsCopy = true;
 
-        for (Path root : mod.getRootPaths()) {
+                            if (Files.isRegularFile(target)) {
+                                try {
+                                    needsCopy = !contentMatches(source, target);
+                                } catch (IOException ignored) {
+                                    needsCopy = true;
+                                }
+                            }
 
-            final Path shaderRoot =
-                    root.resolve(shaderSet);
-
-            if (!Files.isDirectory(shaderRoot)) {
-                continue;
-            }
-
-            foundSet = true;
-
-
-            try (Stream<Path> stream = Files.walk(shaderRoot)) {
-
-                for (Path source : stream.filter(Files::isRegularFile).toList()) {
-
-                    // 2026-12-15: 保留相对路径（shaders/uds/*.bin 等子目录）。
-                    // 原先用 getFileName() 平铺会把 uds/*.bin 解到 shaders/ 根，
-                    // C++ 读取 shaders/dynamic/... 失败 ⇒ DYNAMIC 云天气回退旧 Orion。
-                    final Path relative = shaderRoot.relativize(source);
-                    final Path target =
-                            targetDir.resolve(relative.toString());
-
-                    boolean needsCopy = true;
-
-                    if (Files.isRegularFile(target)) {
-                        try {
-                            needsCopy =
-                                    Files.mismatch(source, target) != -1L;
-                        } catch (IOException ignored) {
-                            needsCopy = true;
+                            if (needsCopy) {
+                                final Path parent = target.getParent();
+                                if (parent != null) {
+                                    Files.createDirectories(parent);
+                                }
+                                try (java.io.InputStream in = source.open()) {
+                                    if (in == null) {
+                                        return;
+                                    }
+                                    Files.copy(
+                                            in,
+                                            target,
+                                            StandardCopyOption.REPLACE_EXISTING
+                                    );
+                                }
+                                copied[0]++;
+                            }
                         }
-                    }
-
-                    if (needsCopy) {
-                        final Path parent = target.getParent();
-                        if (parent != null) {
-                            Files.createDirectories(parent);
-                        }
-                        Files.copy(
-                                source,
-                                target,
-                                StandardCopyOption.REPLACE_EXISTING
-                        );
-                        copied++;
-                    }
-                }
-            }
-        }
+                );
 
         if (!foundSet) {
             System.err.println(
@@ -1388,7 +1398,7 @@ public final class NativeVulkan {
         System.out.println(
                 "[RTX] shaders: set=" + shaderSet
                         + " target=" + targetDir
-                        + " copied=" + copied
+                        + " copied=" + copied[0]
         );
     }
 
@@ -1397,122 +1407,69 @@ public final class NativeVulkan {
             Path gameDir
     ) throws IOException {
 
-        final ModContainer mod =
-                FabricLoader
-                        .getInstance()
-                        .getModContainer(MOD_ID)
-                        .orElseThrow(
-                                () -> new IOException(
-                                        "Cannot find Fabric mod container: "
-                                                + MOD_ID
-                                )
-                        );
+        final int[] bundledDllCount = { 0 };
 
+        OrionPlatform.visitModDirectory(
+                MOD_ID,
+                NATIVE_RESOURCE_DIR,
+                (relative, source) -> {
+                    if (!relative.toLowerCase(Locale.ROOT).endsWith(".dll")) {
+                        return;
+                    }
 
-        int bundledDllCount = 0;
-
-
-        for (Path root : mod.getRootPaths()) {
-
-            final Path nativeRoot =
-                    root.resolve(
-                            NATIVE_RESOURCE_DIR
-                    );
-
-
-            if (!Files.isDirectory(nativeRoot)) {
-                continue;
-            }
-
-
-            try (Stream<Path> stream =
-                         Files.walk(nativeRoot)) {
-
-                final java.util.List<Path> dlls =
-                        stream
-                                .filter(Files::isRegularFile)
-                                .filter(
-                                        path ->
-                                                path
-                                                        .getFileName()
-                                                        .toString()
-                                                        .toLowerCase(Locale.ROOT)
-                                                        .endsWith(".dll")
-                                )
-                                .toList();
-
-
-                for (Path source : dlls) {
+                    final int slash = relative.lastIndexOf('/');
+                    final String fileName = slash >= 0 ? relative.substring(slash + 1) : relative;
 
                     final Path target =
-                            gameDir.resolve(
-                                    source
-                                            .getFileName()
-                                            .toString()
-                            );
+                            gameDir.resolve(fileName);
 
-
-                    boolean needsCopy =
-                            true;
-
+                    boolean needsCopy = true;
 
                     if (Files.isRegularFile(target)) {
-
                         try {
-                            needsCopy =
-                                    Files.size(source) !=
-                                            Files.size(target) ||
-                                    Files.mismatch(
-                                            source,
-                                            target
-                                    ) != -1L;
-
+                            needsCopy = !contentMatches(source, target);
                         } catch (IOException ignored) {
                             needsCopy = true;
                         }
                     }
 
-
                     if (needsCopy) {
-
-                        Files.copy(
-                                source,
-                                target,
-                                StandardCopyOption.REPLACE_EXISTING
-                        );
-
+                        try (java.io.InputStream in = source.open()) {
+                            if (in == null) {
+                                throw new IOException("Cannot open bundled native: " + relative);
+                            }
+                            Files.copy(
+                                    in,
+                                    target,
+                                    StandardCopyOption.REPLACE_EXISTING
+                            );
+                        }
 
                         System.out.println(
                                 "[NativeVulkan] Extracted native: "
                                         + target
                         );
-
                     } else {
-
                         System.out.println(
                                 "[NativeVulkan] Native already current: "
                                         + target
                         );
                     }
 
-
-                    ++bundledDllCount;
+                    ++bundledDllCount[0];
                 }
-            }
-        }
+        );
 
-
-        if (bundledDllCount == 0) {
+        if (bundledDllCount[0] == 0) {
             throw new IOException(
                     "No bundled DLL files found under "
                             + NATIVE_RESOURCE_DIR
             );
         }
 
-
         System.out.println(
                 "[NativeVulkan] Bundled native DLL count="
-                        + bundledDllCount
+                        + bundledDllCount[0]
         );
     }
 
@@ -1564,8 +1521,7 @@ public final class NativeVulkan {
     static {
         try {
             final Path gameDir =
-                    FabricLoader
-                            .getInstance()
+                    OrionPlatform
                             .getGameDir()
                             .toAbsolutePath()
                             .normalize();

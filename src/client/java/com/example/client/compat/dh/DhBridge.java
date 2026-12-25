@@ -1,7 +1,7 @@
 package com.example.client.compat.dh;
 
 import com.example.client.compat.FarFieldGate;
-import net.fabricmc.loader.api.FabricLoader;
+import com.example.platform.OrionPlatform;
 import net.minecraft.client.Minecraft;
 
 /**
@@ -25,7 +25,7 @@ public final class DhBridge {
 
     private static final int MIN_API_MAJOR = 7;
 
-    private static final boolean MOD_PRESENT = FabricLoader.getInstance().isModLoaded(MOD_ID);
+    private static final boolean MOD_PRESENT = OrionPlatform.isModLoaded(MOD_ID);
 
     private static boolean installed;
     private static boolean supported;

@@ -1,0 +1,147 @@
+plugins {
+	id 'java-library'
+	id 'net.neoforged.moddev'
+}
+
+def rootProps = new java.util.Properties()
+file('../gradle.properties').withInputStream { rootProps.load(it) }
+
+def sharedMinecraftVersion = rootProps.getProperty('minecraft_version')
+def sharedModVersion = rootProps.getProperty('mod_version')
+def sharedMavenGroup = rootProps.getProperty('maven_group')
+def sharedLoaderVersion = rootProps.getProperty('loader_version')
+def sharedNeoForgeVersion = rootProps.getProperty('neoforge_version')
+
+version = sharedModVersion
+group = sharedMavenGroup
+
+repositories {
+	maven {
+		name = 'Fabric'
+		url = 'https://maven.fabricmc.net/'
+	}
+	mavenCentral()
+}
+
+sourceSets {
+	main {
+		java {
+			srcDirs = ['../src/main/java', '../src/client/java']
+		}
+		resources {
+			srcDirs = ['../src/main/resources', '../src/client/resources']
+		}
+	}
+}
+
+neoForge {
+	version = sharedNeoForgeVersion
+
+	runs {
+		client {
+			client()
+			jvmArguments.addAll(
+				"-Drtx.diag.sectionPalette=${project.findProperty('rtxDiagPalette') ?: 'false'}",
+				"-Drtx.sectionFastFill=${project.findProperty('rtxSectionFastFill') ?: 'false'}",
+				"-Dorion.handRt=${project.findProperty('handRt') ?: '1'}",
+				"-Dorion.campath.play=${project.findProperty('campathPlay') ?: ''}",
+				"-Dorion.campath.record=${project.findProperty('campathRecord') ?: ''}",
+				"-Dorion.campath.record.frames=${project.findProperty('campathRecordFrames') ?: '0'}",
+				"-Dorion.campath.fixedStepHz=${project.findProperty('campathHz') ?: '0'}"
+			)
+			if (project.findProperty('rtxNmt') == 'true') {
+				jvmArgument '-XX:NativeMemoryTracking=summary'
+			}
+			def clientXmx = project.hasProperty('xmx') ? project.property('xmx').toString() : '4G'
+			def clientXms = project.hasProperty('xms') ? project.property('xms').toString() : clientXmx
+			jvmArguments.addAll(
+				"-Xms${clientXms}",
+				"-Xmx${clientXmx}",
+				'-XX:+UseG1GC',
+				'-XX:+UnlockExperimentalVMOptions',
+				'-XX:G1HeapRegionSize=16M',
+				'-XX:MaxGCPauseMillis=12',
+				'-XX:G1NewSizePercent=15',
+				'-XX:G1MaxNewSizePercent=30',
+				'-XX:G1ReservePercent=20',
+				'-XX:InitiatingHeapOccupancyPercent=35',
+				'-XX:+AlwaysPreTouch',
+				'-Xlog:gc=info:file=logs/gc.log:time,level,tags:filecount=2,filesize=5M'
+			)
+			if (project.hasProperty('quickPlay')) {
+				programArguments.addAll('--quickPlaySingleplayer', project.property('quickPlay').toString())
+			}
+		}
+	}
+
+	mods {
+		"orion" {
+			sourceSet sourceSets.main
+		}
+	}
+}
+
+dependencies {
+	// Fabric Loader compile-only so shared dual-loader sources (ExampleMod*, FabricPlatformBackend)
+	// compile cleanly in the NeoForge verification project without bundling Fabric at runtime.
+	compileOnly("net.fabricmc:fabric-loader:${sharedLoaderVersion}") {
+		transitive = false
+	}
+
+	// Distant Horizons API & Core (compileOnly, identical to root build.gradle)
+	compileOnly files('../libs/DistantHorizonsApi-7.2.0.jar')
+	def dhCoreJar = fileTree(dir: '../run/mods', include: ['DistantHorizons-*.jar']).files
+	if (dhCoreJar.isEmpty()) {
+		dhCoreJar = fileTree(dir: '../cpp/shaders', include: ['DistantHorizons-*.jar']).files
+	}
+	compileOnly files(dhCoreJar)
+}
+
+java {
+	sourceCompatibility = JavaVersion.VERSION_25
+	targetCompatibility = JavaVersion.VERSION_25
+}
+
+tasks.withType(JavaCompile).configureEach {
+	options.release = 25
+	options.encoding = 'UTF-8'
+}
+
+processResources {
+	def modVer = project.version.toString()
+	// FML 12 ModInfo.VALID_VERSION requires ^\d+.* (e.g. alpha-0.69 -> 0.69-alpha).
+	def neoforgeModVersion = modVer.replaceFirst(/^([A-Za-z]+)-(\d+.*)$/, '$2-$1')
+	if (!(neoforgeModVersion ==~ /^\d+.*/)) {
+		neoforgeModVersion = "0.0.0-${neoforgeModVersion}"
+	}
+	inputs.property 'version', modVer
+	inputs.property 'neoforge_version', neoforgeModVersion
+
+	filesMatching('fabric.mod.json') {
+		expand 'version': modVer
+	}
+	filesMatching('META-INF/neoforge.mods.toml') {
+		expand 'version': modVer, 'neoforge_version': neoforgeModVersion
+	}
+
+	exclude '**/*.bak_*'
+	exclude 'rtx_backend.dll'
+}
+
+jar {
+	def projectName = 'orion'
+	archiveBaseName = 'orion-neoforge'
+	inputs.property 'projectName', projectName
+
+	exclude '**/*.bak_*'
+	exclude 'rtx_backend.dll'
+
+	from('../LICENSE') {
+		rename { "${it}_${projectName}" }
+	}
+	from('../THIRD_PARTY_NOTICES.md')
+	from('../SOURCE_GAPS.md')
+	from('../licenses') {
+		into 'licenses'
+	}
+}
