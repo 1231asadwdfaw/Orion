@@ -1,0 +1,47 @@
+modLoader = "javafml"
+loaderVersion = "[3,)"
+license = "MIT"
+issueTrackerURL = "https://github.com/1231asadwdfaw/Orion/issues"
+
+[[mods]]
+modId = "orion"
+version = "${neoforge_version}"
+displayName = "Orion"
+authors = "yani-neko7"
+displayURL = "https://github.com/1231asadwdfaw/Orion"
+iconFile = "assets/orion/icon.png"
+logoFile = "assets/orion/icon.png"
+description = '''Orion RT — real-time path traced renderer for Minecraft (${version}).'''
+
+[[mixins]]
+config = "orion.mixins.json"
+
+[[mixins]]
+config = "orion.client.mixins.json"
+
+[[mixins]]
+config = "orion.dh.mixins.json"
+
+[[mixins]]
+config = "orion.neoforge.mixins.json"
+
+[[dependencies.orion]]
+modId = "neoforge"
+type = "required"
+versionRange = "[26.3.0,)"
+ordering = "NONE"
+side = "CLIENT"
+
+[[dependencies.orion]]
+modId = "minecraft"
+type = "required"
+versionRange = "[26.3,26.4)"
+ordering = "NONE"
+side = "CLIENT"
+
+[[dependencies.orion]]
+modId = "distanthorizons"
+type = "optional"
+versionRange = "[3.3.0,)"
+ordering = "NONE"
+side = "CLIENT"

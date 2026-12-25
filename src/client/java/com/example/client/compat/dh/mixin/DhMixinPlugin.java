@@ -1,6 +1,6 @@
 package com.example.client.compat.dh.mixin;
 
-import net.fabricmc.loader.api.FabricLoader;
+import com.example.platform.OrionPlatform;
 import org.objectweb.asm.tree.ClassNode;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
@@ -25,7 +25,7 @@ public final class DhMixinPlugin implements IMixinConfigPlugin {
     private static final String DH_MOD_ID = "distanthorizons";
 
     private static boolean present() {
-        return FabricLoader.getInstance().isModLoaded(DH_MOD_ID);
+        return OrionPlatform.isModLoaded(DH_MOD_ID);
     }
 
     @Override

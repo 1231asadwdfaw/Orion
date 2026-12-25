@@ -1,7 +1,7 @@
 package com.example.client.compat;
 
 import com.example.client.mixin.GameRendererCameraAccessor;
-import net.fabricmc.loader.api.FabricLoader;
+import com.example.platform.OrionPlatform;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.phys.Vec3;
 
@@ -19,7 +19,7 @@ import java.util.List;
  * with a normal Voxy build that does not implement the provider.</p>
  */
 public final class VoxyCompat {
-    private static final Api API = FabricLoader.getInstance().isModLoaded("voxy") ? Api.create() : null;
+    private static final Api API = OrionPlatform.isModLoaded("voxy") ? Api.create() : null;
     private static volatile List<LodMesh> snapshot = List.of();
     private static volatile long revision;
     private static long diagnosticTicks;

@@ -8,5 +8,5 @@ import org.spongepowered.asm.mixin.gen.Accessor;
 @Mixin(SpriteContents.class)
 public interface SpriteContentsAccessor {
     @Accessor("originalImage")
-    NativeImage getOriginalImage();
+    NativeImage orion$getOriginalImage();
 }
