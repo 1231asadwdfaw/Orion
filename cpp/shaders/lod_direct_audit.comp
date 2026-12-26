@@ -1,0 +1,359 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef LOD_DIRECT_CAPTURE
+#extension GL_EXT_buffer_reference : require
+#else
+#extension GL_EXT_ray_query : require
+#endif
+
+#include "lod_factor_probe.glsl"
+// 128x64 independent stratified candidates. Both passes use identical pixels.
+// No GI validity test or sparse remapping before the direct-light census.
+layout(local_size_x=64) in;
+const vec3 Y = vec3(0.2126,0.7152,0.0722);
+float luma(vec3 rgb) { return dot(max(rgb,vec3(0.0)),Y); }
+bool badRGB(vec3 rgb) { return any(isnan(rgb)) || any(isinf(rgb)); }
+
+#ifdef LOD_DIRECT_CAPTURE
+// K2-I compose reuses these two solar buffers for final NRD colors.
+layout(set=0,binding=107,rgba16f) uniform readonly image2D solarDiffuse;
+layout(set=0,binding=108,rgba16f) uniform readonly image2D solarSpecular;
+layout(set=0,binding=89,rgba16f) uniform readonly image2D preDirect;
+layout(buffer_reference, std430, buffer_reference_align=16) writeonly buffer Snapshot {
+    uvec4 samples[8192];
+    uint tags[];
+};
+layout(push_constant) uniform Capture {
+    uint width, height, frameSeed, flags;
+    Snapshot dst;
+} pc;
+#else
+layout(set=0,binding=0) uniform CameraProperties {
+    #include "camera_ubo.glsl"
+} cam;
+layout(set=0,binding=2,r32f) uniform readonly image2D depthImage;
+layout(set=0,binding=3,rgba16f) uniform readonly image2D albedoImage;
+layout(set=0,binding=4,rgba16f) uniform readonly image2D normalImage;
+layout(set=0,binding=8) uniform sampler2D skyScatteringTex;
+layout(set=0,binding=9) uniform sampler2D skyTransmittanceTex;
+layout(set=0,binding=11) uniform sampler2D sunShadowMapFar;
+layout(set=0,binding=12,std430) readonly buffer Weights { float w[]; } nnWeights;
+layout(set=0,binding=17,rgba16f) uniform readonly image2D giImage;
+layout(set=0,binding=18,rgba16f) uniform readonly image2D directImage;
+struct Landing { vec4 a; uvec4 b; vec4 c; vec4 d; };
+layout(set=0,binding=19,std430) readonly buffer LandingBuffer { Landing records[]; };
+layout(set=0,binding=20,r8ui) uniform readonly uimage2D sparseMask;
+layout(push_constant) uniform Audit {
+    uint width, height, frameSeed, flags;
+    float jitterX, jitterY, strength, pad;
+} pc;
+#define LOD_NN_NEED_EVAL 1
+#include "lod_neural_common.glsl"
+#define SUN_SHADOW_CONSUMER 1
+#define SUN_SHADOW_NO_NEAR_MAP 1
+#define SUN_SHADOW_FAR_MAP 1
+#include "sun_shadow.glsl"
+
+layout(set=0,binding=24) uniform accelerationStructureEXT nearScene;
+struct DirectCounts {
+    uint total;
+    uint inactive;
+    uint depth;
+    uint landing;
+    uint normal;
+    uint rough;
+    uint albedo;
+    uint surface;
+    uint noSun;
+    uint angle;
+    uint dim;
+    uint bad;
+    uint eligible;
+    uint low;
+    uint high;
+    uint pass;
+    uint giInvalid;
+    uint giLimit;
+    uint kept;
+    uint splitMissing;
+    uint splitBad;
+    uint splitN;
+    uint diffZero;
+    uint specPositive;
+    uint otherPositive;
+    uint diffPass;
+    uint sumPass;
+    uint diffOnly;
+    uint mixedOnly;
+    uint brightSpec;
+    uint brightOther;
+    uint sumDiffQ;
+    uint sumSpecQ;
+    uint sumOtherQ;
+    uint sumFullQ;
+    uint shadowLit;
+    uint shadowDark;
+    uint shadowEdge;
+    uint shadowUnknown;
+    uint litLow;
+    uint darkLow;
+    uint litPass;
+    uint darkPass;
+    uint surfaceMask;
+    uint eligibleMask;
+    uint passMask;
+    uint keptMask;
+    uint litMask;
+    uint zero;
+    uint mixedZero;
+    uint sumRatioQ;
+    uint sumDiffRatioQ;
+    uint diffLow;
+    uint diffHigh;
+    uint preChanged;
+    uint rayClear;
+    uint rayBlocked;
+    uint rayUnresolved;
+    uint clearZero;
+    uint blockedZero;
+    uint clearLow;
+    uint blockedLow;
+    uint clearPass;
+    uint blockedPass;
+    uint causes[120]; // 6 groups x 20 words, see logLodDirectAudit
+
+};
+layout(set=0,binding=15,std430) buffer Probe {
+    layout(offset=274944) DirectCounts counts;
+    layout(offset=275728) uint factors[64];
+    layout(offset=276064) uvec4 snapshot[8192];
+    uint tags[8192];
+    SolarFactors solar[];
+} probe;
+#define INC(field) atomicAdd(probe.counts.field,1u)
+// Match lodSolarTag in rgen_main_body and the two explicit compact culls.
+// 0 = missing/unsupported, 1..31 = all taps blocked (bit mask),
+// 32..41 = stages after visibility or a path without shadow rays.
+uint causeBin(uint code) {
+    if (code==0u || code>41u) return 0u;
+    if (code>=32u) return code-25u;
+    return bitCount(code)==1 ? uint(findLSB(code))+1u : 6u;
+}
+void addCause(uint groupId, uint tag) {
+    uint base = 20u*groupId;
+    uint code = tag & 63u;
+    atomicAdd(probe.counts.causes[base+causeBin(code)],1u);
+    // Supplemental counters overlap the exclusive bins.
+    if ((tag & 64u)!=0u) atomicAdd(probe.counts.causes[base+17u],1u);
+    if (code<32u && bitCount(code)>1) {
+        if ((code & 4u)!=0u) atomicAdd(probe.counts.causes[base+18u],1u);
+        if ((code & 8u)!=0u) atomicAdd(probe.counts.causes[base+19u],1u);
+    }
+}
+
+#define MARK(field) atomicOr(probe.counts.field,tile)
+bool accepted(float value, float refY) {
+    return value > refY*LOD_NN_DIRECT_MIN && value < refY*LOD_NN_DIRECT_MAX;
+}
+// Quantized sums are capped to keep 300-frame window totals within uint32.
+uint q(float x) { return uint(round(clamp(x,0.0,64.0)*128.0)); }
+#endif
+
+#ifndef LOD_DIRECT_CAPTURE
+// Q10, capped at 16. Recovery replaces a single diffuse factor with 1,
+// holding specular, SSS and other contributions fixed. Counts overlap.
+void factor(uint b,uint k,float v,float directY,float full,float refY) {
+    atomicAdd(probe.factors[b+3u+k],uint(round(clamp(v,0.0,16.0)*1024.0)));
+    if(v<0.45) atomicAdd(probe.factors[b+10u+k],1u);
+    if(v>1e-6 && v<1.0 && accepted(full+directY*(1.0/v-1.0),refY))
+        atomicAdd(probe.factors[b+17u+k],1u);
+}
+void auditSolar(uint id,float full,float refY,vec3 alb,float nl,bool low) {
+    SolarFactors f=probe.solar[id];
+    uint b=low?32u:0u;
+    if(f.frame!=pc.frameSeed || pc.width<128u || pc.height<64u) {
+        atomicAdd(probe.factors[b+1u],1u); return;
+    }
+    vec3 sky=f.sunNl.xyz;
+    float base=luma(sky*alb*0.96*nl*cam.skyParams1.x);
+    float normal=f.sunNl.w/nl;
+    vec3 lit=sky*f.diffuseCloud.rgb;
+    float material=luma(lit);
+    float shadow=luma(lit*f.shadowPom.rgb);
+    float preWater=shadow*f.shadowPom.w*f.diffuseCloud.w;
+    float result=luma(f.finalSun*f.diffuseCloud.rgb);
+    float checkSum=base+normal+material+shadow+preWater+result;
+    if(isnan(checkSum)||isinf(checkSum)||min(min(base*normal,material),preWater)<=1e-10) {
+        atomicAdd(probe.factors[b+2u],1u); return;
+    }
+    atomicAdd(probe.factors[b],1u);
+    factor(b,0u,f.diffuseCloud.w,result,full,refY);
+    factor(b,1u,shadow/material,result,full,refY);
+    factor(b,2u,f.shadowPom.w,result,full,refY);
+    factor(b,3u,result/preWater,result,full,refY);
+    factor(b,4u,material/(base*normal),result,full,refY);
+    factor(b,5u,normal,result,full,refY);
+    factor(b,6u,base/refY,result,full,refY);
+    float r=full/refY;
+    atomicAdd(probe.factors[b+24u],uint(round(min(r,16.0)*1024.0)));
+    if(low) {
+        uint bin=r<0.05?0u:r<0.10?1u:r<0.15?2u:r<0.25?3u:r<0.35?4u:5u;
+        atomicAdd(probe.factors[b+25u+bin],1u);
+    }
+}
+#endif
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    ivec2 p = factorPixel(id,pc.frameSeed,ivec2(pc.width,pc.height));
+#ifdef LOD_DIRECT_CAPTURE
+    vec3 d = imageLoad(solarDiffuse,p).rgb;
+    vec4 specSample = imageLoad(solarSpecular,p);
+    vec3 s = specSample.rgb;
+    pc.dst.tags[id] = specSample.a >= 1024.0 && specSample.a < 1152.0
+        ? uint(specSample.a)-1024u : 0u;
+    vec3 m = imageLoad(preDirect,p).rgb;
+    vec3 v = (badRGB(d)||badRGB(s)||badRGB(m)) ? vec3(-1) : vec3(luma(d),luma(s),luma(m));
+    pc.dst.samples[id] = uvec4(floatBitsToUint(v),pc.frameSeed);
+#else
+    uint tile = 1u << (((id & 127u) >> 4u) + (id >> 11u)*8u);
+    INC(total);
+    if ((pc.flags & 64u)!=0u) {
+        uint mask = imageLoad(sparseMask,p/ivec2(4,2)).r;
+        uint bit = uint((p.y & 1)*4+(p.x & 3));
+        if ((mask & (1u << bit))==0u) { INC(inactive); return; }
+    }
+    ivec2 size = ivec2(pc.width,pc.height);
+    float z = imageLoad(depthImage,p).r;
+    float dist = lodNnSceneDistFromDepth(p,size,z);
+    if (!(z>2.5e-5 && dist>=1.5 && dist<=384.0)) { INC(depth); return; }
+    uint slots = uint(clamp(cam.rtSampleParams.x,1.0,4.0)+0.5);
+    if (!(records[(uint(p.y)*pc.width+uint(p.x))*slots].a.x>0.5)) { INC(landing); return; }
+    vec4 nr = imageLoad(normalImage,p);
+    if (badRGB(nr.xyz) || isnan(nr.w) || isinf(nr.w) || dot(nr.xyz,nr.xyz)<=0.25) { INC(normal); return; }
+    if (nr.w<0.45) { INC(rough); return; }
+    vec3 alb = imageLoad(albedoImage,p).rgb;
+    if (badRGB(alb)||luma(alb)<0.04) { INC(albedo); return; }
+    INC(surface); MARK(surfaceMask);
+    vec3 sun = sunDirection();
+    if (abs(cam.weatherParams.z-1.0)>=0.25 || sun.y<=0.03) { INC(noSun); return; }
+    vec3 N = normalize(nr.xyz);
+    float nl = dot(N,sun);
+    if (nl<=0.15) { INC(angle); return; }
+    float refY = luma(alb*0.96*lodNnDirectSunRadiance(skyTransmittanceTex,(pc.flags&2u)!=0u)*nl*cam.skyParams1.x);
+    vec4 direct = imageLoad(directImage,p);
+    if (badRGB(direct.rgb)||isnan(refY)||isinf(refY)) { INC(bad); return; }
+    if (refY<=0.03) { INC(dim); return; }
+    INC(eligible); MARK(eligibleMask);
+    float full = luma(direct.rgb);
+    bool pass = accepted(full,refY);
+    bool low = full<=refY*LOD_NN_DIRECT_MIN;
+    if (full<=1e-5) INC(mixedZero);
+    if (low) INC(low);
+    else if (!pass) INC(high);
+    else { INC(pass); MARK(passMask); }
+
+    vec3 pos = cam.viewInverse[3].xyz + dist*lodNnRayDir(p,size,vec2(pc.jitterX,pc.jitterY));
+    // Solar centre only. Match ordinary secondary rays' mask and bias.
+    // Ignore unconfirmed candidates but keep traversing for opaque proof.
+    vec3 origin = pos + N*0.015 + sun*0.001;
+    bool rayWasClear = false;
+    bool rayWasBlocked = false;
+    if (badRGB(origin) || badRGB(sun)) {
+        INC(rayUnresolved);
+    } else {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq,nearScene,gl_RayFlagsTerminateOnFirstHitEXT,
+            0xcfu,origin,0.02,sun,clamp((320.5-origin.y)/sun.y,0.52,10000.0));
+        bool candidate = false;
+        while (rayQueryProceedEXT(rq)) { candidate = true; }
+        if (rayQueryGetIntersectionTypeEXT(rq,true)!=gl_RayQueryCommittedIntersectionNoneEXT) {
+            rayWasBlocked = true; INC(rayBlocked);
+            if (full<=1e-5) INC(blockedZero);
+            if (low) INC(blockedLow);
+            if (pass) INC(blockedPass);
+        } else if (candidate) {
+            INC(rayUnresolved);
+        } else {
+            rayWasClear = true; INC(rayClear);
+            if (full<=1e-5) INC(clearZero);
+            if (low) INC(clearLow);
+            if (pass) INC(clearPass);
+        }
+    }
+
+    // Far shadow map is an independent proxy, not RT visibility.
+    float vis = -1.0;
+    if ((pc.flags & 8u)!=0u && cam.sunShadowFarParams.w>0.5) {
+        float outside;
+        vec4 params = cam.sunShadowFarParams;
+        float v = sunShadowVisibilityIn(sunShadowMapFar,pos+N*0.45,sun,0,
+            params.x,params.y,params.z,params.z,SUN_SHADOW_FAR_OUTSIDE_VISIBILITY,SUN_SHADOW_BIAS,outside);
+        if (outside==0.0 && !isnan(v) && !isinf(v)) vis = v;
+    }
+    if (vis<0.0) INC(shadowUnknown);
+    else if (vis>0.95) {
+        INC(shadowLit); MARK(litMask);
+        if (low) INC(litLow);
+        if (pass) INC(litPass);
+    } else if (vis<0.05) {
+        INC(shadowDark);
+        if (low) INC(darkLow);
+        if (pass) INC(darkPass);
+    } else INC(shadowEdge);
+
+    bool paired = (pc.flags & 4096u)!=0u && probe.snapshot[id].w==pc.frameSeed;
+    uint tag = paired ? probe.tags[id] : 0u;
+    if((tag&63u)==32u) auditSolar(id,full,refY,alb,nl,low);
+    addCause(0u,tag);
+    if (low) {
+        addCause(1u,tag);
+        if (rayWasClear) addCause(2u,tag);
+        else if (!rayWasBlocked) addCause(3u,tag);
+    }
+    if (full<=1e-5) {
+        addCause(4u,tag);
+        if (rayWasClear) addCause(5u,tag);
+    }
+    if (!paired) INC(splitMissing);
+    else {
+        vec3 src = uintBitsToFloat(probe.snapshot[id].xyz);
+        if (src.x<0.0 || badRGB(src)) INC(splitBad);
+        else {
+            INC(splitN);
+            float diff=src.x, spec=src.y, rest=max(full-diff-spec,0.0);
+            bool pure=accepted(diff,refY);
+            if (diff<=1e-5) INC(diffZero);
+            if (diff<=1e-5 && full<=1e-5) INC(zero);
+            if (spec>1e-5) INC(specPositive);
+            if (rest>1e-5) INC(otherPositive);
+            if (spec>0.1*refY) INC(brightSpec);
+            if (rest>0.1*refY) INC(brightOther);
+            if (pure) INC(diffPass);
+            else if (diff<=refY*LOD_NN_DIRECT_MIN) INC(diffLow);
+            else INC(diffHigh);
+            if (accepted(diff+spec,refY)) INC(sumPass);
+            if (pure && !pass) INC(diffOnly);
+            if (!pure && pass) INC(mixedOnly);
+            if (abs(src.z-full)>max(1e-4,0.001*refY)) INC(preChanged);
+            atomicAdd(probe.counts.sumDiffQ,q(diff));
+            atomicAdd(probe.counts.sumSpecQ,q(spec));
+            atomicAdd(probe.counts.sumOtherQ,q(rest));
+            atomicAdd(probe.counts.sumFullQ,q(full));
+            atomicAdd(probe.counts.sumRatioQ,q(full/refY));
+            atomicAdd(probe.counts.sumDiffRatioQ,q(diff/refY));
+        }
+    }
+    // Measure how much the current GI-dependent path would lose on these pixels.
+    if (!pass) return;
+    if ((pc.flags & 32u)==0u) { INC(giInvalid); return; }
+    vec4 gi = imageLoad(giImage,p);
+    if (gi.a<=0.5 || badRGB(gi.rgb)) { INC(giInvalid); return; }
+    vec3 sky,amb,base;
+    lodNnAnalyticIndirect(N,lodNnLightDir(),skyScatteringTex,(pc.flags&1u)!=0u,sky,amb,base);
+    float ao = !isnan(direct.a)&&!isinf(direct.a)&&direct.a>0.01 ? clamp(direct.a,0.15,1.0) : 1.0;
+    vec3 gt = clamp(max(gi.rgb,vec3(0.0))/max(alb*0.96,vec3(0.05))*1.8*ao+amb*ao,vec3(0),vec3(12));
+    if (!(luma(gt)<=max(luma(base)*3.0+0.06,0.04))) { INC(giLimit); return; }
+    INC(kept); MARK(keptMask);
+#endif
+}
