@@ -7,7 +7,7 @@
 > **本文档口径与代码基线（重要）**
 >
 > - 本 README 由对仓库**实际代码**（剥离注释后的 C++ / Java / GLSL 与构建脚本）逐模块审查后重写，**不以注释、旧 README 或文件名猜测功能是否生效**。所有默认开关数值以 `src/main/resources/rtx-settings.default.json`、Java 配置常量与 C++ 非注释分支为准；所有“默认启用”结论同时核对了**主帧录制调用点、条件编译宏与运行时门控条件**。
-> - **当前本地仓库基线**：远端 `origin/main` 与本地 `HEAD` 同为提交 `db87998`，模组版本 `alpha-0.69`。但**本地工作树存在大量未提交修改和新增未跟踪文件**。因此下文描述的是**本地当前工作树的完整实现**；凡是本地新增、尚未进入 `origin/main` 的内容，均明确标注 **`[本地未提交]`**。远端 `origin/main`（HEAD）在 shader 编译与工程规范上的问题，单列于 [工程现状与已知陷阱](#zh-engineering)。
+> - **当前本地仓库基线**：本地 `HEAD` 与远端 `origin/main` 已同步至提交 `dd7d832`（模组版本 `alpha-0.69`；工程审计基线数据采集于 `db87998`，随后 README 提交为 `21e00f2`、缺失依赖补齐提交为 `dd7d832`）。但**本地工作树存在大量未提交修改和新增未跟踪文件**。因此下文描述的是**本地当前工作树的完整实现**；凡是本地新增、尚未进入 `origin/main` 的内容，均明确标注 **`[本地未提交]`**。注意源码版本差异：本地未提交的 `NativeLod.cpp` 是 7 条神经管线的在线训练版本，而远端 `origin/main`（`dd7d832`）已提交的 `NativeLod.cpp` 仍是 3 条神经管线（`train`/`adam`/`infer`）的版本。远端在 shader 编译与工程规范上的问题，单列于 [工程现状与已知陷阱](#zh-engineering)。
 > - 性能实测数据来自项目方在 **RTX 4070 Laptop** 上的既有基准记录（保留原测试口径），并非本次文档重测结果，详见 [性能实测与口径](#zh-perf)。
 
 ---
@@ -60,12 +60,12 @@
 | 水下体积光学（神经 3D LUT） | [§11](#zh-water) | `water_volume_lut.comp`、`water_volume_mlp_common.glsl` | 默认开；32×32×16 3D LUT 由 `evalWaterVolumeMLP4` 求值 |
 | 雨涟漪 / 接地涟漪 | [§11](#zh-water)、[§6](#zh-material) | `rain_impacts.glsl`、`Water.cpp` | 启用，`rainRippleStrength=2.15`、`puddleRippleStrength=6.0` |
 | Hillaire 大气 LUT / 动态天空 | [§12](#zh-sky) | `sky_hillaire_lut.glsl`、`sky_atmosphere.comp`、`Sky.cpp` | 启用；默认 `dynamicSkyCloudMode=1` 走 `skyHilEvaluateLightDynamic` 动态精确分支 |
-| 高层卷云 | [§12](#zh-sky) | `sky_cirrus_sheet.glsl`（本地未跟踪头文件）、`rt_test.rmiss` 等 | 默认开（`cirrusEnabled=True`），独立设置子页 |
+| 高层卷云 | [§12](#zh-sky) | `sky_cirrus_sheet.glsl`（头文件已跟踪，shader 内引用它的改动未提交）、`rt_test.rmiss` 等 | 默认开（`cirrusEnabled=True`），独立设置子页 |
 | 体积雾 Froxel + 地形遮挡 | [§13](#zh-fog) | `fog_froxel_light.comp`、`fog_screen_apply.comp` | 默认开（`fogEnabled=True`），4×4×4 线程组、1/4 下采样、深度 36 层 |
 | 雾神经多次散射 | [§13](#zh-fog)、[§18](#zh-nn) | `fog_neural_mlp_common.glsl`（`evalFogMLP8`） | **默认开**（`fogNeuralMsStrength=1.5`，`nnBlend` 达 1.0） |
 | VolReSTIR 体积光重采样 | [§13](#zh-fog) | `VolRestir.cpp`、`vol_restir*.comp`（6 阶段） | 默认开（`volumetricRestir=1`），与 K2 波次交错执行；有本地光或诊断模式时才激活 |
 | 体积云与云神经链 | [§14](#zh-cloud) | `Clouds.cpp`、`cloud_neural_*.comp`、`volumetric_cloud_*.comp` | **默认关**（`cloudEnabled=False`）；开启后 4 个云神经 MLP 参与 |
-| 内置 LOD 与在线训练神经光追 | [§15](#zh-lod) | `NativeLod.cpp`、`lod_neural_infer.comp`、`lod_neural_train.comp`、`lod_neural_adam.comp`、`lod_neural_common.glsl` | 配置默认开（`builtinLodEnabled=True`，`builtinLodDistanceChunks=256`，`builtinLodNeuralMode=3`），与 DH 远场互斥；**7 条神经管线本地齐全可跑，远端 `origin/main` 因缺 4 个未提交 SPV 而初始化失败跳过** |
+| 内置 LOD 与在线训练神经光追 | [§15](#zh-lod) | `NativeLod.cpp`、`lod_neural_infer.comp`、`lod_neural_train.comp`、`lod_neural_adam.comp`、`lod_neural_common.glsl` | 配置默认开（`builtinLodEnabled=True`，`builtinLodDistanceChunks=256`，`builtinLodNeuralMode=3`），与 DH 远场互斥；本地工作树源码为 7 条神经管线（`NativeLod.cpp` 改动未提交，7 个 SPV 现已全部入库）；远端 HEAD 源码为 3 条神经管线版且其所需 3 个 SPV 均在库 |
 | DLSS Ray Reconstruction | [§16](#zh-dlss) | `Frame.cpp`、`Nrd.cpp`、`PostFx.cpp` | **默认降噪路径**（`denoiserMode=0`），`rrMode=4`（`eUltraPerformance`），全档 Preset F |
 | DLSS Super Resolution | [§16](#zh-dlss) | `Frame.cpp` | 默认 `upscalerMode=0` 时不独立走 SR；`upscalerMode=1` 且 `denoiserMode=0` 时启用 |
 | NRD 全屏降噪档 | [§16](#zh-dlss) | `Nrd.cpp`、`Frame.cpp`、`RTXSettingsScreen.java` | **名存实亡**：代码与管线存在，但缺全屏降噪输入生产者，UI 标注“暂等同未降噪”，输出等同未降噪 |
@@ -90,7 +90,7 @@
 | `cpp/backend/WorldGeometry.cpp` | 世界几何管理、Region BLAS 分组与合并构建调度、VRAM 水位构建/淘汰阈值、压缩池与去抖逻辑 |
 | `cpp/backend/Geometry.cpp` | 几何上传、顶点/索引缓冲与场景实例脏标记维护 |
 | `cpp/backend/FarVoxelRt.cpp` | 远景体素/远场光追辅助与区域光源上限控制（`kMaxRegions=16384`、`kMaxLightsPerRegion=192`） |
-| `cpp/backend/NativeLod.cpp` | 内置远景 LOD 光追与神经辐射后端（`orionBuiltinLodActive` 门控、`lod_neural_train/refill/validate/validate_ema/adam/finalize/infer` 七条 compute 管线创建与调度、直接光教师样本捕获 `recordLodDirectCapture`、JNI `setOrionLodNeuralMode`） |
+| `cpp/backend/NativeLod.cpp` | 内置远景 LOD 光追与神经辐射后端（`orionBuiltinLodActive` 门控；本地未提交工作树代码为 `lod_neural_*` 7 管线创建与 `recordLodDirectCapture` 教师捕获，远端 HEAD 源码为 3 管线 `train/adam/infer` 版本；JNI `setOrionLodNeuralMode`） |
 | `cpp/backend/Water.cpp` | FFT 海面/水体模拟（`waterFft*` 参数）、水体焦散波面图与 resolve pass（`recordWaterCausticMap`、`g_waterCausticResolvePipeline`）、水面反射间隔与雨涟漪参数 |
 | `cpp/backend/Sky.cpp` | 天空大气 LUT 与参数计算（`skyModelParams` 动态模式分支、`atmoParams0/1/2` 填充、天气驱动大气因子） |
 | `cpp/backend/Clouds.cpp` | 体积云与雾相关计算管线创建/录制（`recordCloudNcMap`、`recordCloudNcMsCache` 等云神经 pass、`fog_froxel_composite`、`god_ray_composite` 合成 pass） |
@@ -164,7 +164,7 @@ Orion 将 Minecraft 的地形、实体、方块贴图与光源信息从 Java 侧
 7. **VolReSTIR 体积光与神经雾多次散射默认开启**：`volumetricRestir=1` 时 VolReSTIR 采用 6 阶段状态机与 K2 光追波次交错执行；雾的 `fogNeuralMsStrength=1.5` 使 `evalFogMLP8` 神经多次散射在默认配置下以 `nnBlend=1.0` 参与太阳多次散射能量计算（有地形/相机可见性门控与 NaN 保护）。
 8. **水体 FFT、水下神经 3D LUT 与水体神经焦散默认生效**：`waterFftEnabled=True`（FFT 分辨率常量 `512`），水体焦散在默认波形 `waterFftWaveShape=0` 下走 `evalWaterCausticMLP4` 神经 resolve 分支，而非 HPWater À-trous 分支。
 9. **Hillaire 大气散射替代 Bruneton 为主路径**：`sky_atmosphere.comp` 主路径使用 `sky_hillaire_lut.glsl` 的 Transmittance 与 Multi-Scatter LUT，且默认 `dynamicSkyCloudMode=1`（`skyModelParams[0]=1.0`）进入 `dynamicBuildSkyAtmoExact` / `skyHilEvaluateLightDynamic` 动态大气求值。静态大气神经 MLP `evalSkyAtmosphereMLP8` 只在非动态大气分支（`skyModelParams.x <= 0.5`）中编译保留——**默认不运行**。
-10. **小型神经网络的执行条件**：代码中共有 9 套 GLSL MLP 权重（对应 10 个前向入口函数，FP16 打包权重）和 1 套 LOD 哈希嵌入 + MLP 神经场，合计 10 套独立参数模型。在默认配置下会执行的有：雾神经多次散射 `evalFogMLP8`、水体体积神经 LUT `evalWaterVolumeMLP4`、水体神经焦散 `evalWaterCausticMLP4`、自动曝光神经残差 `evalAeResidualMLP4`（AE 开启且有有效样本时）；内置 LOD 神经推理仅本地工作树（7 个管线 SPV 齐全）可运行，远端 `main` 缺少其中 4 个 SPV 时不执行；云链 4 个 MLP 只在开启体积云（`cloudEnabled=True`，默认关）后执行；天空静态 MLP `evalSkyAtmosphereMLP8` 只在非默认静态大气模式执行。详见 [§18](#zh-nn)。
+10. **小型神经网络的执行条件**：代码中共有 9 套 GLSL MLP 权重（对应 10 个前向入口函数，FP16 打包权重）和 1 套 LOD 哈希嵌入 + MLP 神经场，合计 10 套独立参数模型。在默认配置下会执行的有：雾神经多次散射 `evalFogMLP8`、水体体积神经 LUT `evalWaterVolumeMLP4`、水体神经焦散 `evalWaterCausticMLP4`、自动曝光神经残差 `evalAeResidualMLP4`（AE 开启且有有效样本时）；内置 LOD 神经推理在远端 HEAD 的 3 管线代码下所需 3 个 SPV 均已在库（7 个神经 SPV 现也已全部入库；但本地 7 管线版的 `NativeLod.cpp` 改动尚未提交）；云链 4 个 MLP 只在开启体积云（`cloudEnabled=True`，默认关）后执行；天空静态 MLP `evalSkyAtmosphereMLP8` 只在非默认静态大气模式执行。详见 [§18](#zh-nn)。
 
 <a id="zh-perf"></a>
 
@@ -636,30 +636,33 @@ Orion 已弃用旧 Bruneton 预计算路线作为大气主链，采用 **Hillair
 
 ### 15.3 这不是纯离线推理：7 条 compute 管线构成 GPU 在线训练闭环
 
-`NativeLod.cpp` 在 `ensureOrionLodNeuralResources`（约 5195–5205 行）中用一串 `||` **必须全部成功创建 7 条计算管线**，任何一条失败都会置 `g_lodNnPipelinesFailed = true` 并返回 `false`：
+**本地未提交的工作树版本 `NativeLod.cpp`**（非远端 HEAD 的 3 管线版本）在 `ensureOrionLodNeuralResources` 中用 `makeCompPipe` 加 `||` **必须全部成功创建 7 条计算管线**，任何一条失败都会置 `g_lodNnPipelinesFailed = true` 并返回 `false`；随后再单独非致命调用 `makeCompPipe("shaders/lod_direct_audit.comp.spv", g_directAudit)`：
 
 | 管线绑定的 SPV | 在帧函数中的 dispatch 规模 | 职责（由代码调用位置与参数确认） |
 | --- | --- | --- |
 | `lod_neural_train.comp.spv` | `vkCmdDispatch(..., 32u, 1u, 1u)` | 基于捕获的直接光教师信号计算训练梯度/残差项（源码已跟踪） |
-| `lod_neural_refill.comp.spv` | `128u, 1u, 1u` | 哈希表/权重样本回填（**仅有本地未跟踪 SPV，无源码**） |
-| `lod_neural_validate.comp.spv` | 验证阶段 | 训练状态校验（**仅有本地未跟踪 SPV，无源码**） |
-| `lod_neural_validate_ema.comp.spv` | 验证阶段 | EMA 指数滑动平均校验（**仅有本地未跟踪 SPV，无源码**） |
+| `lod_neural_refill.comp.spv` | `128u, 1u, 1u` | 哈希表/权重样本回填（**纯二进制 SPV（已提交入库），无源码**） |
+| `lod_neural_validate.comp.spv` | 验证阶段 | 训练状态校验（**纯二进制 SPV（已提交入库），无源码**） |
+| `lod_neural_validate_ema.comp.spv` | 验证阶段 | EMA 指数滑动平均校验（**纯二进制 SPV（已提交入库），无源码**） |
 | `lod_neural_adam.comp.spv` | `(17696 + 255) / 256 = 70` 组 | **Adam 优化器参数更新步**（直接遍历全部 17,696 个参数；源码与 SPV 均已跟踪） |
-| `lod_neural_finalize.comp.spv` | `1u, 1u, 1u` | 训练轮次收尾与权重发布（**仅有本地未跟踪 SPV，无源码**） |
-| `lod_neural_infer.comp.spv` | `(renderWidth+7)/8, (renderHeight+7)/8`（8×8 线程组） | 全屏 LOD 像素神经辐射推理（源码与 SPV 已跟踪，include 本地未跟踪头文件 `lod_far_light.glsl`） |
+| `lod_neural_finalize.comp.spv` | `1u, 1u, 1u` | 训练轮次收尾与权重发布（**纯二进制 SPV（已提交入库），无源码**） |
+| `lod_neural_infer.comp.spv` | `(renderWidth+7)/8, (renderHeight+7)/8`（8×8 线程组） | 全屏 LOD 像素神经辐射推理（源码与 SPV 已跟踪；本地未提交改动新增 include 头文件 `lod_far_light.glsl`，该头文件现已入库） |
 
 教师信号捕获由 `recordLodDirectCapture` 完成：仅当 `(g_lodNnLogCounter % 16u) == 7u`（每 16 帧一次的采样相位）、`g_directAudit` 管线存在、内置 LOD 激活、`k2DirectIndirectSplitEnabled()` 为真、K2 直接光缓冲与 RR 漫反射/法线粗糙度视图就绪且本帧未跳过 LOD 且不在远场体素夜视 RT 模式时执行（dispatch `128, 1, 1`）。`recordOrionLodNeuralRadiance` 内部还检查 `directAvailable` 与 `g_directCaptured && g_directFrame == frameCount` 决定是否进入本轮训练 dispatch，然后运行推理 pass（`lod_neural_infer.comp`）。
 
 推理 pass 的像素级筛选逻辑（`lod_neural_infer.comp` 非注释代码）：检查像素是否在屏幕范围内，结合 `pc.flags`（如 bit `16`）读取 `ptLandingRecords` 排除已有近景 PT 落点的像素；读取 `orionLodDepthImage`，`lodDist <= 0.5` 视为非 LOD 像素。支持 `probe` 模式（`pc.flags & 2048u`）写回 `nnMeta.seam` 并做四邻域边缘探测（`edgeProbe`），用于接缝与一致性诊断。
 
-### 15.4 关键差异：本地工作树能跑，远端 `origin/main` 干净克隆跑不起来
+### 15.4 本地工作树（7 管线源码）与远端 HEAD（3 管线源码）的真实差异
 
-这是本次审计按“实际加载文件是否存在”发现的重要工程问题：
+> 更正说明：本节旧版曾把“本地未提交的 7 管线 `NativeLod.cpp` 代码”与“远端 `origin/main` 当时的 SPV 文件列表”交叉对比，误得出“远端因缺 4 个 SPV 导致神经 LOD 初始化必失败”的结论。经直接核对 `HEAD` 版本源码（`git show HEAD:cpp/backend/NativeLod.cpp` 非注释文本），事实如下：
 
-1. `recordOrionLodNeuralRadiance` 在调用任何训练或推理 dispatch **之前**，先执行 `if (!ensureOrionLodNeuralResources()) return;`。而 `ensureOrionLodNeuralResources` 要求 **7 个 `lod_neural_*.comp.spv` 全部能从 `gameDir/shaders/` 加载**。
-2. **本地工作树磁盘上**有全部 7 个 SPV，本机打包 `gradlew build` 时 `processResources` 直接从磁盘复制 `src/main/resources`，因此本地构建产物能凑齐 7 个文件、进入训练和推理流程（其中 4 个 SPV 是**无对应源码、未提交 Git 的二进制文件**，无法在任何机器上从源码重建它们）。
-3. **远端 `origin/main`（`db87998`）的 Git 树里只跟踪了 3 个 SPV**：`lod_neural_train.comp.spv`、`lod_neural_adam.comp.spv`、`lod_neural_infer.comp.spv`。缺失 `refill`、`validate`、`validate_ema`、`finalize` 共 4 个 SPV（源码也未提交）。
-4. 后果：在干净克隆 `origin/main` 编译运行（默认 `builtinLodEnabled=True`、`builtinLodNeuralMode=3`）时，加载到第 2 个缺失的 `lod_neural_refill.comp.spv` 就会让 `makeCompPipe` 返回 false，进而把整个 7 管线初始化判为失败，`recordOrionLodNeuralRadiance` 每次都提前返回。**基础非神经的内置 LOD 光追管线（`g_orionLodPipeline`）不受这个布尔返回值直接阻断**，但神经 LOD 辐射与在线训练链在远端 `main` 上是完全不可用的。可选的 `lod_direct_audit.comp`（`lod_direct_audit.comp` 源码和 `.spv` 在本地也都未跟踪）同样因 `g_directAudit` 管线缺失而无法执行教师捕获。
+1. **远端 HEAD 自身的神经 LOD 加载逻辑是 3 管线版**：远端 `origin/main`（`dd7d832`）已提交的 `NativeLod.cpp` 里，`ensureOrionLodNeuralResources` 只要求 `g_lodNnTrainPipeline`、`g_lodNnAdamPipeline`、`g_lodNnInferPipeline` 三条管线及相关权重缓冲就绪（对应 `lod_neural_train.comp.spv`、`lod_neural_adam.comp.spv`、`lod_neural_infer.comp.spv`）。**这 3 个 SPV 一直都被 Git 跟踪**，因此干净克隆远端 `main` 在神经 LOD 的 SPV 资源层面并不缺失（每帧是否执行仍取决于 `builtinLodEnabled`、`orionBuiltinLodActive()` 与 DH 互斥条件及缓冲/视图就绪情况）。
+2. **7 管线在线训练链属于本地未提交源码改动**：本节 §15.2–§15.3 描述的 7 管线初始化（新增 `refill`/`validate`/`validate_ema`/`finalize` 四个必需管线）、`recordLodDirectCapture` 教师信号捕获与 `g_directAudit` 调用，来自本地工作树对 `NativeLod.cpp`、`Frame.cpp` 等文件的未提交修改。这些改动**目前尚未 commit / push**；因此远端仓库的 C++ 源码本身仍是 3 管线逻辑。
+3. **缺失依赖资源已在 `dd7d832` 补齐入库**：本次已把原先未跟踪的 4 个 LOD 神经 SPV（`lod_neural_refill` / `validate` / `validate_ema` / `finalize` 的 `.comp.spv`）以及 `lod_direct_audit.comp`（源码）和其 `.comp.spv` 提交并推送进 Git（按仓库惯例只跟踪 `src/main/resources/shaders/` 下的 SPV，`cpp/shaders/*.spv` 不入库）。目前 Git 中已跟踪全部 7 个神经 LOD SPV 和 `lod_direct_audit` 全套文件，本机与远端打包都能拿到这些二进制文件。
+4. **仍未解决的源码层面限制**：
+   - `lod_neural_refill`、`lod_neural_validate`、`lod_neural_validate_ema`、`lod_neural_finalize` 这 4 个 SPV 至今**只有二进制 `.spv`，本地和远端都没有对应的 `.comp` 源码**，无法从源码重新编译验证；以后若改动 `lod_neural_common.glsl` 的缓冲区布局，也无法用源码同步重编这 4 个二进制 SPV。
+   - `lod_direct_capture` 在非注释 C++ 中**没有加载引用**（仅在注释里出现），因此 `lod_direct_capture.comp.spv` 未提交。
+   - 若希望远端仓库源码真正启用 7 管线在线训练逻辑，需要后续单独审查并提交本地修改的 `NativeLod.cpp`、`Frame.cpp` 等源码文件。
 
 ### 15.5 其他远景相关文件说明
 
@@ -764,7 +767,7 @@ rawNoDenoise       = !useSR && !useRR && !nrdFullscreenActive
 | 2 | 水体体积神经 3D LUT：`evalWaterVolumeMLP4` | `water_volume_mlp_common.glsl`，UBO `waterVolNn`（`water_volume_lut.comp`） | `16 → 32 (SiLU) → 32 (+res, SiLU) → 4` | **3,472 B**（W: 64/128/16，b: 4/4/1） | **默认执行**：生成 32×32×16 水下光学 LUT，近水面按 `smoothstep(0, 0.08, depthU)` 平滑混合 |
 | 3 | 水体焦散神经 resolve：`evalWaterCausticMLP4` | `water_caustic_mlp_common.glsl`，UBO `causticNn`（`water_caustic_resolve.comp`） | `16 → 16 (SiLU) → 16 (+res, SiLU) → 4`，带 NaN 自检 | **1,232 B**（W: 32/32/8，b: 2/2/1） | **默认执行**：`WATER_CAUSTIC_NEURAL_RESOLVE=1` 且默认 `waterFftWaveShape=0` ⇒ `hpMode=false` 进入神经分支（若改为非 0 波形则切到 HPWater À-trous 滤波分支） |
 | 4 | 自动曝光神经残差：`evalAeResidualMLP4` | `ae_neural_mlp_common.glsl`，UBO `aeNn`（`rr_ae_adapt.comp`） | `16 → 16 (SiLU) → 16 (+res, SiLU) → 4` | **1,232 B**（W: 32/32/8，b: 2/2/1） | **条件执行**：`RR_AE_NEURAL_RESIDUAL=1` 编译开启；在曝光 pass `ae.enabled != 0`（默认 `autoExposureEnabled=True`）且直方图样本非空时执行 |
-| 5 | LOD 神经辐射场（哈希嵌入 + MLP，含在线训练） | `lod_neural_common.glsl`（`lod_neural_train.comp` / `lod_neural_infer.comp`） | 2 级哈希嵌入（每级 4096 槽，参数区 16,384 项）+ `20 → 24 → 24 → 8` MLP（1,312 参数），总参数 **17,696**，Adam 优化器更新 | 不在 std140 UBO（走 storage buffer `nnWeights.w[]`） | **本地工作树默认执行；远端 `origin/main` 干净克隆不执行**：本地 7 条管线 SPV 齐全，远端缺 4 个 SPV 导致初始化失败跳过（见 §15.4） |
+| 5 | LOD 神经辐射场（哈希嵌入 + MLP，含在线训练） | `lod_neural_common.glsl`（`lod_neural_train.comp` / `lod_neural_infer.comp`） | 2 级哈希嵌入（每级 4096 槽，参数区 16,384 项）+ `20 → 24 → 24 → 8` MLP（1,312 参数），总参数 **17,696**，Adam 优化器更新 | 不在 std140 UBO（走 storage buffer `nnWeights.w[]`） | **本地 7 管线代码可执行**（7 个 SPV 现已全部入库；驱动 7 管线的 `NativeLod.cpp` 改动尚未提交）；远端 HEAD 自身的 3 管线代码只依赖另外 3 个本就在库的 SPV（见 §15.4） |
 | 6 | 云天气图神经残差：`evalWeatherMLP3` | `cloud_weather_mlp_common.glsl`，UBO `wNn`（`cloud_neural_map.comp`） | `16 → 32 (SiLU) → 32 (+res, SiLU) → 3`（tanh） | **3,392 B**（W: 64/128/12，b: 4/4，无 `b2` 输出偏置） | **默认不执行**（`cloudEnabled=False`）；开启体积云且在 `applyNeural` 分支下执行 |
 | 7 | 云多次散射/在线残差 MLP：`evalFroxelMLP7`（及 `evalFroxelMLP`） | `cloud_neural_mlp_common.glsl`，UBO `nn`（被 `cloud_neural_ms_cache.comp` 与 `cloud_online_residual.comp` 共用） | `24 → 64 (SiLU) → 64 (+res, SiLU) → 7`（分段 softplus / tanh / sigmoid，按分量区间用指数/除法公式实现） | **12,416 B**（W: 192/512/56，b: 8/8，无 `b2` 输出偏置；合计 776 个 uvec4 × 16 B） | **默认不执行**；开启体积云后在多次散射缓存与在线残差 pass 执行 |
 | 8 | 云时域神经 resolve：`evalCloudResolveMLP4` | `cloud_resolve_mlp_common.glsl`，UBO `resNn`（`volumetric_cloud_resolve.comp`） | `16 → 24 (SiLU) → 24 (+res, SiLU) → 4` | **2,208 B**（W: 48/72/12，b: 3/3） | **默认不执行**；开启体积云且 `temporalMode` 触发时域 resolve 时执行 |
@@ -907,13 +910,14 @@ rawNoDenoise       = !useSR && !useRR && !nrdFullscreenActive
 - **本机用正确工具链复核 `ci/check_shaders.py` 的精确结果**（使用本机 Vulkan SDK `1.4.309.0` 的 `glslangValidator`）：
   - 对 **HEAD 干净导出快照**：175 个随包跟踪 SPV 中，**133 个编译 OK**，**41 个报“源码不存在”**，**1 个真实进入编译器后失败**（`133 + 41 + 1 = 175`）。
   - 对 **本地工作树**：194 个顶层 SPV 中，**136 个编译 OK**，**56 个报“源码不存在”**，**2 个失败项**——但其中 `rt_displaced.rint.spv` 失败原因根本不是编译错误，而是脚本直接返回 `"无法从文件名判断 stage（扩展名 '.rint' 不在 STAGE 表里）"`。**真正进入 glslang 并产生编译报错的只有 `rt_test_sharc_update.rgen.spv` 1 个**（`136 + 56 + 2 = 194`）。
+  - **当前远端最新提交（`dd7d832`）的推算账目**：原有 175 个文件未改动，依赖提交新增 5 个跟踪 SPV，按同一脚本规则合计为 **180 个随包 SPV = 134 OK（原 133 + 新入库且 CI 参数实测通过的 `lod_direct_audit`）+ 45“源码不存在”（原 41 + 4 个无源码二进制 LOD SPV）+ 1 个 `rt_test_sharc_update` 宏表假阳性 = 180**。
   - 而 `rt_test_sharc_update.rgen.spv` 的报错 `rgen_main_body.glsl` 中 `'WaterTransmissionInfo' : undeclared identifier`（HEAD 在 2914 行、本地在 3054 行）**是 CI 脚本宏参数过期造成的假阳性**：`ci/check_shaders.py` 的 `VARIANTS` 只给该目标传了 `-DSHARC_UPDATE=1` 加基础宏，缺 `_deploy_stale_spv.py` 中另外 4 个宏（`ORION_K2_TRANSPORT`、`ORION_K2_MATERIAL_INLINE`、`ORION_K2_INDIRECT_STAGE`、`ORION_K2_CONSUMER_MAT_REUSE_ONLY`）和 `-DCLOUD_SHADOWS=0`。用完整 6 宏在本机 SDK 1.4.309 实测 `exit=0` 编译通过。**因此源码本身在正确宏下可以编译，失败根因是 CI 脚本与真实部署脚本脱节**。
 
 ### 21.2 `ci/check_shaders.py` 脚本本身的 6 个工程缺陷
 
 1. **`source_for(spv)` 硬编码映射严重不足**：除 `VARIANTS` 字典里 5 个特例外，一律返回去掉 `.spv` 后的裸文件名（例如 `rt_test_material.spv` → 查找无扩展名的 `rt_test_material`，找不到实际的 `rt_test_material.rcall`；`rt_test_k1.rchit.spv` 等宏变体源码是 `rt_test.rchit` 而不是独立同名文件），把 41 个（本地 56 个）变体/特殊后缀产物全部误报为“源码不存在”，掩盖了“哪些 SPV 是真孤儿”的判断。
 2. **`STAGE` 字典漏了 `.rint` 扩展名**：导致本地 `rt_displaced.rint` 源码根本没被 glslang 验证，直接计入失败。同理 callable 源码 `.rcall` 也没被纳入独立源码编译列表（只能靠碰巧同名映射，实际映射也错了）。
-3. **从不校验随包 SPV 与源码编译产物的新鲜度/一致性**：脚本名字和注释暗示“检查源码与随包 SPV 对应”，但实际实现只把源码编译到临时目录检查“能不能编过”，**从不比较编译输出字节/哈希与仓库内随包 SPV 是否一致**（也无法发现预编译 SPV 是用过期源码或错误宏编的）。另外它用非递归的 `os.listdir`，注释中提到的 `tools/audit_spv_freshness.py` 在仓库中并不存在（`/tools/` 被 `.gitignore` 忽略，只有 `tools/perf_step0.py` 被强制/显式跟踪）。
+3. **从不校验随包 SPV 与源码编译产物的新鲜度/一致性**：脚本名字和注释暗示“检查源码与随包 SPV 对应”，但实际实现只把源码编译到临时目录检查“能不能编过”，**从不比较新编译输出的字节/哈希与仓库内随包 SPV 是否一致**（也无法发现预编译 SPV 是用过期源码或错误宏编的；第 3 步只对比 `cpp/shaders` 与随包目录两份磁盘副本的字节并打印非失败的 drift 提示，干净 CI runner 上没有 `cpp/shaders` SPV 副本时直接跳过）。另外它用非递归的 `os.listdir`，注释中提到的 `tools/audit_spv_freshness.py` 在仓库中并不存在（`/tools/` 被 `.gitignore` 忽略，只有 `tools/perf_step0.py` 被强制/显式跟踪）。
 4. **非递归扫描 + 严格 UTF-8 解码在 Windows 中文环境下崩溃**：`subprocess.run(..., text=True)` 未指定 `errors='replace'`，本地 Windows 跑全量检查时触发 `UnicodeDecodeError`（glslang 输出非 UTF-8 字节导致 `_readerthread` 线程抛异常崩溃，可能静默吞掉编译诊断）。
 5. **Workflow 工具链准备回退与供应链安全**：GitHub Actions 日志显示“准备 glslang”步骤回退到了 Ubuntu 系统自带的 glslang（日志出现 warning，SER 扩展断言检查被跳过）。workflow 恢复 Vulkan SDK 缓存后用 `find` 定位 `glslangValidator` 失败即回退；下载 Vulkan SDK tar.xz 使用 `curl ... | tar` **未校验 SHA256**；Actions 使用 `@v4` 可变 tag 而非固定 commit SHA。
 
@@ -930,10 +934,19 @@ rawNoDenoise       = !useSR && !useRR && !nrdFullscreenActive
   - 仓库根目录跟踪了一个**文件名就是一个单引号 `'` 的空文件**（`.gitignore` 里专门写了 `/'` 规则但文件早已 tracked），根目录还有 `rtx-settings.default.json.bak_pre_freeze_...` 与 `src/main/resources/` 根目录下的重复 `rtx_backend.dll` 和两个 `.dll.bak_*`（这些 JAR 打包已排除）。
   - `docs/` 跟踪了 **63 个文件**，大量是开发交接/顾问咨询文档与历史快照，而非面向用户的正式文档；`cpp/shaders/` 里还有 `.dis` / `.spvglslc` 等反汇编调试残留。
 
-### 21.4 远端 `origin/main` 的功能性缺文件（影响运行，不只是卫生问题）
+### 21.4 远端依赖完整性与未跟踪文件复查（含 `dd7d832` 补齐结果）
 
-1. **LOD 神经在线训练/推理链在远端缺 4 个必需 SPV**：`NativeLod.cpp` 要求 7 个 `lod_neural_*.comp.spv` 全部加载成功，但远端只提交了 3 个（`lod_neural_train.comp.spv`/`lod_neural_adam.comp.spv`/`lod_neural_infer.comp.spv`），缺 `lod_neural_refill.comp.spv`、`lod_neural_validate.comp.spv`、`lod_neural_validate_ema.comp.spv`、`lod_neural_finalize.comp.spv`。这 4 个文件在**本地也仅有二进制 SPV、无源码且未跟踪**。远端默认配置下 LOD 神经 pass 静默跳过（详见 [§15.4](#zh-lod)）。同理可选的 `lod_direct_audit.comp` 教师捕获审计 pass 源码与 SPV 均未跟踪。
-2. **本地工作树正引入“已跟踪源码引用未跟踪头文件”的风险**：当前本地 `git status` 下有 **8 个未被 Git 跟踪的头文件**——`solar_radiance_common.glsl`、`sky_cirrus_sheet.glsl`、`lod_factor_probe.glsl`、`fog_sun.glsl`、`lod_far_light.glsl`、`post_lens_flare_common.glsl`、`rgen_orion_lod_compose.glsl`、`sky_overcast.glsl`——却已被多个**已跟踪的** shader 源码 `#include`（例如本地 `rt_test.rgen` 在 CI 基础宏下即激活 `solar_radiance_common.glsl`；`post_display_common.glsl`/`rr_camera_fx.comp` 引用 `post_lens_flare_common.glsl`；雾 froxel 相关 shader 引用 `fog_sun.glsl`）。另外还有一个未跟踪源码文件 `lod_direct_audit.comp`。在远端 HEAD 上，这些 include 点因为 `#if` 宏分支未激活而能用基础宏编过；但**如果把本地已修改的 `.rgen`/`.comp`/`.glsl` 提交推送却忘了 `git add` 这些 `.glsl` 头文件，干净 checkout 和 CI 会立即出现 include 找不到或分支编译失败**。提交前务必先补齐这 8+1 个文件并复核所有变体宏。
+1. **本次已补齐提交到 GitHub 的 15 个依赖文件（提交 `dd7d832`）**：
+   - 8 个此前未跟踪的 shader 头文件：`solar_radiance_common.glsl`、`sky_cirrus_sheet.glsl`、`lod_factor_probe.glsl`、`fog_sun.glsl`、`lod_far_light.glsl`、`post_lens_flare_common.glsl`、`rgen_orion_lod_compose.glsl`、`sky_overcast.glsl`；
+   - 自包含 C++ 头文件 `cpp/backend/CloudCityField.h`（被本地未提交的 `OrionInternal.h` 以 `#include "CloudCityField.h"` 引用）；
+   - 教师捕获审计源码 `cpp/shaders/lod_direct_audit.comp`（含 `lod_factor_probe.glsl` 等 include；在本机以 CI 的 `BASE_FLAGS` 对 `vulkan1.2` 与 `vulkan1.4` 实测 `glslangValidator` 编译退出码均为 0）及 `lod_direct_audit.comp.spv`；
+   - 4 个本地 7 管线 `NativeLod.cpp` 必需、但原先未跟踪的 LOD 神经 SPV：`lod_neural_refill.comp.spv`、`lod_neural_validate.comp.spv`、`lod_neural_validate_ema.comp.spv`、`lod_neural_finalize.comp.spv`。
+   入库后，远端已跟踪全部 7 个 LOD 神经 SPV；后续再提交本地修改的 shader 源码或 `NativeLod.cpp` 时，**不会再因漏 `git add` 上述头文件或 SPV 而导致干净 checkout 出现 `#include` 缺失或神经 LOD 缺 SPV 文件**。这些头文件在远端 HEAD 现有 shader 源码里尚未被 include（那些 `#include` 调用方改动仍在本地未提交），因此对 HEAD 现有编译零副作用。
+2. **更正“远端缺 4 个 LOD SPV 导致神经 LOD 跳过”的旧结论**：远端 HEAD 自身的 `NativeLod.cpp` 是 3 管线版本，所需的 3 个 SPV 本就已全部在库，干净克隆远端 `main` 并不存在因缺这 4 个 SPV 导致神经 LOD 初始化跳过的问题（详见 [§15.4](#zh-lod)）。
+3. **故意保持未跟踪、未单独提交的 4 个本地 Java 文件**：`src/main/java/com/example/client/config/SkyPreset.java` 以及 `src/client/java/com/example/client/` 下的 `SkyCycle.java`、`SkySettings.java`、`mixin/TextFeatureRendererMixin.java` **仍未跟踪**。原因：
+   - 远端 HEAD 已提交的 Java 源码**不引用** `SkyPreset` / `SkyCycle` / `SkySettings`（在 HEAD 剥离注释后检索均为 0 命中），所以 HEAD 的 Java 编译本身不依赖它们；`TextFeatureRendererMixin` 未被任何已跟踪 Mixin JSON 或源码引用。
+   - 本地 `SkySettings.java` 非注释调用了 `NativeVulkan.applyCirrusSettings`，而该方法在 HEAD 已提交的 `NativeVulkan.java` 中**不存在**（属于本地未提交的 `NativeVulkan.java` 改动）。如果只提交这 3 个 Java 文件而不提交对应的本地 `NativeVulkan.java` / `RTXSettingsConfig.java` 等改动，**远端干净克隆的 Java 编译反而会立即报错**。它们应与对应的本地 Java 改动一起在未来统一审查提交。
+4. **对当前远端 CI 账目的影响**：`dd7d832` 新增了 5 个跟踪 SPV。按 `check_shaders.py` 的 `source_for` 规则，其中 4 个无源码的二进制 LOD SPV 会新增计为 4 个“源码不存在”，`lod_direct_audit.comp.spv` 对应源码已存在且 CI 参数实测编译通过（新增 1 个 OK），具体推算账目见 §21.2 更新说明。
 
 ### 21.5 元数据、路径、许可证与协作规范
 
@@ -1012,7 +1025,7 @@ Orion/
 > **Code-audited documentation & baseline notice**
 >
 > - This README was rewritten after auditing the **actual non-comment source code** (C++, Java, GLSL, Gradle and Python scripts) rather than trusting comments, file names, or the previous README. Every "enabled by default" claim was checked against three things: frame-recording call sites, preprocessor macro branches, and runtime settings defaults (`src/main/resources/rtx-settings.default.json` + C++/Java constants).
-> - **Baseline**: remote `origin/main` and local `HEAD` are both at commit `db87998` (`mod_version=alpha-0.69`). However, the **local working tree contains extensive uncommitted modifications and untracked files**. The documentation below describes the **current local working tree**, explicitly tagging local-only or uncommitted items as `[local uncommitted]`. Where behavior differs on a clean checkout of `origin/main`, the difference is stated directly (most notably the LOD neural pass and shader build CI).
+> - **Baseline**: local `HEAD` and remote `origin/main` are synced at commit `dd7d832` (audit baseline `db87998`, README commit `21e00f2`, dependency commit `dd7d832`) (`mod_version=alpha-0.69`). However, the **local working tree contains extensive uncommitted modifications and untracked files**. The documentation below describes the **current local working tree**, explicitly tagging local-only or uncommitted items as `[local uncommitted]`. Where behavior differs on a clean checkout of `origin/main`, the difference is stated directly (most notably the local-only 7-pipeline `NativeLod.cpp` edits versus remote HEAD's 3-pipeline LOD loader, and shader build CI).
 > - Performance numbers come from the project's existing benchmark records on an **RTX 4070 Laptop** and are preserved with their original methodology; they were **not re-measured** during this documentation rewrite.
 
 ### English Table of Contents
@@ -1060,12 +1073,12 @@ Orion/
 | Water caustics | [§11](#en-water) | `water_caustic_resolve.comp` | On; default `waterFftWaveShape=0` selects neural resolve (`evalWaterCausticMLP4`) over HPWater À-trous branch |
 | Underwater optical 3D LUT | [§11](#en-water) | `water_volume_lut.comp` | On; 32×32×16 LUT evaluated by `evalWaterVolumeMLP4` |
 | Hillaire sky LUTs | [§12](#en-sky) | `sky_hillaire_lut.glsl`, `sky_atmosphere.comp` | On; default `dynamicSkyCloudMode=1` uses `skyHilEvaluateLightDynamic` |
-| High cirrus | [§12](#en-sky) | `sky_cirrus_sheet.glsl` (untracked locally) | On (`cirrusEnabled=True`, altitude 9500 m), dedicated settings page |
+| High cirrus | [§12](#en-sky) | `sky_cirrus_sheet.glsl` (header tracked; shader `#include` edit uncommitted) | On (`cirrusEnabled=True`, altitude 9500 m), dedicated settings page |
 | Froxel volumetric fog | [§13](#en-fog) | `fog_froxel_light.comp`, `fog_screen_apply.comp` | On (`fogEnabled=True`), 4× downscale, 36 depth slices, conservative tile depth scan |
 | Fog neural multiple scattering | [§13](#en-fog), [§18](#en-nn) | `fog_neural_mlp_common.glsl` (`evalFogMLP8`) | **On by default** (`fogNeuralMsStrength=1.5` → `nnBlend=1.0`) |
 | VolReSTIR volumetric resampling | [§13](#en-fog) | `VolRestir.cpp`, `vol_restir*.comp` | On (`volumetricRestir=1`), 6 stages interleaved with K2 waves; skipped when zero local lights |
 | Volumetric clouds & cloud MLPs | [§14](#en-cloud) | `Clouds.cpp`, `cloud_neural_*.comp`, `volumetric_cloud_*.comp` | **Off by default** (`cloudEnabled=False`); 4 neural MLPs active when clouds enabled |
-| Built-in LOD + online-trained neural field | [§15](#en-lod) | `NativeLod.cpp`, `lod_neural_infer.comp`, `lod_neural_train.comp`, `lod_neural_adam.comp` | Config default on (`builtinLodEnabled=True`, 256 chunks, `builtinLodNeuralMode=3`), mutually exclusive with active DH textures; **runs locally (7 SPVs on disk), fails pipeline creation on clean `origin/main` (only 3 of 7 SPVs tracked)** |
+| Built-in LOD + online-trained neural field | [§15](#en-lod) | `NativeLod.cpp`, `lod_neural_infer.comp`, `lod_neural_train.comp`, `lod_neural_adam.comp` | Config default on (`builtinLodEnabled=True`, 256 chunks, `builtinLodNeuralMode=3`), mutually exclusive with active DH textures; local worktree source is 7-pipeline (`NativeLod.cpp` edits uncommitted; all 7 SPVs now tracked in Git); remote HEAD source is 3-pipeline whose 3 SPVs are all tracked |
 | DLSS Ray Reconstruction | [§16](#en-dlss) | `Frame.cpp`, `Nrd.cpp` | **Default denoiser** (`denoiserMode=0`), `rrMode=4` (`eUltraPerformance`), Preset F on all presets |
 | DLSS Super Resolution | [§16](#en-dlss) | `Frame.cpp` | Only when `upscalerMode=1` and `denoiserMode=0` (`srMode=2`) |
 | NRD denoiser mode | [§16](#en-dlss) | `Nrd.cpp`, `Frame.cpp`, `RTXSettingsScreen.java` | **Inert for full-screen output**: UI and runtime log state it outputs un-denoised result because full-screen NRD inputs have no producers |
@@ -1088,7 +1101,7 @@ Orion/
 | `cpp/backend/WorldGeometry.cpp` | World geometry and Region BLAS grouping, VRAM build/evict ceilings, debounce and compaction budget |
 | `cpp/backend/Geometry.cpp` | Geometry buffer upload and scene instance dirty tracking |
 | `cpp/backend/FarVoxelRt.cpp` | Far-field voxel RT helpers (`kMaxRegions=16384`, `kMaxLightsPerRegion=192`) |
-| `cpp/backend/NativeLod.cpp` | Built-in LOD ray tracing and neural radiance backend: `orionBuiltinLodActive`, 7 `lod_neural_*` compute pipelines, direct-light teacher capture (`recordLodDirectCapture`), JNI `setOrionLodNeuralMode` |
+| `cpp/backend/NativeLod.cpp` | Built-in LOD ray tracing and neural radiance backend (`orionBuiltinLodActive`; local uncommitted worktree source has 7 `lod_neural_*` pipelines + `recordLodDirectCapture`, remote HEAD source is the 3-pipeline `train/adam/infer` version; JNI `setOrionLodNeuralMode`) |
 | `cpp/backend/Water.cpp` | FFT water simulation, water caustic map accumulation and resolve pass (`recordWaterCausticMap`), reflection interval and rain ripple inputs |
 | `cpp/backend/Sky.cpp` | Sky atmospheric LUT parameters and dynamic-sky mode (`skyModelParams`) branching |
 | `cpp/backend/Clouds.cpp` | Volumetric cloud and fog compute pipelines (`cloud_neural_map`, cloud MS cache, fog froxel/god-ray composite) |
@@ -1154,7 +1167,7 @@ Orion (RTX Orion) is a Fabric mod and native Vulkan hardware ray-tracing backend
 6. **VolReSTIR and neural fog multiple scattering are default-on**: `volumetricRestir=1` runs a 6-stage reservoir chain interleaved with K2 waves (skipping when there are zero local lights). `fogNeuralMsStrength=1.5` drives the `evalFogMLP8` MLP to `nnBlend=1.0` on camera-visible fog samples.
 7. **Water stack**: 512² FFT ocean waves (`waterFftEnabled=True`, `waterPhysicalPhase=True`), neural underwater multiple-scattering 3D LUT (`evalWaterVolumeMLP4`), and water caustics whose default `waterFftWaveShape=0` selects the neural `evalWaterCausticMLP4` resolve path (non-zero wave shape switches to an HPWater-style À-trous edge-stopping filter).
 8. **Hillaire sky, not legacy Bruneton**: `sky_atmosphere.comp` uses `sky_hillaire_lut.glsl` transmittance and multi-scatter LUTs. Six legacy `precompute_*.comp.spv` files are still bundled but have **zero C++ references**.
-9. **Neural networks graded by actual execution**: there are **10 independent parameter models** in local code (9 GLSL MLP weight sets with 10 forward entry functions — two fog entry points share `fogNn` — plus 1 hash-grid + MLP LOD neural field trained online on GPU). Only 5 of them run in a default scene (and LOD neural runs only locally because remote `main` is missing 4 of its 7 SPVs). Four cloud MLPs require enabling clouds (`cloudEnabled=False` by default), and the sky static-atmosphere MLP runs only when dynamic sky is disabled. See [§18](#en-nn).
+9. **Neural networks graded by actual execution**: there are **10 independent parameter models** in local code (9 GLSL MLP weight sets with 10 forward entry functions — two fog entry points share `fogNn` — plus 1 hash-grid + MLP LOD neural field trained online on GPU). Models 1–4 run in a default scene; model 5 (LOD neural) runs wherever its loader pipelines can initialize — remote HEAD's 3-pipeline code uses 3 SPVs that were already tracked, while local worktree's uncommitted 7-pipeline code now also has all 7 SPVs in Git. Four cloud MLPs require enabling clouds (`cloudEnabled=False` by default), and the sky static-atmosphere MLP runs only when dynamic sky is disabled. See [§18](#en-nn).
 
 ### Measured Performance (Existing Benchmark Records)
 
@@ -1535,7 +1548,7 @@ Relevant environment toggles in `Settings.cpp`: `ORION_GI_NEAR_RATE` (default 2)
 
 ### 12.3 High Cirrus and Aerial Perspective
 
-- `cirrusEnabled = True` by default: `cirrusAltitude=9500.0` m, density (`cirrusDensity=1.0`), coverage bias (`cirrusCoverageBias=0.0`), scale (`cirrusScale=1.0`), stretch (`cirrusStretch=1.0`), speed (`cirrusSpeed=1.0`) and brightness (`cirrusBrightness=1.0`). Code lives in `sky_cirrus_sheet.glsl` (`[local uncommitted, untracked]` locally — included by sky/atmosphere shader files under macro branches), with its own UI page `PAGE_CIRRUS = 22`.
+- `cirrusEnabled = True` by default: `cirrusAltitude=9500.0` m, density (`cirrusDensity=1.0`), coverage bias (`cirrusCoverageBias=0.0`), scale (`cirrusScale=1.0`), stretch (`cirrusStretch=1.0`), speed (`cirrusSpeed=1.0`) and brightness (`cirrusBrightness=1.0`). Code lives in `sky_cirrus_sheet.glsl` (the header file is now tracked in Git; the shader `#include` referencing it is part of local uncommitted changes), with its own UI page `PAGE_CIRRUS = 22`.
 - Ground aerial perspective: `groundAerialStrength = 2.0` and `groundAerialOcclusion = 0.7` alongside `atmoAerialPerspectiveScale = 0.95`.
 
 <a id="en-fog"></a>
@@ -1612,27 +1625,32 @@ Verified from `lod_neural_common.glsl` and `lod_neural_infer.comp`:
 
 ### 15.3 Not Inference-Only: 7 Compute Pipelines Form a GPU Online-Training Loop
 
-`ensureOrionLodNeuralResources()` (`NativeLod.cpp` around lines 5195–5205) chains **7 required pipeline creations with `||`**. If **any** of them fails to load or create, `g_lodNnPipelinesFailed` becomes `true` and it returns `false`:
+In the **local uncommitted `NativeLod.cpp`** worktree version (unlike remote HEAD's 3-pipeline version), `ensureOrionLodNeuralResources()` chains **7 required `makeCompPipe` calls with `||`** (plus a subsequent non-fatal `makeCompPipe("shaders/lod_direct_audit.comp.spv", g_directAudit)`). If **any** of the 7 fails to create, `g_lodNnPipelinesFailed` becomes `true` and it returns `false`:
 
 | Pipeline SPV | Dispatch size | Role (verified from call sites) |
 | --- | --- | --- |
 | `lod_neural_train.comp.spv` | `(…, 32u, 1u, 1u)` | Computes training gradients / residuals from captured direct-light teacher signals (source tracked in Git) |
-| `lod_neural_refill.comp.spv` | `128u, 1u, 1u` | Hash table / sample refill (**local untracked binary SPV only, no source**) |
-| `lod_neural_validate.comp.spv` | Validation stage | Training state validation (**local untracked binary SPV only, no source**) |
-| `lod_neural_validate_ema.comp.spv` | Validation stage | EMA (exponential moving average) validation (**local untracked binary SPV only, no source**) |
+| `lod_neural_refill.comp.spv` | `128u, 1u, 1u` | Hash table / sample refill (**binary-only SPV (now tracked in Git), no source**) |
+| `lod_neural_validate.comp.spv` | Validation stage | Training state validation (**binary-only SPV (now tracked in Git), no source**) |
+| `lod_neural_validate_ema.comp.spv` | Validation stage | EMA (exponential moving average) validation (**binary-only SPV (now tracked in Git), no source**) |
 | `lod_neural_adam.comp.spv` | `(17696 + 255) / 256 = 70` groups | **Adam optimizer parameter update step** iterating over all 17,696 parameters (source and SPV both tracked) |
-| `lod_neural_finalize.comp.spv` | `1u, 1u, 1u` | Epoch finalization and weight publication (**local untracked binary SPV only, no source**) |
-| `lod_neural_infer.comp.spv` | `(renderWidth+7)/8, (renderHeight+7)/8` (8×8 workgroups) | Full-screen LOD pixel neural radiance inference (source and SPV tracked; includes locally untracked header `lod_far_light.glsl`) |
+| `lod_neural_finalize.comp.spv` | `1u, 1u, 1u` | Epoch finalization and weight publication (**binary-only SPV (now tracked in Git), no source**) |
+| `lod_neural_infer.comp.spv` | `(renderWidth+7)/8, (renderHeight+7)/8` (8×8 workgroups) | Full-screen LOD pixel neural radiance inference (source and SPV tracked; local uncommitted edits include header `lod_far_light.glsl`, which is itself now tracked) |
 
 - **Teacher capture**: `recordLodDirectCapture` runs only when `(g_lodNnLogCounter % 16u) == 7u` (once per 16-frame phase), `g_directAudit` pipeline exists, built-in LOD is active, `k2DirectIndirectSplitEnabled()` is true, K2 direct-light buffers and RR diffuse/albedo and normal/roughness views are ready, LOD is not skipped this frame, and far-field voxel night-vision RT mode is off (dispatch `128, 1, 1`). `recordOrionLodNeuralRadiance` also checks `directAvailable` and `g_directCaptured && g_directFrame == frameCount` before deciding to run a training round, then runs the inference pass (`lod_neural_infer.comp`).
 - **Inference pixel filtering** (`lod_neural_infer.comp` non-comment code): checks screen bounds, reads `ptLandingRecords` (when `pc.flags` bits such as `16` apply) to exclude pixels already covered by near-field PT landing points, and reads `orionLodDepthImage` where `lodDist <= 0.5` marks non-LOD pixels. A diagnostic probe mode (`pc.flags & 2048u`) writes `nnMeta.seam` and performs 4-neighbor edge probing (`edgeProbe`) for seam/consistency diagnostics.
 
-### 15.4 Critical Local-vs-Remote Difference: Runs Locally, Skips on Clean `origin/main`
+### 15.4 Actual Local-vs-Remote Difference: 7-Pipeline Local Source vs 3-Pipeline Remote HEAD Source
 
-1. Before running any training or inference dispatch, `recordOrionLodNeuralRadiance` calls `if (!ensureOrionLodNeuralResources()) return;`. That function requires **all 7 `lod_neural_*.comp.spv` files to load from `gameDir/shaders/`**.
-2. **Local working tree**: all 7 SPVs exist on disk under `src/main/resources/shaders`, and `gradlew build` packages them from disk, so local builds run the full training + inference loop (4 of the SPVs are binary-only, untracked, with no corresponding source — they cannot be rebuilt from source on any machine).
-3. **Remote `origin/main` (`db87998`) Git tree tracks only 3 SPVs**: `lod_neural_train.comp.spv`, `lod_neural_adam.comp.spv` and `lod_neural_infer.comp.spv`. It is missing `lod_neural_refill.comp.spv`, `lod_neural_validate.comp.spv`, `lod_neural_validate_ema.comp.spv` and `lod_neural_finalize.comp.spv` (and none of those 4 have source in Git either).
-4. **Consequence on a clean clone of `origin/main`** (even with default `builtinLodEnabled=True` and `builtinLodNeuralMode=3`): pipeline creation fails when loading `lod_neural_refill.comp.spv`, `ensureOrionLodNeuralResources()` returns false, and `recordOrionLodNeuralRadiance` early-returns every frame. The non-neural built-in LOD ray-tracing pipeline (`g_orionLodPipeline`) itself is not blocked by this boolean return value, but **the neural LOD radiance and online training chain is completely inactive on remote `main`**. Similarly, the optional `lod_direct_audit.comp` source and SPV are both untracked locally and absent from Git, so the `g_directAudit` teacher-capture audit pass cannot be created from a clean clone.
+> Correction: an earlier version of this section cross-referenced the **local uncommitted 7-pipeline `NativeLod.cpp` code** against the **remote file list** and wrongly concluded that remote `main` lacks 4 SPVs and therefore always skips neural LOD. Checking the committed `HEAD` source directly (`git show HEAD:cpp/backend/NativeLod.cpp`, comment-stripped) shows the facts below:
+
+1. **Remote HEAD's own neural LOD loader uses 3 pipelines**: the `NativeLod.cpp` committed on `origin/main` (`dd7d832`) checks only `g_lodNnTrainPipeline`, `g_lodNnAdamPipeline`, `g_lodNnInferPipeline` (plus weight buffers and descriptor resources) in `ensureOrionLodNeuralResources`. Those correspond to `lod_neural_train.comp.spv`, `lod_neural_adam.comp.spv` and `lod_neural_infer.comp.spv` — **all three have always been tracked in Git**. A clean clone of remote `main` therefore does **not** lack LOD neural SPV files for its committed C++ code (whether a frame runs neural LOD still depends on `builtinLodEnabled`, `orionBuiltinLodActive()` / DH mutual exclusion, and render targets being ready).
+2. **The 7-pipeline online-training chain is an uncommitted local source edit**: the 7-pipeline initialization (the four extra required `refill` / `validate` / `validate_ema` / `finalize` pipelines), `recordLodDirectCapture` teacher capture and `g_directAudit` usage described in §15.2–§15.3 come from **uncommitted local working-tree edits** to `NativeLod.cpp` and `Frame.cpp` — **not yet committed or pushed**. Remote C++ source on `origin/main` is still the 3-pipeline version.
+3. **Missing dependency files were added to Git in commit `dd7d832`**: the 4 previously untracked LOD neural SPVs (`lod_neural_refill`, `validate`, `validate_ema`, `finalize` `.comp.spv`), plus `lod_direct_audit.comp` (source) and its `.comp.spv`, have now been committed and pushed (following repo convention, SPVs are tracked only under `src/main/resources/shaders/`; `cpp/shaders/*.spv` are untracked working copies). Git now tracks all 7 neural LOD SPVs and the `lod_direct_audit` source + SPV, so packaged builds on both local and remote have these files.
+4. **Remaining source-level limitations**:
+   - Those 4 LOD SPVs (`refill` / `validate` / `validate_ema` / `finalize`) remain **binary-only**: there is **no corresponding `.comp` source** on disk or in Git, so they cannot be rebuilt or layout-verified from source if `lod_neural_common.glsl` buffer layouts change.
+   - `lod_direct_capture` has **no non-comment loading reference** in C++ (comment-only mention), so `lod_direct_capture.comp.spv` was intentionally left untracked.
+   - To make remote C++ source actually use the 7-pipeline online-training logic, the local modifications to `NativeLod.cpp` and `Frame.cpp` would still need to be reviewed and committed separately.
 
 ### 15.5 Other Far-Field Files
 
@@ -1713,7 +1731,7 @@ rawNoDenoise        = !useSR && !useRR && !nrdFullscreenActive
   - `bloom_composite.comp.spv` (bloom composite, default `postBloomStrength = 0.3`)
   - `aces2_bake_lut.comp.spv` (ACES 2.0 LUT baking)
   - Plus cloud/fog/god-ray composite passes: `volumetric_cloud_composite`, `fog_froxel_composite`, `god_ray_composite` and `vol_restir_composite`.
-- Lens flare: `camFxLensFlare = 1.0` by default; implementation in `post_lens_flare_common.glsl` (included by `post_display_common.glsl` and `rr_camera_fx.comp`; **untracked locally** `[local uncommitted]`, see §21.4). Color grading runs in `pow(displayLinear, 1/gamma)` space (UI page `PAGE_ADV_COLOR_GRADE = 27`).
+- Lens flare: `camFxLensFlare = 1.0` by default; implementation in `post_lens_flare_common.glsl` (the header itself is now tracked in Git; its inclusion by locally modified `post_display_common.glsl` and `rr_camera_fx.comp` is part of local uncommitted changes, see §21.4). Color grading runs in `pow(displayLinear, 1/gamma)` space (UI page `PAGE_ADV_COLOR_GRADE = 27`).
 - Dithering: `postDitherScale = 1.05` (mitigates 8-bit SDR banding).
 - Color management defaults: `colorManageKelvin = 9000`, `colorManageTint = -0.07`, `gamutCompress = 0` (gamut compression off by default).
 - HDR: **`hdrEnabled = False` by default (SDR output)**. HDR parameters when enabled: `hdrReferenceWhiteNits = 302.0` nits and `hdrPeakNits = 1000.0` nits.
@@ -1734,7 +1752,7 @@ Orion bundles self-trained compact neural networks. This table is derived from *
 | 2 | Water volume optical 3D LUT: `evalWaterVolumeMLP4` | `water_volume_mlp_common.glsl`, UBO `waterVolNn` (`water_volume_lut.comp`) | `16 → 32 (SiLU) → 32 (+res, SiLU) → 4` | **3,472 B** (`W`: 64/128/16, `b`: 4/4/1) | **Yes, default-on**: builds the 32×32×16 underwater optical LUT, blended near surface via `smoothstep(0, 0.08, depthU)` |
 | 3 | Water caustic neural resolve: `evalWaterCausticMLP4` | `water_caustic_mlp_common.glsl`, UBO `causticNn` (`water_caustic_resolve.comp`) | `16 → 16 (SiLU) → 16 (+res, SiLU) → 4` with NaN guard | **1,232 B** (`W`: 32/32/8, `b`: 2/2/1) | **Yes, on default wave shape**: `WATER_CAUSTIC_NEURAL_RESOLVE=1` and `waterFftWaveShape=0` (`hpMode=false`) select the neural path (non-zero wave shape switches to HPWater À-trous branch) |
 | 4 | Auto-exposure neural residual: `evalAeResidualMLP4` | `ae_neural_mlp_common.glsl`, UBO `aeNn` (`rr_ae_adapt.comp`) | `16 → 16 (SiLU) → 16 (+res, SiLU) → 4` | **1,232 B** (`W`: 32/32/8, `b`: 2/2/1) | **Conditionally yes**: `RR_AE_NEURAL_RESIDUAL=1` compiled in; runs when `ae.enabled != 0` (default `autoExposureEnabled=True`) and histogram sample count `total > 0` |
-| 5 | LOD neural radiance field (hash embedding + MLP, with online training) | `lod_neural_common.glsl` (used by `lod_neural_train.comp` / `lod_neural_infer.comp`) | 2-level hash embedding (16,384 params) + `20 → 24 → 24 → 8` MLP (1,312 params) = **17,696** trainable params, Adam optimizer updates | Stored in storage buffer `nnWeights.w` (not std140 UBO) | **Runs locally; does NOT run on clean remote `origin/main`**: local disk has all 7 pipeline SPVs; remote Git is missing 4 SPVs so initialization fails and skips (§15.4) |
+| 5 | LOD neural radiance field (hash embedding + MLP, with online training) | `lod_neural_common.glsl` (used by `lod_neural_train.comp` / `lod_neural_infer.comp`) | 2-level hash embedding (16,384 params) + `20 → 24 → 24 → 8` MLP (1,312 params) = **17,696** trainable params, Adam optimizer updates | Stored in storage buffer `nnWeights.w` (not std140 UBO) | **Runs with local uncommitted 7-pipeline code** (all 7 SPVs now tracked; `NativeLod.cpp` edits not yet committed); remote HEAD's own 3-pipeline code uses the 3 SPVs already tracked in Git (§15.4) |
 | 6 | Cloud weather-map neural residual: `evalWeatherMLP3` | `cloud_weather_mlp_common.glsl`, UBO `wNn` (`cloud_neural_map.comp`) | `16 → 32 (SiLU) → 32 (+res, SiLU) → 3` (tanh) | **3,392 B** (`W`: 64/128/12, `b`: 4/4, no `b2` output bias) | **No by default** (`cloudEnabled=False`); when clouds enabled, inside `if (applyNeural)` |
 | 7 | Cloud multiple-scattering / online residual MLP: `evalFroxelMLP7` (and `evalFroxelMLP`) | `cloud_neural_mlp_common.glsl`, UBO `nn` (shared by `cloud_neural_ms_cache.comp` and `cloud_online_residual.comp`) | `24 → 64 (SiLU) → 64 (+res, SiLU) → 7` (piecewise softplus / tanh / sigmoid formulas) | **12,416 B** (`W`: 192/512/56, `b`: 8/8, no `b2` output bias; 776 `uvec4` × 16 B) | **No by default**; when clouds enabled, in `recordCloudNcMsCache` passes (residual dispatch every 8 frames when active) |
 | 8 | Cloud temporal resolve: `evalCloudResolveMLP4` | `cloud_resolve_mlp_common.glsl`, UBO `resNn` (`volumetric_cloud_resolve.comp`) | `16 → 24 (SiLU) → 24 (+res, SiLU) → 4` | **2,208 B** (`W`: 48/72/12, `b`: 3/3) | **No by default**; when clouds enabled and temporal resolve triggers |
@@ -1743,7 +1761,7 @@ Orion bundles self-trained compact neural networks. This table is derived from *
 
 Summary by default execution on a typical Overworld frame (with DH not supplying far-field textures):
 
-- **Active in local worktree default scene**: models **1, 2, 3, 4** (fog multiple scattering, water volume LUT, water caustic resolve, auto-exposure residual when bins are non-empty) plus **5** (LOD neural field, only in the local worktree where 4 extra binary SPVs exist — and provided LOD isn't mutually excluded by active DH textures). On clean remote `origin/main`, model **5** does not run.
+- **Active in local worktree default scene**: models **1, 2, 3, 4** (fog multiple scattering, water volume LUT, water caustic resolve, auto-exposure residual when bins are non-empty) plus **5** (LOD neural field: runs in local builds using the 7-pipeline loader path, provided LOD isn't mutually excluded by active DH textures; remote HEAD's own 3-pipeline loader uses 3 SPVs that were already tracked in Git — and all 7 SPVs are now in Git).
 - **Disabled by default toggle**: models **6, 7, 8, 9** (all 4 cloud MLPs, gated by `cloudEnabled=False`).
 - **Disabled by default mode branch**: model **10** (sky MLP, gated by `dynamicSkyCloudMode=1`).
 - Bundled `orion_farfield.dll` is not counted in this table because non-comment C++ never loads its module name and its model definition/source is not in the repository.
@@ -1888,6 +1906,7 @@ We ran `ci/check_shaders.py` locally using Vulkan SDK **1.4.309.0** `glslangVali
   - The 1 compiler failure is `rt_test_sharc_update.rgen.spv` reporting `'WaterTransmissionInfo' : undeclared identifier` inside `rgen_main_body.glsl` (line 2914 on HEAD; line 3054 in local worktree).
 - **Local working tree**: 194 top-level `.spv` files → **136 OK + 56 "source missing" + 2 failed `compile_one` entries = 194**.
   - Of those 2 failures, `rt_displaced.rint.spv` **never reached the compiler**: the script returns `"无法从文件名判断 stage"` because extension `.rint` is absent from its `STAGE` dict. So **only 1 real glslang compilation error exists locally as well** (`rt_test_sharc_update`), and the count closes exactly: `136 + 56 + 2 = 194`.
+  - **Projected tally on current remote `dd7d832`** (original 175 files unchanged, 5 new tracked SPVs from the dependency commit): **180 shipped SPVs = 134 OK (original 133 + `lod_direct_audit` which compiles under CI flags) + 45 "source missing" (original 41 + 4 binary-only LOD SPVs without source) + 1 `rt_test_sharc_update` macro-table false positive = 180**.
 - **Why `rt_test_sharc_update` fails — CI macro table is stale, source itself compiles fine**:
   - `ci/check_shaders.py` passes only `-DSHARC_UPDATE=1` plus base flags (`-DRT_BUILD_PRODUCTION_MODE`, `-DSECTION_VERTEX_32B=1`) for that SPV.
   - `_deploy_stale_spv.py` compiles the same target with **6 macros**: `SHARC_UPDATE=1`, `ORION_K2_TRANSPORT`, `ORION_K2_MATERIAL_INLINE`, `ORION_K2_INDIRECT_STAGE`, `ORION_K2_CONSUMER_MAT_REUSE_ONLY` and `CLOUD_SHADOWS=0` (`-DCLOUD_SHADOWS=0` etc.).
@@ -1897,7 +1916,7 @@ We ran `ci/check_shaders.py` locally using Vulkan SDK **1.4.309.0** `glslangVali
 
 1. **`source_for(spv)` variant mapping is incomplete and wrong for `.rcall`**: except for 5 entries in `VARIANTS`, it strips `.spv` and assumes a same-basename source file with **no extension** — so `rt_test_material.spv` looks for `rt_test_material` instead of `rt_test_material.rcall`, and macro-variant SPVs like `rt_test_k1*` or `rt_secondary*` look for non-existent files instead of `rt_test.rchit` etc. This produces the 41 false "source missing" failures on HEAD (56 locally), masking which SPVs are genuinely orphaned (e.g. old `volumetric_clouds*.comp.spv` or `rt_test.rgen.normal.spv`).
 2. **`STAGE` dict omits `.rint` (and has no `.rcall` standalone handling)**: `.rint` fails immediately before compilation.
-3. **Never checks freshness/consistency between bundled SPVs and compiled output**: despite its name and docstring implying correspondence checking, it only compiles to a temp directory to test "does it compile?" — it **never compares bytes, hashes or SPIR-V contents** against the committed `.spv` files. It also references a `tools/audit_spv_freshness.py` script in comments that is **not in the repository**.
+3. **Never checks freshness/consistency between bundled SPVs and compiled output**: despite its name and docstring implying correspondence checking, it only compiles to a temp directory to test "does it compile?" — it **never compares freshly compiled output bytes/hashes** against the committed `.spv` files (its step [3] only prints a non-fatal drift warning comparing on-disk `cpp/shaders` vs shipped copies and skips on a clean CI runner without `cpp/shaders` SPVs). It also references a `tools/audit_spv_freshness.py` script in comments that is **not in the repository**.
 4. **Non-recursive `os.listdir` and Windows encoding crash**: uses non-recursive `os.listdir` on shader directories and calls `subprocess.run(..., text=True)` without `errors='replace'`. On a Chinese-locale Windows machine, non-UTF-8 bytes in glslang output triggered a `UnicodeDecodeError` inside Python's `_readerthread` during our local full run (potentially dropping compiler diagnostics).
 5. **Workflow toolchain fallback and unpinned supply chain**:
    - In GitHub Actions logs, the "prepare glslang" step fails to find `glslangValidator` after restoring the Vulkan SDK cache (`find` lookup) and **falls back to Ubuntu's system glslang**, logging a warning and skipping the SER `GL_EXT_shader_invocation_reorder` assertion.
@@ -1919,13 +1938,20 @@ We ran `ci/check_shaders.py` locally using Vulkan SDK **1.4.309.0** `glslangVali
   - Repo root tracks a **file literally named `'` (a single quote character, empty content)** — `.gitignore` even has a `/'` rule, but the file was committed before/force-added. There are also tracked `.json.bak_pre_freeze_*` files and a duplicate root `src/main/resources/rtx_backend.dll` plus `.dll.bak_*` files (excluded from JAR, present in Git).
   - `docs/` tracks **63 files**, largely internal agent handoff/consultant notes rather than user-facing documentation.
 
-### 21.5 Remote Functional Missing Files (Runtime Impact)
+### 21.5 Remote Dependency Completeness & Untracked File Review (Updated with `dd7d832`)
 
-- **LOD neural pipelines cannot initialize on clean `origin/main`** (missing 4 of 7 SPVs, §15.4): default configuration attempts neural LOD every frame and early-returns at `ensureOrionLodNeuralResources()`, so the documented default-on neural LOD never runs for anyone cloning from GitHub.
-- **8 untracked local headers included by tracked shader sources (local working-tree commit hazard)**:
-  - Locally untracked header files currently `#include`d by tracked shader sources:
-    `solar_radiance_common.glsl`, `sky_cirrus_sheet.glsl`, `lod_factor_probe.glsl`, `fog_sun.glsl`, `lod_far_light.glsl`, `post_lens_flare_common.glsl`, `rgen_orion_lod_compose.glsl`, `sky_overcast.glsl` (plus one untracked shader source `lod_direct_audit.comp` and other untracked files).
-  - On remote HEAD these includes sit in inactive `#if` branches under CI's base flags, so HEAD passes base-flag compilation. **In the current modified local working tree, several are in ACTIVE include paths under base flags** — e.g., `fog_sun.glsl` in fog passes, `solar_radiance_common.glsl` in `rt_test.rgen`, `lod_far_light.glsl` in `lod_neural_infer.comp`, `post_lens_flare_common.glsl` in `post_display_common.glsl` / `rr_camera_fx.comp`. If a developer commits and pushes the modified `.rgen` / `.comp` / `.glsl` files **without `git add`-ing these untracked headers**, a clean checkout (and CI once fixed) will immediately fail on missing `#include` files.
+- **15 missing dependency files added and pushed to GitHub in commit `dd7d832`**:
+  - The 8 previously untracked shader headers (`solar_radiance_common.glsl`, `sky_cirrus_sheet.glsl`, `lod_factor_probe.glsl`, `fog_sun.glsl`, `lod_far_light.glsl`, `post_lens_flare_common.glsl`, `rgen_orion_lod_compose.glsl`, `sky_overcast.glsl`).
+  - Self-contained C++ header `cpp/backend/CloudCityField.h` (referenced by `#include "CloudCityField.h"` in locally uncommitted `OrionInternal.h`).
+  - Audit shader source `cpp/shaders/lod_direct_audit.comp` (verified compiling with exit code 0 under CI's `BASE_FLAGS` for both `vulkan1.2` and `vulkan1.4` target envs) plus `lod_direct_audit.comp.spv`.
+  - The 4 LOD neural SPVs required by local 7-pipeline `NativeLod.cpp` that were previously untracked (`lod_neural_refill`, `validate`, `validate_ema`, `finalize` `.comp.spv`).
+  Git now tracks all 7 neural LOD SPVs. Future commits of the locally modified shader sources or `NativeLod.cpp` will no longer risk missing `#include` headers or LOD SPVs on a clean checkout. HEAD's own committed shader sources do not yet include those 8 headers (those `#include` call-site edits are still uncommitted locally), so this commit causes zero side effects on HEAD's current shader compilation.
+- **Correction on the earlier "remote missing 4 LOD SPVs skips neural LOD" claim**: remote HEAD's own committed `NativeLod.cpp` is a **3-pipeline** version whose 3 required SPVs were already tracked. A clean clone of remote `main` therefore never skipped neural LOD due to missing those 4 SPVs (see [§15.4](#en-lod)). Those 4 SPVs remain **binary-only with no `.comp` source**.
+- **4 local Java files intentionally kept untracked (not committed alone)**:
+  - `src/main/java/com/example/client/config/SkyPreset.java` and `src/client/java/com/example/client/SkyCycle.java`, `SkySettings.java`, `mixin/TextFeatureRendererMixin.java` **remain untracked**.
+  - Remote HEAD's committed Java source does **not** reference `SkyPreset` / `SkyCycle` / `SkySettings` (0 matches in comment-stripped `HEAD` Java files), so HEAD Java compiles without them; `TextFeatureRendererMixin` is not referenced by any tracked Mixin config or Java source.
+  - Local `SkySettings.java` calls `NativeVulkan.applyCirrusSettings` in non-comment code, and that method **does not exist in HEAD's committed `NativeVulkan.java`** (it is part of local uncommitted `NativeVulkan.java` edits). Committing those Java files alone without the local `NativeVulkan.java` / `RTXSettingsConfig.java` changes **would break Java compilation on a clean checkout of remote `main`**. They should be committed together with their matching local Java source changes later.
+- **Effect on current remote CI accounting**: commit `dd7d832` added 5 tracked SPVs. Under `check_shaders.py` rules, the 4 source-less LOD SPVs add 4 "source missing" reports while `lod_direct_audit.comp.spv` has its source and compiles OK — see the updated accounting note in §21.2.
 
 ### 21.6 Build Reproducibility, Metadata, Template Residue and Governance Files
 
