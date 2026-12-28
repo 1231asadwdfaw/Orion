@@ -114,6 +114,20 @@ void destroyOidn3AdapterImages() {
   }
   g_oidn3Motion3dLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
+  if (g_oidn3RtOutView != VK_NULL_HANDLE) {
+    vkDestroyImageView(g_device, g_oidn3RtOutView, nullptr);
+    g_oidn3RtOutView = VK_NULL_HANDLE;
+  }
+  if (g_oidn3RtOutImage != VK_NULL_HANDLE) {
+    vkDestroyImage(g_device, g_oidn3RtOutImage, nullptr);
+    g_oidn3RtOutImage = VK_NULL_HANDLE;
+  }
+  if (g_oidn3RtOutMemory != VK_NULL_HANDLE) {
+    vkFreeMemory(g_device, g_oidn3RtOutMemory, nullptr);
+    g_oidn3RtOutMemory = VK_NULL_HANDLE;
+  }
+  g_oidn3RtOutLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
   g_oidn3AdapterWidth = 0u;
   g_oidn3AdapterHeight = 0u;
   g_oidn3BoundDepthView = VK_NULL_HANDLE;
@@ -132,7 +146,8 @@ bool createOidn3StorageImage(uint32_t width, uint32_t height, VkFormat format,
   ici.arrayLayers = 1u;
   ici.samples = VK_SAMPLE_COUNT_1_BIT;
   ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-  ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -312,37 +327,95 @@ bool ensureOidn3PrepPipeline() {
   }
 }
 
-bool ensureOidn3AdapterImages(uint32_t width, uint32_t height) {
-  if (g_oidn3LinearDepthImage != VK_NULL_HANDLE &&
-      g_oidn3Motion3dImage != VK_NULL_HANDLE && g_oidn3AdapterWidth == width &&
+bool ensureOidn3AdapterImages(uint32_t width, uint32_t height, bool needTemporal) {
+  const bool haveTemporal =
+      !needTemporal || (g_oidn3LinearDepthImage != VK_NULL_HANDLE &&
+                        g_oidn3Motion3dImage != VK_NULL_HANDLE);
+  const bool haveRtOut =
+      needTemporal || (g_oidn3RtOutImage != VK_NULL_HANDLE);
+  if (haveTemporal && haveRtOut && g_oidn3AdapterWidth == width &&
       g_oidn3AdapterHeight == height) {
     return true;
   }
 
   if (g_oidn3LinearDepthImage != VK_NULL_HANDLE ||
-      g_oidn3Motion3dImage != VK_NULL_HANDLE) {
+      g_oidn3Motion3dImage != VK_NULL_HANDLE ||
+      g_oidn3RtOutImage != VK_NULL_HANDLE) {
     FGDeviceWaitIdle(g_device);
     destroyOidn3AdapterImages();
   }
 
-  if (!createOidn3StorageImage(width, height, VK_FORMAT_R32_SFLOAT,
-                               g_oidn3LinearDepthImage,
-                               g_oidn3LinearDepthMemory, g_oidn3LinearDepthView,
-                               "oidn3LinearDepth")) {
-    destroyOidn3AdapterImages();
-    return false;
-  }
+  if (needTemporal) {
+    if (!createOidn3StorageImage(width, height, VK_FORMAT_R32_SFLOAT,
+                                 g_oidn3LinearDepthImage,
+                                 g_oidn3LinearDepthMemory, g_oidn3LinearDepthView,
+                                 "oidn3LinearDepth")) {
+      destroyOidn3AdapterImages();
+      return false;
+    }
 
-  if (!createOidn3StorageImage(width, height, VK_FORMAT_R32G32B32A32_SFLOAT,
-                               g_oidn3Motion3dImage, g_oidn3Motion3dMemory,
-                               g_oidn3Motion3dView, "oidn3Motion3d")) {
-    destroyOidn3AdapterImages();
-    return false;
+    if (!createOidn3StorageImage(width, height, VK_FORMAT_R32G32B32A32_SFLOAT,
+                                 g_oidn3Motion3dImage, g_oidn3Motion3dMemory,
+                                 g_oidn3Motion3dView, "oidn3Motion3d")) {
+      destroyOidn3AdapterImages();
+      return false;
+    }
+  } else {
+    if (!createOidn3StorageImage(width, height, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                 g_oidn3RtOutImage, g_oidn3RtOutMemory,
+                                 g_oidn3RtOutView, "oidn3RtOut")) {
+      destroyOidn3AdapterImages();
+      return false;
+    }
   }
 
   g_oidn3AdapterWidth = width;
   g_oidn3AdapterHeight = height;
   return true;
+}
+
+bool probeOidn3U8S8CoopMatSupport() {
+  if (g_instance == VK_NULL_HANDLE || g_physicalDevice == VK_NULL_HANDLE ||
+      !g_oidn3CoopMatEnabled.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  auto getProps =
+      reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+          vkGetInstanceProcAddr(
+              g_instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+  if (!getProps) {
+    return false;
+  }
+
+  VkPhysicalDeviceProperties devProps{};
+  vkGetPhysicalDeviceProperties(g_physicalDevice, &devProps);
+  const uint32_t maxInv = std::min(devProps.limits.maxComputeWorkGroupInvocations,
+                                   devProps.limits.maxComputeWorkGroupSize[0]);
+  if (devProps.limits.maxComputeSharedMemorySize < 48u * 1024u || maxInv < 512u) {
+    return false;
+  }
+
+  uint32_t count = 0u;
+  if (getProps(g_physicalDevice, &count, nullptr) != VK_SUCCESS || count == 0u) {
+    return false;
+  }
+  std::vector<VkCooperativeMatrixPropertiesKHR> props(
+      count, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+  if (getProps(g_physicalDevice, &count, props.data()) != VK_SUCCESS) {
+    return false;
+  }
+
+  for (const auto &p : props) {
+    if (p.MSize == 16u && p.NSize == 16u && p.KSize == 32u &&
+        p.AType == VK_COMPONENT_TYPE_UINT8_KHR &&
+        p.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+        p.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+        p.ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
+        p.scope == VK_SCOPE_SUBGROUP_KHR && !p.saturatingAccumulation) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool ensureOidn3Context() {
@@ -407,19 +480,25 @@ bool ensureOidn3Context() {
     return false;
   }
 
-  RTLog(std::string("[OIDN3] Context created: device=") +
-        (g_oidn3Context->getDeviceName() ? g_oidn3Context->getDeviceName()
-                                         : "unknown") +
-        " coopMat=" +
-        (g_oidn3Context->isCooperativeMatrixEnabled() ? "1" : "0") +
-        " imageViews=1 (vk_oidn " +
-        std::to_string(VK_OIDN_VERSION_MAJOR) + "." +
-        std::to_string(VK_OIDN_VERSION_MINOR) + "." +
-        std::to_string(VK_OIDN_VERSION_PATCH) + ")");
+  g_oidn3HasU8S8CoopMat =
+      g_oidn3Context->isCooperativeMatrixEnabled() && probeOidn3U8S8CoopMatSupport();
 
-  if (!g_oidn3Context->isCooperativeMatrixEnabled()) {
-    RTLog("[OIDN3] WARNING: VK_KHR_cooperative_matrix not active; using "
-          "portable fallback kernels (slower at high resolution).");
+  RTLogFlushed(std::string("[OIDN3] Context created: device=") +
+               (g_oidn3Context->getDeviceName() ? g_oidn3Context->getDeviceName()
+                                                : "unknown") +
+               " coopMatF16=" +
+               (g_oidn3Context->isCooperativeMatrixEnabled() ? "1" : "0") +
+               " coopMatU8S8=" + (g_oidn3HasU8S8CoopMat ? "1" : "0") +
+               " imageViews=1 (vk_oidn " +
+               std::to_string(VK_OIDN_VERSION_MAJOR) + "." +
+               std::to_string(VK_OIDN_VERSION_MINOR) + "." +
+               std::to_string(VK_OIDN_VERSION_PATCH) + ")");
+
+  if (!g_oidn3HasU8S8CoopMat) {
+    RTLogFlushed(
+        "[OIDN3] 驱动未暴露 16x16x32 UINT8xSINT8->SINT32 cooperative matrix"
+        "（跳过 OIDN 3.0 标量兜底以防 200ms/帧触发 Windows GPU TDR 闪退），"
+        "自动切至 OIDN Filter::eRT (Quality::eFast, F16xF16 Tensor Core 加速)");
   }
   return true;
 }
@@ -428,14 +507,18 @@ bool ensureOidn3Denoiser(VkCommandBuffer cmd, uint32_t inputWidth,
                          uint32_t inputHeight, uint32_t outputWidth,
                          uint32_t outputHeight, bool &outRecreated) {
   outRecreated = false;
-  if (g_oidn3Denoiser && g_oidn3DenoiserInW == inputWidth &&
-      g_oidn3DenoiserInH == inputHeight && g_oidn3DenoiserOutW == outputWidth &&
-      g_oidn3DenoiserOutH == outputHeight) {
-    return true;
-  }
-
   if (!ensureOidn3Context()) {
     return false;
+  }
+
+  const bool wantTemporal = g_oidn3HasU8S8CoopMat;
+  const uint32_t targetOutW = wantTemporal ? outputWidth : inputWidth;
+  const uint32_t targetOutH = wantTemporal ? outputHeight : inputHeight;
+
+  if (g_oidn3Denoiser && g_oidn3UsingTemporal == wantTemporal &&
+      g_oidn3DenoiserInW == inputWidth && g_oidn3DenoiserInH == inputHeight &&
+      g_oidn3DenoiserOutW == targetOutW && g_oidn3DenoiserOutH == targetOutH) {
+    return true;
   }
 
   if (g_oidn3Denoiser) {
@@ -444,11 +527,20 @@ bool ensureOidn3Denoiser(VkCommandBuffer cmd, uint32_t inputWidth,
   }
 
   vkoidn::DenoiserCreateInfo dci{};
-  dci.filter = vkoidn::Filter::eViewportTemporal;
-  dci.width = outputWidth;
-  dci.height = outputHeight;
-  dci.inputWidth = inputWidth;
-  dci.inputHeight = inputHeight;
+  if (wantTemporal) {
+    dci.filter = vkoidn::Filter::eViewportTemporal;
+    dci.width = outputWidth;
+    dci.height = outputHeight;
+    dci.inputWidth = inputWidth;
+    dci.inputHeight = inputHeight;
+  } else {
+    dci.filter = vkoidn::Filter::eRT;
+    dci.width = inputWidth;
+    dci.height = inputHeight;
+    dci.inputWidth = 0u;
+    dci.inputHeight = 0u;
+    dci.quality = vkoidn::Quality::eFast;
+  }
   dci.hdr = true;
   dci.srgb = false;
   dci.albedo = true;
@@ -459,18 +551,20 @@ bool ensureOidn3Denoiser(VkCommandBuffer cmd, uint32_t inputWidth,
   vkoidn::Result res =
       vkoidn::Denoiser::create(*g_oidn3Context, cmd, dci, g_oidn3Denoiser);
   if (res != vkoidn::Result::eSuccess || !g_oidn3Denoiser) {
-    RTLog(std::string("[OIDN3] Denoiser::create FAILED: ") +
-          vkoidn::getResultString(res) +
-          " in=" + std::to_string(inputWidth) + "x" +
-          std::to_string(inputHeight) + " out=" + std::to_string(outputWidth) +
-          "x" + std::to_string(outputHeight));
+    RTLogFlushed(std::string("[OIDN3] Denoiser::create FAILED: ") +
+                 vkoidn::getResultString(res) +
+                 " filter=" + (wantTemporal ? "eViewportTemporal" : "eRT") +
+                 " in=" + std::to_string(inputWidth) + "x" +
+                 std::to_string(inputHeight) + " out=" +
+                 std::to_string(targetOutW) + "x" + std::to_string(targetOutH));
     return false;
   }
 
+  g_oidn3UsingTemporal = wantTemporal;
   g_oidn3DenoiserInW = inputWidth;
   g_oidn3DenoiserInH = inputHeight;
-  g_oidn3DenoiserOutW = outputWidth;
-  g_oidn3DenoiserOutH = outputHeight;
+  g_oidn3DenoiserOutW = targetOutW;
+  g_oidn3DenoiserOutH = targetOutH;
   outRecreated = true;
 
   const double memMb =
@@ -478,13 +572,15 @@ bool ensureOidn3Denoiser(VkCommandBuffer cmd, uint32_t inputWidth,
   char logBuf[256] = {};
   std::snprintf(
       logBuf, sizeof(logBuf),
-      "[OIDN3] Denoiser created (eViewportTemporal): weights=%s in=%ux%u "
-      "out=%ux%u mem=%.1fMB coopMat=%d",
+      "[OIDN3] Denoiser created (%s): weights=%s in=%ux%u out=%ux%u "
+      "mem=%.1fMB coopMatF16=%d coopMatU8S8=%d",
+      wantTemporal ? "eViewportTemporal" : "eRT-Fast",
       g_oidn3Denoiser->getWeightsName() ? g_oidn3Denoiser->getWeightsName()
                                         : "unknown",
-      inputWidth, inputHeight, outputWidth, outputHeight, memMb,
-      g_oidn3Context->isCooperativeMatrixEnabled() ? 1 : 0);
-  RTLog(logBuf);
+      inputWidth, inputHeight, targetOutW, targetOutH, memMb,
+      g_oidn3Context->isCooperativeMatrixEnabled() ? 1 : 0,
+      g_oidn3HasU8S8CoopMat ? 1 : 0);
+  RTLogFlushed(logBuf);
   return true;
 }
 
@@ -546,7 +642,8 @@ void releaseOidn3RuntimeResources() {
   }
   const bool hadRuntime = (g_oidn3Denoiser != nullptr) ||
                           (g_oidn3LinearDepthImage != VK_NULL_HANDLE) ||
-                          (g_oidn3Motion3dImage != VK_NULL_HANDLE);
+                          (g_oidn3Motion3dImage != VK_NULL_HANDLE) ||
+                          (g_oidn3RtOutImage != VK_NULL_HANDLE);
   if (!hadRuntime) {
     return;
   }
@@ -591,6 +688,8 @@ void destroyOidn3Resources() {
 
   g_oidn3ContextFailed = false;
   g_oidn3ContextDevice = VK_NULL_HANDLE;
+  g_oidn3HasU8S8CoopMat = false;
+  g_oidn3UsingTemporal = false;
   g_oidn3PrepPipelineFailed = false;
   g_oidn3DenoiserInW = 0u;
   g_oidn3DenoiserInH = 0u;
@@ -615,16 +714,132 @@ bool recordOidn3Denoiser(VkCommandBuffer cmd, uint32_t renderWidth,
     return false;
   }
 
-  if (!ensureOidn3PrepPipeline()) {
-    return false;
-  }
-  if (!ensureOidn3AdapterImages(renderWidth, renderHeight)) {
-    return false;
-  }
-
   bool recreated = false;
   if (!ensureOidn3Denoiser(cmd, renderWidth, renderHeight, outputWidth,
                            outputHeight, recreated)) {
+    return false;
+  }
+
+  if (!ensureOidn3AdapterImages(renderWidth, renderHeight, g_oidn3UsingTemporal)) {
+    return false;
+  }
+
+  if (!g_oidn3UsingTemporal) {
+    // -----------------------------------------------------------------------
+    // 路径 B：驱动无 16x16x32 U8xS8->S32 coopMat（例如 RTX 4070 + 617.42）。
+    // 使用 Filter::eRT (Quality::eFast, F16xF16 Tensor Core) 在渲染分辨率降噪，
+    // 再线性放大到 g_dlssOutputImage（~1-3 ms，零 TDR 风险）。
+    // -----------------------------------------------------------------------
+    ScopedVkDebugLabel oidnRtLabel(cmd, "OIDN-RT-Fast");
+
+    VkImageMemoryBarrier preRt[4]{};
+    auto setPreRt = [&](uint32_t idx, VkImage img, VkImageLayout oldL,
+                        VkAccessFlags srcA, VkAccessFlags dstA) {
+      preRt[idx].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      preRt[idx].oldLayout = oldL;
+      preRt[idx].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      preRt[idx].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      preRt[idx].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      preRt[idx].srcAccessMask = srcA;
+      preRt[idx].dstAccessMask = dstA;
+      preRt[idx].image = img;
+      preRt[idx].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    };
+    setPreRt(0u, g_rtOutputImage, VK_IMAGE_LAYOUT_GENERAL,
+             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    setPreRt(1u, g_rrDiffuseAlbedoImage, VK_IMAGE_LAYOUT_GENERAL,
+             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    setPreRt(2u, g_rrNormalRoughnessImage, VK_IMAGE_LAYOUT_GENERAL,
+             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    setPreRt(3u, g_oidn3RtOutImage, g_oidn3RtOutLayout,
+             (g_oidn3RtOutLayout == VK_IMAGE_LAYOUT_GENERAL)
+                 ? (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                    VK_ACCESS_SHADER_WRITE_BIT)
+                 : 0u,
+             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 4u,
+        preRt);
+    g_oidn3RtOutLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+    vkoidn::DenoiseInputs rtInputs{};
+    rtInputs.colorView = {g_rtOutputView, VK_FORMAT_R16G16B16A16_SFLOAT};
+    rtInputs.albedoView = {g_rrDiffuseAlbedoView,
+                           VK_FORMAT_R16G16B16A16_SFLOAT};
+    rtInputs.normalView = {g_rrNormalRoughnessView,
+                           VK_FORMAT_R16G16B16A16_SFLOAT};
+    rtInputs.outputView = {g_oidn3RtOutView, VK_FORMAT_R16G16B16A16_SFLOAT};
+    rtInputs.inputScale = std::numeric_limits<float>::quiet_NaN();
+
+    vkoidn::Result res = g_oidn3Denoiser->cmdDenoise(cmd, rtInputs);
+    if (res != vkoidn::Result::eSuccess) {
+      RTLogFlushed(std::string("[OIDN3] eRT cmdDenoise FAILED: ") +
+                   vkoidn::getResultString(res));
+      return false;
+    }
+
+    VkImageMemoryBarrier toBlit[2]{};
+    for (uint32_t i = 0u; i < 2u; ++i) {
+      toBlit[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      toBlit[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+      toBlit[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      toBlit[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      toBlit[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      toBlit[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    }
+    toBlit[0].image = g_oidn3RtOutImage;
+    toBlit[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    toBlit[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    toBlit[1].image = g_dlssOutputImage;
+    toBlit[1].srcAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+        VK_ACCESS_TRANSFER_READ_BIT;
+    toBlit[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u,
+                         nullptr, 2u, toBlit);
+
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+    blit.srcOffsets[0] = {0, 0, 0};
+    blit.srcOffsets[1] = {static_cast<int32_t>(renderWidth),
+                          static_cast<int32_t>(renderHeight), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+    blit.dstOffsets[0] = {0, 0, 0};
+    blit.dstOffsets[1] = {static_cast<int32_t>(outputWidth),
+                          static_cast<int32_t>(outputHeight), 1};
+    vkCmdBlitImage(cmd, g_oidn3RtOutImage, VK_IMAGE_LAYOUT_GENERAL,
+                   g_dlssOutputImage, VK_IMAGE_LAYOUT_GENERAL, 1u, &blit,
+                   VK_FILTER_LINEAR);
+
+    VkImageMemoryBarrier postBlit{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    postBlit.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    postBlit.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    postBlit.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    postBlit.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    postBlit.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    postBlit.dstAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+        VK_ACCESS_TRANSFER_READ_BIT;
+    postBlit.image = g_dlssOutputImage;
+    postBlit.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    vkCmdPipelineBarrier(
+        cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0u, 0u, nullptr, 0u, nullptr, 1u, &postBlit);
+
+    g_dlssOutputLayout = VK_IMAGE_LAYOUT_GENERAL;
+    return true;
+  }
+
+  if (!ensureOidn3PrepPipeline()) {
     return false;
   }
 
