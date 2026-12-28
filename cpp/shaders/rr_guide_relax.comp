@@ -38,6 +38,15 @@ layout(push_constant) uniform RRGuideRelaxPush
     float fogFarVisScale;
 } pc;
 
+layout(std430, binding=14) readonly buffer GuideLodTerrain {
+    vec4 light;
+    vec4 axisU;
+    vec4 axisV;
+    float depth[];
+} fogLod;
+#define CLOUD_LOD_BINDING 15
+#include "cloud_lod_distance.glsl"
+#define FOG_LOD_TERRAIN 1
 #include "fog_froxel_common.glsl"
 
 #ifndef RR_GUIDE_PURIFY_V1
@@ -322,7 +331,11 @@ void main()
         const float maxDistance = max(pc.fogMaxDistance, 16.0);
         const int layers = max(int(pc.fogLayers + 0.5), 2);
         const float startDistance = clamp(cam.cloudParams9.x, 0.0, maxDistance);
-        const float evalDistRaw = effectiveDist;
+        float evalDistRaw = effectiveDist;
+        if(!isCloudOverride && effectiveDepth == 2.0e-5) {
+            float lodT = cloudLodDistance(pixel,effectiveDepth);
+            if(lodT < 1.0e29) evalDistRaw = lodT;
+        }
         const float evalDistance = min(evalDistRaw, maxDistance);
 
         if(evalDistance > startDistance + 1.0e-3)

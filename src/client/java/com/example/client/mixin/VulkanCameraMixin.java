@@ -830,7 +830,7 @@ public class VulkanCameraMixin {
             );
         }
 
-        var weather = ClientWeather.advance(this.minecraft.level, BlockPos.containing(pos));
+        var weather = ClientWeather.advance(this.minecraft.level);
         float dimensionCode = 0.0f;
         if (this.minecraft.level != null) {
             Level level = this.minecraft.level;
@@ -929,6 +929,7 @@ public class VulkanCameraMixin {
         // 2026-11-24: update mask before updateCamera so CameraUBO receives matching origin same frame.
         updateWaterSimMask(waterSurfaceY);
 
+        com.example.client.StormDischarge.update(this.minecraft, dimensionCode == 1.0f, weather, viewInvArray);
         NativeVulkan.updateCameraWithWeather(
                 viewInvArray,
                 projInvArray,
@@ -939,9 +940,9 @@ public class VulkanCameraMixin {
                 overworldTimePhase,
                 lunarOrbitPhase,
                 weather.total(), weather.thunder(),
-                ClientWeather.liquid(), ClientWeather.frozen(),
-                weather.wind(), weather.coverage(), weather.overrideWeight(),
-                weather.fogMultiplier(), weather.dust(),
+                weather.total(), 0f, // All world precipitation is rendered as liquid rain.
+                weather.wind(), weather.coverage(), 1f, // Cloud coverage is preblended independently of rain.
+                weather.mistWeight(), weather.overcast(),
                 dimensionCode,
                 (float) playerPosition.x,
                 (float) playerPosition.y,

@@ -1,0 +1,332 @@
+#version 460
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
+#extension GL_GOOGLE_include_directive : require
+
+// Orion V10 2-Stage Neural Multiple-Scattering Grid (2.53 MiB VRAM, 96 x 24 x 96 toroidal Cascade 0):
+//   Mode 0 (Pass A): Per-voxel feature extraction -> RGBA16F (t, k_km, tauUp, tauDown), empty air t = -1.
+//                    Uses V10 2-Tier R8 Shadow Cache for O(1) optical depth probing along sun / +Y / -Y.
+//   Mode 1 (Pass B): 26-neighbor illuminated-material assembly (6 axial + 18 |dx|+|dy|+|dz|==2 diagonals)
+//                    + 4 specialized 28->32->16->1 ReLU MLPs from cloud_lab/twilight/{v10,v8,v7}:
+//                      Slot 0: V10 Cumulus Congestus (kind==4, 461,424 4096-spp MC samples, -15.27% RMSE)
+//                      Slot 1: V8  Stratocumulus & Altocumulus (kind==2,3, 1,176,072 samples)
+//                      Slot 2: V8  Cloud Streets (kind==6)
+//                      Slot 3: V7  Sparse Cumulus & Anvil/Storm (kind==1,5, 20->24->16->1 zero-padded)
+//                    Outputs RG16F (prediction [sr^-1], validMask [0/1]) for coverage-weighted trilinear read.
+// ZERO local arrays (`funcArr=0`), ZERO camera-rotation sliding.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(set = 0, binding = 1) uniform sampler2D cloudMapTex;
+layout(set = 0, binding = 2) uniform sampler3D baseTex;
+layout(set = 0, binding = 3) uniform sampler3D detailTex;
+layout(set = 0, binding = 4) uniform sampler2D dynamicProfile2dTex;
+layout(set = 0, binding = 5) uniform sampler3D cloudShadowTier1Tex;
+layout(set = 0, binding = 6) uniform sampler3D cloudShadowTier2Tex;
+
+layout(std140, set = 0, binding = 7) uniform CloudShadowCacheParams
+{
+    vec4 basisA0; // xy = fOriginA (m), zw = fFwdA
+    vec4 basisA1; // xy = fRightA, z = fSplitZ (0..64), w = tier1Ready
+    vec4 basisB0; // xy = fOriginB (m), zw = fFwdB
+    vec4 basisB1; // xy = fRightB, zw = ringCenter (m)
+    vec4 flags;   // x = cacheActive, y = ringReady, z = tier1D (64.0), w = v10MsReady
+} v10Shadow;
+
+layout(std430, set = 0, binding = 8) readonly buffer CloudV10MsWeights
+{
+    vec4 w[];
+} nnW;
+
+layout(rgba16f, set = 0, binding = 9) writeonly uniform image3D msFeatImg;
+layout(set = 0, binding = 10) uniform sampler3D msFeatTex;
+layout(rg16f, set = 0, binding = 11) uniform image3D msOutImg;
+
+#define DYNAMIC_PROFILE_2D_LUT 1
+
+layout(push_constant) uniform CloudV10MsPush
+{
+    uint sliceStartZ;
+    uint sliceCountZ;
+    uint mode;       // 0 = Pass A (feature extraction), 1 = Pass B (26-neighbor MLP inference)
+    uint resetFlag;  // 1 = full reset (skip EMA), 0 = rolling update (apply EMA)
+} pc;
+
+#include "sky_model_common.glsl"
+#include "sky_sun_common.glsl"
+#include "wind_common.glsl"
+#include "cloud_neural_core.glsl"
+
+const uint V10_MS_STRIDE = 369u;
+
+#include "cloud_shadow_stream.glsl"
+
+float v10MsSampleDensityFast(vec3 q, vec3 camAlt, NcCloudParams p)
+{
+    if (v10Shadow.flags.x > 0.5) {
+        float height = ncHeight01(q, camAlt, p);
+        if (height <= 0.0 || height >= 1.0) return 0.0;
+        float cached = cloudStreamDensity(q.xz, height);
+        if (cached >= 0.0) return cached;
+    }
+    float dh = 0.0;
+    return ncSampleDensity(q, camAlt, 1.2, true, p, cloudMapTex, baseTex, detailTex, dh);
+}
+
+vec4 v10FetchFeat(ivec3 gid, ivec2 worldCellXZ, int zIdx, ivec3 off)
+{
+    int ny = gid.y + off.y;
+    int gx = gid.x + off.x;
+    int gz = zIdx + off.z;
+    if(ny < 0 || ny >= NC_CLIP_Y || gx < 0 || gx >= NC_CLIP_XZ || gz < 0 || gz >= NC_CLIP_XZ)
+    {
+        return vec4(-1.0, 0.0, 0.0, 0.0);
+    }
+    ivec2 nTex = ivec2(
+        ncPosMod(worldCellXZ.x + off.x, NC_CLIP_XZ),
+        ncPosMod(worldCellXZ.y + off.z, NC_CLIP_XZ));
+    return texelFetch(msFeatTex, ivec3(nTex.x, ny, nTex.y), 0);
+}
+
+float v11Lit(vec2 pair, float dsKm)
+{
+    return max(pair.x,0.0) * (1.0 - exp(-pair.y * dsKm));
+}
+
+vec4 v10Mat4Mul(uint off, vec4 v)
+{
+    return nnW.w[off] * v.x
+         + nnW.w[off + 1u] * v.y
+         + nnW.w[off + 2u] * v.z
+         + nnW.w[off + 3u] * v.w;
+}
+
+vec4 v10EvalL0(uint base, vec4 x0, vec4 x1, vec4 x2, vec4 x3, vec4 x4, vec4 x5, vec4 x6)
+{
+    vec4 acc = nnW.w[base];
+    acc += v10Mat4Mul(base +  1u, x0);
+    acc += v10Mat4Mul(base +  5u, x1);
+    acc += v10Mat4Mul(base +  9u, x2);
+    acc += v10Mat4Mul(base + 13u, x3);
+    acc += v10Mat4Mul(base + 17u, x4);
+    acc += v10Mat4Mul(base + 21u, x5);
+    acc += v10Mat4Mul(base + 25u, x6);
+    return max(vec4(0.0), acc);
+}
+
+vec4 v10EvalL1(uint base, vec4 h0, vec4 h1, vec4 h2, vec4 h3, vec4 h4, vec4 h5, vec4 h6, vec4 h7)
+{
+    vec4 acc = nnW.w[base];
+    acc += v10Mat4Mul(base +  1u, h0);
+    acc += v10Mat4Mul(base +  5u, h1);
+    acc += v10Mat4Mul(base +  9u, h2);
+    acc += v10Mat4Mul(base + 13u, h3);
+    acc += v10Mat4Mul(base + 17u, h4);
+    acc += v10Mat4Mul(base + 21u, h5);
+    acc += v10Mat4Mul(base + 25u, h6);
+    acc += v10Mat4Mul(base + 29u, h7);
+    return max(vec4(0.0), acc);
+}
+
+void main()
+{
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    int zIdx = int(pc.sliceStartZ) + gid.z;
+    if(gid.x >= NC_CLIP_XZ || gid.y >= NC_CLIP_Y || gid.z >= int(pc.sliceCountZ) || zIdx >= NC_CLIP_XZ)
+    {
+        return;
+    }
+
+    NcCloudParams p = ncLoadCloudParams();
+    vec3 cameraPos = cam.viewInverse[3].xyz;
+    vec3 camAlt = vec3(cameraPos.x - p.anchorXZ.x, cameraPos.y, cameraPos.z - p.anchorXZ.y);
+
+    ivec2 snapXZ = ivec2(floor(camAlt.xz / NC_CLIP_V0));
+    ivec2 worldCellXZ = snapXZ + ivec2(gid.x - (NC_CLIP_XZ / 2), zIdx - (NC_CLIP_XZ / 2));
+    ivec2 texXZ = ivec2(
+        ncPosMod(worldCellXZ.x, NC_CLIP_XZ),
+        ncPosMod(worldCellXZ.y, NC_CLIP_XZ));
+    ivec3 storeCoord = ivec3(texXZ.x, gid.y, texXZ.y);
+
+    float h01 = float(gid.y) / float(NC_CLIP_Y - 1);
+    vec2 posXZ = (vec2(worldCellXZ) + 0.5) * NC_CLIP_V0;
+    vec2 dXZ = posXZ - camAlt.xz;
+    float posY = p.bottomHeight + h01 * p.thickness - dot(dXZ, dXZ) / (2.0 * p.cloudCurvatureRadius);
+    vec3 posAlt = vec3(posXZ.x, posY, posXZ.y);
+    vec3 sunDir = sunDirection();
+
+    if(pc.mode == 0u)
+    {
+        // Pass A: Compute (t, k_km, tauUp, tauDown) for each cloud voxel using V10 2-Tier Shadow Cache.
+        float dh = 0.0;
+        float rho = ncSampleDensity(posAlt, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh);
+        float k_km = rho * 1000.0;
+        if(k_km <= 0.002)
+        {
+            imageStore(msFeatImg, storeCoord, vec4(-1.0, 0.0, 0.0, 0.0));
+            return;
+        }
+
+        // 14 exponential solar shadow steps covering 0..12.2 km (exact match to twilight long grazing paths).
+        float tauSun = 0.0;
+        float sPrev = 0.0;
+        for(int i = 0; i < 14; ++i)
+        {
+            float f = float(i + 1) / 14.0;
+            float sNext = 12200.0 * (exp(f * 3.2) - 1.0) / (exp(3.2) - 1.0);
+            float ds = sNext - sPrev;
+            float sMid = 0.5 * (sPrev + sNext);
+            sPrev = sNext;
+            vec3 q = posAlt + sunDir * sMid;
+            float uz = ncHeight01(q, camAlt, p);
+            if(uz <= 0.0 || uz >= 1.0)
+            {
+                if(i > 0) break;
+                continue;
+            }
+            float dQ = v10MsSampleDensityFast(q, camAlt, p);
+            tauSun += dQ * ds;
+            if(tauSun > 18.0) break;
+        }
+        float t = exp(-tauSun);
+
+        // Vertical optical depth up (+Y) and down (-Y) to cloud layer boundaries.
+        float tauUp = 0.0;
+        float remUp = max(1.0 - h01, 0.0) * p.thickness;
+        if(remUp > 10.0)
+        {
+            float dsUp = remUp / 6.0;
+            for(int i = 0; i < 6; ++i)
+            {
+                vec3 q = posAlt + vec3(0.0, (float(i) + 0.5) * dsUp, 0.0);
+                tauUp += v10MsSampleDensityFast(q, camAlt, p) * dsUp;
+            }
+        }
+
+        float tauDown = 0.0;
+        float remDn = max(h01, 0.0) * p.thickness;
+        if(remDn > 10.0)
+        {
+            float dsDn = remDn / 6.0;
+            for(int i = 0; i < 6; ++i)
+            {
+                vec3 q = posAlt - vec3(0.0, (float(i) + 0.5) * dsDn, 0.0);
+                tauDown += v10MsSampleDensityFast(q, camAlt, p) * dsDn;
+            }
+        }
+
+        imageStore(msFeatImg, storeCoord, vec4(t, k_km, min(tauUp, 64.0), min(tauDown, 64.0)));
+        return;
+    }
+
+    // Pass B: Assemble 28 features (center + 6 axial + 18 diagonal neighbors) and run 28->32->16->1 ReLU MLP.
+    vec4 f = texelFetch(msFeatTex, storeCoord, 0);
+    if(f.x < 0.0)
+    {
+        imageStore(msOutImg, storeCoord, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    float t = clamp(f.x, 0.0, 1.0);
+    float k_km = max(f.y, 0.0);
+    float tauUp = max(f.z, 0.0);
+    float tauDown = max(f.w, 0.0);
+
+    vec3 viewVec = posAlt - camAlt;
+    float viewLen = length(viewVec);
+    float mu = (viewLen > 1.0) ? dot(viewVec / viewLen, sunDir) : 0.0;
+    float elevDeg = clamp(degrees(asin(clamp(sunDir.y, -1.0, 1.0))), -1.0, 6.0);
+    float stepY_km = clamp((p.thickness / float(NC_CLIP_Y - 1)) * 0.001, 0.03, 0.20);
+
+    vec4 x0 = vec4(log(1.0 + k_km) * 0.25, h01, t, sqrt(t));
+    vec4 x1 = vec4(mu, exp(5.0 * (mu - 1.0)), log(1.0 + tauUp) * 0.3, log(1.0 + tauDown) * 0.3);
+    // Share the six axial samples across transmittance and lit-density inputs.
+    vec2 xm = v10FetchFeat(gid, worldCellXZ, zIdx, ivec3(-1, 0, 0)).xy;
+    vec2 xp = v10FetchFeat(gid, worldCellXZ, zIdx, ivec3(1, 0, 0)).xy;
+    vec2 ym = v10FetchFeat(gid, worldCellXZ, zIdx, ivec3(0, -1, 0)).xy;
+    vec2 yp = v10FetchFeat(gid, worldCellXZ, zIdx, ivec3(0, 1, 0)).xy;
+    vec2 zm = v10FetchFeat(gid, worldCellXZ, zIdx, ivec3(0, 0, -1)).xy;
+    vec2 zp = v10FetchFeat(gid, worldCellXZ, zIdx, ivec3(0, 0, 1)).xy;
+    vec4 x2 = vec4(elevDeg / 6.0, exp(-k_km * 0.1), xm.x, xp.x);
+    vec4 x3 = vec4(ym.x, yp.x, zm.x, zp.x);
+
+    // Manhattan radius two has exactly 18 neighbours. Keep the training
+    // order without traversing a 5x5x5 cube or indexing a local array.
+    vec3 taps = vec3(0.0);
+#define V11_TAP(X,Y,Z) { float nt = v10FetchFeat(gid, worldCellXZ, zIdx, ivec3(X,Y,Z)).x; if (nt >= 0.0) taps += vec3(1.0, nt, nt * float(Y)); }
+    V11_TAP(0,0,-2)
+    V11_TAP(0,-1,-1)
+    V11_TAP(-1,0,-1)
+    V11_TAP(1,0,-1)
+    V11_TAP(0,1,-1)
+    V11_TAP(0,-2,0)
+    V11_TAP(-1,-1,0)
+    V11_TAP(1,-1,0)
+    V11_TAP(-2,0,0)
+    V11_TAP(2,0,0)
+    V11_TAP(-1,1,0)
+    V11_TAP(1,1,0)
+    V11_TAP(0,2,0)
+    V11_TAP(0,-1,1)
+    V11_TAP(-1,0,1)
+    V11_TAP(1,0,1)
+    V11_TAP(0,1,1)
+    V11_TAP(0,0,2)
+#undef V11_TAP
+    vec4 x4 = vec4(taps.x / 18.0, sqrt(taps.y / 18.0), taps.z / 6.0, exp(-k_km * stepY_km));
+    vec4 x5 = vec4(v11Lit(xm,0.2), v11Lit(xp,0.2), v11Lit(ym,stepY_km), v11Lit(yp,stepY_km));
+    vec4 x6 = vec4(v11Lit(zm,0.2), v11Lit(zp,0.2), stepY_km*8.0, exp(-tauDown));
+
+    // Route cloud type to specialized trained network:
+    //   Slot 0: V10 Cumulus Congestus (kind==4)
+    //   Slot 1: V8  Stratocumulus & Altocumulus (kind==2,3)
+    //   Slot 2: V8  Cloud Streets (kind==6)
+    //   Slot 3: V7  Sparse Cumulus & Anvil/Storm (kind==1,5)
+    float kind = cam.ueCloudA.x;
+    uint slot = (kind > 3.5 && kind < 4.5) ? 0u
+              : ((kind > 1.5 && kind < 3.5) ? 1u
+              : ((kind > 5.5 && kind < 6.5) ? 2u : 3u));
+    uint base = slot * V10_MS_STRIDE;
+
+    // Layer 0: 28 -> 32 ReLU (8 explicit vec4 registers, ZERO local arrays)
+    vec4 h0_0 = v10EvalL0(base +   0u, x0, x1, x2, x3, x4, x5, x6);
+    vec4 h0_1 = v10EvalL0(base +  29u, x0, x1, x2, x3, x4, x5, x6);
+    vec4 h0_2 = v10EvalL0(base +  58u, x0, x1, x2, x3, x4, x5, x6);
+    vec4 h0_3 = v10EvalL0(base +  87u, x0, x1, x2, x3, x4, x5, x6);
+    vec4 h0_4 = v10EvalL0(base + 116u, x0, x1, x2, x3, x4, x5, x6);
+    vec4 h0_5 = v10EvalL0(base + 145u, x0, x1, x2, x3, x4, x5, x6);
+    vec4 h0_6 = v10EvalL0(base + 174u, x0, x1, x2, x3, x4, x5, x6);
+    vec4 h0_7 = v10EvalL0(base + 203u, x0, x1, x2, x3, x4, x5, x6);
+
+    // Layer 1: 32 -> 16 ReLU (4 explicit vec4 registers)
+    vec4 h1_0 = v10EvalL1(base + 232u, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5, h0_6, h0_7);
+    vec4 h1_1 = v10EvalL1(base + 265u, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5, h0_6, h0_7);
+    vec4 h1_2 = v10EvalL1(base + 298u, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5, h0_6, h0_7);
+    vec4 h1_3 = v10EvalL1(base + 331u, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5, h0_6, h0_7);
+
+    // Layer 2: 16 -> 1 ReLU / 32.0
+    uint outBase = base + 364u;
+    float h2_0 = max(0.0,
+        nnW.w[outBase + 4u].x
+        + dot(nnW.w[outBase + 0u], h1_0)
+        + dot(nnW.w[outBase + 1u], h1_1)
+        + dot(nnW.w[outBase + 2u], h1_2)
+        + dot(nnW.w[outBase + 3u], h1_3));
+    float pred = clamp(h2_0 * (1.0 / 32.0), 0.0, 2.5);
+
+    if(pc.resetFlag == 0u)
+    {
+        vec2 prev = imageLoad(msOutImg, storeCoord).rg;
+        if(prev.g > 0.5 && !(isnan(prev.r) || isinf(prev.r)))
+        {
+            float alpha = mix(0.35, 0.72, clamp(cam.playerVelocityAndSpeed.w / 32.0, 0.0, 1.0));
+            pred = mix(prev.r, pred, alpha);
+        }
+    }
+    imageStore(msOutImg, storeCoord, vec4(pred, 1.0, 0.0, 0.0));
+}

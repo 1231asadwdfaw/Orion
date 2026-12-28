@@ -4350,7 +4350,7 @@ void createRRGuideRelaxResources()
         return;
     }
 
-    VkDescriptorSetLayoutBinding bindings[14]{};
+    VkDescriptorSetLayoutBinding bindings[16]{};
     for(uint32_t i = 0u; i < 5u; ++i)
     {
         bindings[i] = { i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
@@ -4375,13 +4375,16 @@ void createRRGuideRelaxResources()
     VkDescriptorSetLayoutCreateInfo layoutInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
     };
-    layoutInfo.bindingCount = 14u;
+    bindings[14] = { 14u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    bindings[15] = { 15u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    layoutInfo.bindingCount = 16u;
     layoutInfo.pBindings = bindings;
     check(vkCreateDescriptorSetLayout(g_device, &layoutInfo, nullptr,
         &g_rrGuideRelaxSetLayout), "rr guide relax set layout failed");
 
-    VkDescriptorPoolSize poolSizes[3] = {
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 20u },
+    VkDescriptorPoolSize poolSizes[4] = {
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2u },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 22u },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6u },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u }
     };
@@ -4389,7 +4392,7 @@ void createRRGuideRelaxResources()
         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
     };
     poolInfo.maxSets = 2u;
-    poolInfo.poolSizeCount = 3u;
+    poolInfo.poolSizeCount = 4u;
     poolInfo.pPoolSizes = poolSizes;
     check(vkCreateDescriptorPool(g_device, &poolInfo, nullptr,
         &g_rrGuideRelaxDescriptorPool), "rr guide relax descriptor pool failed");
@@ -4571,7 +4574,12 @@ bool recordRRGuideRelax(VkCommandBuffer cmd)
         g_rrGuideRelaxCachedGeneration = UINT32_MAX;
     }
 
-    if(g_rrGuideRelaxCachedGeneration != g_rrGuideViewGeneration ||
+    VkImageView lodLength = orionCloudDepthView();
+    if(!lodLength) lodLength = g_dlssDepthView;
+    static VkImageView cachedLodLength = VK_NULL_HANDLE;
+    static uint64_t cachedTerrainGeneration = 0;
+    if(cachedLodLength != lodLength || cachedTerrainGeneration != g_lodFogShadowGeneration ||
+       g_rrGuideRelaxCachedGeneration != g_rrGuideViewGeneration ||
        g_rrGuideRelaxCachedNormal != g_rrNormalRoughnessView ||
        g_rrGuideRelaxCachedDepth != g_dlssDepthView ||
        g_rrGuideRelaxCachedDiffuse != g_rrDiffuseAlbedoView ||
@@ -4642,12 +4650,18 @@ bool recordRRGuideRelax(VkCommandBuffer cmd)
 
         VkDescriptorImageInfo psrDepth{ VK_NULL_HANDLE, g_rrPsrDepthView, VK_IMAGE_LAYOUT_GENERAL };
         VkDescriptorImageInfo psrMotion{ VK_NULL_HANDLE, g_rrPsrMotionView, VK_IMAGE_LAYOUT_GENERAL };
-        VkWriteDescriptorSet writes[28]{};
+        VkDescriptorBufferInfo terrainInfo{g_lodFogShadowBuffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo lodInfo{VK_NULL_HANDLE,lodLength,VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet writes[32]{};
         uint32_t writeCount = 0u;
         auto fillSet = [&](VkDescriptorSet dst, const VkDescriptorImageInfo* cloudInfo) {
             if(dst == VK_NULL_HANDLE) return;
             writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
                 dst, 12u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &psrDepth, nullptr, nullptr };
+            writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                dst, 14u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &terrainInfo, nullptr };
+            writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                dst, 15u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &lodInfo, nullptr, nullptr };
             writes[writeCount++] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
                 dst, 13u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &psrMotion, nullptr, nullptr };
             for(uint32_t i = 0u; i < 5u; ++i)
@@ -4704,6 +4718,8 @@ bool recordRRGuideRelax(VkCommandBuffer cmd)
         g_rrGuideRelaxCachedPrimaryMotion = g_motionView;
         g_rrGuideRelaxCachedSpecularMotion = g_rrSpecularMotionView;
         g_rrGuideRelaxCachedCamera = g_cameraUboBuffer;
+        cachedLodLength = lodLength;
+        cachedTerrainGeneration = g_lodFogShadowGeneration;
         g_rrGuideRelaxCachedGeneration = g_rrGuideViewGeneration;
     }
 

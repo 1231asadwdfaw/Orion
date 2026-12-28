@@ -34,6 +34,10 @@ layout(binding = 6, set = 0, std430) buffer ColorProbe
     uint nearWhiteSamples;
     uint outOfRangeSamples;
     uint totalExposureEVBits;
+    // 12 bytes of std430 padding; diagnostics touch only the prefix.
+    vec4 flare;
+    vec4 lastSun;
+    vec4 olderSun;
 } colorProbe;
 
 uint colorProbeBin(float y)
@@ -64,43 +68,71 @@ void colorProbeSample(vec3 raw, vec3 beforeClamp, vec3 finalCode, ivec2 p)
         atomicAdd(colorProbe.outOfRangeSamples, 1u);
 }
 
+// 2026-12-26 (§149C): Restore 16x16 RCAS output tile (18x18 shared) after §148 live A/B showed
+// 14x14's +31% workgroup count added +0.04ms; keep §148 s_postFlags bitmask.
 shared vec4 s_tile[18 * 18];
-#if POST_FUSED_LENS_FLARE_SHARED_R10
-shared vec4 s_flareSunTintEnergy;
-#endif
+// One dispatch, one 16x16 group. The RCAS tile is idle during this reduction.
+void measureSolarDisk(ivec2 size)
+{
+    uint id = gl_LocalInvocationIndex;
+    vec2 center = clamp(vec2(post.wbColumn0.w,post.wbColumn1.w),0.002,0.998);
+    float radius = max(display.sharpness,1.0/float(size.y));
+    // Equal-area spiral. Keep the pattern fixed as the camera moves.
+    float theta = float(id)*2.39996323;
+    vec2 delta = vec2(cos(theta),sin(theta))*sqrt((float(id)+0.5)/256.0);
+    vec2 uv = clamp(center + delta*radius*vec2(float(size.y)/float(size.x),1.0),0.0,1.0);
+    ivec2 ds = textureSize(postSceneDepth,0);
+    ivec2 q = clamp(ivec2(floor(uv*vec2(ds)-post.viewFxLight.zw)),ivec2(0),ds-1);
+    float depth = texelFetch(postSceneDepth,q,0).r;
+    float dist = postViewFxDistance(uv*vec2(2,-2)+vec2(-1,1),depth);
+    vec4 sampleValue = vec4(0);
+    if(dist>350.0) {
+        ivec2 p = clamp(ivec2(uv*vec2(size)),ivec2(0),size-1);
+        vec3 rgb = imageLoad(rrSceneImage,p).rgb;
+        if(!any(isnan(rgb)) && !any(isinf(rgb)))
+            sampleValue=vec4(max(rgb,vec3(0)),1);
+    }
+    s_tile[id]=sampleValue;
+    barrier();
+    for(uint stride=128u;stride>0u;stride>>=1u) {
+        if(id<stride) s_tile[id]+=s_tile[id+stride];
+        barrier();
+    }
+    if(id==0u) {
+        vec4 sum=s_tile[0];
+        vec3 rgb=sum.rgb/max(sum.a,1.0);
+        float y=dot(rgb,GRADE_LUMA);
+        float coverage=sum.a/256.0;
+        // Filter source radiance only. Occlusion, weather and edge fade are live.
+        vec4 source=vec4(normalize(max(rgb,vec3(1e-3))),y/(y+2.5)*smoothstep(0.0,0.02,y));
+        vec4 prev=source;
+        vec4 filtered=source;
+        if((display.flags&4)!=0 && coverage>0.0 && colorProbe.flare.a>0.0) {
+            prev=colorProbe.lastSun;
+            vec4 older=colorProbe.olderSun;
+            filtered=clamp(source,min(prev,older),max(prev,older));
+        }
+        colorProbe.olderSun=prev;
+        colorProbe.lastSun=source;
+        colorProbe.flare=vec4(normalize(filtered.rgb),filtered.a*1.25*coverage*post.wbColumn2.w);
+    }
+}
 
 void main()
 {
     const ivec2 size = imageSize(rrSceneImage);
+    if((display.flags&2)!=0) {
+        measureSolarDisk(size);
+        return;
+    }
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     const float sharpness = clamp(display.sharpness, 0.0, 1.0);
-
 #if POST_FRAME_CACHE_OPT
-    if(gl_LocalInvocationIndex == 0u)
-    {
-        postInitSharedFrameCache(size);
-#if POST_FUSED_LENS_FLARE_SHARED_R10
-        s_flareSunTintEnergy = (post.wbColumn2.w > 1.0e-4)
-            ? postEvalFusedLensFlareSun(size)
-            : vec4(0.0);
-#endif
-    }
+    if(gl_LocalInvocationIndex == 0u) postInitSharedFrameCache(size);
     barrier();
-#if POST_FUSED_LENS_FLARE_SHARED_R10
-    const vec4 flareSun = s_flareSunTintEnergy;
 #endif
-#elif POST_FUSED_LENS_FLARE_SHARED_R10
-    vec4 flareSun = vec4(0.0);
-    if(post.wbColumn2.w > 1.0e-4)
-    {
-        if(gl_LocalInvocationIndex == 0u)
-        {
-            s_flareSunTintEnergy = postEvalFusedLensFlareSun(size);
-        }
-        barrier();
-        flareSun = s_flareSunTintEnergy;
-    }
-#endif
+    vec4 flareSun=vec4(0);
+    if((display.flags&8)!=0) flareSun=colorProbe.flare;
 
     if(sharpness <= 1.0e-4)
     {
@@ -109,11 +141,7 @@ void main()
             return;
         }
         vec4 scene = imageLoad(rrSceneImage, p);
-#if POST_FUSED_LENS_FLARE_SHARED_R10
         vec3 sceneWithBloom = postAddFusedLensFlareCached(postAddFusedBloom(scene.rgb, p, size), p, size, flareSun);
-#else
-        vec3 sceneWithBloom = postAddFusedLensFlare(postAddFusedBloom(scene.rgb, p, size), p, size);
-#endif
         vec3 outRgb = postDisplayTransform(sceneWithBloom, p, size);
         const vec3 beforeClamp = outRgb;
         outRgb = clamp(outRgb + postOutputDither(uvec2(p), outRgb), vec3(0.0), vec3(1.0));
@@ -132,11 +160,7 @@ void main()
         const ivec2 local = ivec2(int(i % 18u), int(i / 18u));
         const ivec2 sc = clamp(tileOrigin + local, ivec2(0), maxCoord);
         vec4 raw = imageLoad(rrSceneImage, sc);
-#if POST_FUSED_LENS_FLARE_SHARED_R10
         vec3 rawWithBloom = postAddFusedLensFlareCached(postAddFusedBloom(raw.rgb, sc, size), sc, size, flareSun);
-#else
-        vec3 rawWithBloom = postAddFusedLensFlare(postAddFusedBloom(raw.rgb, sc, size), sc, size);
-#endif
         vec3 disp = clamp(postDisplayTransform(rawWithBloom, sc, size), vec3(0.0), vec3(1.0));
         s_tile[i] = vec4(disp, raw.a);
     }

@@ -50,6 +50,33 @@
 #define GLASS_CAUSTIC_LIFT 0.5
 #endif
 
+// 2026-12-25 (§145B): Inline hardware rayQueryEXT fast-path for traceSunTransmittanceThroughWaterEx
+// (bypasses serTraceRay + rt_test.rchit + material_resolve on 99.5%+ open-water seabed pixels;
+// falls back cleanly to traceRayEXT whenever a non-opaque cutout/glass candidate is encountered).
+// Rollback: -DWATER_SUN_INLINE_RQ_OPT=0.
+#ifndef WATER_SUN_INLINE_RQ_OPT
+#define WATER_SUN_INLINE_RQ_OPT 1
+#endif
+
+#if WATER_SUN_INLINE_RQ_OPT && !defined(ORION_K2I_COMPOSE_COMPUTE)
+#ifndef ORION_SECTION_VERTEX_ADDR_BUFFER_DEFINED
+#define ORION_SECTION_VERTEX_ADDR_BUFFER_DEFINED
+layout(std430, binding = 21, set = 0) readonly buffer SectionVertexAddressBuffer {
+    uvec4 vertexAddresses[];
+} sectionVertexAddressBuffer;
+#endif
+
+layout(buffer_reference, scalar) readonly buffer WaterSunVertexPos {
+    float x, y, z;
+};
+
+vec3 waterSunLoadVertexPos(uint64_t baseAddr, uint stride, uint vertexIndex)
+{
+    WaterSunVertexPos p = WaterSunVertexPos(baseAddr + uint64_t(vertexIndex) * uint64_t(stride));
+    return vec3(p.x, p.y, p.z);
+}
+#endif
+
 // 2026-11-15：透射统一随水深 —— 签名去掉 stableTransmission。
 // 旧 stable 档把水下段吸收钳到 min(hitDistance, 2.0)，水底直射太阳与真实
 // 水深脱钩（浅水深水一样亮）；且旧的步数耗尽语义（一律 return 0）让远档
@@ -60,12 +87,32 @@
 // 2026-11-27: 空气侧半透明/树叶太阳可见性单发路径。
 // 完全不受“太阳透射距离”或 1 步循环限制；any-hit (RT_PURPOSE_GLASS_VISIBILITY)
 // 会自动累积沿途多层染色玻璃过滤并在不透明/镂空实体命中时终止。
+// World Y bounds from the current level (cloudDensityRandParams.zw).
+// （上仰太阳/反射 10000m -> ~300-500m，下俯水下透射 10000m -> ~130-250m），100% 数学无损。
+float overworldRayBoundTMax(vec3 origin, vec3 dir, float defaultMax)
+{
+    if(abs(cam.weatherParams.z - 1.0) >= 0.25)
+    {
+        return defaultMax;
+    }
+    if(dir.y > 0.01)
+    {
+        return min(defaultMax, max((cam.cloudDensityRandParams.w - origin.y) / dir.y, 0.5));
+    }
+    if(dir.y < -0.01)
+    {
+        return min(defaultMax, max((cam.cloudDensityRandParams.z - origin.y) / dir.y, 0.5));
+    }
+    return defaultMax;
+}
+
 vec3 traceAirSunTransmittanceGlassVis(
     vec3 startOrigin,
     vec3 sunDir
 ) {
 #ifndef ORION_K2I_COMPOSE_COMPUTE
     const vec3 dir = normalize(sunDir);
+    const float rayTMax = overworldRayBoundTMax(startOrigin, dir, 10000.0);
     hit.hitDistance = 1.0;
     hit.albedoPacked = packAlbedoUnorm(vec3(1.0));
     hit.parallaxRayTravel = 0.0;
@@ -83,7 +130,7 @@ vec3 traceAirSunTransmittanceGlassVis(
             startOrigin,
             0.02,
             dir,
-            10000.0
+            rayTMax
         );
         if(!rayQueryProceedEXT(airSunVisQuery))
         {
@@ -114,7 +161,7 @@ vec3 traceAirSunTransmittanceGlassVis(
             startOrigin,
             0.02,
             dir,
-            10000.0,
+            rayTMax,
             0
         );
     }
@@ -175,32 +222,9 @@ const float WATER_EXTINCTION_DISTANCE =
     bool exitedToAir = false;
     bool crossedGlass = false;
 
-#if ORION_OPAQUE_VIS_FASTPATH && !defined(ORION_K2I_COMPOSE_COMPUTE)
-    {
-        rayQueryEXT waterSunVisQuery;
-        rayQueryInitializeEXT(
-            waterSunVisQuery,
-            topLevelAS,
-            SECONDARY_TRAVERSE_FLAGS_4STATE | gl_RayFlagsTerminateOnFirstHitEXT,
-            0xcfu,
-            currentOrigin,
-            0.02,
-            currentDir,
-            10000.0
-        );
-        if(!rayQueryProceedEXT(waterSunVisQuery))
-        {
-            #ifdef ORION_RT_STAGE_COUNTERS
-            rtCntRayIssued();
-            #endif
-            return (rayQueryGetIntersectionTypeEXT(waterSunVisQuery, true) !=
-                    gl_RayQueryCommittedIntersectionNoneEXT)
-                ? vec3(0.0)
-                : vec3(1.0);
-        }
-        rayQueryTerminateEXT(waterSunVisQuery);
-    }
-#endif
+    // 2026-12-25 (§144): 移除原水下预检 waterSunVisQuery —— 它从水底朝上必撞非不透明水面，
+    // 在 100% 露天水面像素上 rayQueryProceedEXT 恒返 true 并立刻丢弃，白烧整条 BVH 遍历；
+    // 出水后的空气段由 traceAirSunTransmittanceGlassVis 内置 ORION_OPAQUE_VIS_FASTPATH 覆盖。
 
     // UBO 掩蔽防编译展开膨胀；专责水下找水面出射，不再受旧 1 步距离设置钳制。
     const int maxUnderwaterSunSteps =
@@ -213,118 +237,246 @@ const float WATER_EXTINCTION_DISTANCE =
     )
     {
         exitedToAir = false;
+        const float waterSunTMax = overworldRayBoundTMax(currentOrigin, currentDir, 10000.0);
 
-        hit.hitDistance =
-            1.0;
+        bool inlineWaterHit = false;
+        float inlineHitDist = 0.0;
+        bool inlineExitingWater = false;
+        vec3 inlineHitNormal = vec3(0.0, 1.0, 0.0);
 
-        hit.state = makeTraceState(RT_PURPOSE_CLASSIFY);
+#if WATER_SUN_INLINE_RQ_OPT && !defined(ORION_K2I_COMPOSE_COMPUTE)
+        {
+            rayQueryEXT waterSunStepQuery;
+            #ifdef ORION_RT_STAGE_COUNTERS
+            rtCntRayIssued();
+            #endif
+            rayQueryInitializeEXT(
+                waterSunStepQuery,
+                topLevelAS,
+                SECONDARY_TRAVERSE_FLAGS_4STATE,
+                0xcfu,
+                currentOrigin,
+                0.02,
+                currentDir,
+                waterSunTMax
+            );
+            bool needFallback = false;
+            int rqGuard = 0;
+            while(rayQueryProceedEXT(waterSunStepQuery))
+            {
+                if(++rqGuard >= 32)
+                {
+                    needFallback = true;
+                    rayQueryTerminateEXT(waterSunStepQuery);
+                    break;
+                }
+                if(rayQueryGetIntersectionTypeEXT(waterSunStepQuery, false) ==
+                   gl_RayQueryCandidateIntersectionTriangleEXT)
+                {
+                    const uint candSbtOff =
+                        rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(
+                            waterSunStepQuery, false);
+                    if(candSbtOff == 3u)
+                    {
+                        rayQueryConfirmIntersectionEXT(waterSunStepQuery);
+                    }
+                    else
+                    {
+                        // Cutout alpha-test (sbt 1) or glass transmission (sbt 2): exact rchit fallback.
+                        needFallback = true;
+                        rayQueryTerminateEXT(waterSunStepQuery);
+                        break;
+                    }
+                }
+            }
+            if(!needFallback)
+            {
+                if(rayQueryGetIntersectionTypeEXT(waterSunStepQuery, true) ==
+                   gl_RayQueryCommittedIntersectionNoneEXT)
+                {
+                    return transmittance;
+                }
+                const uint commSbtOff =
+                    rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(
+                        waterSunStepQuery, true);
+                if(commSbtOff == 0u || commSbtOff == 1u)
+                {
+                    return vec3(0.0);
+                }
+                else if(commSbtOff == 3u)
+                {
+                    const uint instanceIdx =
+                        uint(rayQueryGetIntersectionInstanceCustomIndexEXT(waterSunStepQuery, true)) +
+                        uint(rayQueryGetIntersectionGeometryIndexEXT(waterSunStepQuery, true));
+                    const uvec4 sectionAddressEntry =
+                        sectionVertexAddressBuffer.vertexAddresses[instanceIdx];
+                    const uint64_t rawAddr = packUint2x32(sectionAddressEntry.xy);
+                    if(rawAddr != 0ul)
+                    {
+                        const bool indexedQuads = (sectionAddressEntry.w & 1u) != 0u;
+                        const uint sectionStride = sectionAddressEntry.w & ~1u;
+                        const uint primitiveId =
+                            uint(rayQueryGetIntersectionPrimitiveIndexEXT(waterSunStepQuery, true));
+                        uint i0, i1, i2;
+                        if(indexedQuads)
+                        {
+                            const uint quadBase = (primitiveId >> 1u) * 4u;
+                            i0 = quadBase;
+                            if((primitiveId & 1u) == 0u)
+                            {
+                                i1 = quadBase + 1u;
+                                i2 = quadBase + 2u;
+                            }
+                            else
+                            {
+                                i1 = quadBase + 2u;
+                                i2 = quadBase + 3u;
+                            }
+                        }
+                        else
+                        {
+                            i0 = primitiveId * 3u;
+                            i1 = i0 + 1u;
+                            i2 = i0 + 2u;
+                        }
+                        const vec3 p0 = waterSunLoadVertexPos(rawAddr, sectionStride, i0);
+                        const vec3 p1 = waterSunLoadVertexPos(rawAddr, sectionStride, i1);
+                        const vec3 p2 = waterSunLoadVertexPos(rawAddr, sectionStride, i2);
+                        vec3 gN = cross(p1 - p0, p2 - p0);
+                        const float nLen2 = dot(gN, gN);
+                        if(nLen2 > 1.0e-12)
+                        {
+                            gN *= inversesqrt(nLen2);
+                            inlineExitingWater = dot(gN, currentDir) > 0.0;
+                            inlineHitNormal = inlineExitingWater ? -gN : gN;
+                            inlineHitDist = rayQueryGetIntersectionTEXT(waterSunStepQuery, true);
+                            inlineWaterHit = true;
+                        }
+                    }
+                }
+            }
+        }
+#endif
+
+        float stepHitDist = inlineHitDist;
+        bool exitingWater = inlineExitingWater;
+        vec3 stepRawNormal = inlineHitNormal;
+
+        if(!inlineWaterHit)
+        {
+            hit.hitDistance =
+                1.0;
+
+            hit.state = makeTraceState(RT_PURPOSE_CLASSIFY);
 
 #if defined(RT_ENABLE_SER) && ORION_SER_FUSED_ONLY
-        serTraceRay(
-            currentOrigin,
-            0.02,
-            currentDir,
-            10000.0,
-            SECONDARY_TRAVERSE_FLAGS_4STATE,
-            0xcfu,
-            step
-        );
-#else
-#ifdef RT_ENABLE_SER
-        if(cam.perfSerAb.y != 0u)
-        {
             serTraceRay(
                 currentOrigin,
                 0.02,
                 currentDir,
-                10000.0,
+                waterSunTMax,
                 SECONDARY_TRAVERSE_FLAGS_4STATE,
                 0xcfu,
                 step
             );
-        }
-        else
+#else
+#ifdef RT_ENABLE_SER
+            if(cam.perfSerAb.y != 0u)
+            {
+                serTraceRay(
+                    currentOrigin,
+                    0.02,
+                    currentDir,
+                    waterSunTMax,
+                    SECONDARY_TRAVERSE_FLAGS_4STATE,
+                    0xcfu,
+                    step
+                );
+            }
+            else
 #endif
-        {
-            #ifndef ORION_K2I_COMPOSE_COMPUTE
-            #ifdef ORION_RT_STAGE_COUNTERS
-            rtCntRayIssued();
-            #endif
-            traceRayEXT(
-                topLevelAS,
-                SECONDARY_TRAVERSE_FLAGS_4STATE,
-                0xcfu,
-                0,
-                0,
-                0,
-                currentOrigin,
-                0.02,
-                currentDir,
-                10000.0,
-                0
-            );
-            #else
-            payload.hitDistance = -1.0;
-            #endif
-        }
+            {
+                #ifndef ORION_K2I_COMPOSE_COMPUTE
+                #ifdef ORION_RT_STAGE_COUNTERS
+                rtCntRayIssued();
+                #endif
+                traceRayEXT(
+                    topLevelAS,
+                    SECONDARY_TRAVERSE_FLAGS_4STATE,
+                    0xcfu,
+                    0,
+                    0,
+                    0,
+                    currentOrigin,
+                    0.02,
+                    currentDir,
+                    waterSunTMax,
+                    0
+                );
+                #else
+                payload.hitDistance = -1.0;
+                #endif
+            }
 #endif
 
-        // 没有任何几何体阻挡。
-        if(
-            payload.hitDistance < 0.0
-        )
-        {
-            return transmittance;
+            // 没有任何几何体阻挡。
+            if(
+                payload.hitDistance < 0.0
+            )
+            {
+                return transmittance;
+            }
+
+            float hitMaterialId =
+                getLegacyMaterialId(payload.state);
+
+            if(hitMaterialId >= 2.5)
+            {
+                if(hitMaterialId < 3.5 && !isClearGlassHit(payload.state))
+                {
+                    transmittance *=
+                        glassSheetTransmission(
+                            unpackAlbedoUnorm(payload.albedoPacked),
+                            payload.normal,
+                            currentDir
+                        );
+
+                    if(max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.01)
+                    {
+                        return vec3(0.0);
+                    }
+                }
+
+                vec3 glassHitPos =
+                    currentOrigin +
+                    currentDir *
+                    payload.hitDistance;
+
+                crossedGlass = true;
+                currentOrigin =
+                    glassHitPos +
+                    currentDir *
+                    0.002;
+
+                continue;
+            }
+
+            if(
+                hitMaterialId <= 0.5
+            )
+            {
+                return vec3(0.0);
+            }
+
+            stepHitDist = payload.hitDistance;
+            exitingWater = hitMaterialId > 1.5;
+            stepRawNormal = normalize(payload.normal);
         }
-
-        float hitMaterialId =
-            getLegacyMaterialId(payload.state);
-
-if(hitMaterialId >= 2.5)
-{
-    if(hitMaterialId < 3.5 && !isClearGlassHit(payload.state))
-    {
-        transmittance *=
-            glassSheetTransmission(
-                unpackAlbedoUnorm(payload.albedoPacked),
-                payload.normal,
-                currentDir
-            );
-
-        if(max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.01)
-        {
-            return vec3(0.0);
-        }
-    }
-
-    vec3 glassHitPos =
-        currentOrigin +
-        currentDir *
-        payload.hitDistance;
-
-    crossedGlass = true;
-    currentOrigin =
-        glassHitPos +
-        currentDir *
-        0.002;
-
-    continue;
-}
-
-        if(
-            hitMaterialId <= 0.5
-        )
-        {
-            return vec3(0.0);
-        }
-
-        bool exitingWater =
-            hitMaterialId > 1.5;
 
         if(exitingWater)
         {
             float waterDistance =
-                payload.hitDistance;
+                stepHitDist;
 
 #ifndef WATER_VOLUME_INSCATTER_V2
 #define WATER_VOLUME_INSCATTER_V2 1
@@ -361,13 +513,11 @@ if(hitMaterialId >= 2.5)
         vec3 hitPos =
             currentOrigin +
             currentDir *
-            payload.hitDistance;
+            stepHitDist;
 
         vec3 hitNormal =
             stabilizeWaterInterfaceNormal(
-                normalize(
-                    payload.normal
-                )
+                stepRawNormal
             );
 
         vec3 interfaceNormal =

@@ -70,7 +70,7 @@
 
         vec3 lodSunDir = normalize(getTimeDrivenSkyLightDirection());
         float lodDayFactor = smoothstep(0.02, 0.25, lodSunDir.y);
-        float lodCloudTrans = (lodIsOverworld && lodDist < 1800.0)
+        float lodCloudTrans = (lodIsOverworld && lodSunDir.y > 0.0)
             ? c3CloudSunTransmittance(lodPos + lodSunDir * 0.001, lodSunDir)
             : 1.0;
         vec3 lodSunRadiance = lodIsNether
@@ -195,10 +195,11 @@
             float fallback = depthBin<0.5 ? 0.29 : mix(0.095,1.0,smoothstep(3.0,8.0,depthBin));
             float lodExposure = swellBiome(lodPos,fallback);
             vec2 lodCrest = lodPos.xz;
+            vec2 lodShadingSlope;
             vec4 lodSwell = surfaceSwell(lodCrest,lodViewDir,windDirXZ(),
                 swellTimeSeconds(),
-                swellIntensity(lodExposure),lodDist,swellFootprint(lodDist,lodProjScale,lodWaterNoV));
-            waterN = swellNormal(waterN,lodSwell,lodExposure,lodWaveLod);
+                swellIntensity(lodExposure),lodDist,swellFootprint(lodDist,lodProjScale,lodWaterNoV),lodShadingSlope);
+            waterN = swellNormal(waterN,lodShadingSlope,lodExposure,lodWaveLod);
             // Match the primary interface before computing the Fresnel term,
             // ray and denoiser guide. A post-reflection clamp alone leaves
             // back-facing waves at nearly full sky reflectance.
@@ -212,12 +213,42 @@
             float fresnel = clamp(0.0200593 + (1.0 - 0.0200593) * f2 * f2 * f1, 0.0200593, 0.98);
 
             float waterRough = mix(0.014, 0.032, smoothstep(120.0, 1200.0, lodDist));
+            // Same RR interface as the primary water hit across the handoff.
+            // Keep the physical FFT normal and solar lobe independent of RR.
+            float guideBlend = (cam.waterSimState.w == 0u && lodViewDir.y > 0.0)
+                ? 1.0 - smoothstep(256.0, 512.0, lodDist) : 0.0;
+            float guideRefr = 0.0;
+            float guideRough = waterRough;
             lodGuideRoughness = waterRough;
+            if (guideBlend > 0.0) {
+                float grazing = 1.0 - lodWaterNoV;
+                float g2 = grazing * grazing;
+                float geoF = 0.02 + 0.98 * g2 * g2 * grazing;
+                float guideF = geoF;
+                float unresolved = 0.0;
+                if (waterN.y > 0.25 && cam.waterFftParams.y > 0.0 && cam.waterFftParams2.z > 0.0) {
+                    if (lodWaveLod > -1.0) {
+                        vec4 moments = waterSwellMoments(lodPos.xz, lodWaveLod);
+                        float gain = WATER_FFT_TOTAL_GAIN * cam.waterFftParams2.z;
+                        float varSlope = max(0.0, moments.y - dot(moments.zw, moments.zw));
+                        unresolved = smoothstep(-1.0, 1.0, lodWaveLod) *
+                            smoothstep(0.001, 0.035, varSlope * gain * gain);
+                    }
+                    guideF = mix(geoF, fresnel, 0.40 * (1.0 - unresolved));
+                }
+                guideRefr = 1.0 - smoothstep(0.12, 0.45, guideF);
+                float nearRough = WATER_SURFACE_SUN_ROUGHNESS +
+                    0.105 * clamp(cam.surfacePrecipitation.x, 0.0, 1.0) +
+                    0.045 * smoothstep(38.0, 145.0, lodDist);
+                guideRough = mix(waterRough, nearRough, guideBlend);
+                lodGuideRoughness = mix(waterRough,
+                    mix(nearRough + 0.11 * unresolved, 0.34, guideRefr), guideBlend);
+                lodGuideNormal = normalize(mix(waterN, vec3(0.0, 1.0, 0.0),
+                    0.55 * guideRefr * guideBlend));
+            }
             lodGuideSpec = rrEnvBRDFApprox2(
-                vec3(0.0200593),
-                waterRough * waterRough,
-                NdotV
-            );
+                vec3(mix(0.0200593, 0.02, guideBlend)), guideRough * guideRough, NdotV);
+            lodGuideSpecHitDist = 10000.0; // sky only; keep actual reflection hits below
 
             vec3 reflDir = reflect(lodRayDir, waterN);
             reflDir.y = max(reflDir.y, 0.015);
@@ -378,7 +409,8 @@
                 waterUnder += lip*(lodSunRadiance/3.2)*lodSunVis*
                     smoothstep(0.35,0.88,lodExposure)*smoothstep(0.0,0.22,lodSwell.x);
             }
-            lodGuideDiffuse = waterBodyColor * (1.0 - fresnel);
+            lodGuideDiffuse = mix(waterBodyColor * (1.0 - fresnel),
+                max(waterScatterCol, vec3(0.04)) * guideRefr, guideBlend);
             lodLit = mix(waterUnder, reflRadiance, fresnel) + waterSpec;
             vec2 lodFoam = visibleBreaker(lodSwell,lodCrest,lodWaveLod,lodDist);
             float shoaling = 1.0 - smoothstep(1.0,4.0,waterDepthBlocks);
@@ -387,8 +419,11 @@
             float foamPixel=exp2(lodWaveLod)*cam.waterFftParams.x/512.0;
             float resolvedFoam=swellLace(lodCrest,lodPos.xz,windDirXZ(),swellTimeSeconds(),
                                          foamPixel,lodSwell,lodFoam.x,0.0);
-            float coverage = mix(resolvedFoam,meanBreak,smoothstep(256.0,1024.0,lodDist));
-            coverage *= (1.0+0.45*shoaling)*cam.waterWaveShapeParams.y;
+            float tuft=crestTuft(lodCrest,lodSwell,swellTimeSeconds(),
+                swellFootprint(lodDist,lodProjScale,lodWaterNoV),swellSpacing(),
+                windDirXZ(),swellIntensity(lodExposure));
+            float coverage = mix(max(resolvedFoam,tuft),meanBreak,smoothstep(256.0,1024.0,lodDist));
+            coverage = clamp(coverage*(1.0+0.45*shoaling)*cam.waterWaveShapeParams.y,0.0,1.0);
             vec3 foamSun = (lodSunRadiance/3.2)*max(lodSunDir.y,0.0)*lodSunVis;
             vec3 foamLight = waterFoamLight(lodLit,foamSun,0.0)+0.035*lodLit;
             lodLit = mix(lodLit,foamLight,coverage);
@@ -464,7 +499,13 @@
         }
 
         if (lodIsOverworld && cam.waterSimState.w == 0u) {
-            lodLit = applyClearSkyAerialPerspective(lodLit, lodCamPos, lodRayDir, lodDist);
+            float lodAtmosphereT;
+            lodLit = applyClearSkyAerialPerspective(lodLit, lodCamPos, lodRayDir, lodDist, lodAtmosphereT);
+            if (auditCloudLod(pixelCoord)) {
+                uint band = lodDist < 512.0 ? 0u : lodDist < 2048.0 ? 1u : lodDist < 8192.0 ? 2u : 3u;
+                auditCloudAdd(8u + 2u*band, 1u);
+                auditCloudAdd(9u + 2u*band, uint(round(clamp(lodAtmosphereT, 0.0, 1.0)*4096.0)));
+            }
         } else if (lodIsNether) {
             lodLit = mix(lodLit, vec3(0.14, 0.035, 0.02), 1.0 - exp(-lodDist * 0.0022));
         }

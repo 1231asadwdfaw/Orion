@@ -273,6 +273,12 @@ float dynamicSampleDensity(
     // Select the vertical profile from local weather before distance trims coverage.
     float profileU = clamp(finalDensity / 3.0, 0.0, 1.0);
     float farCovTrim = smoothstep(0.32, 0.92, distFrac) * 0.40;
+    // Keep gaps between overlapping low clouds at grazing angles. Leave the
+    // local formation profile, nearby clouds and higher decks unchanged.
+    float lowBrokenDeck = (1.0 - smoothstep(1000.0, 2000.0, p.bottomHeight))
+                        * (1.0 - smoothstep(0.60, 0.85, p.coverage))
+                        * (1.0 - max(p.rain, p.thunder));
+    farCovTrim += 0.78 * lowBrokenDeck * smoothstep(4000.0, 15000.0, distToCam);
     finalDensity = clamp(finalDensity - farCovTrim, 0.08, 3.40);
 
     float hMain = clamp(outH01, 0.0, 1.0);
@@ -311,15 +317,60 @@ float dynamicSampleDensity(
             {
                 float mainThick = p.thickness;
                 float detailInv = 1.0 / max(p.detailScale, 0.35);
+// 2026-12-27 Far-Cloud Quality Opt #3 (0.00ms, 0 extra taps): tighten distant
+// cellsTex mip clamping (footprint-guarded against aliasing) and boost 0-tap
+// mid-band relief transfer across all Dynamic/Yunjing paths in 6.5..24 km.
+#ifndef CLOUD_FAR_DETAIL_RELIEF_OPT
+#define CLOUD_FAR_DETAIL_RELIEF_OPT 1
+#endif
+
                 vec3 noiseScale3D = vec3(1100.0 * detailInv, max(880.0, mainThick * 0.62) * detailInv, 1100.0 * detailInv);
                 vec3 noisePos = vec3(pXZ.x, hMain * mainThick, pXZ.y) / noiseScale3D;
+#if CLOUD_FAR_DETAIL_RELIEF_OPT
+                float cellsMip = simpleMode ? 0.6 : clamp(detailMip * 0.30, 0.0, 0.95);
+#ifdef NC_MARCH_DENSITY_PRECOMPUTE
+                if(!simpleMode)
+                {
+                    float texelFootprint = (p.rayFootprint * distToCam) / max(noiseScale3D.x * (1.0 / 128.0), 1.0);
+                    cellsMip = max(cellsMip, clamp(log2(max(texelFootprint, 1.0)) * 0.55, 0.0, 1.25));
+                }
+#endif
+                vec3 mainSample = textureLod(cellsTex, noisePos, cellsMip).rgb;
+#else
                 vec3 mainSample = textureLod(cellsTex, noisePos, simpleMode ? 0.6 : clamp(detailMip * 0.45, 0.0, 1.5)).rgb;
+#endif
 
                 float erosion3D = 1.15 * clamp(p.erosionStrength, 0.0, 2.0);
                 float erosionPow = clamp(2.2 * p.profileCurve, 1.0, 4.5);
                 float minErosion = max(prof.b, 0.14);
                 float baseShape = consR - pow(max(mainSample.r, 0.0), erosionPow) * (erosion3D * minErosion);
 
+#ifdef NC_MARCH_DENSITY_PRECOMPUTE
+#if CLOUD_FAR_DETAIL_RELIEF_OPT
+                // 0-tap relief transfer from retiring fine octaves into already-fetched
+                // Cells/Formation bands (footprint-clamped to stay shimmer-free).
+                if(!simpleMode && distToCam > 6500.0)
+                {
+                    float footprint = p.rayFootprint * distToCam;
+                    float far = smoothstep(6500.0, 15000.0, distToCam);
+                    float band = 1.0 - smoothstep(0.06, 0.24, footprint / noiseScale3D.x);
+                    float relief = (mainSample.g - mainSample.r) * 0.58 + (form.g - form.r) * 0.42;
+                    float gate = smoothstep(0.012, 0.18, consR) * (1.0 - smoothstep(0.32, 0.72, baseShape));
+                    baseShape += clamp(relief, -0.42, 0.42) * (0.24 * p.detailContrast) * far * band * gate;
+                }
+#else
+                // Yunjing: smoothly transfer relief from the retiring fine
+                // octave to the resolved Cells/Formation bands. No new taps.
+                if(!simpleMode && yjEnabled()){
+                    float footprint=p.rayFootprint*distToCam;
+                    float far=smoothstep(7400.,15500.,distToCam);
+                    float band=1.-smoothstep(.045,.15,footprint/noiseScale3D.x);
+                    float relief=(mainSample.g-mainSample.r)*.55+(form.g-form.r)*.45;
+                    float gate=smoothstep(.012,.19,consR)*(1.-smoothstep(.28,.65,baseShape));
+                    baseShape+=clamp(relief,-.38,.38)*(.16*p.detailContrast)*far*band*gate;
+                }
+#endif
+#endif
                 // DYNAMIC High-Frequency Multi-Octave Custom HLSL Loop (smoothly faded over 10..20 km)
                 // Upper bound: cellsTex.r <= 1.0 => (hf - 0.55) <= 0.67; skip both 3D fetches if detailedShape <= 0 is guaranteed.
                 float detailedShape = baseShape;

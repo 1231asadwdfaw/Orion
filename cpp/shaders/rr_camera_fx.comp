@@ -35,6 +35,7 @@ layout(set = 0, binding = 3) uniform sampler2D lensWater;
 layout(rgba16f, set = 0, binding = 4) uniform writeonly image2D fxOutput;
 
 #include "post_display_ubo.glsl"
+#include "post_lens_flare_common.glsl"
 #include "sky_model_common.glsl"
 
 layout(push_constant) uniform CamFxPush
@@ -578,9 +579,16 @@ void main()
 
         if(flareOn && flareEnergy > 1.0e-4)
         {
+            const float camAltKm = max(post.viewFxViewInverse[3].y, 0.0) * 0.001;
+#if POST_HEX_LENS_FLARE
+            color += postEvalCinemaHexLensFlare(uv, sunUv, aspectScale, sunTint, flareEnergy, camAltKm);
+#else
             const float sunDist = length(dSun);
-            const float halo = exp(-sunDist * 3.8) * 0.28;
-            const float streak = exp(-abs(dSun.y) * 42.0) * exp(-abs(dSun.x) * 3.2) * 0.14;
+            const float highAltFlareKeep = 1.0 - smoothstep(6.0, 24.0, camAltKm);
+            const vec3 flareTint = mix(vec3(1.0, 0.985, 0.96), sunTint, mix(0.35, 1.0, highAltFlareKeep));
+            const float halo = exp(-sunDist * mix(16.0, 3.8, highAltFlareKeep)) * mix(0.055, 0.28, highAltFlareKeep);
+            const float streak = exp(-abs(dSun.y) * 42.0) * exp(-abs(dSun.x) * 3.2) * (0.14 * mix(0.22, 1.0, highAltFlareKeep));
+            const float ghostScale = mix(0.25, 1.0, highAltFlareKeep);
             vec3 ghosts = vec3(0.0);
 
             for(int k = 0; k < 5; ++k)
@@ -599,8 +607,9 @@ void main()
                 ghosts += gTint * ring;
             }
 
-            color += sunTint * (flareEnergy * (halo + streak)) +
-                     sunTint * ghosts * flareEnergy;
+            color += flareTint * (flareEnergy * (halo + streak)) +
+                     flareTint * ghosts * (flareEnergy * ghostScale);
+#endif
         }
 
         if(dirtOn)

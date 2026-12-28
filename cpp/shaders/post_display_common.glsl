@@ -417,6 +417,25 @@ vec3 postTimeOfDayGrade(vec3 c)
 vec3 postGrade(vec3 displayColor, ivec2 p, ivec2 size)
 {
     // One selectable curve is shared by quick contrast and fine-grade contrast.
+#if POST_FRAME_CACHE_OPT
+    if((s_postFlags & 2u) != 0u)
+    {
+        displayColor = postApplyContrast(displayColor, post.tonemapParams.x, 0.45);
+    }
+    if((s_postFlags & 4u) != 0u)
+    {
+        const float luma = dot(displayColor, GRADE_LUMA);
+        displayColor = mix(vec3(luma), displayColor, post.tonemapParams.y);
+    }
+    const bool cgActive = (s_postFlags & 1u) != 0u;
+    const vec4 bw = post.gradeBlackWhite;
+    const vec4 lift = post.gradeLift;
+    const vec4 gg = post.gradeGamma;
+    const vec4 gain = post.gradeGain;
+    const vec4 st = post.gradeSplitTone;
+    const vec4 aa = post.gradeAtmosA;
+    const vec4 ab = post.gradeAtmosB;
+#else
     float displayContrast = post.tonemapParams.x;
     if(abs(displayContrast - 1.0) > 1.0e-4)
     {
@@ -442,6 +461,7 @@ vec3 postGrade(vec3 displayColor, ivec2 p, ivec2 size)
         st.y != 0.0 || st.w != 0.0 ||
         aa.x != 0.0 || aa.y != 0.0 || aa.z != 0.0 ||
         ab.x != 0.0 || ab.y != 0.0;
+#endif
 
     if(cgActive)
     {
@@ -514,10 +534,28 @@ vec3 postGrade(vec3 displayColor, ivec2 p, ivec2 size)
 
 #if POST_FRAME_CACHE_OPT
     displayColor = postTimeOfDayGradeCached(displayColor);
+    if((s_postFlags & 8u) != 0u)
 #else
     displayColor = postTimeOfDayGrade(displayColor);
+    // Dry overcast, shared by cached and uncached display transforms.
+    if (post.gradeAtmosB.z < 0.0)
 #endif
+    {
+        vec3 c = displayColor;
+        float y = dot(max(c, vec3(0.0)), GRADE_LUMA);
+        float green = smoothstep(0.015, 0.15, c.g - max(c.r, c.b));
+        float warm = smoothstep(0.48, 0.95, y) * smoothstep(0.03, 0.32, c.r - c.b);
+        vec3 cool = c * vec3(0.983, 1.0, 1.026);
+        cool = mix(cool, vec3(y), 0.09 * warm);
+        cool *= 1.0 - green * vec3(0.060, 0.018, 0.055);
+        cool *= 1.0 + 0.038 * (1.0 - 2.0 * smoothstep(0.06, 0.84, y));
+        displayColor = mix(c, cool, -post.gradeAtmosB.z);
+    }
+#if POST_FRAME_CACHE_OPT
+    return ((s_postFlags & 16u) != 0u) ? rrGamutCompress(displayColor, post.outputParams.z) : displayColor;
+#else
     return rrGamutCompress(displayColor, post.outputParams.z);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -697,62 +735,7 @@ vec3 postAddFusedBloom(vec3 sceneRgb, ivec2 p, ivec2 size)
 #ifndef POST_FUSED_LENS_FLARE
 #define POST_FUSED_LENS_FLARE 1
 #endif
-// 2026-12-13 R10-4: 将融合太阳光晕的帧常量 5-tap 深度+亮度探针提升到工作组 shared（每 256 线程仅执行 1 次），
-// 消除 2122x1129 全屏高达 1500 万次冗余纹理/图像读与逆投影计算，结果逐位等价。回退：置 0。
-#ifndef POST_FUSED_LENS_FLARE_SHARED_R10
-#define POST_FUSED_LENS_FLARE_SHARED_R10 1
-#endif
-
-vec4 postEvalFusedLensFlareSun(ivec2 size)
-{
-#if POST_FUSED_LENS_FLARE
-    const float baseFade = post.wbColumn2.w;
-    if(baseFade <= 1.0e-4)
-    {
-        return vec4(0.0);
-    }
-    const vec2 sunUv = vec2(post.wbColumn0.w, post.wbColumn1.w);
-    const vec2 fSize = vec2(max(size, ivec2(1)));
-    const vec2 cSunUv = clamp(sunUv, vec2(0.002), vec2(0.998));
-    const vec2 tapOff = vec2(0.007 * (fSize.y / max(fSize.x, 1.0)), 0.007);
-    float visCount = 0.0;
-    vec3 sunRadSum = vec3(0.0);
-
-    for(int s = 0; s < 5; ++s)
-    {
-        vec2 off = vec2(0.0);
-        if(s == 1) off = vec2(-tapOff.x, -tapOff.y);
-        else if(s == 2) off = vec2(tapOff.x, -tapOff.y);
-        else if(s == 3) off = vec2(-tapOff.x, tapOff.y);
-        else if(s == 4) off = vec2(tapOff.x, tapOff.y);
-
-        const vec2 tuv = clamp(cSunUv + off, vec2(0.001), vec2(0.999));
-        const float sd = textureLod(postSceneDepth, tuv, 0.0).r;
-        vec2 tNdc = tuv * 2.0 - 1.0;
-        tNdc.y = -tNdc.y;
-        if(sd <= 1.0e-5 || postViewFxDistance(tNdc, sd) > 350.0)
-        {
-            visCount += 1.0;
-            const ivec2 sp = clamp(ivec2(tuv * fSize), ivec2(0), size - ivec2(1));
-            sunRadSum += imageLoad(rrSceneImage, sp).rgb;
-        }
-    }
-
-    if(visCount > 0.5)
-    {
-        const vec3 sunRadAvg = sunRadSum / visCount;
-        const float sunLuma = dot(sunRadAvg, GRADE_LUMA);
-        if(sunLuma > 0.02)
-        {
-            const float flareEnergy = (sunLuma / (sunLuma + 2.5)) * 1.25 *
-                                      (visCount * 0.2) * baseFade;
-            const vec3 sunTint = normalize(max(sunRadAvg, vec3(1.0e-3)));
-            return vec4(sunTint, flareEnergy);
-        }
-    }
-#endif
-    return vec4(0.0);
-}
+#include "post_lens_flare_common.glsl"
 
 vec3 postAddFusedLensFlareCached(vec3 sceneRgb, ivec2 p, ivec2 size, vec4 sunTintEnergy)
 {
@@ -762,15 +745,25 @@ vec3 postAddFusedLensFlareCached(vec3 sceneRgb, ivec2 p, ivec2 size, vec4 sunTin
     {
         return sceneRgb;
     }
-    const vec3 sunTint = sunTintEnergy.rgb;
+    const vec3 rawSunTint = sunTintEnergy.rgb;
     const vec2 sunUv = vec2(post.wbColumn0.w, post.wbColumn1.w);
     const vec2 fSize = vec2(max(size, ivec2(1)));
     const vec2 uv = (vec2(p) + vec2(0.5)) / fSize;
     const vec2 aspectScale = vec2(fSize.x / max(fSize.y, 1.0), 1.0);
+    const float camAltKm = max(post.viewFxViewInverse[3].y, 0.0) * 0.001;
+#if POST_HEX_LENS_FLARE
+    sceneRgb += postEvalCinemaHexLensFlare(uv, sunUv, aspectScale, rawSunTint, flareEnergy, camAltKm);
+#else
     const vec2 dSun = (uv - sunUv) * aspectScale;
     const float sunDist = length(dSun);
-    const float halo = exp(-sunDist * 3.8) * 0.28;
-    const float streak = exp(-abs(dSun.y) * 42.0) * exp(-abs(dSun.x) * 3.2) * 0.14;
+    // Above the troposphere, suppress wide screen-filling amber veiling glare over black space.
+    const float highAltFlareKeep = 1.0 - smoothstep(6.0, 24.0, camAltKm);
+    const vec3 sunTint = mix(vec3(1.0, 0.985, 0.96), rawSunTint, mix(0.35, 1.0, highAltFlareKeep));
+    const float haloFalloff = mix(16.0, 3.8, highAltFlareKeep);
+    const float haloGain = mix(0.055, 0.28, highAltFlareKeep);
+    const float halo = exp(-sunDist * haloFalloff) * haloGain;
+    const float streak = exp(-abs(dSun.y) * 42.0) * exp(-abs(dSun.x) * 3.2) * (0.14 * mix(0.22, 1.0, highAltFlareKeep));
+    const float ghostScale = mix(0.25, 1.0, highAltFlareKeep);
     vec3 ghosts = vec3(0.0);
     for(int k = 0; k < 5; ++k)
     {
@@ -788,14 +781,10 @@ vec3 postAddFusedLensFlareCached(vec3 sceneRgb, ivec2 p, ivec2 size, vec4 sunTin
         ghosts += gTint * ring;
     }
     sceneRgb += sunTint * (flareEnergy * (halo + streak)) +
-                sunTint * ghosts * flareEnergy;
+                sunTint * ghosts * (flareEnergy * ghostScale);
+#endif
 #endif
     return sceneRgb;
-}
-
-vec3 postAddFusedLensFlare(vec3 sceneRgb, ivec2 p, ivec2 size)
-{
-    return postAddFusedLensFlareCached(sceneRgb, p, size, postEvalFusedLensFlareSun(size));
 }
 
 // 2026-12-20 Lossless Perf Opt (v2): Lean workgroup-shared frame constants
@@ -812,6 +801,8 @@ shared mat3 s_postExpWbMat;
 shared vec4 s_postScalars; // x=gamma, y=invGamma, z=invSize.x, w=invSize.y
 shared vec4 s_postTodSh;   // rgb=todShTint, w=todVib
 shared vec4 s_postTodHi;   // rgb=todHiTint, w=todContrast
+// 2026-12-25 (§148): Bitmask of frame-uniform grading/fx branches (eliminates ~30 comparisons/pixel).
+shared uint s_postFlags;
 
 void postInitSharedFrameCache(ivec2 size)
 {
@@ -820,6 +811,29 @@ void postInitSharedFrameCache(ivec2 size)
     const float gamma = max(post.tonemapParams.z, 1.0e-3);
     const vec2 invSize = 1.0 / vec2(max(size, ivec2(1)));
     s_postScalars = vec4(gamma, 1.0 / gamma, invSize.x, invSize.y);
+
+    const vec4 bw = post.gradeBlackWhite;
+    const vec4 lift = post.gradeLift;
+    const vec4 gg = post.gradeGamma;
+    const vec4 gain = post.gradeGain;
+    const vec4 st = post.gradeSplitTone;
+    const vec4 aa = post.gradeAtmosA;
+    const vec4 ab = post.gradeAtmosB;
+    uint flags = 0u;
+    if(bw.x != 0.0 || bw.y != 1.0 || bw.z != 1.0 ||
+       lift.x != 0.0 || lift.y != 0.0 || lift.z != 0.0 ||
+       gg.x != 1.0 || gg.y != 1.0 || gg.z != 1.0 ||
+       gain.x != 1.0 || gain.y != 1.0 || gain.z != 1.0 ||
+       st.y != 0.0 || st.w != 0.0 ||
+       aa.x != 0.0 || aa.y != 0.0 || aa.z != 0.0 ||
+       ab.x != 0.0 || ab.y != 0.0)
+        flags |= 1u;
+    if(abs(post.tonemapParams.x - 1.0) > 1.0e-4) flags |= 2u;
+    if(abs(post.tonemapParams.y - 1.0) > 1.0e-4) flags |= 4u;
+    if(ab.z < 0.0) flags |= 8u;
+    if(post.outputParams.z > 1.0e-4) flags |= 16u;
+    if(post.viewFxLight.y > 0.0 || post.viewFxLight.x > 0.0 || post.viewFxFog.x >= 0.5) flags |= 32u;
+    s_postFlags = flags;
 
     if(post.gradeAtmosB.z >= 0.5)
     {
@@ -951,7 +965,14 @@ vec3 postDisplayTransform(vec3 sceneRgb, ivec2 p, ivec2 size)
 
     // 8b. 原版视觉效果（环境雾 / 黑暗 / Boss 压暗），显示码值空间
     float viewFxKeep = 1.0;
+#if POST_FRAME_CACHE_OPT
+    if((s_postFlags & 32u) != 0u)
+    {
+        graded = postApplyVanillaViewEffects(graded, p, size, viewFxKeep);
+    }
+#else
     graded = postApplyVanillaViewEffects(graded, p, size, viewFxKeep);
+#endif
 
     if(!postIsHdr())
     {

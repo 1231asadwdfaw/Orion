@@ -266,7 +266,7 @@ void main() {
     } else {
         rayQueryEXT rq;
         rayQueryInitializeEXT(rq,nearScene,gl_RayFlagsTerminateOnFirstHitEXT,
-            0xcfu,origin,0.02,sun,clamp((320.5-origin.y)/sun.y,0.52,10000.0));
+            0xcfu,origin,0.02,sun,clamp((cam.cloudDensityRandParams.w-origin.y)/sun.y,0.52,10000.0));
         bool candidate = false;
         while (rayQueryProceedEXT(rq)) { candidate = true; }
         if (rayQueryGetIntersectionTypeEXT(rq,true)!=gl_RayQueryCommittedIntersectionNoneEXT) {

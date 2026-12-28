@@ -40,6 +40,9 @@ vec3 oceanCrestScatter(vec4 wave, vec3 toEye, vec3 toSun, float elevation,
     float entry = smoothstep(0.0,0.38,toSun.y+0.45*max(climb,0.0));
     vec3 body = scatter*(0.20+forward)*exp(-absorption*depth*1.8)
               + multiple*(1.2+0.5*forward);
+    float back=smoothstep(.32,.92,mu)*smoothstep(.20,.65,wave.x);
+    float thin=back*(.28+.72*facing)*(.75+.25*compression);
+    body+=thin*vec3(.08,1.98,1.02)*through*(scatter+vec3(.0,.018,.009)*raised);
     return body*(0.32*gain*raised*ridge*entry*daylight*(1.0+0.38*compression));
 }
 #endif

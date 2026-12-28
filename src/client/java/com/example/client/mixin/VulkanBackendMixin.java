@@ -3,6 +3,9 @@
 package com.example.client.mixin;
 
 import org.lwjgl.vulkan.VkPhysicalDeviceVulkan12Features;
+import org.lwjgl.vulkan.VkPhysicalDeviceVulkan13Features;
+import org.lwjgl.vulkan.KHRCooperativeMatrix;
+import org.lwjgl.vulkan.VkPhysicalDeviceCooperativeMatrixFeaturesKHR;
 
 import com.mojang.renderpearl.backend.vulkan.VulkanBackend;
 import com.mojang.renderpearl.backend.vulkan.VulkanPhysicalDevice;
@@ -82,6 +85,23 @@ public class VulkanBackendMixin {
     @Unique
     private static final VulkanPNextStruct VK12_FEATURES_STRUCT =
             new VulkanPNextStruct(VkPhysicalDeviceVulkan12Features.class);
+
+    @Unique
+    private static final VulkanPNextStruct VK13_FEATURES_STRUCT =
+            new VulkanPNextStruct(VkPhysicalDeviceVulkan13Features.class);
+
+    @Unique
+    private static final VulkanPNextStruct OIDN3_COOPMAT_FEATURES_STRUCT =
+            new VulkanPNextStruct(VkPhysicalDeviceCooperativeMatrixFeaturesKHR.class);
+
+    @Unique
+    private static volatile boolean RTX_OIDN3_COOPMAT_ENABLED = false;
+    @Unique
+    private static volatile boolean RTX_OIDN3_PUSHDESC_ENABLED = false;
+    @Unique
+    private static volatile boolean RTX_OIDN3_CORE_FEATURES_OK = false;
+    @Unique
+    private static volatile boolean RTX_OIDN3_PROBED = false;
 
     @Unique
     private static final VulkanPNextStruct VK11_FEATURES_STRUCT =
@@ -770,6 +790,12 @@ public class VulkanBackendMixin {
                         + " synchronization2=BASE"
         );
 
+        rtx$injectOidn3Features(
+                deviceExtensions,
+                physicalDevice,
+                vulkanFeatures
+        );
+
         rtx$injectOptionalCapabilities(
                 deviceExtensions,
                 physicalDevice,
@@ -826,6 +852,11 @@ public class VulkanBackendMixin {
                     features.add(new VulkanFeature(VK10_FEATURES_STRUCT, "drawIndirectFirstInstance"));
                 }
                 NativeVulkan.setOrionLodMultiDraw(mdi);
+                NativeVulkan.setOidnDeviceCapabilities(
+                        RTX_OIDN3_COOPMAT_ENABLED,
+                        RTX_OIDN3_PUSHDESC_ENABLED,
+                        RTX_OIDN3_CORE_FEATURES_OK
+                );
             }
         }
         return features;
@@ -1301,6 +1332,167 @@ public class VulkanBackendMixin {
         }
 
         System.err.println("[OPT-EXT] " + extension + " enabled=1 features=" + enabled);
+    }
+
+    /**
+     * 2026-12-28 OIDN v3 (vk_oidn v0.3.1)：探测并按需启用 VK_KHR_cooperative_matrix
+     * 与 shaderInt16 / shaderInt8 / vulkanMemoryModel / vulkanMemoryModelDeviceScope /
+     * maintenance4 / subgroupSizeControl / computeFullSubgroups。
+     * 任意特性在当前显卡/驱动上缺失都只记录降级，绝不阻塞设备创建。
+     */
+    @Unique
+    private static void rtx$injectOidn3Features(
+            Collection<String> deviceExtensions,
+            VulkanPhysicalDevice physicalDevice,
+            Set<VulkanFeature> vulkanFeatures
+    ) {
+        final boolean pushDescSupported =
+                physicalDevice.hasDeviceExtension("VK_KHR_push_descriptor");
+        final boolean coopMatExtSupported =
+                physicalDevice.hasDeviceExtension(
+                        KHRCooperativeMatrix.VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
+                );
+
+        boolean shaderInt16 = false;
+        boolean shaderInt8 = false;
+        boolean vulkanMemoryModel = false;
+        boolean vulkanMemoryModelDeviceScope = false;
+        boolean maintenance4 = false;
+        boolean subgroupSizeControl = false;
+        boolean computeFullSubgroups = false;
+        boolean coopMatFeature = false;
+
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkPhysicalDeviceFeatures2 probe =
+                    VkPhysicalDeviceFeatures2.calloc(stack).sType$Default();
+            VK12_FEATURES_STRUCT.findOrCreateStructInPNextChain(probe, stack);
+            VK13_FEATURES_STRUCT.findOrCreateStructInPNextChain(probe, stack);
+            if (coopMatExtSupported) {
+                OIDN3_COOPMAT_FEATURES_STRUCT.findOrCreateStructInPNextChain(probe, stack);
+            }
+            VK12.vkGetPhysicalDeviceFeatures2(physicalDevice.vkPhysicalDevice(), probe);
+
+            shaderInt16 = probe.features().shaderInt16();
+            shaderInt8 = new VulkanFeature(
+                    VK12_FEATURES_STRUCT,
+                    "shaderInt8",
+                    VkPhysicalDeviceVulkan12Features.SHADERINT8
+            ).get(probe);
+            vulkanMemoryModel = new VulkanFeature(
+                    VK12_FEATURES_STRUCT,
+                    "vulkanMemoryModel",
+                    VkPhysicalDeviceVulkan12Features.VULKANMEMORYMODEL
+            ).get(probe);
+            vulkanMemoryModelDeviceScope = new VulkanFeature(
+                    VK12_FEATURES_STRUCT,
+                    "vulkanMemoryModelDeviceScope",
+                    VkPhysicalDeviceVulkan12Features.VULKANMEMORYMODELDEVICESCOPE
+            ).get(probe);
+            maintenance4 = new VulkanFeature(
+                    VK13_FEATURES_STRUCT,
+                    "maintenance4",
+                    VkPhysicalDeviceVulkan13Features.MAINTENANCE4
+            ).get(probe);
+            subgroupSizeControl = new VulkanFeature(
+                    VK13_FEATURES_STRUCT,
+                    "subgroupSizeControl",
+                    VkPhysicalDeviceVulkan13Features.SUBGROUPSIZECONTROL
+            ).get(probe);
+            computeFullSubgroups = new VulkanFeature(
+                    VK13_FEATURES_STRUCT,
+                    "computeFullSubgroups",
+                    VkPhysicalDeviceVulkan13Features.COMPUTEFULLSUBGROUPS
+            ).get(probe);
+            if (coopMatExtSupported) {
+                coopMatFeature = new VulkanFeature(
+                        OIDN3_COOPMAT_FEATURES_STRUCT,
+                        "cooperativeMatrix",
+                        VkPhysicalDeviceCooperativeMatrixFeaturesKHR.COOPERATIVEMATRIX
+                ).get(probe);
+            }
+        } catch (RuntimeException error) {
+            System.err.println("[OIDN3 DEVICE] feature probe failed: " + error);
+        }
+
+        if (shaderInt16) {
+            vulkanFeatures.add(new VulkanFeature(VK10_FEATURES_STRUCT, "shaderInt16"));
+        }
+        if (shaderInt8) {
+            vulkanFeatures.add(new VulkanFeature(
+                    VK12_FEATURES_STRUCT,
+                    "shaderInt8",
+                    VkPhysicalDeviceVulkan12Features.SHADERINT8
+            ));
+        }
+        if (vulkanMemoryModel) {
+            vulkanFeatures.add(new VulkanFeature(
+                    VK12_FEATURES_STRUCT,
+                    "vulkanMemoryModel",
+                    VkPhysicalDeviceVulkan12Features.VULKANMEMORYMODEL
+            ));
+        }
+        if (vulkanMemoryModelDeviceScope) {
+            vulkanFeatures.add(new VulkanFeature(
+                    VK12_FEATURES_STRUCT,
+                    "vulkanMemoryModelDeviceScope",
+                    VkPhysicalDeviceVulkan12Features.VULKANMEMORYMODELDEVICESCOPE
+            ));
+        }
+        if (maintenance4) {
+            vulkanFeatures.add(new VulkanFeature(
+                    VK13_FEATURES_STRUCT,
+                    "maintenance4",
+                    VkPhysicalDeviceVulkan13Features.MAINTENANCE4
+            ));
+        }
+        if (subgroupSizeControl) {
+            vulkanFeatures.add(new VulkanFeature(
+                    VK13_FEATURES_STRUCT,
+                    "subgroupSizeControl",
+                    VkPhysicalDeviceVulkan13Features.SUBGROUPSIZECONTROL
+            ));
+        }
+        if (computeFullSubgroups) {
+            vulkanFeatures.add(new VulkanFeature(
+                    VK13_FEATURES_STRUCT,
+                    "computeFullSubgroups",
+                    VkPhysicalDeviceVulkan13Features.COMPUTEFULLSUBGROUPS
+            ));
+        }
+
+        final boolean coopMatEnabled = coopMatExtSupported && coopMatFeature;
+        if (coopMatEnabled) {
+            deviceExtensions.add(KHRCooperativeMatrix.VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+            vulkanFeatures.add(new VulkanFeature(
+                    OIDN3_COOPMAT_FEATURES_STRUCT,
+                    "cooperativeMatrix",
+                    VkPhysicalDeviceCooperativeMatrixFeaturesKHR.COOPERATIVEMATRIX
+            ));
+        }
+
+        final boolean coreOk = shaderInt16 && shaderInt8 && vulkanMemoryModel
+                && vulkanMemoryModelDeviceScope && maintenance4
+                && subgroupSizeControl && computeFullSubgroups;
+
+        RTX_OIDN3_COOPMAT_ENABLED = coopMatEnabled;
+        RTX_OIDN3_PUSHDESC_ENABLED = pushDescSupported;
+        RTX_OIDN3_CORE_FEATURES_OK = coreOk;
+
+        if (!RTX_OIDN3_PROBED) {
+            RTX_OIDN3_PROBED = true;
+            System.err.println(
+                    "[OIDN3 DEVICE] coopMat=" + (coopMatEnabled ? 1 : 0)
+                            + " pushDesc=" + (pushDescSupported ? 1 : 0)
+                            + " coreOk=" + (coreOk ? 1 : 0)
+                            + " int16=" + (shaderInt16 ? 1 : 0)
+                            + " int8=" + (shaderInt8 ? 1 : 0)
+                            + " memModel=" + (vulkanMemoryModel ? 1 : 0)
+                            + " memDevScope=" + (vulkanMemoryModelDeviceScope ? 1 : 0)
+                            + " maint4=" + (maintenance4 ? 1 : 0)
+                            + " subgrpCtrl=" + (subgroupSizeControl ? 1 : 0)
+                            + " fullSubgrp=" + (computeFullSubgroups ? 1 : 0)
+            );
+        }
     }
 
     /**

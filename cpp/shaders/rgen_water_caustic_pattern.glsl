@@ -31,6 +31,13 @@ float waterOpticalHeight(vec2 xz, float distanceToCamera)
 #ifndef WATER_UNDERWATER_PRIMARY_CAUSTICS
 #define WATER_UNDERWATER_PRIMARY_CAUSTICS 1
 #endif
+// 2026-12-25: Restore 1024^2 photon-splatted waterCausticMap as the primary
+// energy-conserving cellular honeycomb caustic network. Demote projectSolarSwell
+// from singular det(I - kJ)=0 contour lines to smooth fold-free macro-swell warp
+// + monotonic broad light undulation (world-stable, shallow->deep softening).
+#ifndef WATER_CAUSTIC_SPLAT_PRIMARY
+#define WATER_CAUSTIC_SPLAT_PRIMARY 1
+#endif
 // 2026-12-14 HPWater 焦散重做：移除反向漂移旋转假网格叠加（回退置 1），
 // 改由真实 2:1 光子泼溅 + HPWater 折射色散 + 交互波 2x2 Hessian 雅可比真聚焦承担。
 #ifndef WATER_CAUSTIC_CRISP_FILAMENT_MESH
@@ -97,10 +104,57 @@ float waterCausticMapLodFromProj(
 }
 
 // Reverse-project the sun through the actual low-frequency wave field.
+#if WATER_CAUSTIC_SPLAT_PRIMARY
+vec3 solarSwellPrepared(vec2 p, mat2 axes, float invSpacing, float spacing, float gain, float time, float footprint)
+{
+    // Project only the broad bands, in the same wind frame as the surface.
+    vec3 field = primarySea((p * invSpacing) * axes, time, footprint);
+    vec4 wave = swellSample(field, axes, gain);
+    return vec3(wave.x * spacing, wave.yz);
+}
+vec2 solarOffset(vec3 w, vec3 light, vec3 flatSun, float effDepth)
+{
+    vec3 n = normalize(vec3(-w.y, 1.0, -w.z));
+    vec3 ray = -refract(-light, n, 1.0 / 1.33);
+    vec2 shift = ray.xz / max(ray.y, 0.45) * max(effDepth + w.x * 0.35, 0.02)
+                 - flatSun.xz * (effDepth / max(flatSun.y, 0.06));
+    return shift * inversesqrt(1.0 + dot(shift, shift) * 0.45);
+}
+vec3 projectSolarSwell(inout vec2 source, float height, float depth, vec3 light, vec3 flatSun, float dispersion)
+{
+    float spacing = swellSpacing();
+    // Use world-stable swellBiome (no camera-distance swellExposure coupling)
+    // and damp macro swells in ankle-deep shoreline water.
+    float depthSwellMask = smoothstep(0.45, 3.0, depth);
+    float gain = 1.17 * swellIntensity(swellBiome(vec3(source.x, height, source.y), 0.29)) / spacing;
+    if(gain < 0.001 || depthSwellMask <= 0.001) return vec3(1.0);
+    vec2 wind = windDirXZ();
+    mat2 axes = mat2(wind, vec2(-wind.y, wind.x));
+    float invSpacing = 1.0 / spacing;
+    float swellClock = swellTimeSeconds();
+    float fp = 0.55 * invSpacing;
+    // Saturated effective depth prevents linear Jacobian blow-up across deeper
+    // steps while keeping refraction undulation coherent with overhead swells.
+    float effDepth = (3.0 * depth) / (depth + 2.5);
+    float stepSize = 0.45 * spacing;
+    vec2 a = solarOffset(solarSwellPrepared(source, axes, invSpacing, spacing, gain, swellClock, fp), light, flatSun, effDepth);
+    vec2 b = solarOffset(solarSwellPrepared(source + vec2(stepSize, 0.0), axes, invSpacing, spacing, gain, swellClock, fp), light, flatSun, effDepth);
+    vec2 c = solarOffset(solarSwellPrepared(source + vec2(0.0, stepSize), axes, invSpacing, spacing, gain, swellClock, fp), light, flatSun, effDepth);
+    // Gentle fold-free refraction warp so the photon-splat honeycomb rides the
+    // visible overhead swells without tearing across 1-block terrain steps.
+    source += a * (0.35 * depthSwellMask);
+    // Monotonic, non-singular broad swell illumination from trace(J):
+    // convex crest => div > 0 (brighter), concave trough => div < 0 (dimmer).
+    // Never crosses zero like det(I - kJ)=0, eliminating hollow double-line worms.
+    float div = (b.x - a.x + c.y - a.y) / stepSize;
+    float broadMod = 1.0 + (0.28 * depthSwellMask) * (div / (1.0 + 0.65 * abs(div)));
+    return vec3(clamp(broadMod, 0.72, 1.34));
+}
+#else
 // Three slope samples give a local refraction Jacobian, without view parallax.
 vec3 solarSwell(vec2 p,mat2 axes,float spacing,float gain,float t)
 {
-    vec3 field=tdmField((p/spacing)*axes,t,0.10/spacing,3,true);
+    vec3 field=primarySea((p/spacing)*axes,t,0.10/spacing);
     vec4 wave=swellSample(field,axes,gain);
     return vec3(wave.x*spacing,wave.yz);
 }
@@ -133,6 +187,7 @@ vec3 projectSolarSwell(inout vec2 source,float height,float depth,vec3 light,vec
     vec3 area=1.0-k*(J[0].x+J[1].y)+k*k*determinant(J);
     return clamp(inversesqrt(area*area+0.09)*1.04403,0.48,2.7);
 }
+#endif
 
 vec3 evaluateWaterCausticModulation(
     vec3 receiverWorldPos,
@@ -205,8 +260,15 @@ vec3 evaluateWaterCausticModulation(
 #endif
     const float depthDiffusion = clamp(cam.waterParams.z, 0.0, 1.0);
 #if WATER_CAUSTIC_DEPTH_FOCUS
+#if WATER_CAUSTIC_SPLAT_PRIMARY
+    // Shallow water (0.3..2.0 blocks) stays crisp and cellular; deeper beds
+    // soften progressively via mip blur into smooth glowing bands.
+    float depthFocusLodBoost = smoothstep(1.8, 10.5, waterDepth) *
+        (1.35 + 1.45 * depthDiffusion);
+#else
     float depthFocusLodBoost = smoothstep(2.5, 12.0, waterDepth) *
         (1.15 + 1.35 * depthDiffusion);
+#endif
     causticMapLod = min(causticMapLod + depthFocusLodBoost, 6.5);
 #endif
 
@@ -292,6 +354,12 @@ vec3 evaluateWaterCausticModulation(
 #endif
     }
 
+#if WATER_CAUSTIC_SPLAT_PRIMARY
+    // Photon-splatted waterCausticMap carries the primary energy-conserving
+    // cellular honeycomb; swellFocus adds smooth macro-swell undulation.
+    const float waveScaleFade = smoothstep(0.0, 0.8, cam.waterStyleParams0.x);
+    naturalDensity3 = mix(vec3(1.0), naturalDensity3, waveScaleFade) * swellFocus;
+#else
     // Add signed detail around unit density instead of multiplying peaks.
     // Where swell is absent, keep the shallow-water ripple pattern visible.
     float deep = smoothstep(2.5, 11.0, waterDepth);
@@ -301,6 +369,7 @@ vec3 evaluateWaterCausticModulation(
     vec3 detail = naturalDensity3 - 1.0;
     detail /= 1.0 + 0.24 * max(detail, vec3(0.0));
     naturalDensity3 = swellFocus + fineWeight * detail;
+#endif
 #if WATER_CAUSTIC_FAST_INTERACTION_LENS
 #if WATER_R2_PERF_OPT
     if(safeRayDistance < 48.0 && cam.waterSimState.y != 0u && cam.waterSimSurfaceAndOrigin.w > 0.0)
@@ -423,7 +492,10 @@ vec3 evaluateWaterCausticModulation(
 
     if(depthDiffusion > 0.001)
     {
-#if WATER_CAUSTIC_DEPTH_FOCUS
+#if WATER_CAUSTIC_SPLAT_PRIMARY
+        naturalDensity3 = mix(naturalDensity3, vec3(1.0),
+            depthDiffusion * (1.0 - exp(-max(waterDepth - 0.75, 0.0) * 0.22)));
+#elif WATER_CAUSTIC_DEPTH_FOCUS
         naturalDensity3 = mix(naturalDensity3, vec3(1.0),
             depthDiffusion * (1.0 - exp(-waterDepth * 0.26)));
 #else
@@ -432,6 +504,49 @@ vec3 evaluateWaterCausticModulation(
 #endif
     }
 
+#if WATER_CAUSTIC_SPLAT_PRIMARY
+    // Keep the unsplit green channel as the exact luminance anchor; allow subtle
+    // prismatic red/cyan fringes along filament edges while keeping cusp cores white.
+    const float center = naturalDensity3.g;
+    const float peak = max(center, max(naturalDensity3.r, naturalDensity3.b));
+    const float shoulder = smoothstep(0.95, 1.35, peak) *
+        (1.0 - smoothstep(2.20, 4.20, center));
+    const vec3 chroma = naturalDensity3 - vec3(center);
+    naturalDensity3 = vec3(center) + clamp(chroma * 0.55, vec3(-0.38), vec3(0.38))
+        * (shoulder * smoothstep(0.0, 0.18, dispersion));
+
+    const float distFade = 1.0 - smoothstep(maxDist * 0.72, maxDist, safeRayDistance);
+    const float shallowRamp = smoothstep(0.06, 0.42, waterDepth);
+    const float troughEffect = min(clamp(WATER_CAUSTIC_STRENGTH, 0.0, 1.35) * 0.70, 0.84)
+        * shallowRamp * distFade;
+    const vec3 troughMod = mix(
+        vec3(1.0),
+        clamp(naturalDensity3, vec3(0.32), vec3(1.0)),
+        troughEffect);
+
+    const vec3 rawExcess = max(naturalDensity3 - vec3(1.0), vec3(0.0));
+    // No positive focusing contribution: skip tint lookup, pow and exp.
+    if(all(lessThanEqual(naturalDensity3, vec3(1.0)))) return troughMod;
+    const float focusSweetSpot =
+        smoothstep(0.25, 0.90, waterDepth) * (1.0 - smoothstep(3.5, 9.5, waterDepth));
+    const float focusGamma = mix(1.05, 1.28, focusSweetSpot);
+    const vec3 shapedExcess = pow(rawExcess, vec3(focusGamma));
+    const float kCausticPeakCap = 4.2;
+    const vec3 compressedExcess =
+        kCausticPeakCap * (vec3(1.0) - exp(-shapedExcess / kCausticPeakCap));
+
+    const vec3 localWaterTrans = exp(-waterAbsorptionColorAt(receiverWorldPos.xz) * 1.25);
+    const float localTransLuma = max(dot(localWaterTrans, vec3(0.2126, 0.7152, 0.0722)), 0.05);
+    const vec3 causticWaterTint = mix(
+        vec3(1.0),
+        clamp(localWaterTrans / localTransLuma, vec3(0.55), vec3(1.35)),
+        0.32);
+
+    const vec3 filamentBoost =
+        compressedExcess * causticWaterTint * (WATER_CAUSTIC_STRENGTH * 0.92 * shallowRamp * distFade);
+
+    return max(troughMod + filamentBoost, vec3(0.25));
+#else
     // Keep the unsplit center sample as the brightness reference. Restrict
     // chroma to filament shoulders so troughs and bright cores stay neutral.
     const float center = naturalDensity3.g;
@@ -472,4 +587,5 @@ vec3 evaluateWaterCausticModulation(
         compressedExcess * causticWaterTint * (WATER_CAUSTIC_STRENGTH * 1.15 * shallowRamp * distFade);
 
     return max(troughMod + filamentBoost, vec3(0.20));
+#endif
 }

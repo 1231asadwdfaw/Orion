@@ -205,7 +205,7 @@ PERF_L10_TIME_STALL("tlasQueueIdle", check(
 << "[RT INIT] TLAS BUILD COMPLETE\n";
 }
 VkDescriptorSetLayout createRTDescriptorSetLayout(){
-    VkDescriptorSetLayoutBinding b[118]{};
+    VkDescriptorSetLayoutBinding b[119]{};
 
     b[0].binding=0; b[0].descriptorType=VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR; b[0].descriptorCount=1; b[0].stageFlags=VK_SHADER_STAGE_RAYGEN_BIT_KHR|VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
     b[1].binding=1; b[1].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; b[1].descriptorCount=1; b[1].stageFlags=VK_SHADER_STAGE_RAYGEN_BIT_KHR|VK_SHADER_STAGE_COMPUTE_BIT;
@@ -924,6 +924,9 @@ VkDescriptorSetLayout createRTDescriptorSetLayout(){
               VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr};
     b[117] = {117u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u,
               VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr};
+    // 2026-12-24 (§136): 独立 K2-Loc-NEE 局部光直射落盘图（rgba16f），解除与 binding 89 写冲突。
+    b[118] = {118u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
+              VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
 
     // D1：材质 callable 也读这套描述符（landing 槽位回传）。stageFlags 不参与
     // 管线布局兼容性判定，全量放行不影响既有管线（spv 无 callable 阶段照常工作）。
@@ -934,7 +937,7 @@ VkDescriptorSetLayout createRTDescriptorSetLayout(){
 
     VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     static_assert(
-        sizeof(b) / sizeof(b[0]) == 118u,
+        sizeof(b) / sizeof(b[0]) == 119u,
         "RT descriptor set layout: update this assert together with b[]"
     );
     ci.bindingCount = static_cast<uint32_t>(sizeof(b) / sizeof(b[0]));

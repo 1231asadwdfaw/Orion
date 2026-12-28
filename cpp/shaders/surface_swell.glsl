@@ -1,6 +1,8 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef SURFACE_SWELL_GLSL
 #define SURFACE_SWELL_GLSL
-#include "tdm_swell.glsl"
+#include "directional_swell.glsl"
 
 vec2 swellHash(vec2 v)
 {
@@ -53,7 +55,14 @@ float swellLaceLayer(vec2 p, vec2 drift, float t, float pixel, vec4 w, vec2 wind
     vec2 q=vec2(dot(uv,wind),dot(uv,vec2(-wind.y,wind.x)));
     q+=0.046*sin(q.yx*6.0+sin(q*3.0+t*0.83));
     float patches=foamNoise(q*vec2(6.0,2.8));
+#ifndef SURFACE_SWELL_S171_OPT
+#define SURFACE_SWELL_S171_OPT 1
+#endif
+#if SURFACE_SWELL_S171_OPT
+    float detail=pixel<0.065 ? mix(foamNoise(q*vec2(22,11)+patches),0.5,smoothstep(0.012,0.065,pixel)) : 0.5;
+#else
     float detail=mix(foamNoise(q*vec2(22,11)+patches),0.5,smoothstep(0.012,0.065,pixel));
+#endif
     float grain=pixel<0.035 ? mix(foamNoise(q*72.),0.5,smoothstep(0.006,0.035,pixel)) : 0.5;
     float density=0.38*patches+0.32*detail+0.30*grain;
     float cover=smoothstep(0.47,0.76,density+0.075*(amount-0.5));

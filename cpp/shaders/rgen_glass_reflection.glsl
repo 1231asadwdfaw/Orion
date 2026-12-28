@@ -37,9 +37,10 @@ vec3 evaluateGlassWaterWaveNormal(vec3 hitPos, vec3 geoNormal, vec3 rayDir)
     {
         float exposure=swellExposure(hitPos);
         vec2 crest=hitPos.xz;
-        vec4 w=surfaceSwell(crest,-rayDir,windDirXZ(),swellTimeSeconds(),
-                            swellIntensity(exposure),distCam,swellFootprint(distCam,projScale,-rayDir.y));
-        vec3 n=swellNormal(normalize(vec3(-natSlope.x,1,-natSlope.y)),w,exposure,waveLod);
+        vec2 waterShadingSlope;
+        surfaceSwell(crest,-rayDir,windDirXZ(),swellTimeSeconds(),
+                            swellIntensity(exposure),distCam,swellFootprint(distCam,projScale,-rayDir.y),waterShadingSlope);
+        vec3 n=swellNormal(normalize(vec3(-natSlope.x,1,-natSlope.y)),waterShadingSlope,exposure,waveLod);
         natSlope=-n.xz/max(n.y,0.3);
     }
     float stateMask = 0.0;
@@ -104,6 +105,15 @@ vec3 traceGlassSceneReflectionOneRay(
 #ifndef ORION_GLASS_REFL_LOD_V3
 #define ORION_GLASS_REFL_LOD_V3 1
 #endif
+// 2026-12-26 (§158): Close-up skyscraper curtain-wall k1g lossless speedup:
+// 1) When lowFresnelMidGlassRefl (F < 4.8%, 1-step), trace Step 0 directly with 0x04u
+//    (opaque + water + sky) so double-pane glass resolves in 1 SER ray instead of 2-4 rays
+//    + cluster escape; grazing angles (NdotV <= 0.65) keep full 0xcfu multi-pane reflection.
+// 2) Upgrade ORION_GLASS_REFL_CLUSTER_ESCAPE from bare traceRayEXT to serTraceRay and
+//    honor lowFresnelMidGlassRefl on escSkyQ. Rollback: set ORION_GLASS_REFL_S158_OPT 0.
+#ifndef ORION_GLASS_REFL_S158_OPT
+#define ORION_GLASS_REFL_S158_OPT 1
+#endif
 // 2026-12-22 (§126): 正入射极低 Fresnel（NdotV>0.65，玻璃 F<5%）且中远距 (>=10m) 时：
 //   1) 反射步数压至 1 步（配合 ORION_GLASS_REFL_CLUSTER_ESCAPE 0x04u 逃逸射线绝不发黑）；
 //   2) 跳过额外 40m reflSkyQ 天空探针（对 <5% Fresnel 的漫射天空底光差异 <0.5% 像素亮度）；
@@ -165,15 +175,33 @@ vec3 traceGlassSceneReflectionOneRay(
             RT_STATE_GI_SKIP_CLOUDS_BIT |
             RT_STATE_EXACT_RECEIVER_BIT;
 
+        const float glassReflTMax = overworldRayBoundTMax(currentOrigin, currentDirection, 10000.0);
+#if ORION_GLASS_REFL_S158_OPT && (ORION_GLASS_REFL_LOD_V2 || ORION_GLASS_REFL_LOD_V3)
+        const uint glassReflCullMask = lowFresnelMidGlassRefl ? 0x04u : 0xcfu;
+#else
+        const uint glassReflCullMask = 0xcfu;
+#endif
+#ifndef ORION_GLASS_REFL_S163_OPT
+#define ORION_GLASS_REFL_S163_OPT 1
+#endif
+#if ORION_GLASS_REFL_S163_OPT
+        const uint glassReflSerHint =
+            (uint(step > 0) << 3u) |
+            (currentDirection.x >= 0.0 ? 1u : 0u) |
+            (currentDirection.y >= 0.0 ? 2u : 0u) |
+            (currentDirection.z >= 0.0 ? 4u : 0u);
+#else
+        const uint glassReflSerHint = 0u;
+#endif
 #if defined(RT_ENABLE_SER) && ORION_SER_FUSED_ONLY
         serTraceRay(
             currentOrigin,
             0.01,
             currentDirection,
-            10000.0,
+            glassReflTMax,
             secondaryTraverseFlags(),
-            0xcfu,
-            0u
+            glassReflCullMask,
+            glassReflSerHint
         );
 #else
 #ifdef RT_ENABLE_SER
@@ -184,10 +212,10 @@ vec3 traceGlassSceneReflectionOneRay(
                 currentOrigin,
                 0.01,
                 currentDirection,
-                10000.0,
+                glassReflTMax,
                 secondaryTraverseFlags(),
-                0xcfu,
-                0u
+                glassReflCullMask,
+                glassReflSerHint
             );
         }
         else
@@ -199,14 +227,14 @@ vec3 traceGlassSceneReflectionOneRay(
             traceRayEXT(
                 topLevelAS,
                 secondaryTraverseFlags(),
-                0xcfu,
+                glassReflCullMask,
                 0,
                 0,
                 0,
                 currentOrigin,
                 0.01,
                 currentDirection,
-                10000.0,
+                glassReflTMax,
                 0
             );
         }
@@ -478,22 +506,61 @@ vec3 traceGlassSceneReflectionOneRay(
             RT_STATE_GI_NO_POM_BIT |
             RT_STATE_GI_SKIP_CLOUDS_BIT |
             RT_STATE_EXACT_RECEIVER_BIT;
-        #ifdef ORION_RT_STAGE_COUNTERS
-        rtCntRayIssued();
-        #endif
-        traceRayEXT(
-            topLevelAS,
-            secondaryTraverseFlags(),
-            0x04u,
-            0,
-            0,
-            0,
+        const float escReflTMax = overworldRayBoundTMax(currentOrigin, currentDirection, 10000.0);
+#if ORION_GLASS_REFL_S163_OPT
+        const uint escReflSerHint =
+            (1u << 3u) |
+            (currentDirection.x >= 0.0 ? 1u : 0u) |
+            (currentDirection.y >= 0.0 ? 2u : 0u) |
+            (currentDirection.z >= 0.0 ? 4u : 0u);
+#else
+        const uint escReflSerHint = 1u;
+#endif
+#if ORION_GLASS_REFL_S158_OPT && defined(RT_ENABLE_SER) && ORION_SER_FUSED_ONLY
+        serTraceRay(
             currentOrigin,
             0.01,
             currentDirection,
-            10000.0,
-            0
+            escReflTMax,
+            secondaryTraverseFlags(),
+            0x04u,
+            escReflSerHint
         );
+#else
+#if ORION_GLASS_REFL_S158_OPT && defined(RT_ENABLE_SER)
+        if(cam.perfSerAb.z != 0u)
+        {
+            serTraceRay(
+                currentOrigin,
+                0.01,
+                currentDirection,
+                escReflTMax,
+                secondaryTraverseFlags(),
+                0x04u,
+                escReflSerHint
+            );
+        }
+        else
+#endif
+        {
+            #ifdef ORION_RT_STAGE_COUNTERS
+            rtCntRayIssued();
+            #endif
+            traceRayEXT(
+                topLevelAS,
+                secondaryTraverseFlags(),
+                0x04u,
+                0,
+                0,
+                0,
+                currentOrigin,
+                0.01,
+                currentDirection,
+                escReflTMax,
+                0
+            );
+        }
+#endif
         if(payload.hitDistance < 0.0)
         {
             rrGlassReflectionHitDistance = 65504.0;
@@ -577,6 +644,12 @@ vec3 traceGlassSceneReflectionOneRay(
                     escSkyOpen = 0.0;
                 }
 #if ORION_OPAQUE_VIS_FASTPATH && !defined(ORION_K2I_COMPOSE_COMPUTE)
+#if ORION_GLASS_REFL_S158_OPT && (ORION_GLASS_REFL_LOD_V2 || ORION_GLASS_REFL_LOD_V3)
+                else if(lowFresnelMidGlassRefl)
+                {
+                    escSkyOpen = clamp(0.35 + 0.55 * max(escNormal.y, 0.0), 0.15, 0.90);
+                }
+#endif
                 else
                 {
                     rayQueryEXT escSkyQ;

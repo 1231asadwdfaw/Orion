@@ -4225,7 +4225,144 @@ constexpr VkDeviceSize LOD_NN_ADAM_BYTES =
     static_cast<VkDeviceSize>(LOD_NN_TOTAL_PARAMS) * 2ull * sizeof(float);
 constexpr VkDeviceSize LOD_NN_GRADS_BYTES =
     static_cast<VkDeviceSize>(LOD_NN_TOTAL_PARAMS) * sizeof(int32_t);
-constexpr VkDeviceSize LOD_NN_META_BYTES = 32ull;
+// Original 32-byte training header and 96-byte seam probe stay ABI-stable.
+// Appended audit counters and paired baseline/win sums (std430 uint).
+// Original 432 bytes remain unchanged. Training fills the histograms, the
+// 300-frame validation probe appends 2048 pairs to the existing async copy.
+struct NnClip {
+  uint32_t giDark, giBright, giMixed, giLumaLo, giLumaHi;
+  uint32_t giChromaLo, giChromaHi, giChromaBoth;
+  uint32_t giOutLo, giOutHi, giOutBoth;
+  uint32_t envLo, envHi, envBoth, giCap12, envCap6;
+};
+struct NnPair {
+  float giRef[4], giBase[4], envRef[4], envBase[4];
+  float rawGi[4], rawEnv[4], emaGi[4], emaEnv[4];
+};
+static_assert(sizeof(NnClip) == 64 && sizeof(NnPair) == 128);
+// Existing readback plus 256 bytes of counters. The snapshot stays GPU-only.
+struct DirectCounts {
+  uint32_t total;
+  uint32_t inactive;
+  uint32_t depth;
+  uint32_t landing;
+  uint32_t normal;
+  uint32_t rough;
+  uint32_t albedo;
+  uint32_t surface;
+  uint32_t noSun;
+  uint32_t angle;
+  uint32_t dim;
+  uint32_t bad;
+  uint32_t eligible;
+  uint32_t low;
+  uint32_t high;
+  uint32_t pass;
+  uint32_t giInvalid;
+  uint32_t giLimit;
+  uint32_t kept;
+  uint32_t splitMissing;
+  uint32_t splitBad;
+  uint32_t splitN;
+  uint32_t diffZero;
+  uint32_t specPositive;
+  uint32_t otherPositive;
+  uint32_t diffPass;
+  uint32_t sumPass;
+  uint32_t diffOnly;
+  uint32_t mixedOnly;
+  uint32_t brightSpec;
+  uint32_t brightOther;
+  uint32_t sumDiffQ;
+  uint32_t sumSpecQ;
+  uint32_t sumOtherQ;
+  uint32_t sumFullQ;
+  uint32_t shadowLit;
+  uint32_t shadowDark;
+  uint32_t shadowEdge;
+  uint32_t shadowUnknown;
+  uint32_t litLow;
+  uint32_t darkLow;
+  uint32_t litPass;
+  uint32_t darkPass;
+  uint32_t surfaceMask;
+  uint32_t eligibleMask;
+  uint32_t passMask;
+  uint32_t keptMask;
+  uint32_t litMask;
+  uint32_t zero;
+  uint32_t mixedZero;
+  uint32_t sumRatioQ;
+  uint32_t sumDiffRatioQ;
+  uint32_t diffLow;
+  uint32_t diffHigh;
+  uint32_t preChanged;
+  uint32_t rayClear;
+  uint32_t rayBlocked;
+  uint32_t rayUnresolved;
+  uint32_t clearZero;
+  uint32_t blockedZero;
+  uint32_t clearLow;
+  uint32_t blockedLow;
+  uint32_t clearPass;
+  uint32_t blockedPass;
+  uint32_t causes[6][20];
+};
+static_assert(sizeof(DirectCounts) == 736);
+constexpr VkDeviceSize LOD_NN_META_BYTES = 12800u + 2048u * sizeof(NnPair) + sizeof(DirectCounts) + (12u+64u+20u) * sizeof(uint32_t);
+// Do not extend seam[24]: the optimizer counters start at byte 128.
+constexpr VkDeviceSize kStrataGpu = LOD_NN_META_BYTES + 8192u * (16u + 4u + 64u);
+constexpr VkDeviceSize kStrataBytes = 24u * sizeof(uint32_t);
+static_assert(kStrataGpu == 964192u);
+constexpr VkDeviceSize kDirectBufferBytes = kStrataGpu + kStrataBytes;
+static_assert(LOD_NN_META_BYTES == 276064u);
+struct NnAudit {
+  uint32_t sparse;
+  uint32_t depth;
+  uint32_t nearCut;
+  uint32_t farCut;
+  uint32_t landing;
+  uint32_t overlap;
+  uint32_t normal;
+  uint32_t rough;
+  uint32_t albedo;
+  uint32_t negTag;
+  uint32_t emptyTag;
+  uint32_t badGi;
+  uint32_t badRt;
+  uint32_t shadow;
+  uint32_t fbBright;
+  uint32_t implausible;
+  uint32_t k2Seen;
+  uint32_t tagPlain;
+  uint32_t tagHistory;
+  uint32_t tagBad;
+  uint32_t tagDebug;
+  uint32_t negRgbFinite;
+  uint32_t negRgbLit;
+  uint32_t negGuided;
+  uint32_t negBorrowed;
+  uint32_t negAperture;
+  uint32_t k2Used;
+  uint32_t fbUsed;
+  uint32_t downWeight;
+  uint32_t giClip;
+  uint32_t envClip;
+  uint32_t envUsed;
+  uint32_t envNonFinite;
+  uint32_t envBright;
+  uint32_t aoDefault;
+  uint32_t dirNoSun;
+  uint32_t dirAngle;
+  uint32_t dirDim;
+  uint32_t dirLow;
+  uint32_t dirHigh;
+  uint32_t dirBad;
+  uint32_t dirUsed;
+  uint32_t dirBeforeGi;
+  uint32_t dirClip;
+};
+static_assert(sizeof(NnAudit) == 44u * sizeof(uint32_t));
 
 struct LodNnPushConstants {
   uint32_t width;
@@ -4251,9 +4388,29 @@ struct LodNnMetaReadback {
   uint32_t pad0;
   uint32_t pad1;
   uint32_t pad2;
+  uint32_t seam[24];
+  uint32_t attempts, accepted, candidatesValid, lastAttemptValid;
+  uint32_t metrics[2][8]; // Q16 MAE, separate denominators for each head
+  NnAudit audit;
+  uint32_t comparison[2][6];
+  NnClip clip;
+  uint32_t ratioBins[3][1025];
+  uint32_t alignPair;
+  NnPair pairs[2048];
+  DirectCounts direct;
+  uint32_t refill[12];
+  uint32_t factors[2][32];
+  uint32_t timing[20];
 };
-static_assert(sizeof(LodNnMetaReadback) == 32u,
-              "LodNnMetaReadback must be 32 bytes");
+static_assert(offsetof(LodNnMetaReadback, timing)==275984u);
+static_assert(offsetof(LodNnMetaReadback, refill) == 275680u);
+static_assert(offsetof(LodNnMetaReadback, direct) == 274944u);
+static_assert(offsetof(LodNnMetaReadback, audit) == 208u);
+static_assert(offsetof(LodNnMetaReadback, comparison) == 384u);
+static_assert(offsetof(LodNnMetaReadback, clip) == 432u);
+static_assert(offsetof(LodNnMetaReadback, ratioBins) == 496u);
+static_assert(offsetof(LodNnMetaReadback, pairs) == 12800u);
+static_assert(sizeof(LodNnMetaReadback) == LOD_NN_META_BYTES);
 
 std::atomic<int32_t> g_lodNeuralMode{2};
 std::atomic<bool> g_lodNeuralResetRequested{true};
@@ -4264,7 +4421,513 @@ VkDescriptorPool g_lodNnDescPool = VK_NULL_HANDLE;
 VkDescriptorSet g_lodNnDescSet = VK_NULL_HANDLE;
 VkPipelineLayout g_lodNnPipeLayout = VK_NULL_HANDLE;
 VkPipeline g_lodNnTrainPipeline = VK_NULL_HANDLE;
+VkPipeline g_lodNnRefillPipeline = VK_NULL_HANDLE;
 VkPipeline g_lodNnAdamPipeline = VK_NULL_HANDLE;
+VkPipeline g_nnValidation[2]{};
+VkPipeline g_directAudit{};
+VkDeviceAddress g_directSnapshot{};
+bool g_directCaptured = false;
+uint32_t g_directFrame{}, g_directWidth{}, g_directHeight{};
+VkQueryPool g_nnTimer{};
+double g_nnTickMs{};
+uint64_t g_nnTickMask{};
+constexpr uint32_t kNnPairs = 20; // Every 16th training dispatch in 300 frames.
+struct NnWindow {
+  uint32_t frames{}, night{}, scheduled{}, samples{}, bank{}, frame{};
+  uint32_t fastFrames{}, extraAttempts{};
+  uint32_t probes{}, captured{}, unavailable{}, noGi{}, sparseProbes{};
+  bool nightNow{}, k2{};
+  float strength{};
+};
+NnWindow g_nnWindow{}, g_nnPending{};
+
+// CPU-only cadence override. Keep the optimizer, EMA and delayed step readback
+// untouched. Count dispatch opportunities: a sparse batch may still be rejected.
+struct LodLightCadence {
+  static constexpr uint32_t kBurst = 96;
+  static constexpr uint32_t kHistory = 32;
+  static constexpr float kSunJump = 7.5f / 360.0f;
+  static constexpr float kWeatherJump = 0.20f;
+  struct Light { float phase, rain, thunder; };
+  std::array<Light, kHistory> history{};
+  uint32_t cursor = 0, count = 0, remaining = 0;
+  bool nightPending = false, changing = false;
+
+  bool update(const CameraUBO *cam, bool enabled, bool night) {
+    if (!enabled || !cam || std::abs(cam->weatherParams[2] - 1.0f) >= 0.25f) {
+      if (count || nightPending || remaining) *this = {};
+      return false;
+    }
+    if (night) {
+      if (remaining)
+        RTLog("[LOD-NN-RATE] event=cancel reason=night_rt frame=" +
+              std::to_string(cam->frameCount));
+      remaining = count = cursor = 0;
+      nightPending = true;
+      changing = false;
+      return false;
+    }
+
+    const Light now{cam->historyParamsPadding1, cam->weatherParams[0], cam->weatherParams[1]};
+    // A missing night TLAS or entering water can also disable night RT.
+    // Only treat the transition as daylight once the sun is above the horizon.
+    const bool daylight = now.phase > 0.0f && now.phase < 0.5f;
+    const bool resume = nightPending && daylight;
+    if (resume) nightPending = false;
+    const Light &old = history[count == kHistory ? cursor : 0u];
+    const float phaseDelta = count ? std::abs(now.phase - old.phase) : 0.0f;
+    const float sunDelta = std::min(phaseDelta, 1.0f - phaseDelta);
+    const float weatherDelta = count ? std::max(std::abs(now.rain - old.rain),
+                                                std::abs(now.thunder - old.thunder)) : 0.0f;
+    history[cursor] = now;
+    cursor = (cursor + 1u) % kHistory;
+    count = std::min(count + 1u, kHistory);
+
+    // Edge trigger with hysteresis: a sustained ramp cannot extend the burst
+    // every frame. A new distinct jump can restart it after stabilization.
+    const bool jump = sunDelta >= kSunJump || weatherDelta >= kWeatherJump;
+    if (resume || (daylight && jump && !changing)) {
+      remaining = kBurst;
+      char line[224];
+      std::snprintf(line, sizeof(line),
+          "[LOD-NN-RATE] event=start frame=%u reason=%s budget=%u sunDeltaDeg=%.3f weatherDelta=%.3f",
+          cam->frameCount, resume ? "day_resume" : sunDelta >= kSunJump ? "sun_jump" : "weather_jump",
+          kBurst, double(sunDelta)*360.0, double(weatherDelta));
+      RTLog(std::string(line));
+    }
+    if (jump) changing = true;
+    else if (sunDelta < kSunJump * 0.5f && weatherDelta < kWeatherJump * 0.5f)
+      changing = false;
+
+    if (!remaining) return false;
+    if (--remaining == 0)
+      RTLog("[LOD-NN-RATE] event=end frame=" + std::to_string(cam->frameCount));
+    return true;
+  }
+};
+LodLightCadence g_lodLightCadence{};
+
+// Sample the optimizer header after refill, before finalize clears it.
+// Only one capture may be outstanding. Never stall the render thread.
+constexpr VkDeviceSize kStrataHost = LOD_NN_META_BYTES + 32u; // skip direct label header
+constexpr VkDeviceSize kBandHost = kStrataHost + kStrataBytes;
+constexpr VkDeviceSize kNnReadbackBytes = kBandHost + 64u;
+VkEvent g_directReady = VK_NULL_HANDLE;
+bool g_directPending = false, g_directDiscard = false;
+struct DirectRecovery {
+  uint32_t low{}, high{}, remaining{}, firstLow{}, firstHigh{};
+  bool armed{};
+
+  uint32_t tick(uint32_t frame, bool enabled, const uint32_t *header) {
+    if (!enabled) {
+      if (remaining) RTLog("[LOD-NN-RECOVERY] event=cancel frame=" + std::to_string(frame));
+      *this = {};
+      return 0;
+    }
+    if (!remaining && header && header[1] >= 32u) {
+      const uint32_t base = header[5];
+      const uint32_t used = base + std::min(header[6], 256u - std::min(base, 256u));
+      if (used < 16u) {
+        if (!low) firstLow = frame;
+        if (++low == 4u && !armed) {
+          armed = true;
+          RTLog("[LOD-NN-RECOVERY] event=armed frame=" + std::to_string(frame));
+        }
+      } else if (!armed) low = 0;
+      if (armed && used >= 128u && header[7]) {
+        if (!high) firstHigh = frame;
+        if (++high == 2u) {
+          char line[224];
+          std::snprintf(line,sizeof(line),
+              "[LOD-NN-RECOVERY] event=start frame=%u reason=direct_resume used=%u lowSamples=%u spanFrames=%u confirmFrames=%u budget=%u",
+              frame,used,low,frame-firstLow,frame-firstHigh,LodLightCadence::kBurst);
+          RTLog(std::string(line));
+          *this = {};
+          remaining = LodLightCadence::kBurst;
+        }
+      } else high = 0;
+    }
+    if (!remaining) return 0;
+    // Bits 12..15, below the refill timer slot. Fade over 12 eight-frame steps.
+    const uint32_t level = (remaining + 7u) / 8u;
+    if (!--remaining)
+      RTLog("[LOD-NN-RECOVERY] event=end frame=" + std::to_string(frame));
+    return level;
+  }
+};
+DirectRecovery g_directRecovery{};
+
+void initNnTimer() {
+  uint32_t count = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(g_physicalDevice, &count, nullptr);
+  std::vector<VkQueueFamilyProperties> families(count);
+  vkGetPhysicalDeviceQueueFamilyProperties(g_physicalDevice, &count, families.data());
+  if (g_queueFamily >= count) return;
+  const uint32_t bits = families[g_queueFamily].timestampValidBits;
+  if (!bits) return;
+  g_nnTickMask = UINT64_MAX >> (64u - bits);
+  VkPhysicalDeviceProperties props{};
+  vkGetPhysicalDeviceProperties(g_physicalDevice, &props);
+  g_nnTickMs = double(props.limits.timestampPeriod) * 1e-6;
+  VkQueryPoolCreateInfo ci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+  ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+  ci.queryCount = 10u * kNnPairs; // two banks, five timestamps per batch
+  if (vkCreateQueryPool(g_device, &ci, nullptr, &g_nnTimer) != VK_SUCCESS)
+    g_nnTimer = VK_NULL_HANDLE;
+}
+
+// All training attempts (including batches below Adam's 32-label minimum).
+// Categories in REJECT are exclusive. TAG and LABEL describe overlapping subsets.
+void logNnAudit(const LodNnMetaReadback &m, const NnWindow &w) {
+  const auto &a = m.audit;
+  const uint32_t total = m.attempts * 2048u;
+  const uint32_t drops = a.sparse + a.depth + a.nearCut + a.farCut + a.landing +
+      a.overlap + a.normal + a.rough + a.albedo + a.negTag + a.emptyTag + a.badGi +
+      a.badRt + a.shadow + a.fbBright + a.implausible;
+  const bool balanced = m.attempts == w.scheduled && drops + m.candidatesValid == total &&
+      a.k2Used + a.fbUsed == m.candidatesValid &&
+      a.dirUsed + a.dirNoSun + a.dirAngle + a.dirDim + a.dirLow + a.dirHigh + a.dirBad == a.k2Used &&
+      a.envUsed + a.envNonFinite + a.envBright == m.candidatesValid;
+  char buf[640];
+  std::snprintf(buf, sizeof(buf),
+      "[LOD-NN-REJECT] frame=%u total=%u valid=%u rejected=%u balanced=%u "
+      "sparse=%u depth=%u near=%u far=%u landing=%u overlap=%u normal=%u rough=%u "
+      "albedo=%u negTag=%u emptyTag=%u badGi=%u badRt=%u shadow=%u fbBright=%u implausible=%u",
+      w.frame,total,m.candidatesValid,drops,balanced ? 1u : 0u,a.sparse,a.depth,a.nearCut,
+      a.farCut,a.landing,a.overlap,a.normal,a.rough,a.albedo,a.negTag,a.emptyTag,
+      a.badGi,a.badRt,a.shadow,a.fbBright,a.implausible);
+  RTLog(std::string(buf));
+  std::snprintf(buf, sizeof(buf),
+      "[LOD-NN-TAG] frame=%u k2Seen=%u mode2=%u plain=%u history=%u nonFinite=%u "
+      "negative=%u negRgbFinite=%u negRgbLit=%u negGuided=%u negBorrowed=%u negAperture=%u",
+      w.frame,a.k2Seen,a.tagDebug,a.tagPlain,a.tagHistory,a.tagBad,a.negTag,a.negRgbFinite,
+      a.negRgbLit,a.negGuided,a.negBorrowed,a.negAperture);
+  RTLog(std::string(buf));
+  std::snprintf(buf, sizeof(buf),
+      "[LOD-NN-LABEL] frame=%u k2=%u fallback=%u downWeight=%u giClip=%u aoDefault=%u "
+      "envUsed=%u envClip=%u envNonFinite=%u envBright=%u dirBeforeGiLimit=%u "
+      "dirUsed=%u dirClip=%u dirNoSun=%u dirAngle=%u dirDim=%u dirLow=%u dirHigh=%u dirBad=%u",
+      w.frame,a.k2Used,a.fbUsed,a.downWeight,a.giClip,a.aoDefault,a.envUsed,a.envClip,
+      a.envNonFinite,a.envBright,a.dirBeforeGi,a.dirUsed,a.dirClip,a.dirNoSun,a.dirAngle,
+      a.dirDim,a.dirLow,a.dirHigh,a.dirBad);
+  RTLog(std::string(buf));
+  const auto &r = m.refill;
+  const uint32_t runs = r[0]+r[1], budget = r[0]*4096u+r[1]*8192u;
+  const uint32_t used = r[3]+r[5];
+  const bool refillOk = r[3]+r[11]==a.dirUsed && r[2]<=budget && r[4]<=r[2] &&
+      r[5]<=r[4] && r[5]<=256u*runs && r[6]+runs<=m.accepted &&
+      r[6]<=r[7] && r[7]<=r[6]+runs && r[9]<=r[8] && r[8]<=m.accepted &&
+      r[10]>=used && r[10]<=10u*used;
+  std::snprintf(buf,sizeof(buf),
+      "[LOD-NN-REFILL] frame=%u updates=%u target=256 scan4k=%u scan8k=%u budget=%u "
+      "tested=%u eligible=%u base=%u added=%u used=%u weight=%.1f "
+      "targetBefore=%u targetAfter=%u emptyBefore=%u emptyAfter=%u rejectedBase=%u balanced=%u",
+      w.frame,m.accepted,r[0],r[1],budget,r[2],r[4],r[3],r[5],used,0.1*r[10],
+      r[6],r[7],r[8],r[9],r[11],refillOk?1u:0u);
+  RTLog(std::string(buf));
+}
+
+// Unclipped linear comparison in head space: irradiance, direct Y and the
+// existing surface-radiance proxy. No final material, AO or water compositing.
+void logNnLinear(const LodNnMetaReadback &m, const NnWindow &w) {
+  const auto &c = m.clip;
+  const auto &a = m.audit;
+  char buf[768];
+  if (m.attempts) {
+    std::snprintf(buf, sizeof(buf),
+        "[LOD-NN-CLIP] frame=%u giN=%u giClip=%u darkOnly=%u brightOnly=%u mixed=%u "
+        "luma=%u lumaLo=%u lumaHi=%u chroma=%u chromaLo=%u chromaHi=%u chromaBoth=%u "
+        "out=%u outLo=%u outHi=%u outBoth=%u giCap12=%u envN=%u envClip=%u "
+        "envLoOnly=%u envHiOnly=%u envBoth=%u envCap6=%u balanced=%u",
+        w.frame,m.candidatesValid,a.giClip,c.giDark,c.giBright,c.giMixed,
+        c.giLumaLo+c.giLumaHi,c.giLumaLo,c.giLumaHi,
+        c.giChromaLo+c.giChromaHi-c.giChromaBoth,c.giChromaLo,c.giChromaHi,c.giChromaBoth,
+        c.giOutLo+c.giOutHi-c.giOutBoth,c.giOutLo,c.giOutHi,c.giOutBoth,
+        c.giCap12,a.envUsed,a.envClip,c.envLo-c.envBoth,c.envHi-c.envBoth,c.envBoth,c.envCap6,
+        (c.giDark+c.giBright+c.giMixed == a.giClip &&
+         c.envLo+c.envHi-c.envBoth == a.envClip) ? 1u : 0u);
+    RTLog(std::string(buf));
+  }
+  constexpr const char *names[] = {"gi","directY","envProxy"};
+  for (unsigned head = 0; head < 3; ++head) {
+    const auto &bins = m.ratioBins[head];
+    uint32_t trainN = 0;
+    for (auto count : bins) trainN += count;
+    const uint32_t eligible = head == 0 ? m.candidatesValid :
+                              head == 1 ? a.dirUsed : a.envUsed;
+    auto percentile = [&](unsigned pct) {
+      if (!trainN) return -1.0;
+      const uint32_t rank = (trainN * pct + 99u) / 100u;
+      uint32_t sum = 0;
+      for (unsigned j = 0; j <= 1024; ++j) {
+        sum += bins[j];
+        if (sum >= rank) return std::exp2((double(j)-512.0)/32.0);
+      }
+      return -1.0;
+    };
+    // Fit a single multiplier per head using the training window only.
+    const double gain = percentile(50);
+    if (m.attempts) {
+      std::snprintf(buf, sizeof(buf),
+          "[LOD-NN-RATIO] frame=%u head=%s trainN=%u omitted=%u "
+          "p05=%.7g p25=%.7g p50=%.7g p75=%.7g p95=%.7g edgeLo=%u edgeHi=%u",
+          w.frame,names[head],trainN,eligible-trainN,percentile(5),percentile(25),
+          gain,percentile(75),percentile(95),bins[0],bins[1024]);
+      RTLog(std::string(buf));
+    }
+    if (w.nightNow || !m.trainStep) continue;
+    uint32_t n = 0, bad = 0, mismatch = 0, rawWins = 0, emaWins = 0;
+    double base = 0, fixed = 0, raw = 0, ema = 0;
+    for (const auto &p : m.pairs) {
+      if (p.rawEnv[3] != p.emaEnv[3]) { ++mismatch; continue; }
+      if (!p.rawEnv[3] || (head == 1 && !(p.giBase[3] > 0)) ||
+          (head == 2 && !p.envRef[3])) continue;
+      const bool env = head == 2;
+      const float *ref = env ? p.envRef : p.giRef;
+      const float *src = env ? p.envBase : p.giBase;
+      const float *r = env ? p.rawEnv : p.rawGi;
+      const float *e = env ? p.emaEnv : p.emaGi;
+      const unsigned first = head == 1 ? 3u : 0u;
+      const unsigned channels = head == 1 ? 1u : 3u;
+      double b = 0, f = 0, x = 0, y = 0;
+      for (unsigned k = first; k < first + channels; ++k) {
+        const double target = ref[k], value = src[k];
+        b += std::abs(target-value);
+        if (trainN) f += std::abs(target-value*gain);
+        x += std::abs(target-value*r[k]);
+        y += std::abs(target-value*e[k]);
+      }
+      if (!std::isfinite(b+f+x+y)) { ++bad; continue; }
+      base += b/channels;
+      fixed += f/channels;
+      raw += x/channels;
+      ema += y/channels;
+      if (trainN && x < f) ++rawWins;
+      if (trainN && y < f) ++emaWins;
+      ++n;
+    }
+    auto mean = [n](double v) { return n ? v/n : -1.0; };
+    auto improvement = [](double model, double baseline) -> std::string {
+      if (baseline <= 0) return "NA";
+      return std::to_string(100.0*(1.0-model/baseline));
+    };
+    std::snprintf(buf, sizeof(buf),
+        "[LOD-NN-LINEAR] frame=%u step=%u head=%s n=%u nonFinite=%u pairMismatch=%u "
+        "baseMAE=%.8g constGain=%.7g constMAE=%.8g rawMAE=%.8g emaMAE=%.8g "
+        "constVsBasePct=%s rawVsBasePct=%s emaVsBasePct=%s rawVsConstPct=%s emaVsConstPct=%s "
+        "constPairs=%u rawBeatsConst=%u emaBeatsConst=%u",
+        w.frame,m.trainStep,names[head],n,bad,mismatch,mean(base),gain,
+        trainN ? mean(fixed) : -1.0,mean(raw),mean(ema),
+        trainN ? improvement(fixed,base).c_str() : "NA",improvement(raw,base).c_str(),
+        improvement(ema,base).c_str(),improvement(raw,fixed).c_str(),
+        improvement(ema,fixed).c_str(),trainN ? n : 0u,rawWins,emaWins);
+    RTLog(std::string(buf));
+  }
+}
+
+void logLodDirectAudit(const DirectCounts &d, const NnWindow &w) {
+  if (!w.probes && !w.unavailable) return;
+  const bool balanced = d.total == w.probes*8192u &&
+      d.total == d.inactive+d.depth+d.landing+d.normal+d.rough+d.albedo+d.surface &&
+      d.surface == d.noSun+d.angle+d.dim+d.bad+d.eligible &&
+      d.eligible == d.low+d.high+d.pass &&
+      d.pass == d.giInvalid+d.giLimit+d.kept &&
+      d.eligible == d.splitMissing+d.splitBad+d.splitN &&
+      d.splitN == d.diffLow+d.diffHigh+d.diffPass &&
+      d.eligible == d.shadowLit+d.shadowDark+d.shadowEdge+d.shadowUnknown;
+  auto tiles = [](uint32_t bits) {
+    unsigned n = 0;
+    while (bits) { bits &= bits-1u; ++n; }
+    return n;
+  };
+  auto pct = [](uint32_t n,uint32_t den) { return den ? 100.0*n/den : -1.0; };
+  char line[768];
+  std::snprintf(line,sizeof(line),
+      "[LOD-DIRECT-COVER] frame=%u probes=%u unavailable=%u sparseProbes=%u noGi=%u "
+      "total=%u inactive=%u depth=%u landing=%u normal=%u rough=%u albedo=%u surface=%u "
+      "noSun=%u angle=%u dim=%u bad=%u eligible=%u low=%u high=%u mixedZero=%u "
+      "pass=%u giInvalid=%u giLimit=%u kept=%u passPctSurface=%.4f passPctScreen=%.4f "
+      "surfaceTiles=%u eligibleTiles=%u passTiles=%u keptTiles=%u balanced=%u",
+      w.frame,w.probes,w.unavailable,w.sparseProbes,w.noGi,d.total,d.inactive,d.depth,
+      d.landing,d.normal,d.rough,d.albedo,d.surface,d.noSun,d.angle,d.dim,d.bad,d.eligible,
+      d.low,d.high,d.mixedZero,d.pass,d.giInvalid,d.giLimit,d.kept,pct(d.pass,d.surface),
+      pct(d.pass,d.total),tiles(d.surfaceMask),tiles(d.eligibleMask),tiles(d.passMask),
+      tiles(d.keptMask),balanced ? 1u : 0u);
+  RTLog(std::string(line));
+  auto mean = [&](uint32_t v) { return d.splitN ? double(v)/(128.0*d.splitN) : -1.0; };
+  std::snprintf(line,sizeof(line),
+      "[LOD-DIRECT-SOURCE] frame=%u captured=%u missing=%u invalid=%u n=%u "
+      "diffZero=%u bothZero=%u specPositive=%u residualPositive=%u specGt10pct=%u residualGt10pct=%u "
+      "diffLow=%u diffHigh=%u diffPass=%u solarSumPass=%u mixedPass=%u diffOnly=%u mixedOnly=%u "
+      "preChanged=%u diffY=%.6f specY=%.6f residualY=%.6f mixedY=%.6f diffRatio=%.6f mixedRatio=%.6f",
+      w.frame,w.captured,d.splitMissing,d.splitBad,d.splitN,d.diffZero,d.zero,d.specPositive,
+      d.otherPositive,d.brightSpec,d.brightOther,d.diffLow,d.diffHigh,d.diffPass,d.sumPass,
+      d.diffPass-d.diffOnly+d.mixedOnly,d.diffOnly,d.mixedOnly,d.preChanged,
+      mean(d.sumDiffQ),mean(d.sumSpecQ),mean(d.sumOtherQ),mean(d.sumFullQ),
+      mean(d.sumDiffRatioQ),mean(d.sumRatioQ));
+  RTLog(std::string(line));
+  std::snprintf(line,sizeof(line),
+      "[LOD-DIRECT-SHADOW] frame=%u proxy=farMap lit=%u dark=%u edge=%u unknown=%u "
+      "litLow=%u darkLow=%u litPass=%u darkPass=%u litTiles=%u litPassPct=%.3f darkPassPct=%.3f",
+      w.frame,d.shadowLit,d.shadowDark,d.shadowEdge,d.shadowUnknown,d.litLow,d.darkLow,
+      d.litPass,d.darkPass,tiles(d.litMask),pct(d.litPass,d.shadowLit),pct(d.darkPass,d.shadowDark));
+  RTLog(std::string(line));
+  // Low includes zero. Recover the unresolved bins from the same census.
+  const auto other = [](uint32_t total, uint32_t a, uint32_t b) {
+    return total >= a+b ? total-a-b : 0u;
+  };
+  const auto uz = other(d.mixedZero,d.clearZero,d.blockedZero);
+  const auto ul = other(d.low,d.clearLow,d.blockedLow);
+  const auto up = other(d.pass,d.clearPass,d.blockedPass);
+  const bool rayBalanced = d.rayClear+d.rayBlocked+d.rayUnresolved == d.eligible &&
+      d.clearZero+d.blockedZero+uz == d.mixedZero && d.clearLow+d.blockedLow+ul == d.low &&
+      d.clearPass+d.blockedPass+up == d.pass &&
+      uz <= ul && ul+up <= d.rayUnresolved &&
+      d.clearZero <= d.clearLow && d.clearLow+d.clearPass <= d.rayClear &&
+      d.blockedZero <= d.blockedLow && d.blockedLow+d.blockedPass <= d.rayBlocked;
+  std::snprintf(line,sizeof(line),
+      "[LOD-DIRECT-VIS] frame=%u proxy=nearTLAS eligible=%u clear=%u blocked=%u unresolved=%u "
+      "clearZero=%u blockedZero=%u unresolvedZero=%u clearLow=%u blockedLow=%u unresolvedLow=%u "
+      "clearPass=%u blockedPass=%u unresolvedPass=%u resolvedPct=%.2f blockedOfLowPct=%.2f "
+      "blockedOfZeroPct=%.2f clearPassPct=%.2f blockedPassPct=%.2f balanced=%u",
+      w.frame,d.eligible,d.rayClear,d.rayBlocked,d.rayUnresolved,
+      d.clearZero,d.blockedZero,uz,d.clearLow,d.blockedLow,ul,d.clearPass,d.blockedPass,up,
+      pct(d.rayClear+d.rayBlocked,d.eligible),pct(d.blockedLow,d.low),pct(d.blockedZero,d.mixedZero),
+      pct(d.clearPass,d.rayClear),pct(d.blockedPass,d.rayBlocked),rayBalanced ? 1u : 0u);
+  RTLog(std::string(line));
+  // The first 17 bins partition each group. Partial taps and mixed subsets
+  // are supplemental. "visible" is a residual, not proof of a lighting bug.
+  const char *groups[] = {"eligible","low","clearLow","unresolvedLow","zero","clearZero"};
+  const uint32_t expected[] = {d.eligible,d.low,d.clearLow,ul,d.mixedZero,d.clearZero};
+  for (unsigned i=0; i<6; ++i) {
+    const auto &b = d.causes[i];
+    uint32_t n = 0;
+    for (unsigned j=0; j<17; ++j) n += b[j];
+    const bool ok = rayBalanced && n==expected[i] && b[18]<=b[6] && b[19]<=b[6] &&
+        b[17]<=b[7]+b[8]+b[9]+b[10]+b[11]+b[12];
+    std::snprintf(line,sizeof(line),
+        "[LOD-DIRECT-CAUSE] frame=%u group=%s n=%u missing=%u nearBlocked=%u alphaBlocked=%u "
+        "voxelBlocked=%u farBlocked=%u glassStop=%u mixedBlocked=%u visible=%u "
+        "transmittanceZero=%u pomZero=%u angleRejected=%u radianceZero=%u brdfZero=%u "
+        "nearMap=%u sunSkipped=%u compactCull=%u umbraCull=%u "
+        "partial=%u mixedWithVoxel=%u mixedWithFar=%u taggedPct=%.2f balanced=%u",
+        w.frame,groups[i],n,b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],
+        b[10],b[11],b[12],b[13],b[14],b[15],b[16],b[17],b[18],b[19],pct(n-b[0],n),ok?1u:0u);
+    RTLog(std::string(line));
+  }
+}
+
+void logNnWindow(const LodNnMetaReadback &m, const NnWindow &w) {
+  double total = 0, peak = 0;
+  uint32_t timed = 0;
+  if (g_nnTimer && w.samples) {
+    uint64_t ticks[5 * kNnPairs][2]{};
+    VkResult result = vkGetQueryPoolResults(g_device, g_nnTimer,
+        w.bank * 5u * kNnPairs, 5u * w.samples, sizeof(ticks), ticks,
+        sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (result == VK_SUCCESS || result == VK_NOT_READY) {
+      struct Stage { double base{}, refill{}, adam{}, finish{}, peak{}; uint32_t n{}, added{}; };
+      Stage stats[4]{}; // no scan, 4K, 8K, all
+      for (uint32_t sample=0;sample<w.samples;++sample) {
+        const auto *t=ticks+5u*sample;
+        if(!t[0][1]||!t[1][1]||!t[2][1]||!t[3][1]||!t[4][1]) continue;
+        auto elapsed=[&](unsigned i){return double((t[i+1][0]-t[i][0])&g_nnTickMask)*g_nnTickMs;};
+        const double base=elapsed(0), refill=elapsed(1), adam=elapsed(2), finish=elapsed(3);
+        const double ms=base+refill+adam+finish;
+        const uint32_t bucket=m.timing[sample]>>16u, added=m.timing[sample]&65535u;
+        if(bucket>2u || added>256u) continue;
+        for(unsigned k : {bucket,3u}) {
+          auto &s=stats[k];
+          s.base+=base; s.refill+=refill; s.adam+=adam; s.finish+=finish;
+          s.peak=std::max(s.peak,refill); s.added+=added; ++s.n;
+        }
+        total+=ms; peak=std::max(peak,ms); ++timed;
+      }
+      const char *names[]={"noScan","4k","8k","all"};
+      for(unsigned k=0;k<4;++k) {
+        const auto &s=stats[k];
+        if(!s.n) continue;
+        char msg[448];
+        std::snprintf(msg,sizeof(msg),
+            "[LOD-NN-GPU] frame=%u budget=%s timed=%u baseTrainMs=%.6f refillMs=%.6f "
+            "adamMs=%.6f finalizeMs=%.6f refillPeakMs=%.6f sampledAdded=%u refillMsPer1k=%.6f",
+            w.frame,names[k],s.n,s.base/s.n,s.refill/s.n,s.adam/s.n,s.finish/s.n,
+            s.peak,s.added,s.added?1000.0*s.refill/s.added:-1.0);
+        RTLog(std::string(msg));
+      }
+    }
+  }
+  const char *state = w.nightNow ? "night_rt" :
+      !m.attempts ? "cadence" : m.lastAttemptValid < 32 ? "low_valid" : "active";
+  char buf[512];
+  std::snprintf(buf, sizeof(buf),
+      "[LOD-NN-DIAG] frame=%u step=%u state=%s frames=%u nightPaused=%u cadenceSkip=%u "
+      "attempts=%u updates=%u lowValid=%u lastAttemptValid=%u avgValid=%.1f "
+      "trainGpuMs=%.4f peakMs=%.4f timed=%u/%u fastFrames=%u extraAttempts=%u",
+      w.frame, m.trainStep, state, w.frames, w.night, w.frames-w.night-w.scheduled,
+      m.attempts, m.accepted, m.attempts-m.accepted, m.lastAttemptValid,
+      m.attempts ? double(m.candidatesValid)/m.attempts : -1.0,
+      timed ? total/timed : -1.0, timed ? peak : -1.0, timed, w.samples,
+      w.fastFrames, w.extraAttempts);
+  RTLog(std::string(buf));
+  if (m.attempts || w.scheduled) logNnAudit(m, w);
+  logLodDirectAudit(m.direct, w);
+  if(w.probes) for(unsigned i=0;i<2;++i) {
+    const auto &f=m.factors[i];
+    const uint32_t visible=m.direct.causes[0][7], low=m.direct.causes[1][7];
+    const uint32_t expected=i?low:visible-low;
+    auto mean=[&](unsigned j){return f[0]?double(f[j])/(1024.0*f[0]):-1.0;};
+    const bool ok=f[0]+f[1]+f[2]==expected &&
+        (!i || f[25]+f[26]+f[27]+f[28]+f[29]+f[30]==f[0]);
+    std::snprintf(buf,sizeof(buf),
+        "[LOD-DIRECT-FACTOR] frame=%u group=%s expected=%u n=%u missing=%u invalid=%u "
+        "ratio=%.5f cloudTrans=%.5f shadowTrans=%.5f pomFactor=%.5f waterTrans=%.5f "
+        "brdfFactor=%.5f normalRatio=%.5f sunScaleRatio=%.5f balanced=%u",
+        w.frame,i?"visibleLow":"visibleNonLow",expected,f[0],f[1],f[2],mean(24),
+        mean(3),mean(4),mean(5),mean(6),mean(7),mean(8),mean(9),ok?1u:0u);
+    RTLog(std::string(buf));
+    if(i) {
+      std::snprintf(buf,sizeof(buf),
+          "[LOD-DIRECT-RECOVER] frame=%u n=%u lowCloud=%u lowShadow=%u lowPom=%u lowWater=%u "
+          "lowMaterial=%u lowNormal=%u lowSun=%u recoverCloud=%u recoverShadow=%u recoverPom=%u "
+          "recoverWater=%u recoverMaterial=%u recoverNormal=%u recoverSun=%u "
+          "bins05_10_15_25_35_45=%u,%u,%u,%u,%u,%u",
+          w.frame,f[0],f[10],f[11],f[12],f[13],f[14],f[15],f[16],f[17],f[18],f[19],
+          f[20],f[21],f[22],f[23],f[25],f[26],f[27],f[28],f[29],f[30]);
+      RTLog(std::string(buf));
+    }
+  }
+  logNnLinear(m, w);
+  if (w.nightNow || !m.trainStep) return;
+  for (unsigned i = 0; i < 2; ++i) {
+    const auto &v = m.metrics[i];
+    auto mae = [&](unsigned h) { return v[h] ? double(v[h+1])/(65536.0*v[h]) : -1.0; };
+    std::snprintf(buf, sizeof(buf),
+        "[LOD-NN-VAL] frame=%u step=%u weights=%s giMAE=%.5f giN=%u "
+        "directMAE=%.5f directN=%u envMAE=%.5f envN=%u nonFinite=%u",
+        w.frame, m.trainStep, i ? "ema" : "raw", mae(0), v[0], mae(2), v[2],
+        mae(4), v[4], v[6]);
+    RTLog(std::string(buf));
+    // Same finite validation pairs and target units as VAL. Negative gains are valid.
+    const auto &b = m.comparison[i];
+    constexpr const char *heads[] = {"gi", "direct", "env"};
+    for (unsigned h = 0; h < 6; h += 2) {
+      char gain[48] = "NA";
+      char win[32] = "NA";
+      if (v[h] && b[h])
+        std::snprintf(gain, sizeof(gain), "%.3f", 100.0 * (1.0 - double(v[h+1])/b[h]));
+      if (v[h])
+        std::snprintf(win, sizeof(win), "%.3f", 100.0 * b[h+1]/v[h]);
+      std::snprintf(buf, sizeof(buf),
+          "[LOD-NN-BASE] frame=%u step=%u weights=%s head=%s n=%u "
+          "baseMAE=%.6f modelMAE=%.6f improvementPct=%s wins=%u winPct=%s",
+          w.frame, m.trainStep, i ? "ema" : "raw", heads[h/2], v[h],
+          v[h] ? double(b[h])/(65536.0*v[h]) : -1.0, mae(h), gain, b[h+1], win);
+      RTLog(std::string(buf));
+    }
+  }
+}
+VkPipeline g_lodNnFinalizePipeline = VK_NULL_HANDLE;
 VkPipeline g_lodNnInferPipeline = VK_NULL_HANDLE;
 bool g_lodNnPipelinesFailed = false;
 
@@ -4311,6 +4974,7 @@ VkImageView g_lodNnBoundSparseMask = VK_NULL_HANDLE;
 VkImageView g_lodNnBoundSpecHitDist = VK_NULL_HANDLE;
 VkImageView g_lodNnBoundLodShadow = VK_NULL_HANDLE;
 VkImageView g_lodNnBoundCloudDome = VK_NULL_HANDLE;
+VkAccelerationStructureKHR g_lodNnBoundAuditTlas = VK_NULL_HANDLE;
 
 void destroyLodNnBuffer(VkBuffer &buf, VkDeviceMemory &mem) {
   if (buf != VK_NULL_HANDLE) {
@@ -4325,6 +4989,7 @@ void destroyLodNnBuffer(VkBuffer &buf, VkDeviceMemory &mem) {
 
 void destroyOrionLodNeuralResources() {
   if (g_device != VK_NULL_HANDLE) {
+    if (g_directReady) vkDestroyEvent(g_device, g_directReady, nullptr);
     if (g_lodNnReadbackMapped != nullptr) {
       vkUnmapMemory(g_device, g_lodNnReadbackMemory);
       g_lodNnReadbackMapped = nullptr;
@@ -4339,6 +5004,21 @@ void destroyOrionLodNeuralResources() {
     destroyLodImage2D(g_lodNnDummyR8uiImage, g_lodNnDummyR8uiMemory,
                       g_lodNnDummyR8uiView);
 
+    if (g_directAudit) vkDestroyPipeline(g_device, g_directAudit, nullptr);
+    g_directAudit = VK_NULL_HANDLE;
+    g_directSnapshot = 0;
+    g_directCaptured = false;
+    for (auto &p : g_nnValidation) {
+      if (p) vkDestroyPipeline(g_device, p, nullptr);
+      p = VK_NULL_HANDLE;
+    }
+    if (g_nnTimer) vkDestroyQueryPool(g_device, g_nnTimer, nullptr);
+    g_nnTimer = VK_NULL_HANDLE;
+    g_nnWindow = g_nnPending = {};
+    if (g_lodNnRefillPipeline != VK_NULL_HANDLE) {
+      vkDestroyPipeline(g_device, g_lodNnRefillPipeline, nullptr);
+      g_lodNnRefillPipeline = VK_NULL_HANDLE;
+    }
     if (g_lodNnTrainPipeline != VK_NULL_HANDLE) {
       vkDestroyPipeline(g_device, g_lodNnTrainPipeline, nullptr);
       g_lodNnTrainPipeline = VK_NULL_HANDLE;
@@ -4346,6 +5026,10 @@ void destroyOrionLodNeuralResources() {
     if (g_lodNnAdamPipeline != VK_NULL_HANDLE) {
       vkDestroyPipeline(g_device, g_lodNnAdamPipeline, nullptr);
       g_lodNnAdamPipeline = VK_NULL_HANDLE;
+    }
+    if (g_lodNnFinalizePipeline != VK_NULL_HANDLE) {
+      vkDestroyPipeline(g_device, g_lodNnFinalizePipeline, nullptr);
+      g_lodNnFinalizePipeline = VK_NULL_HANDLE;
     }
     if (g_lodNnInferPipeline != VK_NULL_HANDLE) {
       vkDestroyPipeline(g_device, g_lodNnInferPipeline, nullptr);
@@ -4368,6 +5052,10 @@ void destroyOrionLodNeuralResources() {
   g_lodNnPipelinesFailed = false;
   g_lodNnHasReadback = false;
   g_lodNnLogCounter = 0u;
+  g_lodLightCadence = {};
+  g_directReady = VK_NULL_HANDLE;
+  g_directPending = g_directDiscard = false;
+  g_directRecovery = {};
   g_lodNnLastTrainStep = 0u;
   g_lodNnBoundRtOut = VK_NULL_HANDLE;
   g_lodNnBoundDepth = VK_NULL_HANDLE;
@@ -4388,15 +5076,25 @@ void destroyOrionLodNeuralResources() {
   g_lodNnBoundSpecHitDist = VK_NULL_HANDLE;
   g_lodNnBoundLodShadow = VK_NULL_HANDLE;
   g_lodNnBoundCloudDome = VK_NULL_HANDLE;
+  g_lodNnBoundAuditTlas = VK_NULL_HANDLE;
   g_lodNeuralResetRequested.store(true);
 }
 
-bool ensureOrionLodNeuralResources() {
+// One packed correction + frame/depth/face per pixel, ping-ponged.
+// 6 face directions x 4 colour families, then 16 diagnostic words.
+static constexpr VkDeviceSize kBandBytes = (24u*16u + 16u)*sizeof(uint32_t);
+static uint32_t g_seamEpoch = UINT32_MAX;
+static uint32_t g_seamWidth = 0, g_seamHeight = 0;
+static_assert(kDirectBufferBytes == 964288u);
+bool ensureOrionLodNeuralResources(uint32_t width, uint32_t height) {
   if (g_lodNnPipelinesFailed) {
     return false;
   }
   if (g_lodNnTrainPipeline != VK_NULL_HANDLE &&
+      g_lodNnRefillPipeline != VK_NULL_HANDLE &&
       g_lodNnAdamPipeline != VK_NULL_HANDLE &&
+      g_lodNnFinalizePipeline != VK_NULL_HANDLE &&
+      g_nnValidation[0] && g_nnValidation[1] &&
       g_lodNnInferPipeline != VK_NULL_HANDLE &&
       g_lodNnWeightsBuffer != VK_NULL_HANDLE &&
       g_lodNnInferWeightsBuffer != VK_NULL_HANDLE &&
@@ -4405,7 +5103,7 @@ bool ensureOrionLodNeuralResources() {
   }
 
   if (g_lodNnSetLayout == VK_NULL_HANDLE) {
-    std::array<VkDescriptorSetLayoutBinding, 24> bindings{};
+    std::array<VkDescriptorSetLayoutBinding, 25> bindings{};
     bindings[0] = {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u,
                    VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     for (uint32_t i = 1u; i <= 7u; ++i) {
@@ -4434,6 +5132,8 @@ bool ensureOrionLodNeuralResources() {
                     VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     bindings[23] = {23u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
                     VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    bindings[24] = {24u, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1u,
+                    VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo li{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     li.bindingCount = static_cast<uint32_t>(bindings.size());
@@ -4444,15 +5144,16 @@ bool ensureOrionLodNeuralResources() {
   }
 
   if (g_lodNnDescPool == VK_NULL_HANDLE) {
-    VkDescriptorPoolSize poolSizes[4]{
+    VkDescriptorPoolSize poolSizes[5]{
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 11u},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6u},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6u}};
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6u},
+        {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1u}};
     VkDescriptorPoolCreateInfo pi{
         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pi.maxSets = 1u;
-    pi.poolSizeCount = 4u;
+    pi.poolSizeCount = 5u;
     pi.pPoolSizes = poolSizes;
     check(vkCreateDescriptorPool(g_device, &pi, nullptr, &g_lodNnDescPool),
           "lod neural descriptor pool failed");
@@ -4507,13 +5208,21 @@ bool ensureOrionLodNeuralResources() {
 
   if (!makeCompPipe("shaders/lod_neural_train.comp.spv",
                     g_lodNnTrainPipeline) ||
+      !makeCompPipe("shaders/lod_neural_refill.comp.spv", g_lodNnRefillPipeline) ||
+      !makeCompPipe("shaders/lod_neural_validate.comp.spv", g_nnValidation[0]) ||
+      !makeCompPipe("shaders/lod_neural_validate_ema.comp.spv", g_nnValidation[1]) ||
       !makeCompPipe("shaders/lod_neural_adam.comp.spv", g_lodNnAdamPipeline) ||
+      !makeCompPipe("shaders/lod_neural_finalize.comp.spv",
+                    g_lodNnFinalizePipeline) ||
       !makeCompPipe("shaders/lod_neural_infer.comp.spv",
                     g_lodNnInferPipeline)) {
     g_lodNnPipelinesFailed = true;
     return false;
   }
 
+  // Optional probe failure must not disable the production path.
+  makeCompPipe("shaders/lod_direct_audit.comp.spv", g_directAudit);
+  if (!g_nnTimer) initNnTimer();
   if (g_lodNnDummyR8uiImage == VK_NULL_HANDLE) {
     createLodImage2D(1u, 1u, VK_FORMAT_R8_UINT,
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -4593,12 +5302,17 @@ bool ensureOrionLodNeuralResources() {
                      VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, g_lodNnGradsBuffer,
                  g_lodNnGradsMemory, false);
-    createBuffer(g_device, g_physicalDevice, LOD_NN_META_BYTES,
+    g_seamEpoch = UINT32_MAX;
+    g_seamWidth = g_seamHeight = 0;
+    createBuffer(g_device, g_physicalDevice, kDirectBufferBytes + kBandBytes,
                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                      VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, g_lodNnMetaBuffer,
                  g_lodNnMetaMemory, false);
+    const VkDeviceAddress metaAddress = getBufferDeviceAddress(g_device, g_lodNnMetaBuffer);
+    g_directSnapshot = metaAddress ? metaAddress + LOD_NN_META_BYTES : 0;
 
     createBuffer(g_device, g_physicalDevice, LOD_NN_WEIGHTS_BYTES,
                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -4631,12 +5345,15 @@ bool ensureOrionLodNeuralResources() {
     }
     vkUnmapMemory(g_device, g_lodNnInitStagingMemory);
 
-    createBuffer(g_device, g_physicalDevice, LOD_NN_META_BYTES,
+    VkEventCreateInfo eventInfo{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    check(vkCreateEvent(g_device, &eventInfo, nullptr, &g_directReady),
+          "lod direct recovery event creation failed");
+    createBuffer(g_device, g_physicalDevice, kNnReadbackBytes,
                  VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                  g_lodNnReadbackBuffer, g_lodNnReadbackMemory, true);
-    check(vkMapMemory(g_device, g_lodNnReadbackMemory, 0u, LOD_NN_META_BYTES,
+    check(vkMapMemory(g_device, g_lodNnReadbackMemory, 0u, kNnReadbackBytes,
                       0u, &g_lodNnReadbackMapped),
           "lod neural readback map failed");
     std::memset(g_lodNnReadbackMapped, 0,
@@ -4647,6 +5364,47 @@ bool ensureOrionLodNeuralResources() {
   return true;
 }
 } // namespace
+
+// Tail after the capture and tag arrays. Written only on probe frames.
+VkDeviceAddress lodFactorAddressForFrame() {
+  return g_directSnapshot && g_directAudit && g_lodNnLogCounter%16u==7u &&
+         g_lodNeuralMode.load()>0 && !g_lodNeuralResetRequested.load()
+      ? g_directSnapshot + 8192u*20u : 0;
+}
+
+// Snapshot just before compose repurposes bindings 107/108. The next LOD
+// dispatch verifies frame and dimensions before consuming any captured data.
+void recordLodDirectCapture(VkCommandBuffer cmd, VkPipeline pipeline,
+                            VkPipelineLayout layout, uint32_t width, uint32_t height) {
+  g_directCaptured = false;
+  if ((g_lodNnLogCounter % 16u) != 7u || !pipeline || !g_directAudit ||
+      !g_directSnapshot || !g_cameraUboMapped || !width || !height ||
+      g_sceneSkipLodThisFrame || !g_lodLastRenderedSlices || !orionBuiltinLodActive() ||
+      g_lodNeuralMode.load() <= 0 || g_lodNeuralResetRequested.load() ||
+      !g_nrdDiffuseColorView || !g_nrdSpecularColorView || !g_k2DirectView ||
+      !k2DirectIndirectSplitEnabled() || isFarVoxelNightRtActiveThisFrame()) return;
+  const auto *cam = static_cast<const CameraUBO *>(g_cameraUboMapped);
+  struct CapturePC { uint32_t w,h,frame,flags; VkDeviceAddress address; };
+  static_assert(sizeof(CapturePC) == 24);
+  const CapturePC push{width,height,cam->frameCount,0u,g_directSnapshot};
+  VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      0,1,&ready,0,nullptr,0,nullptr);
+  vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
+  vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,
+                          &g_rayTracingDescriptorSet,0,nullptr);
+  vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),&push);
+  vkCmdDispatch(cmd,128,1,1);
+  vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,nullptr,0,nullptr);
+  g_directCaptured = true;
+  g_directFrame = push.frame;
+  g_directWidth = width;
+  g_directHeight = height;
+}
 
 void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
                                   uint32_t renderHeight) {
@@ -4672,12 +5430,14 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
     return;
   }
 
-  if (!ensureOrionLodNeuralResources()) {
+  if (!ensureOrionLodNeuralResources(renderWidth,renderHeight)) {
     return;
   }
 
   const bool hasSkyScat = (g_skyScatteringView != VK_NULL_HANDLE);
-  const bool hasSkyTrans = (g_skyTransmittanceView != VK_NULL_HANDLE);
+  // Binding 9 must match RT binding 43. The sky pass outputs normalized
+  // tint in RGB, whereas skyHilTransmittanceToSun needs the physical LUT.
+  const bool hasSkyTrans = (g_hilTransmittanceView != VK_NULL_HANDLE);
   const bool hasSkyAerial = (g_skyAerialView != VK_NULL_HANDLE &&
                              g_skyAerialLayout == VK_IMAGE_LAYOUT_GENERAL);
   const bool hasSunFar = (g_sunShadowFarView != VK_NULL_HANDLE &&
@@ -4687,7 +5447,7 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
   const VkImageView skyScatView =
       hasSkyScat ? g_skyScatteringView : g_orionLodFallbackAtlasView;
   const VkImageView skyTransView =
-      hasSkyTrans ? g_skyTransmittanceView : g_orionLodFallbackAtlasView;
+      hasSkyTrans ? g_hilTransmittanceView : g_orionLodFallbackAtlasView;
   const VkImageView skyAerialView = g_skyAerialView;
   const VkImageView sunFarView =
       hasSunFar ? g_sunShadowFarView : g_orionLodFallbackAtlasView;
@@ -4753,7 +5513,8 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
       g_lodNnBoundSparseMask != sparseMaskView ||
       g_lodNnBoundSpecHitDist != g_rrSpecularHitDistanceView ||
       g_lodNnBoundLodShadow != lodShadowView ||
-      g_lodNnBoundCloudDome != cloudDomeBoundView) {
+      g_lodNnBoundCloudDome != cloudDomeBoundView ||
+      g_lodNnBoundAuditTlas != g_tlas) {
     if (g_lodNnBoundRtOut != VK_NULL_HANDLE) {
       FGDeviceWaitIdle(g_device);
     }
@@ -4783,7 +5544,7 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
         {g_lodNnWeightsBuffer, 0u, LOD_NN_WEIGHTS_BYTES},
         {g_lodNnAdamBuffer, 0u, LOD_NN_ADAM_BYTES},
         {g_lodNnGradsBuffer, 0u, LOD_NN_GRADS_BYTES},
-        {g_lodNnMetaBuffer, 0u, LOD_NN_META_BYTES},
+        {g_lodNnMetaBuffer, 0u, kDirectBufferBytes + kBandBytes},
         {g_lodNnInferWeightsBuffer, 0u, LOD_NN_WEIGHTS_BYTES}};
     VkDescriptorImageInfo extraImgInfos[4]{
         {VK_NULL_HANDLE, k2GiView, VK_IMAGE_LAYOUT_GENERAL},
@@ -4803,7 +5564,7 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
                           : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkDescriptorBufferInfo landingInfo{k1LandingBuf, 0u, VK_WHOLE_SIZE};
 
-    std::array<VkWriteDescriptorSet, 24> writes{};
+    std::array<VkWriteDescriptorSet, 25> writes{};
     writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                  nullptr,
                  g_lodNnDescSet,
@@ -4920,7 +5681,17 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
                   &extraSampInfos[1],
                   nullptr,
                   nullptr};
-    vkUpdateDescriptorSets(g_device, static_cast<uint32_t>(writes.size()),
+    // Only the optional census shader statically uses binding 24.
+    VkWriteDescriptorSetAccelerationStructureKHR scene{
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+    if (g_tlas) {
+      scene.accelerationStructureCount = 1u;
+      scene.pAccelerationStructures = &g_tlas;
+      writes[24] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &scene, g_lodNnDescSet,
+                    24u, 0u, 1u, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                    nullptr, nullptr, nullptr};
+    }
+    vkUpdateDescriptorSets(g_device, g_tlas ? 25u : 24u,
                            writes.data(), 0u, nullptr);
 
     g_lodNnBoundCamUbo = g_cameraUboBuffer;
@@ -4942,10 +5713,17 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
     g_lodNnBoundSpecHitDist = g_rrSpecularHitDistanceView;
     g_lodNnBoundLodShadow = lodShadowView;
     g_lodNnBoundCloudDome = cloudDomeBoundView;
+    g_lodNnBoundAuditTlas = g_tlas;
   }
 
   if (g_lodNeuralResetRequested.exchange(false)) {
     g_lodNnLastTrainStep = 0u;
+    g_lodNnHasReadback = false; // Never label the previous world's snapshot as current.
+    g_nnWindow = g_nnPending = {};
+    g_lodLightCadence = {};
+    g_directRecovery = {};
+    g_directDiscard = g_directPending;
+    RTLog("[LOD-NN-DIAG] state=reset");
     VkBufferCopy copyReg{0u, 0u, LOD_NN_WEIGHTS_BYTES};
     vkCmdCopyBuffer(cmd, g_lodNnInitStagingBuffer, g_lodNnWeightsBuffer, 1u,
                     &copyReg);
@@ -5018,6 +5796,58 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
              (hasCloudReflDome ? 256u : 0u) |
              (hasFarRtShadow ? 512u : 0u) |
              (hasRealNightRt ? 1024u : 0u);
+  const bool directDue = mode > 0 && !hasRealNightRt && g_lodNnLogCounter % 16u == 7u;
+  const bool directAvailable = directDue && g_directAudit && g_tlas && hasK1Landing &&
+      k2DirectIndirectSplitEnabled() && g_k2DirectView && g_cameraUboMapped;
+  const bool captured = directAvailable && g_directCaptured && g_directFrame == frameCount &&
+      g_directWidth == renderWidth && g_directHeight == renderHeight;
+  g_directCaptured = false;
+  if (directDue && !directAvailable) ++g_nnWindow.unavailable;
+  const bool probeSeam = mode > 0 && (g_lodNnLogCounter + 1u) % 300u == 0u;
+  const bool runBand = hasK1Landing && mode > 0 &&
+      (checkSparseMask || sparseRatePercent() <= 0 || sparseRatePercent() >= 100);
+  if (runBand) {
+    // Protect the previous frame's reduction and any diagnostic copy.
+    const bool clear = g_seamEpoch != (frameCount>>16u) ||
+                       g_seamWidth != renderWidth || g_seamHeight != renderHeight;
+    VkBufferMemoryBarrier bar{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    bar.buffer=g_lodNnMetaBuffer;
+    bar.offset=kDirectBufferBytes;
+    bar.size=kBandBytes;
+    bar.srcQueueFamilyIndex=bar.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+    bar.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_TRANSFER_READ_BIT;
+    bar.dstAccessMask=clear ? VK_ACCESS_TRANSFER_WRITE_BIT :
+                             VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         clear ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0,0,nullptr,1,&bar,0,nullptr);
+    if(clear) {
+      vkCmdFillBuffer(cmd,g_lodNnMetaBuffer,kDirectBufferBytes,kBandBytes-64u,0u);
+      bar.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+      bar.dstAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT;
+      vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0,0,nullptr,1,&bar,0,nullptr);
+      g_seamEpoch=frameCount>>16u;
+      g_seamWidth=renderWidth;
+      g_seamHeight=renderHeight;
+    }
+  }
+  if (probeSeam) {
+    pc.flags |= 2048u | 8192u; // extended sparse seam probe
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &before, 0, nullptr, 0, nullptr);
+    vkCmdFillBuffer(cmd, g_lodNnMetaBuffer, 32u, 96u, 0u);
+    vkCmdFillBuffer(cmd, g_lodNnMetaBuffer, kStrataGpu, kStrataBytes, 0u);
+    vkCmdFillBuffer(cmd,g_lodNnMetaBuffer,kDirectBufferBytes+kBandBytes-64u,64u,0u);
+    VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &ready, 0, nullptr, 0, nullptr);
+  }
   pc.jitterX = jx;
   pc.jitterY = jy;
   pc.strength = kModeStrengths[std::clamp(mode, 0, 3)];
@@ -5034,20 +5864,49 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
     std::memset(pc.lodSunShadowParams, 0, sizeof(pc.lodSunShadowParams));
   }
 
+  const auto *lightCam = static_cast<const CameraUBO *>(g_cameraUboMapped);
+  const bool trackDirect = mode > 0 && !hasRealNightRt && hasK2GiTrace && lightCam &&
+      std::abs(lightCam->weatherParams[2] - 1.0f) < 0.25f &&
+      lightCam->historyParamsPadding1 > 0.0f && lightCam->historyParamsPadding1 < 0.5f;
+  uint32_t header[8]{};
+  bool sampled = false;
+  if (!trackDirect && g_directPending) g_directDiscard = true;
+  if (g_directPending && vkGetEventStatus(g_device,g_directReady) == VK_EVENT_SET) {
+    if (!g_directDiscard) {
+      std::memcpy(header,static_cast<const char *>(g_lodNnReadbackMapped)+LOD_NN_META_BYTES,sizeof(header));
+      sampled = true;
+    }
+    check(vkResetEvent(g_device,g_directReady),"lod direct recovery event reset failed");
+    g_directPending = g_directDiscard = false;
+  }
+  const uint32_t recovery = g_directRecovery.tick(frameCount,trackDirect,sampled ? header : nullptr);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                           g_lodNnPipeLayout, 0u, 1u, &g_lodNnDescSet, 0u,
                           nullptr);
   vkCmdPushConstants(cmd, g_lodNnPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u,
                      sizeof(pc), &pc);
 
-  // Performance & quality opt: skip daytime sky-GI neural training during full night
-  // (saves GPU cycles & keeps daytime sky weights pristine while Night-NRC trains separately)
-  const bool runTrainThisFrame =
-      (mode > 0) && !hasRealNightRt &&
-      (g_lodNnLastTrainStep < 256u ||
-       (g_lodNnLastTrainStep < 1024u ? ((frameCount & 3u) == 0u)
-                                     : ((frameCount % 24u) == 0u)));
+  const bool fastTrain = g_lodLightCadence.update(lightCam, mode > 0, hasRealNightRt) || recovery != 0;
+  const bool regularTrain = g_lodNnLastTrainStep < 256u ||
+      (g_lodNnLastTrainStep < 1024u ? ((frameCount & 3u) == 0u)
+                                   : ((frameCount % 24u) == 0u));
+  const bool runTrainThisFrame = mode > 0 && !hasRealNightRt && (fastTrain || regularTrain);
+  if (mode > 0) {
+    g_nnWindow.fastFrames += fastTrain ? 1u : 0u;
+    g_nnWindow.extraAttempts += (fastTrain && !regularTrain) ? 1u : 0u;
+    ++g_nnWindow.frames;
+    g_nnWindow.night += hasRealNightRt ? 1u : 0u;
+  }
   if (runTrainThisFrame) {
+    const bool measure = g_nnTimer && (g_nnWindow.scheduled % 16u == 0u) &&
+                         g_nnWindow.samples < kNnPairs;
+    ++g_nnWindow.scheduled;
+    const uint32_t query = 5u * (g_nnWindow.bank * kNnPairs + g_nnWindow.samples);
+    if (measure) {
+      ++g_nnWindow.samples;
+      vkCmdResetQueryPool(cmd, g_nnTimer, query, 5u);
+      vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_nnTimer, query);
+    }
     // Pass 1: Self-Supervised Online Training (2,048 samples)
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                       g_lodNnTrainPipeline);
@@ -5061,13 +5920,99 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &ssboBar,
                          0u, nullptr, 0u, nullptr);
 
+    if (measure) vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,g_nnTimer,query+1u);
+    // Direct-only refill reads the completed batch and shares its Adam step.
+    // The GPU selects 0/4096/8192 candidates without synchronous readback.
+    if (hasK2GiTrace) {
+      if(measure) {
+        auto tagged=pc;
+        tagged.flags|=g_nnWindow.samples<<16u;
+        vkCmdPushConstants(cmd,g_lodNnPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(tagged),&tagged);
+      }
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lodNnRefillPipeline);
+      vkCmdDispatch(cmd, 128u, 1u, 1u);
+      if(measure) vkCmdPushConstants(cmd,g_lodNnPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pc),&pc);
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &ssboBar,
+                           0u, nullptr, 0u, nullptr);
+    }
+
+    if (measure) vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,g_nnTimer,query+2u);
     // Pass 2: Sparse Adam Update + Gradient Clear
+    const bool captureLabels = trackDirect && !recovery && !g_directPending;
+    if (captureLabels) {
+      VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      ready.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           0,1,&ready,0,nullptr,0,nullptr);
+      VkBufferCopy labels{0,LOD_NN_META_BYTES,sizeof(header)};
+      vkCmdCopyBuffer(cmd,g_lodNnMetaBuffer,g_lodNnReadbackBuffer,1,&labels);
+      VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+      vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,
+                           0,1,&host,0,nullptr,0,nullptr);
+      vkCmdSetEvent(cmd,g_directReady,VK_PIPELINE_STAGE_TRANSFER_BIT);
+      g_directPending = true;
+    }
+    // Only Adam sees the level. The audit dispatch uses bit 12 for capture validity.
+    if (recovery) {
+      const uint32_t flags = pc.flags | (recovery << 12u);
+      vkCmdPushConstants(cmd,g_lodNnPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,
+                         offsetof(LodNnPushConstants,flags),sizeof(flags),&flags);
+    }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lodNnAdamPipeline);
     vkCmdDispatch(cmd, (LOD_NN_TOTAL_PARAMS + 255u) / 256u, 1u, 1u);
+    if (recovery)
+      vkCmdPushConstants(cmd,g_lodNnPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,
+                         offsetof(LodNnPushConstants,flags),sizeof(pc.flags),&pc.flags);
+
+    // All Adam groups must finish reading the same batch before its reset.
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                         (captureLabels ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0u),
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &ssboBar,
+                         0u, nullptr, 0u, nullptr);
+    if (measure) vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,g_nnTimer,query+3u);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                      g_lodNnFinalizePipeline);
+    vkCmdDispatch(cmd, 1u, 1u, 1u);
 
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &ssboBar,
                          0u, nullptr, 0u, nullptr);
+    if (measure)
+      vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_nnTimer, query+4);
+  }
+
+  if (directAvailable) {
+    auto audit = pc;
+    if (captured) audit.flags |= 4096u;
+    const bool sparse = g_sparseActiveMaskView && g_sparseActiveMaskLayout == VK_IMAGE_LAYOUT_GENERAL &&
+        sparseRatePercent() > 0 && sparseRatePercent() < 100;
+    if (sparse) audit.flags |= 64u;
+    ++g_nnWindow.probes;
+    g_nnWindow.captured += captured ? 1u : 0u;
+    g_nnWindow.noGi += hasK2GiTrace ? 0u : 1u;
+    g_nnWindow.sparseProbes += sparse ? 1u : 0u;
+    vkCmdPushConstants(cmd,g_lodNnPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(audit),&audit);
+    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g_directAudit);
+    vkCmdDispatch(cmd,128,1,1);
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,0,nullptr);
+    vkCmdPushConstants(cmd,g_lodNnPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pc),&pc);
+  }
+
+  // Same filtered holdout for both weight sets. No gradient or optimizer writes.
+  if (probeSeam && !hasRealNightRt) {
+    for (auto pipeline : g_nnValidation) {
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+      vkCmdDispatch(cmd, 32u, 1u, 1u);
+    }
+    // Inference overwrites RT inputs that validation just read.
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
+                         0, nullptr, 0, nullptr);
   }
 
   // Pass 3: True Light Color Restoration + Far-Field Differential Radiance
@@ -5107,6 +6052,32 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
         hasSkyAerial);
   }
 
+  // Measure both sides AFTER the night RT pass. The first dispatch reads
+  // only last frame's gain and writes this frame's disjoint accumulators.
+  if (runBand) {
+    auto bandBarrier = [&]() {
+      VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+      b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+      vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&b,0,nullptr,0,nullptr);
+    };
+    bandBarrier();
+    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g_lodNnPipeLayout,
+                            0,1,&g_lodNnDescSet,0,nullptr);
+    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g_lodNnInferPipeline);
+    auto band = pc;
+    band.flags |= 0x10000u;
+    vkCmdPushConstants(cmd,g_lodNnPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(band),&band);
+    vkCmdDispatch(cmd,(renderWidth+7u)/8u,(renderHeight+7u)/8u,1u);
+    bandBarrier();
+    band.flags |= 0x20000u;
+    vkCmdPushConstants(cmd,g_lodNnPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(band),&band);
+    vkCmdDispatch(cmd,1,1,1);
+    bandBarrier();
+    vkCmdPushConstants(cmd,g_lodNnPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pc),&pc);
+  }
+
   if (mode > 0) {
     ++g_lodNnLogCounter;
     if ((g_lodNnLogCounter % 300u) == 0u) {
@@ -5119,12 +6090,77 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
                       "[ORION-LOD-NN] step=%u valid=%u/2048 meanLoss=%.4f "
                       "strength=%.2f k2gi=%d",
                       meta->trainStep, meta->lastValidSamples,
-                      meta->lastMeanLoss, pc.strength, hasK2GiTrace ? 1 : 0);
+                      meta->lastMeanLoss, g_nnPending.strength, g_nnPending.k2 ? 1 : 0);
+        logNnWindow(*meta, g_nnPending);
         RTLog(std::string(logBuf));
+        const auto &s = meta->seam;
+        uint32_t bandStats[16]{};
+        std::memcpy(bandStats,static_cast<const char*>(g_lodNnReadbackMapped)+kBandHost,sizeof(bandStats));
+        char bandMsg[256];
+        std::snprintf(bandMsg,sizeof(bandMsg),
+            "[LOD-BAND] frame=%u pairs=%u activeBuckets=%u applied=%u meanGainRGB=%.3f/%.3f/%.3f",
+            s[0],bandStats[0],bandStats[1],bandStats[2],
+            bandStats[3]/(256.0*std::max(1u,bandStats[2])),
+            bandStats[4]/(256.0*std::max(1u,bandStats[2])),
+            bandStats[5]/(256.0*std::max(1u,bandStats[2])));
+        RTLog(std::string(bandMsg));
+        char report[640];
+        std::snprintf(report, sizeof(report),
+            "[LOD-SEAM] frame=%u flags=%x edge=%u depth=%u guide=%u opaque=%u day=%u "
+            "range=%u called=%u bright=%u search=%u hit=%u plane=%u rough=%u normal=%u "
+            "alb=%u dist=%u chroma=%u light=%u matched=%u changed=%u "
+            "meanRelDelta=%.4f up=%u upChanged=%u",
+            s[0],s[1],s[2],s[3],s[4],s[5],s[6],s[7],s[8],s[9],s[10],s[11],s[12],
+            s[13],s[14],s[15],s[16],s[17],s[18],s[19],s[20],
+            double(s[21]) / (1024.0 * std::max(1u,s[8])),s[22],s[23]);
+        RTLog(std::string(report));
+        if ((s[1] & 8192u) && s[8]) {
+          uint32_t v[24]{};
+          std::memcpy(v,static_cast<const char*>(g_lodNnReadbackMapped)+kStrataHost,sizeof(v));
+          auto mean = [&](unsigned i) {
+            return v[0] ? (v[i]+4294967296.0*v[i+5])/(1024.0*v[0]) : -1.0;
+          };
+          std::snprintf(report,sizeof(report),
+            "[LOD-SEAM-STRATA] frame=%u pairs=%u tracedY=%.6f skippedY=%.6f lodY=%.6f "
+            "rateMixY=%.6f pooledY=%.6f ratioOfMeans=%.4f nearEqual=%u over2=%u "
+            "multiTraced=%u spreadOver2_5=%u clipped=%u ratePct=%.2f reuse=%u "
+            "axisNoTraced=%u axisNoSkipped=%u axisBothMissing=%u rateRejected=%u pooledRejected=%u historyUsed=%u",
+            s[0],v[0],mean(1),mean(2),mean(3),mean(4),mean(5),
+            mean(2)>0.0 ? mean(1)/mean(2) : -1.0,v[11],v[12],v[13],v[14],v[15],
+            v[16]*0.01,v[17],v[18],v[19],v[20],v[21],v[22],v[23]);
+          RTLog(std::string(report));
+        }
       }
-      VkBufferCopy rbCopy{0u, 0u, LOD_NN_META_BYTES};
-      vkCmdCopyBuffer(cmd, g_lodNnMetaBuffer, g_lodNnReadbackBuffer, 1u,
-                      &rbCopy);
+      VkMemoryBarrier readMeta{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      readMeta.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+      readMeta.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &readMeta, 0, nullptr, 0, nullptr);
+      const VkBufferCopy rbCopy[] = {{0u,0u,LOD_NN_META_BYTES},
+                                     {kStrataGpu,kStrataHost,kStrataBytes},
+                                     {kDirectBufferBytes+kBandBytes-64u,kBandHost,64u}};
+      vkCmdCopyBuffer(cmd, g_lodNnMetaBuffer, g_lodNnReadbackBuffer, 3u, rbCopy);
+      VkMemoryBarrier copied{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      // Clear only the diagnostics tail after its transfer, never the optimizer header.
+      VkMemoryBarrier clear{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      clear.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      clear.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           0, 1, &clear, 0, nullptr, 0, nullptr);
+      vkCmdFillBuffer(cmd, g_lodNnMetaBuffer, 128u, LOD_NN_META_BYTES - 128u, 0u);
+      copied.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+      copied.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                             VK_ACCESS_SHADER_READ_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0, 1, &copied, 0, nullptr, 0, nullptr);
+      g_nnPending = g_nnWindow;
+      g_nnPending.frame = frameCount;
+      g_nnPending.nightNow = hasRealNightRt;
+      g_nnPending.k2 = hasK2GiTrace;
+      g_nnPending.strength = pc.strength;
+      g_nnWindow = {};
+      g_nnWindow.bank = g_nnPending.bank ^ 1u;
       g_lodNnHasReadback = true;
     }
   }
@@ -5228,12 +6264,21 @@ Java_com_example_vulkan_NativeVulkan_setOrionLodMultiDraw(
   g_lodMultiDrawRequested.store(enabled == JNI_TRUE);
 }
 
+void orionWorldHeight(float &bottom, float &top) {
+  bottom = float(g_lodMinY.load()) - 0.5f;
+  top = float(g_lodMaxY.load()) + 0.5f;
+}
+
+VkImageView orionCloudDepthView() {
+  return g_lodEnabled.load() ? g_orionLodDepthOutView : VK_NULL_HANDLE;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_example_vulkan_NativeVulkan_configureOrionLod(
     JNIEnv *env, jclass, jboolean enabled, jint maxDistanceChunks,
     jint seaLevel, jint minY, jint maxY, jint dimKind, jstring cacheDir) {
   const bool en = (enabled == JNI_TRUE);
-  const int32_t clampedDist = std::clamp<int32_t>(maxDistanceChunks, 32, 256);
+  const int32_t clampedDist = std::clamp<int32_t>(maxDistanceChunks, 32, 1024);
 
   const bool prevEn = g_lodEnabled.exchange(en);
   if (prevEn != en) {

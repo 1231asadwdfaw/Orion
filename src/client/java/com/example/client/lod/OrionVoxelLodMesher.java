@@ -150,6 +150,35 @@ public final class OrionVoxelLodMesher {
             return palette.get(pid);
         }
 
+        // Exclusive top of the uninterrupted opaque foundation. A single
+        // opening in a section stops pruning for that whole chunk.
+        private volatile int opaqueTop = Integer.MIN_VALUE;
+        int foundationTop(int floor) {
+            int cached = opaqueTop;
+            if (cached != Integer.MIN_VALUE) return cached;
+            int y = floor;
+            short[] previous = null;
+            outer: for (; y + 16 <= (minSectionY + sectionCount) * 16; y += 16) {
+                int idx = (y >> 4) - minSectionY;
+                if (idx < 0 || sectionBlocks[idx] == null) break;
+                short[] cells = sectionBlocks[idx];
+                if (cells == previous) continue;
+                int last = -1;
+                for (short raw : cells) {
+                    int id = raw & 65535;
+                    if (id == last) continue;
+                    if (id == 0 || id >= palette.size()) break outer;
+                    var v = palette.get(id);
+                    if (v.materialByte() != OrionLodBlockAtlas.MAT_OPAQUE ||
+                            !v.occluder() || v.transparentPass() || v.alphaByte() != 255) break outer;
+                    last = id;
+                }
+                previous = cells;
+            }
+            opaqueTop = y;
+            return y;
+        }
+
         public int minActiveY() {
             for (int i = 0; i < sectionCount; i++) {
                 if (sectionBlocks[i] != null) {
@@ -360,7 +389,8 @@ public final class OrionVoxelLodMesher {
             return null;
         }
         final int secCount = maxSecY - minSecY + 1;
-        if (secCount <= 0 || secCount > 64) {
+        // Signed section Y spans up to 254 build sections plus two light borders.
+        if (secCount <= 0 || secCount > 256) {
             return null;
         }
 
@@ -375,6 +405,7 @@ public final class OrionVoxelLodMesher {
         final int[] lightFamCounts = new int[7];
         String bestBiome = "";
         int bestBiomeSy = Integer.MIN_VALUE;
+        short[] lastUniform = null;
         boolean bestNonCave = false;
 
         for (int i = 0; i < secList.size(); i++) {
@@ -439,10 +470,16 @@ public final class OrionVoxelLodMesher {
                 continue;
             }
 
-            final short[] arr = new short[4096];
+            // Section arrays are immutable after decode. Share repeated solid strata.
+            final short[] arr;
             if (palList.size() == 1) {
-                Arrays.fill(arr, localToGlobal[0]);
+                if (lastUniform == null || lastUniform[0] != localToGlobal[0]) {
+                    lastUniform = new short[4096];
+                    Arrays.fill(lastUniform, localToGlobal[0]);
+                }
+                arr = lastUniform;
             } else {
+                arr = new short[4096];
                 final Optional<long[]> dataOpt = !blockStates.isEmpty()
                         ? blockStates.getLongArray("data")
                         : sec.getLongArray("BlockStates");
@@ -1159,6 +1196,7 @@ public final class OrionVoxelLodMesher {
     }
 
     public static final class MesherScratch {
+        int[] foundationHalo; // chunk tops with one neighbour on each side
         final OrionLodBlockAtlas.BlockVisual[] grid = new OrionLodBlockAtlas.BlockVisual[32 * 32 * 32];
         final byte[] gridLight = new byte[32 * 32 * 32];
         final byte[] gridLightColor = new byte[32 * 32 * 32];
@@ -1307,7 +1345,24 @@ public final class OrionVoxelLodMesher {
         // 彻底消去地下 y=-64..地表的隐蔽洞穴网格（Quad 数直降 70%~85%）。
         int[] minVisibleY = null;
         int[] skyHorizonY = null;
-        if (dimKind == 0 && anyChunk && !isFlat) {
+        if (scratch != null && scratch.foundationHalo != null && anyChunk && isFlat) {
+            int[] h = scratch.foundationHalo;
+            int stride = chunksPerSide + 2;
+            minVisibleY = new int[dim * dim];
+            int lowest = maxY;
+            for (int z = 0; z < dim; z++) for (int x = 0; x < dim; x++) {
+                int wx = x * xzStep, wz = z * xzStep;
+                int i = (1 + (wz >> 4)) * stride + 1 + (wx >> 4);
+                int lo = h[i];
+                if ((wx & 15) == 0) lo = Math.min(lo, h[i-1]);
+                if ((wx & 15) + xzStep >= 16) lo = Math.min(lo, h[i+1]);
+                if ((wz & 15) == 0) lo = Math.min(lo, h[i-stride]);
+                if ((wz & 15) + xzStep >= 16) lo = Math.min(lo, h[i+stride]);
+                minVisibleY[z * dim + x] = lo - 5;
+                lowest = Math.min(lowest, lo - 5);
+            }
+            minY = Math.max(minY, lowest);
+        } else if (dimKind == 0 && anyChunk && !isFlat) {
             final int[] groundY = new int[1024];
             Arrays.fill(groundY, minY);
             for (int lz = 0; lz < dim; lz++) {

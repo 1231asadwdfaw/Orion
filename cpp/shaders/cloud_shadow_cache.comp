@@ -1,0 +1,104 @@
+#version 460
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
+#extension GL_GOOGLE_include_directive : require
+
+// Orion V10 2-Tier Dynamic Streaming Cloud Shadow Density Cache (23.0 MiB R8):
+//   Mode 0 — Tier 1 Rolling-Z-Slice Frustum (512 x 640 x 64 R8_UNORM = 20.0 MiB, 0..32.1 km)
+//   Mode 1 — Tier 2 360-deg World-Space Toroidal Clipmap (256 x 256 x 48 R8_UNORM = 3.0 MiB, +/-36 km)
+// Encoding: log2(1 + 350 * min(rho_m, 0.032)) / log2(12.2)
+//   Preserves low-density stratocumulus grazing precision (fixes 1.5 deg regression)
+//   without heavy sqrt trilinear bias.
+// ZERO local arrays (`funcArr=0`).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(set = 0, binding = 1) uniform sampler2D cloudMapTex;
+layout(set = 0, binding = 2) uniform sampler3D baseTex;
+layout(set = 0, binding = 3) uniform sampler3D detailTex;
+layout(set = 0, binding = 4) uniform sampler2D dynamicProfile2dTex;
+layout(r8, set = 0, binding = 5) writeonly uniform image3D tier1Out;
+layout(r8, set = 0, binding = 6) writeonly uniform image3D tier2Out;
+
+#define DYNAMIC_PROFILE_2D_LUT 1
+
+layout(push_constant) uniform CloudShadowCachePush
+{
+    vec4 originAndFwd;   // xy = bOriginXZ (m, camAlt space), zw = bFwdXZ (unit)
+    vec4 rightAndParams; // xy = bRightXZ (unit), z = tier1ZStart, w = mode (0=Tier1, 1=Tier2)
+    ivec4 stripRect;     // xy = stripOrigin (world cell), zw = stripSize (nx, nz)
+    vec4 extra;          // x = tier1ZCount, y = tier2ZStart, z = tier2ZCount, w = unused
+} pc;
+
+#include "sky_model_common.glsl"
+#include "sky_sun_common.glsl"
+#include "wind_common.glsl"
+#include "cloud_neural_core.glsl"
+
+// 1 / log2(1 + 0.35 * 32.0) = 1 / log2(12.2)
+const float V10_SHADOW_INV_LOG2 = 0.27710000;
+
+float encodeV10ShadowDensity(float rhoPerM)
+{
+    float d = clamp(rhoPerM, 0.0, 0.032);
+    return clamp(log2(1.0 + 350.0 * d) * V10_SHADOW_INV_LOG2, 0.0, 1.0);
+}
+
+void main()
+{
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    NcCloudParams p = ncLoadCloudParams();
+    vec3 cameraPos = cam.viewInverse[3].xyz;
+    vec3 camAlt = vec3(cameraPos.x - p.anchorXZ.x, cameraPos.y, cameraPos.z - p.anchorXZ.y);
+
+    if(pc.rightAndParams.w < 0.5)
+    {
+        // Mode 0: Tier-1 Rolling-Z-Slice Frustum (512 x 640 x 64)
+        ivec3 sz = imageSize(tier1Out);
+        int z = int(pc.rightAndParams.z + 0.5) + gid.z;
+        if(gid.x >= sz.x || gid.y >= sz.y || gid.z >= int(pc.extra.x + 0.5) || z >= sz.z)
+        {
+            return;
+        }
+        vec3 uv = (vec3(float(gid.x), float(gid.y), float(z)) + 0.5) / vec3(sz);
+        float distM = (exp(uv.y * 3.5) - 1.0) * 1000.0;
+        vec2 posXZ = pc.originAndFwd.xy
+                   + distM * pc.originAndFwd.zw
+                   + (uv.x - 0.5) * (2.22 * distM + 1000.0) * pc.rightAndParams.xy;
+        vec2 dXZ = posXZ - camAlt.xz;
+        float posY = p.bottomHeight + uv.z * p.thickness - dot(dXZ, dXZ) / (2.0 * p.cloudCurvatureRadius);
+        float dh = 0.0;
+        float rho = ncSampleDensity(
+            vec3(posXZ.x, posY, posXZ.y), camAlt, 1.0, true, p,
+            cloudMapTex, baseTex, detailTex, dh);
+        imageStore(tier1Out, ivec3(gid.x, gid.y, z), vec4(encodeV10ShadowDensity(rho), 0.0, 0.0, 1.0));
+    }
+    else
+    {
+        // Mode 1: Tier-2 360-deg World-Space Toroidal Clipmap (256 x 256 x 48, 72 km span, 281.25 m/cell)
+        ivec3 sz = imageSize(tier2Out);
+        int z = int(pc.extra.y + 0.5) + gid.z;
+        if(gid.x >= pc.stripRect.z || gid.y >= pc.stripRect.w ||
+           gid.z >= int(pc.extra.z + 0.5) || z >= sz.z)
+        {
+            return;
+        }
+        ivec2 wcell = pc.stripRect.xy + gid.xy;
+        // Power-of-two 256 bitwise wrap: exact for all negative/positive 32-bit ints (zero '%' UB).
+        ivec2 tid = ivec2(wcell.x & 255, wcell.y & 255);
+        vec2 posXZ = (vec2(wcell) + 0.5) * 281.25;
+        float uz = (float(z) + 0.5) / float(sz.z);
+        vec2 dXZ = posXZ - camAlt.xz;
+        float posY = p.bottomHeight + uz * p.thickness - dot(dXZ, dXZ) / (2.0 * p.cloudCurvatureRadius);
+        float dh = 0.0;
+        float rho = ncSampleDensity(
+            vec3(posXZ.x, posY, posXZ.y), camAlt, 1.2, true, p,
+            cloudMapTex, baseTex, detailTex, dh);
+        imageStore(tier2Out, ivec3(tid.x, tid.y, z), vec4(encodeV10ShadowDensity(rho), 0.0, 0.0, 1.0));
+    }
+}

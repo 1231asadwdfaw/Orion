@@ -2985,7 +2985,16 @@ void writeDynamicRingVerticesDirect(
             ? section.vertexMotionOffset
             : section.vertexBytes;
 
-    if(!section.packedSectionVertices &&
+    const bool skipActiveTailPad =
+        kDYN_BLAS_ACTIVE_UPLOAD_OPT &&
+        isDynamicBlasClass(section.sectionKey) &&
+        !section.packedSectionVertices &&
+        !section.indexedGeometry &&
+        section.capacityTriangleCount > 0u &&
+        !vertices.empty();
+
+    if(!skipActiveTailPad &&
+       !section.packedSectionVertices &&
        allocatedVertexRegionBytes > vertexOnlyBytes &&
        !vertices.empty())
     {
@@ -3035,14 +3044,16 @@ void writeDynamicRingVerticesDirect(
                 static_cast<size_t>(motionTailBytes),
                 vertices.size() * 3u * sizeof(float));
         const size_t zeroEndBytes =
-            (fullTailPad || !slot.everBuilt)
-                ? static_cast<size_t>(motionTailBytes)
-                : std::max(
-                      activeMotionBytes,
-                      std::min(
-                          static_cast<size_t>(motionTailBytes),
-                          static_cast<size_t>(slot.lastActiveTriangleCount) *
-                              9u * sizeof(float)));
+            skipActiveTailPad
+                ? activeMotionBytes
+                : ((fullTailPad || !slot.everBuilt)
+                    ? static_cast<size_t>(motionTailBytes)
+                    : std::max(
+                          activeMotionBytes,
+                          std::min(
+                              static_cast<size_t>(motionTailBytes),
+                              static_cast<size_t>(slot.lastActiveTriangleCount) *
+                                  9u * sizeof(float))));
         if(zeroEndBytes > copyBytes)
         {
             std::memset(tail + copyBytes, 0, zeroEndBytes - copyBytes);
@@ -4451,23 +4462,49 @@ void recordSectionBLASBuildWave(
             updateMode ? section.blas : VK_NULL_HANDLE;
         VkAccelerationStructureKHR dstBlas = section.blas;
 
+        const bool useActiveTrimPrims =
+            kDYN_BLAS_ACTIVE_UPLOAD_OPT &&
+            isDynamicBlasClass(section.sectionKey) &&
+            !section.indexedGeometry &&
+            section.capacityTriangleCount > 0u &&
+            section.activeTriangleCount > 0u;
+        const uint32_t buildPrimCount =
+            useActiveTrimPrims
+                ? std::min(section.activeTriangleCount, section.triangleCount)
+                : section.triangleCount;
+
         if(section.hasDynamicRing)
         {
             RTSectionAS::DynamicBlasRingSlot& dstSlot =
                 section.dynamicRing[section.activeDynamicSlot % DYNAMIC_BLAS_RING_SLOTS];
             const RTSectionAS::DynamicBlasRingSlot& srcSlot =
                 section.dynamicRing[section.refitSrcDynamicSlot % DYNAMIC_BLAS_RING_SLOTS];
+            const bool primCountMatchesSrc =
+                !useActiveTrimPrims || (srcSlot.builtPrimitiveCount == buildPrimCount);
             const bool canUpdateFromPrev =
-                updateMode && srcSlot.everBuilt && srcSlot.blas != VK_NULL_HANDLE;
+                updateMode &&
+                srcSlot.everBuilt &&
+                srcSlot.blas != VK_NULL_HANDLE &&
+                primCountMatchesSrc;
             triangles.vertexData.deviceAddress = dstSlot.vertexAddress;
             effectiveUpdateMode = canUpdateFromPrev;
             srcBlas = canUpdateFromPrev ? srcSlot.blas : VK_NULL_HANDLE;
             dstBlas = dstSlot.blas;
             dstSlot.everBuilt = true;
+            dstSlot.builtPrimitiveCount = buildPrimCount;
+            section.lastBuiltPrimitiveCount = buildPrimCount;
         }
         else
         {
+            const bool primCountMatchesPrev =
+                !useActiveTrimPrims || (section.lastBuiltPrimitiveCount == buildPrimCount);
+            effectiveUpdateMode = updateMode && primCountMatchesPrev;
+            if(!effectiveUpdateMode)
+            {
+                srcBlas = VK_NULL_HANDLE;
+            }
             triangles.vertexData.deviceAddress = section.vertexAddress;
+            section.lastBuiltPrimitiveCount = buildPrimCount;
         }
         triangles.vertexStride = static_cast<VkDeviceSize>(section.vertexStride);
 
@@ -4481,7 +4518,7 @@ void recordSectionBLASBuildWave(
         }
         else
         {
-            triangles.maxVertex = section.triangleCount * 3u - 1u;
+            triangles.maxVertex = buildPrimCount * 3u - 1u;
             triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
         }
 
@@ -4536,7 +4573,7 @@ void recordSectionBLASBuildWave(
             scratchBaseAddress + waveScratchOffsets[i];
 
         ranges[i] = VkAccelerationStructureBuildRangeInfoKHR{};
-        ranges[i].primitiveCount = section.triangleCount;
+        ranges[i].primitiveCount = buildPrimCount;
         rangePtrs[i] = &ranges[i];
     }
 

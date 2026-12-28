@@ -24,6 +24,8 @@
 //   - Strictly zero local arrays (fnArr=0, prArr=0), zero RT cold compile.
 // ============================================================================
 
+#include "diffuse_gi_fresnel.glsl"
+
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(binding = 2, set = 0) uniform CameraProperties
@@ -132,9 +134,7 @@ vec3 computeDiffuseBrdfWeight(MatReuseRecord mr, vec3 rayDirWorld, out vec3 hitN
     const float metallic = isMetal ? 1.0 : 0.0;
     const vec3 f0 = isMetal ? albedo : vec3(max(float(f0MetalCode) / 255.0, 0.04));
     const float NdotV = max(dot(hitNormal, -rayDirWorld), 0.0);
-    const float om = 1.0 - NdotV;
-    const float fPow = om * om * om * om * om;
-    const vec3 F = f0 + (vec3(1.0) - f0) * fPow;
+    const vec3 F = primaryDiffuseGiFresnel(f0, rf.x, NdotV);
     return (vec3(1.0) - F) * (1.0 - metallic) * albedo;
 }
 

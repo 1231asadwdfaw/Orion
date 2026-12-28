@@ -47,7 +47,8 @@ import org.lwjgl.system.MemoryUtil;
 
 /** Captures 26.2 entity-model batches and the explicit experience-orb quad. */
 public final class EntityRtCapture {
-    private static final int MAX_TEXTURE_SLOTS = 128;
+    // 2026-12-23 (§135): 128 → 512（与 C++ ENTITY_RT_TEXTURE_SLOT_COUNT 及着色器 entityAtlases[512] 严格同步）
+    private static final int MAX_TEXTURE_SLOTS = 512;
     private static final int MAX_REGULAR_TEXTURE_SLOTS = MAX_TEXTURE_SLOTS - 1;
     private static final int BYTES_PER_VERTEX = 12 * Float.BYTES;
     private static final Identifier EXPERIENCE_ORB_TEXTURE =
@@ -57,6 +58,7 @@ public final class EntityRtCapture {
             Identifier.fromNamespaceAndPath("orion", "textures/rt_lightning.png");
     private static final Identifier[] frameTextureSlots = new Identifier[MAX_TEXTURE_SLOTS];
     private static final String[] frameTextureLabels = new String[MAX_TEXTURE_SLOTS];
+    private static final java.util.HashMap<Identifier, Integer> slotByTexture = new java.util.HashMap<>(MAX_TEXTURE_SLOTS * 2);
     private static int frameTextureSlotCount;
     private static final int[] slotLastSeenFrame = new int[MAX_TEXTURE_SLOTS];
     private static final float MATERIAL_CLASS_SCALE = 32.0f;
@@ -713,6 +715,8 @@ public final class EntityRtCapture {
     }
 
     public static void invalidateTextureCache() {        frameTextureSlotCount = 0;
+        slotByTexture.clear();
+        lastSlotForIndex = -1;
         clearStaticItemCache();
         Arrays.fill(frameTextureSlots, null);
         Arrays.fill(frameTextureLabels, null);
@@ -2848,6 +2852,15 @@ public final class EntityRtCapture {
     private static long statMovingMisses300;
     private static long statModelHits300;
     private static long statModelMisses300;
+    private static long statTextHits300;
+    private static long statTextMisses300;
+    private static long mdlMissBp300;
+    private static long mdlMissNt300;
+    private static long mdlMissGl300;
+    private static long mdlMissSd300;
+    private static long mdlMissSt300;
+    private static long mdlMissFl300;
+    private static long mdlMissOth300;
     private static final long[] statDynVerts300 = new long[8];
     private static final long[] statDynBatches300 = new long[8];
 
@@ -3466,7 +3479,11 @@ public final class EntityRtCapture {
     }
 
     private static long computeWorldStaticModelSubmitKey(final ModelFeatureRenderer.Submit<?> submit) {
-        if (submit == null || submit.sheetedDecalPose() != null || submit.renderType() == null || submit.model() == null) {
+        if (submit == null || submit.renderType() == null || submit.model() == null) {
+            return 0L;
+        }
+        if (submit.sheetedDecalPose() != null) {
+            ++mdlMissSd300;
             return 0L;
         }
         final Object state = submit.state();
@@ -3475,7 +3492,16 @@ public final class EntityRtCapture {
         }
         // 严禁缓存第一人称手、旗帜图案（风吹摇摆+共面层序）、史莱姆外壳及所有活体生物/玩家（保留骨骼动画）
         final RenderTypeMeta meta = getRenderTypeMeta(submit.renderType());
-        if (meta.bannerPattern || meta.sampler0 == null || isEnchantedGlintTexture(meta.sampler0)) {
+        if (meta.bannerPattern) {
+            ++mdlMissBp300;
+            return 0L;
+        }
+        if (meta.sampler0 == null) {
+            ++mdlMissNt300;
+            return 0L;
+        }
+        if (isEnchantedGlintTexture(meta.sampler0)) {
+            ++mdlMissGl300;
             return 0L;
         }
         final com.mojang.blaze3d.vertex.PoseStack.Pose pose = submit.pose();
@@ -3527,8 +3553,79 @@ public final class EntityRtCapture {
             h = mixRotations(h, as.rightLegPose);
             return finalizeStaticKey(h);
         }
-        lastUncachedModelStateName = state.getClass().getSimpleName();
+        // 2026-12-25 (§138): 动画安全纯值类型 Java record 白名单（覆盖 BookModel$State 等全部静态方块实体）：
+        // 仅放行组件全为不可变值类型（primitive/Enum/String/Identifier/Rotations）的 record，
+        // 静止物体连续 2 帧 hashCode 一致即命中零拷贝缓存，运动/翻页/摇摆状态每帧值变自动跳过，
+        // 全部活体生物/玩家均非 record 自动排除。
+        if (isPureValueRecordClass(state.getClass())) {
+            h = (h ^ 0x5245434FL) * 0x100000001b3L;
+            h = (h ^ System.identityHashCode(state.getClass())) * 0x100000001b3L;
+            h = (h ^ state.hashCode()) * 0x100000001b3L;
+            return finalizeStaticKey(h);
+        }
+        final String stateClsName = state.getClass().getName();
+        final int lastDot = stateClsName.lastIndexOf('.');
+        final String shortName = lastDot >= 0 ? stateClsName.substring(lastDot + 1) : stateClsName;
+        lastUncachedModelStateName = shortName;
+        uncachedMdlCounts300.merge(shortName, 1, Integer::sum);
+        ++mdlMissSt300;
         return 0L;
+    }
+
+    private static final java.util.HashMap<Class<?>, Boolean> STATIC_VALUE_RECORD_CACHE =
+            new java.util.HashMap<>(32);
+    private static final java.util.HashMap<String, Integer> uncachedMdlCounts300 =
+            new java.util.HashMap<>(16);
+
+    private static boolean isPureValueRecordClass(final Class<?> cls) {
+        if (cls == null || !cls.isRecord()) {
+            return false;
+        }
+        final Boolean cached = STATIC_VALUE_RECORD_CACHE.get(cls);
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+        boolean ok = true;
+        final java.lang.reflect.RecordComponent[] comps = cls.getRecordComponents();
+        if (comps == null) {
+            ok = false;
+        } else {
+            for (final java.lang.reflect.RecordComponent rc : comps) {
+                final Class<?> t = rc.getType();
+                if (t.isPrimitive()
+                        || t.isEnum()
+                        || t == String.class
+                        || t == Identifier.class
+                        || t == net.minecraft.core.Rotations.class
+                        || t == Boolean.class
+                        || t == Integer.class
+                        || t == Long.class
+                        || t == Float.class
+                        || t == Double.class) {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+        }
+        STATIC_VALUE_RECORD_CACHE.put(cls, ok);
+        return ok;
+    }
+
+    private static String formatTopUncachedModels() {
+        if (uncachedMdlCounts300.isEmpty()) {
+            return lastUncachedModelStateName;
+        }
+        final java.util.ArrayList<java.util.Map.Entry<String, Integer>> entries =
+                new java.util.ArrayList<>(uncachedMdlCounts300.entrySet());
+        entries.sort((a, b) -> Integer.compare(b.getValue(), a.getValue()));
+        final StringBuilder sb = new StringBuilder();
+        final int lim = Math.min(3, entries.size());
+        for (int i = 0; i < lim; ++i) {
+            if (i > 0) sb.append(',');
+            sb.append(entries.get(i).getKey()).append(':').append(entries.get(i).getValue());
+        }
+        return sb.toString();
     }
 
     /**
@@ -3550,7 +3647,173 @@ public final class EntityRtCapture {
             return true;
         }
         ++statModelMisses300;
+        if (submit.state() instanceof Float) {
+            ++mdlMissFl300;
+        } else {
+            ++mdlMissOth300;
+        }
         return false;
+    }
+
+    // 2026-12-25 (§139): 静态文字（告示牌/悬挂牌/固定文字展示）零拷贝静态缓存
+    private static final class StaticTextHashSink implements net.minecraft.util.FormattedCharSink {
+        long h;
+        int charCount;
+        boolean obfuscated;
+
+        void reset(final long seed) {
+            this.h = seed;
+            this.charCount = 0;
+            this.obfuscated = false;
+        }
+
+        @Override
+        public boolean accept(final int index, final net.minecraft.network.chat.Style style, final int codePoint) {
+            if (style != null && style.isObfuscated()) {
+                this.obfuscated = true;
+                return false;
+            }
+            ++this.charCount;
+            long v = this.h;
+            v = (v ^ codePoint) * 0x100000001b3L;
+            if (style != null) {
+                final net.minecraft.network.chat.TextColor tc = style.getColor();
+                final int rgb = (tc != null) ? tc.getValue() : -1;
+                final int flags = (style.isBold() ? 1 : 0)
+                        | (style.isItalic() ? 2 : 0)
+                        | (style.isUnderlined() ? 4 : 0)
+                        | (style.isStrikethrough() ? 8 : 0);
+                v = (v ^ rgb) * 0x100000001b3L;
+                v = (v ^ flags) * 0x100000001b3L;
+                final Object font = style.getFont();
+                if (font != null) {
+                    v = (v ^ font.hashCode()) * 0x100000001b3L;
+                }
+            }
+            this.h = v;
+            return true;
+        }
+    }
+
+    private static final StaticTextHashSink staticTextHashSink = new StaticTextHashSink();
+
+    private static long computeWorldStaticTextSubmitKey(
+            final net.minecraft.client.renderer.feature.TextFeatureRenderer.Submit submit) {
+        if (submit == null || submit.pose() == null || submit.content() == null) {
+            return 0L;
+        }
+        long h = mixWorldPoseKey(0x7e4757a71c516723L, submit.pose());
+        h = (h ^ submit.lightCoords()) * 0x100000001b3L;
+        final net.minecraft.client.gui.Font.DisplayMode dm = submit.displayMode();
+        h = (h ^ (dm == null ? -1 : dm.ordinal())) * 0x100000001b3L;
+        final net.minecraft.client.renderer.feature.TextFeatureRenderer.Content content = submit.content();
+        if (content instanceof net.minecraft.client.renderer.feature.TextFeatureRenderer.Content.Text t) {
+            if (t.string() == null) {
+                return 0L;
+            }
+            h = (h ^ 0x54455854L) * 0x100000001b3L;
+            h = (h ^ Float.floatToIntBits(t.x())) * 0x100000001b3L;
+            h = (h ^ Float.floatToIntBits(t.y())) * 0x100000001b3L;
+            h = (h ^ t.color()) * 0x100000001b3L;
+            h = (h ^ (t.dropShadow() ? 1 : 0)) * 0x100000001b3L;
+            h = (h ^ t.backgroundColor()) * 0x100000001b3L;
+            h = (h ^ t.outlineColor()) * 0x100000001b3L;
+            staticTextHashSink.reset(h);
+            t.string().accept(staticTextHashSink);
+            if (staticTextHashSink.obfuscated || staticTextHashSink.charCount == 0) {
+                return 0L;
+            }
+            h = (staticTextHashSink.h ^ staticTextHashSink.charCount) * 0x100000001b3L;
+            return finalizeStaticKey(h);
+        }
+        if (content instanceof net.minecraft.client.renderer.feature.TextFeatureRenderer.Content.StandaloneBackground bg) {
+            h = (h ^ 0x42474E44L) * 0x100000001b3L;
+            h = (h ^ Float.floatToIntBits(bg.x0())) * 0x100000001b3L;
+            h = (h ^ Float.floatToIntBits(bg.y0())) * 0x100000001b3L;
+            h = (h ^ Float.floatToIntBits(bg.x1())) * 0x100000001b3L;
+            h = (h ^ Float.floatToIntBits(bg.y1())) * 0x100000001b3L;
+            h = (h ^ bg.color()) * 0x100000001b3L;
+            return finalizeStaticKey(h);
+        }
+        return 0L;
+    }
+
+    public static boolean beginStaticTextSubmit(
+            final net.minecraft.client.renderer.feature.TextFeatureRenderer.Submit submit) {
+        if (!isStaticItemCacheActive() || !TEXT_CAPTURE_ENABLED || submit == null) {
+            return false;
+        }
+        if (textBatchSlot != 0) {
+            flushTextBatch();
+        }
+        final long key = computeWorldStaticTextSubmitKey(submit);
+        if (key == 0L) {
+            ++statTextMisses300;
+            return false;
+        }
+        if (tryBeginStaticCachedSubmit(key)) {
+            ++statTextHits300;
+            return true;
+        }
+        ++statTextMisses300;
+        return false;
+    }
+
+    private static final class StaticTextSubmitIterator
+            implements java.util.Iterator<net.minecraft.client.renderer.feature.TextFeatureRenderer.Submit> {
+        private java.util.List<net.minecraft.client.renderer.feature.TextFeatureRenderer.Submit> list;
+        private int index;
+        private int size;
+        private net.minecraft.client.renderer.feature.TextFeatureRenderer.Submit nextMiss;
+        private boolean hasNextMiss;
+
+        StaticTextSubmitIterator reset(
+                final java.util.List<net.minecraft.client.renderer.feature.TextFeatureRenderer.Submit> submits) {
+            this.list = submits;
+            this.index = 0;
+            this.size = submits == null ? 0 : submits.size();
+            this.nextMiss = null;
+            this.hasNextMiss = false;
+            return this;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (hasNextMiss) {
+                return true;
+            }
+            endStaticItemSubmit();
+            while (index < size) {
+                final net.minecraft.client.renderer.feature.TextFeatureRenderer.Submit s = list.get(index++);
+                if (!beginStaticTextSubmit(s)) {
+                    nextMiss = s;
+                    hasNextMiss = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public net.minecraft.client.renderer.feature.TextFeatureRenderer.Submit next() {
+            if (!hasNextMiss && !hasNext()) {
+                throw new java.util.NoSuchElementException();
+            }
+            hasNextMiss = false;
+            final net.minecraft.client.renderer.feature.TextFeatureRenderer.Submit out = nextMiss;
+            nextMiss = null;
+            return out;
+        }
+    }
+
+    private static final StaticTextSubmitIterator textFilterIter = new StaticTextSubmitIterator();
+
+    public static java.util.Iterator<net.minecraft.client.renderer.feature.TextFeatureRenderer.Submit> wrapTextSubmits(
+            final java.util.List<net.minecraft.client.renderer.feature.TextFeatureRenderer.Submit> submits) {
+        if (!isStaticItemCacheActive() || !TEXT_CAPTURE_ENABLED || submits == null || submits.isEmpty()) {
+            return submits == null ? java.util.Collections.emptyIterator() : submits.iterator();
+        }
+        return textFilterIter.reset(submits);
     }
 
     /** {@code ItemFeatureRenderer.prepareSubmit} RETURN：若本件处于晋升捕获态则提交至 C++ 静态缓存。 */
@@ -3562,6 +3825,9 @@ public final class EntityRtCapture {
         try {
             if (customBatchOpen) {
                 flushCustomBatch();
+            }
+            if (textBatchSlot != 0) {
+                flushTextBatch();
             }
             if (capturingStaticItemValid && capturingStaticItemTexCount > 0) {
                 if (NativeVulkan.commitCachedEntityGroup(key)) {
@@ -3598,11 +3864,13 @@ public final class EntityRtCapture {
                 totDyn += statDynVerts300[i];
             }
             if (totDyn > 0L || statItemHits300 > 0L || statBlockHits300 > 0L
-                    || statExtBlockHits300 > 0L || statMovingHits300 > 0L || statModelHits300 > 0L) {
+                    || statExtBlockHits300 > 0L || statMovingHits300 > 0L
+                    || statModelHits300 > 0L || statTextHits300 > 0L) {
                 System.out.println("[STATIC-CACHE-JAVA] win=300f"
                         + " item=" + statItemHits300 + "/" + statItemMisses300
                         + " mov=" + statMovingHits300 + "/" + statMovingMisses300
                         + " mdl=" + statModelHits300 + "/" + statModelMisses300
+                        + " txt=" + statTextHits300 + "/" + statTextMisses300
                         + " blk=" + statBlockHits300 + "/" + statBlockMisses300
                         + " extBlk=" + statExtBlockHits300 + "/" + statExtBlockMisses300
                         + " dynV/f(model=" + (statDynVerts300[SRC_MODEL] / 300L)
@@ -3614,9 +3882,17 @@ public final class EntityRtCapture {
                         + " text=" + (statDynVerts300[SRC_TEXT] / 300L)
                         + " other=" + (statDynVerts300[SRC_OTHER] / 300L)
                         + "[" + lastOtherRendererName + "])"
-                        + " uncachedMdl=" + lastUncachedModelStateName
+                        + " mdlMiss(bp=" + mdlMissBp300
+                        + ",fl=" + mdlMissFl300
+                        + ",st=" + mdlMissSt300
+                        + ",nt=" + mdlMissNt300
+                        + ",gl=" + mdlMissGl300
+                        + ",sd=" + mdlMissSd300
+                        + ",oth=" + mdlMissOth300 + ")"
+                        + " uncachedMdl=" + formatTopUncachedModels()
                         + " entries=" + staticItemCache.size());
             }
+            uncachedMdlCounts300.clear();
             statItemHits300 = 0L;
             statItemMisses300 = 0L;
             statBlockHits300 = 0L;
@@ -3627,6 +3903,15 @@ public final class EntityRtCapture {
             statMovingMisses300 = 0L;
             statModelHits300 = 0L;
             statModelMisses300 = 0L;
+            statTextHits300 = 0L;
+            statTextMisses300 = 0L;
+            mdlMissBp300 = 0L;
+            mdlMissNt300 = 0L;
+            mdlMissGl300 = 0L;
+            mdlMissSd300 = 0L;
+            mdlMissSt300 = 0L;
+            mdlMissFl300 = 0L;
+            mdlMissOth300 = 0L;
             java.util.Arrays.fill(statDynVerts300, 0L);
             java.util.Arrays.fill(statDynBatches300, 0L);
         }
@@ -4087,6 +4372,18 @@ public final class EntityRtCapture {
         return v;
     }
 
+    private static boolean isProtectedCoreTexture(final Identifier texture) {
+        if (texture == null) {
+            return false;
+        }
+        final String p = texture.getPath();
+        return p.startsWith("textures/atlas/")
+                || p.startsWith("textures/entity/armorstand/")
+                || p.startsWith("textures/entity/equipment/")
+                || p.startsWith("textures/entity/chest/")
+                || p.startsWith("textures/entity/signs/");
+    }
+
     private static int slotFor(Identifier texture) {
         if (texture == null) return 0;
 
@@ -4104,8 +4401,11 @@ public final class EntityRtCapture {
             return cached + 1;
         }
 
-        for (int index = 0; index < frameTextureSlotCount; ++index) {
-            if (texture.equals(frameTextureSlots[index])) {
+        // 2026-12-23 (§135): O(1) HashMap 查槽（512 槽下避免 O(N) 线性扫描）
+        final Integer existingIdx = slotByTexture.get(texture);
+        if (existingIdx != null) {
+            final int index = existingIdx.intValue();
+            if (index >= 0 && index < frameTextureSlotCount && texture.equals(frameTextureSlots[index])) {
                 slotLastSeenFrame[index] = captureFrameSerial;
                 assignTextureClass(index, texture);
                 if (!slotTexturePublished[index]) {
@@ -4117,17 +4417,30 @@ public final class EntityRtCapture {
                 lastSlotForIndex = index;
                 return index + 1;
             }
+            slotByTexture.remove(texture);
         }
+
         int victim;
         if (frameTextureSlotCount < MAX_REGULAR_TEXTURE_SLOTS) {
             victim = frameTextureSlotCount;
         } else {
+            // 优先逐出非核心高频纹理（如一次性玩家头颅 skins/ 或单张地图 map/），
+            // 绝不在非核心槽可用时踢掉方块/物品图集与盔甲架/装备纹理，杜绝静态缓存雪崩。
             victim = -1;
             int bestAge = -1;
+            int protectedVictim = -1;
+            int protectedBestAge = -1;
             for (int index = 0; index < MAX_REGULAR_TEXTURE_SLOTS; ++index) {
                 // Earlier batches still reference this descriptor until the frame is traced.
                 if (slotLastSeenFrame[index] == captureFrameSerial) continue;
                 final int age = captureFrameSerial - slotLastSeenFrame[index];
+                if (isProtectedCoreTexture(frameTextureSlots[index])) {
+                    if (age > protectedBestAge) {
+                        protectedBestAge = age;
+                        protectedVictim = index;
+                    }
+                    continue;
+                }
                 if (age >= SLOT_EVICTION_GRACE_FRAMES) {
                     victim = index;
                     break;
@@ -4138,6 +4451,9 @@ public final class EntityRtCapture {
                 }
             }
             if (victim < 0) {
+                victim = protectedVictim;
+            }
+            if (victim < 0) {
                 ++slotOverflowsTotal;
                 if (++slotOverflows == 1 && (slotOverflowsTotal == 1 || isDiagnosticFrame())) {
                     System.err.println("[RTX-ENTITY] all " + MAX_REGULAR_TEXTURE_SLOTS
@@ -4145,9 +4461,14 @@ public final class EntityRtCapture {
                 }
                 return 0;
             }
+            final Identifier evicted = frameTextureSlots[victim];
+            if (evicted != null) {
+                slotByTexture.remove(evicted);
+            }
         }
         frameTextureSlots[victim] = texture;
         frameTextureLabels[victim] = texture.toString();
+        slotByTexture.put(texture, victim);
         assignTextureClass(victim, texture);
         slotLastSeenFrame[victim] = captureFrameSerial;
         if (victim == frameTextureSlotCount) ++frameTextureSlotCount;

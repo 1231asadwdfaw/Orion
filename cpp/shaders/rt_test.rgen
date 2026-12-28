@@ -9,6 +9,9 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #ifdef ORION_K2I_COMPOSE_COMPUTE
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #define gl_LaunchIDEXT gl_GlobalInvocationID
 #define gl_LaunchSizeEXT uvec3(imageSize(image), 1u)
@@ -196,9 +199,8 @@ const bool LL_P3_ENABLE_G2B_LOCAL_GUIDE =
 #define RR_STABLE_GLASS_RADIANCE 0
 #endif
 
-#ifndef ORION_K2I_COMPOSE_COMPUTE
+// 2026-12-25 (§141 Clean P1): K2-I-Compose 承接远景 LOD 水体反射/近岸阴影查询，需绑定 topLevelAS。
 layout(binding = 0, set = 0) uniform accelerationStructureEXT topLevelAS;
-#endif
 layout(binding = 1, set = 0, rgba16f) uniform image2D image;
 
 layout(binding = 6, set = 0, rgba32f)
@@ -373,6 +375,14 @@ uniform image2D giHalfImage;
     || defined(ORION_K2_DIRECT_SUN_STAGE_A) || defined(ORION_K2_DIRECT_SUN_STAGE_B)
 layout(binding = 89, set = 0, rgba16f)
 uniform image2D k2DirectImage;
+// 2026-12-24 (§136): 独立 K2-Loc-NEE 局部光直射图，消除与 K2-SunB 的 binding 89 写冲突。
+#ifndef ORION_K2_LOCAL_DIRECT_SPLIT
+#define ORION_K2_LOCAL_DIRECT_SPLIT 1
+#endif
+#if ORION_K2_LOCAL_DIRECT_SPLIT
+layout(binding = 118, set = 0, rgba16f)
+uniform image2D k2LocalDirectImage;
+#endif
 #endif
 
 // ============================================================================
@@ -533,7 +543,6 @@ uniform sampler2D sunShadowMapNear;
 layout(binding = 76, set = 0, std430) readonly buffer GlassBlueNoiseBuffer
 {
     uint words[64u * 128u * 128u / 4u];
-    uint foamWords[450u * 450u / 4u];
 } glassBlueNoise;
 
 vec2 glassBlueNoiseR2(uint index)
@@ -706,7 +715,15 @@ bool glassLobeWeightsValid = false;
 // helper reads the camera origin from this UBO.
 layout(binding = 2, set = 0) uniform CameraProperties {
     #include "camera_ubo.glsl"
+    uvec4 lodFactorAddress;
 } cam;
+#include "cloud_lod_audit.glsl"
+#if defined(ORION_K2_DIRECT_SUN_STAGE_B) || defined(ORION_K2_DIRECT_SUN_STAGE) || defined(ORION_K2_DIRECT_STAGE)
+#include "lod_factor_probe.glsl"
+layout(buffer_reference,std430,buffer_reference_align=16) writeonly buffer SolarFactorStore {
+    SolarFactors values[];
+};
+#endif
 
 // ============================================================================
 // 2026-10-11 SHaRC —— 地址重建 / 模式闸门 / 参数打包
@@ -1679,6 +1696,9 @@ layout(std430, binding = 99, set = 0) buffer VPTLightGridBuffer
 #ifndef VPT_LOCAL_VIS_GUIDE_FLOOR
 #define VPT_LOCAL_VIS_GUIDE_FLOOR 0.08
 #endif
+#ifndef VPT_RIS_S159_OPT
+#define VPT_RIS_S159_OPT 1
+#endif
 
 void vptVisCacheHashKey(
     vec3 hitPos,
@@ -1744,6 +1764,59 @@ float vptQueryLocalVisGuide(vec3 hitPos, ivec3 emitterBlock)
     float ratio = (float(vis) + 0.5) / (float(total) + 1.0);
     return clamp(ratio, VPT_LOCAL_VIS_GUIDE_FLOOR, 1.0);
 }
+
+#if VPT_RIS_S159_OPT
+// 2026-12-27 (§159): Loop-hoisted VisCache query (cell4, cellCenter, hitRel, h1Base, h2Base
+// precomputed once per pixel before the 8-16 proposal RIS loop). 100% bit-for-bit identical.
+float vptQueryLocalVisGuidePrecomp(
+    vec3 cellCenter,
+    vec3 hitRel,
+    uint h1Base,
+    uint h2Base,
+    ivec3 emitterBlock)
+{
+    vec3 lightCenter = vec3(emitterBlock) + vec3(0.5);
+    uint sideBit = uint(dot(hitRel, lightCenter - cellCenter) >= 0.0);
+
+    uint h1 = h1Base ^
+              uint(emitterBlock.x) * 0x9e3779b9u ^
+              uint(emitterBlock.y) * 0x85ebca6bu ^
+              uint(emitterBlock.z) * 0xc2b2ae35u ^
+              (sideBit * 0x27d4eb2fu);
+    h1 ^= h1 >> 16u;
+    h1 *= 0x7feb352du;
+    h1 ^= h1 >> 15u;
+    h1 *= 0x846ca68bu;
+    h1 ^= h1 >> 16u;
+
+    uint h2 = h2Base ^
+              uint(emitterBlock.x) * 0xbf58476du ^
+              uint(emitterBlock.y) * 0x517cc1b7u ^
+              uint(emitterBlock.z) * 0x27d4eb2fu ^
+              (sideBit * 0x165667b1u);
+    h2 ^= h2 >> 15u;
+    h2 *= 0x2c1b3c6du;
+    h2 ^= h2 >> 12u;
+    h2 *= 0x297a2d39u;
+    h2 ^= h2 >> 15u;
+
+    uint slot = h1 & 262143u;
+    uint tag = (h2 == 0u) ? 1u : h2;
+    uvec2 entry = vptLightGridBuffer.visCache[slot];
+    if(entry.x != tag)
+    {
+        return 1.0;
+    }
+    uint total = (entry.y >> 16u) & 0x7FFFu;
+    if(total < 4u)
+    {
+        return 1.0;
+    }
+    uint vis = entry.y & 0x7FFFu;
+    float ratio = (float(vis) + 0.5) / (float(total) + 1.0);
+    return clamp(ratio, VPT_LOCAL_VIS_GUIDE_FLOOR, 1.0);
+}
+#endif
 
 void vptRecordLocalVisSample(
     vec3 hitPos,
@@ -2823,6 +2896,20 @@ vec3 evaluateVPTExactFaceDirectLighting(
     // Reuse missing pages too, keeping tap order and cross-section lookups.
     ivec3 ownSection = vliSectionCoord(block);
     uint ownPage = vptFacePage(ownSection);
+#ifndef VPT_EXACT_FACE_S166_OPT
+#define VPT_EXACT_FACE_S166_OPT 1
+#endif
+#if VPT_EXACT_FACE_S166_OPT
+    const ivec3 tapMinCell = block + cellBase;
+    const ivec3 tapMaxCell = tapMinCell + stepU + stepV;
+    const bool allTapsInOwnSection =
+        all(equal(vliSectionCoord(tapMinCell), ownSection)) &&
+        all(equal(vliSectionCoord(tapMaxCell), ownSection));
+    if(allTapsInOwnSection && ownPage == 0xffffffffu)
+    {
+        return vec3(0.0);
+    }
+#endif
     bool hasOwnSample = vptBakedFaceSample(block, dirIndex, ownPage, ownSample);
     for(int i = 0; i < 4; ++i)
     {
@@ -2843,10 +2930,19 @@ vec3 evaluateVPTExactFaceDirectLighting(
         bool validSample = hasOwnSample;
         if(any(notEqual(cell, block)))
         {
-            ivec3 section = vliSectionCoord(cell);
             uint page = ownPage;
+#if VPT_EXACT_FACE_S166_OPT
+            if(!allTapsInOwnSection)
+            {
+                ivec3 section = vliSectionCoord(cell);
+                if(any(notEqual(section, ownSection)))
+                    page = vptFacePage(section);
+            }
+#else
+            ivec3 section = vliSectionCoord(cell);
             if(any(notEqual(section, ownSection)))
                 page = vptFacePage(section);
+#endif
             validSample = vptBakedFaceSample(cell, dirIndex, page, bakedSample);
         }
         if(validSample)
@@ -3256,6 +3352,51 @@ float vptLocalFaceSetCosineBound(
 
     return bound;
 }
+
+#if VPT_RIS_S159_OPT
+// 2026-12-27 (§159): Precompute loop-invariant axis-aligned exposed face signs ONCE per pixel
+// (eliminates 16-96 redundant global vptReadSourceVoxel SSBO hash lookups per pixel in RIS!).
+vec3 vptPrecomputeFaceSetSigns(vec3 hitPos)
+{
+    vec3 signs = vec3(0.0);
+#if VPT_LOCAL_FACE_SET_CONSERVATIVE
+    vec3 fracPos = fract(hitPos);
+    vec3 distToFace = min(fracPos, vec3(1.0) - fracPos);
+    vec3 faceNormal;
+    if(distToFace.x <= VPT_LOCAL_FACE_AXIS_EPS && vptVoxelFaceNormalFromHit(hitPos, 0, faceNormal))
+    {
+        signs.x = faceNormal.x;
+    }
+    if(distToFace.y <= VPT_LOCAL_FACE_AXIS_EPS && vptVoxelFaceNormalFromHit(hitPos, 1, faceNormal))
+    {
+        signs.y = faceNormal.y;
+    }
+    if(distToFace.z <= VPT_LOCAL_FACE_AXIS_EPS && vptVoxelFaceNormalFromHit(hitPos, 2, faceNormal))
+    {
+        signs.z = faceNormal.z;
+    }
+#endif
+    return signs;
+}
+
+float vptLocalFaceSetCosineBoundPrecomp(
+    bool primaryKnown,
+    vec3 primaryFaceNormal,
+    vec3 faceSetSigns,
+    vec3 lightDirection
+)
+{
+    float bound = primaryKnown
+        ? max(dot(primaryFaceNormal, lightDirection), 0.0)
+        : 1.0;
+#if VPT_LOCAL_FACE_SET_CONSERVATIVE
+    if(faceSetSigns.x != 0.0) bound = min(bound, max(faceSetSigns.x * lightDirection.x, 0.0));
+    if(faceSetSigns.y != 0.0) bound = min(bound, max(faceSetSigns.y * lightDirection.y, 0.0));
+    if(faceSetSigns.z != 0.0) bound = min(bound, max(faceSetSigns.z * lightDirection.z, 0.0));
+#endif
+    return bound;
+}
+#endif
 
 // Superseded by vptEmitterVoxelEntryDistance(); no call sites remain.
 //
@@ -4208,6 +4349,108 @@ float vptLocalEmitterProxyTarget(
     return lightLuma * scale * brdfProxy;
 }
 
+#if VPT_RIS_S159_OPT
+// 2026-12-27 (§159): Loop-hoisted proxy target evaluator:
+// - Uses precomputed faceSetSigns (0 global SSBO voxel reads per proposal)
+// - Uses hoisted baseLocalScale = 3.2 * LOCAL_LIGHT_ENERGY_SCALE * localLightIntensity()
+// - Rejects distSq > range*range BEFORE inversesqrt, reuses range for rangeFade.
+float vptLocalEmitterProxyTargetPrecomp(
+    vec3 hitPos,
+    vec3 N,
+    vec3 viewDir,
+    float albedoLuma,
+    float specProxyGain,
+    bool waterColumnReceiver,
+    bool geometricFaceKnown,
+    vec3 geometricFaceRecovered,
+    vec3 faceSetSigns,
+    float baseLocalScale,
+    vec3 emitterCenter,
+    uint emission,
+    uint typeCode
+)
+{
+    if(emission == 0u)
+    {
+        return 0.0;
+    }
+    vec3 toLight = emitterCenter - hitPos;
+    float distSq = dot(toLight, toLight);
+    if(distSq <= 1.0e-6)
+    {
+        return 0.0;
+    }
+    float emissionLevel = float(emission);
+    float range = vptLocalLightRange(typeCode, emissionLevel);
+    if(distSq > range * range)
+    {
+        return 0.0;
+    }
+
+    float invDist = inversesqrt(distSq);
+    float distanceToLight = distSq * invDist;
+
+    const bool isWaterReceiver =
+#if defined(ORION_K2_INDIRECT_TRACE_ONLY) || (defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
+        false;
+#else
+        waterColumnReceiver;
+#endif
+    vec3 lightDir = toLight * invDist;
+    float clampedCos = isWaterReceiver ? 1.0 : max(dot(N, lightDir), 0.0);
+#if VPT_LOCAL_GEOMETRIC_COSINE_BOUND
+    if(!isWaterReceiver)
+    {
+        clampedCos = min(
+            clampedCos,
+            vptLocalFaceSetCosineBoundPrecomp(
+                geometricFaceKnown,
+                geometricFaceRecovered,
+                faceSetSigns,
+                lightDir
+            )
+        );
+    }
+#endif
+    if(clampedCos <= 0.0 && distanceToLight > 1.5)
+    {
+        return 0.0;
+    }
+    float effCos = isWaterReceiver ? 1.0 : max(clampedCos, 0.05);
+
+    float brdfProxy = albedoLuma * 0.92 * effCos;
+#if !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !(defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
+    if(specProxyGain > 0.0)
+    {
+        vec3 halfVec = viewDir + lightDir;
+        float halfLenSq = dot(halfVec, halfVec);
+        if(halfLenSq > 1.0e-12)
+        {
+            vec3 H = halfVec * inversesqrt(halfLenSq);
+            float ndoth = max(dot(N, H), 0.0);
+            float nh2 = ndoth * ndoth;
+            float nh4 = nh2 * nh2;
+            float nh16 = nh4 * nh4 * nh4 * nh4;
+            brdfProxy += specProxyGain * nh16 * effCos;
+        }
+    }
+#endif
+
+    float rangeFade = 1.0 - smoothstep(
+        range * VPT_LOCAL_FADE_START_FRACTION,
+        range,
+        distanceToLight
+    );
+    float scale = baseLocalScale *
+        localLightProfileBrightness(typeCode, emissionLevel) *
+        vptLocalLightDistanceAttenuation(distanceToLight) *
+        rangeFade;
+    vec3 lightColor = vliDecodeEmitterColor(typeCode);
+    float lightLuma = max(dot(lightColor, vec3(0.2126, 0.7152, 0.0722)), 1.0e-4);
+    return lightLuma * scale * brdfProxy;
+}
+#endif
+
 bool vptLocalEmitterContributionAt(
     vec3 hitPos,
     vec3 N,
@@ -4658,6 +4901,15 @@ vec3 evaluateVPTRISDirectLightingSingle(
                     if(!gridHasResidual)
                     {
                         gridEmptyZero = true;
+#ifndef VPT_RIS_EMPTY_GRID_S163_OPT
+#define VPT_RIS_EMPTY_GRID_S163_OPT 1
+#endif
+#if VPT_RIS_EMPTY_GRID_S163_OPT
+                        if(!temporalMode)
+                        {
+                            return vec3(0.0);
+                        }
+#endif
                     }
                 }
                 else if(gridCellCount <= 32u)
@@ -5070,6 +5322,36 @@ vec3 evaluateVPTRISDirectLightingSingle(
 #endif
     float selectedProxyTarget = 0.0;
 
+#if VPT_RIS_S159_OPT
+    const bool risWaterReceiver =
+#if defined(ORION_K2_INDIRECT_TRACE_ONLY) || (defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
+        false;
+#else
+        waterColumnReceiver;
+#endif
+    const bool needProxyLoop = useLightGrid || hasDirectory ||
+        (shadingActive && vliHasColdCells());
+    const vec3 risFaceSetSigns = (needProxyLoop && !risWaterReceiver)
+        ? vptPrecomputeFaceSetSigns(hitPos)
+        : vec3(0.0);
+    const float risBaseLocalScale =
+        3.2 * LOCAL_LIGHT_ENERGY_SCALE * localLightIntensity();
+#if VPT_LOCAL_VIS_GUIDE
+    const bool risVisCacheEnabled = !bounceCaller && (vptLightGridBuffer.header.w != 0u);
+    const ivec3 risVisCell4 = ivec3(floor(hitPos * 0.25));
+    const vec3 risVisCellCenter = vec3(risVisCell4) * 4.0 + vec3(2.0);
+    const vec3 risVisHitRel = hitPos - risVisCellCenter;
+    const uint risVisH1Base =
+        uint(risVisCell4.x) * 0x8da6b343u ^
+        uint(risVisCell4.y) * 0xd8163841u ^
+        uint(risVisCell4.z) * 0xcb1ab31fu;
+    const uint risVisH2Base =
+        uint(risVisCell4.x) * 0x45d9f3bu ^
+        uint(risVisCell4.y) * 0x119de1f3u ^
+        uint(risVisCell4.z) * 0x94d049bbu;
+#endif
+#endif
+
     if(useLightGrid || hasDirectory)
     {
         uint gridStrata = useMisTwoStrategy ? max(misGridProposals, 1u) : max(loopCount, 1u);
@@ -5201,6 +5483,23 @@ vec3 evaluateVPTRISDirectLightingSingle(
             }
 
             vec3 emitterCenter = vec3(emitterBlock) + vec3(0.5);
+#if VPT_RIS_S159_OPT
+            float proxyTarget = vptLocalEmitterProxyTargetPrecomp(
+                hitPos,
+                N,
+                viewDir,
+                albedoLuma,
+                specProxyGain,
+                waterColumnReceiver,
+                geometricFaceKnown,
+                geometricFaceRecovered,
+                risFaceSetSigns,
+                risBaseLocalScale,
+                emitterCenter,
+                emission,
+                typeCode
+            );
+#else
             float proxyTarget = vptLocalEmitterProxyTarget(
                 hitPos,
                 N,
@@ -5214,6 +5513,7 @@ vec3 evaluateVPTRISDirectLightingSingle(
                 emission,
                 typeCode
             );
+#endif
             if(proxyTarget <= 0.0) continue;
 
             if(drawFromGrid)
@@ -5492,6 +5792,23 @@ vec3 evaluateVPTRISDirectLightingSingle(
             }
 
             vec3 emitterCenter = vec3(emitterBlock) + vec3(0.5);
+#if VPT_RIS_S159_OPT
+            float proxyTarget = vptLocalEmitterProxyTargetPrecomp(
+                hitPos,
+                N,
+                viewDir,
+                albedoLuma,
+                specProxyGain,
+                waterColumnReceiver,
+                geometricFaceKnown,
+                geometricFaceRecovered,
+                risFaceSetSigns,
+                risBaseLocalScale,
+                emitterCenter,
+                emission,
+                typeCode
+            );
+#else
             float proxyTarget = vptLocalEmitterProxyTarget(
                 hitPos,
                 N,
@@ -5505,15 +5822,29 @@ vec3 evaluateVPTRISDirectLightingSingle(
                 emission,
                 typeCode
             );
+#endif
             if(proxyTarget <= 0.0) continue;
 #endif
 
             float guidedProxy = proxyTarget;
 #if VPT_LOCAL_VIS_GUIDE
+#if VPT_RIS_S159_OPT
+            if(risVisCacheEnabled)
+            {
+                guidedProxy *= vptQueryLocalVisGuidePrecomp(
+                    risVisCellCenter,
+                    risVisHitRel,
+                    risVisH1Base,
+                    risVisH2Base,
+                    emitterBlock
+                );
+            }
+#else
             if(!bounceCaller)
             {
                 guidedProxy *= vptQueryLocalVisGuide(hitPos, emitterBlock);
             }
+#endif
 #endif
             float weight = guidedProxy * invSourcePdf;
             if(weight <= 0.0) continue;
@@ -5543,9 +5874,15 @@ vec3 evaluateVPTRISDirectLightingSingle(
             uint level = (data >> 9u) & 15u;
             uint kind = (data >> 13u) & 31u;
             vec3 center = vec3(block) + 0.5;
+#if VPT_RIS_S159_OPT
+            float proxy = vptLocalEmitterProxyTargetPrecomp(hitPos, N, viewDir, albedoLuma,
+                specProxyGain, waterColumnReceiver, geometricFaceKnown,
+                geometricFaceRecovered, risFaceSetSigns, risBaseLocalScale, center, level, kind);
+#else
             float proxy = vptLocalEmitterProxyTarget(hitPos, N, viewDir, albedoLuma,
                 specProxyGain, waterColumnReceiver, geometricFaceKnown,
                 geometricFaceRecovered, center, level, kind);
+#endif
             if(proxy <= 0.0) continue;
             // Fade each representative before its cell leaves the stencil.
             vec3 d = abs(hitPos - (vec3(cell) * 8.0 + 4.0));
@@ -6126,6 +6463,42 @@ vec3 evaluateDynamicLightRISDirect(
     );
 }
 
+// 2026-12-25 (§147): Dedicated Lambert-only dynamic light contribution (bit-exact with
+// dynamicLightBRDF when f0.x < 0.0) so K2-Water & K1-Glass don't compile 387 lines of dead GGX BRDF.
+vec3 dynamicLightContributionLambert(
+    vec3 hitPos,
+    vec3 N,
+    vec3 albedo,
+    float emissionLevel,
+    uint typeCode,
+    uint packedRgb,
+    vec3 lightPosition
+)
+{
+    vec3 toLight = lightPosition - hitPos;
+    float distanceSquared = dot(toLight, toLight);
+    if(distanceSquared <= 1.0e-6)
+    {
+        return vec3(0.0);
+    }
+    float distanceToLight = sqrt(distanceSquared);
+    if(distanceToLight > vptLocalLightRange(typeCode, emissionLevel))
+    {
+        return vec3(0.0);
+    }
+    float receiverCosine = max(dot(N, toLight / distanceToLight), 0.0);
+    if(receiverCosine <= 0.0)
+    {
+        return vec3(0.0);
+    }
+    float scale = 3.2 * LOCAL_LIGHT_ENERGY_SCALE * localLightIntensity() *
+        dynamicLightIntensity() *
+        localLightProfileBrightness(typeCode, emissionLevel) *
+        vptLocalLightDistanceAttenuation(distanceToLight) *
+        vptLocalLightRangeFade(distanceToLight, typeCode, emissionLevel);
+    return dynamicLightColor(typeCode, packedRgb) * scale * (max(albedo, vec3(0.0)) * (0.92 * receiverCosine));
+}
+
 // 2026-11-27: 100% 确定性、零射线、零数组、零噪点的动态光源直接光照求和，
 // 专供水体反射/透射接收面与半透明玻璃链使用，彻底消除 1-spp RIS 随机颗粒。
 vec3 evaluateDynamicLightDeterministicDirect(
@@ -6147,9 +6520,6 @@ vec3 evaluateDynamicLightDeterministicDirect(
     }
 
     vec3 N = normalize(hitNormal);
-    vec3 dynamicLightCameraPosition =
-        (cam.viewInverse * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
-    vec3 V = normalize(dynamicLightCameraPosition - hitPos);
 
     vec3 sum = vec3(0.0);
     for(uint lightIndex = 0u; lightIndex < lightCount; ++lightIndex)
@@ -6160,14 +6530,10 @@ vec3 evaluateDynamicLightDeterministicDirect(
         {
             continue;
         }
-        sum += dynamicLightContribution(
+        sum += dynamicLightContributionLambert(
             hitPos,
             N,
-            V,
             hitAlbedo,
-            vec3(-1.0),
-            -1.0,
-            1.0,
             emissionLevel,
             light.meta.x,
             light.meta.y,
@@ -6719,19 +7085,17 @@ const float TIME_DRIVEN_MOON_NOON_SCALE = 0.03;
 // compact: sky 20%, direct sunlight 10%, and fog density 1 + 3 * rain^2 at
 // full rain.  Weather is strictly an Overworld effect in this stage.
 const float WEATHER_RF_SKY_BRIGHTNESS = 0.20;
-const float WEATHER_RF_SUN_BRIGHTNESS = 0.10;
+#include "solar_radiance_common.glsl"
 const float WEATHER_RF_DENSITY = 1.0;
 const vec3 WEATHER_THUNDER_COLD_TINT = vec3(0.72, 0.78, 0.86);
 
 float getTimeDrivenSunElevation()
 {
-    const float TWO_PI = 6.28318530718;
 #if END_ORB_ENABLE
     // Select solar lighting even below the island. No lunar fallback in vacuum.
     if(abs(cam.weatherParams.z - 3.0) < 0.25) return 1.0;
 #endif
-    return SOLAR_LATITUDE_COS *
-        sin(fract(cam.historyParams.w) * TWO_PI);
+    return solarElevationOverworld();
 }
 
 // =============================================================================
@@ -6775,9 +7139,7 @@ vec3 getTimeDrivenMoonDirection()
 
 float getOverworldRainStrength()
 {
-    return abs(cam.weatherParams.z - 1.0) < 0.25
-        ? clamp(cam.weatherParams.x, 0.0, 1.0)
-        : 0.0;
+    return solarRainStrength();
 }
 
 float getOverworldThunderStrength()
@@ -6794,7 +7156,7 @@ float getWeatherSkyRadianceFactor()
 
 float getWeatherSunRadianceFactor()
 {
-    return mix(1.0, WEATHER_RF_SUN_BRIGHTNESS, getOverworldRainStrength());
+    return solarWeatherFactor();
 }
 
 vec3 getWeatherSkyTint()
@@ -7337,7 +7699,8 @@ float c3CloudSunTransmittanceUncached(vec3 worldPos, vec3 sunDirection)
         {
             farCover = smoothstep(0.18, 0.85, cmap.r) * (0.65 + 0.35 * cmap.g);
         }
-        const float pathLen = min(cloudThickness / max(sunDirection.y, 0.18), 2400.0);
+        const float remaining = clamp(cloudBottom + cloudThickness - worldPos.y, 0.0, cloudThickness);
+        const float pathLen = min(remaining / max(sunDirection.y, 0.18), 2400.0);
         const float farTrans = exp(-farCover * sigmaT * pathLen * 0.42);
         const float blendW = smoothstep(0.78, 1.0, edgeDist);
         trans = mix(nearTrans, farTrans, blendW);
@@ -7366,13 +7729,26 @@ float moonLightFloorUi()
         : MOON_LIGHT_FLOOR;
 }
 
+// 2026-12-27 Sun/Moon Direct Handover Fix:
+// Align direct radiance scale, color, and direction cleanly at sunElevation == 0.0
+// with a continuous zero-crossing ramp so full-power blood-red sunlight is NEVER
+// aimed along the rising moon during sunElevation in [-0.015, 0.0).
+// Rollback: set RT_SUN_MOON_HANDOVER_FIX 0.
+#ifndef RT_SUN_MOON_HANDOVER_FIX
+#define RT_SUN_MOON_HANDOVER_FIX 1
+#endif
+
 float getClearTimeDrivenSkyLightRadianceScale()
 {
     SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
     float elevation = getTimeDrivenSunElevation();
+#if RT_SUN_MOON_HANDOVER_FIX
+    if(elevation >= 0.0)
+#else
     if(elevation >= -0.015)
+#endif
     {
-        return atmo.sunIrradianceTOA / (SKY_HIL_PI * 3.2);
+        return solarClearScale(atmo.sunIrradianceTOA);
     }
     const float TWO_PI = 6.28318530718;
     float moonLightFraction = clamp(
@@ -7451,7 +7827,25 @@ vec3 getTimeDrivenSkyLightDirection()
 vec3 getTimeDrivenSkyLightColorRaw()
 {
     float elevation = getTimeDrivenSunElevation();
-    float rCam = SKY_HIL_BOTTOM_KM + max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
+    float rCam = solarCameraRadius();
+#if RT_SUN_MOON_HANDOVER_FIX
+    if(elevation < 0.0)
+    {
+        float moonElev = getTimeDrivenMoonElevation();
+        float moonHandover = 1.0 - smoothstep(-0.025, 0.0, elevation);
+        vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceTex, rCam, max(moonElev, 0.08)) *
+            smoothstep(0.0, 0.05, moonElev) *
+            mix(vec3(1.00, 0.92, 0.82), vec3(1.0), smoothstep(0.02, 0.16, moonElev));
+        vec3 purkinje = mix(
+            vec3(0.76, 0.84, 1.00),
+            vec3(0.92, 0.95, 1.00),
+            smoothstep(0.0, 0.55, max(moonElev, 0.0)));
+        return moonT * purkinje * moonHandover;
+    }
+
+    return solarDiskTransmittance(skyTransmittanceTex, rCam, elevation) *
+        smoothstep(0.0, 0.016, elevation);
+#else
     if(elevation < -0.015)
     {
         float moonElev = getTimeDrivenMoonElevation();
@@ -7464,9 +7858,8 @@ vec3 getTimeDrivenSkyLightColorRaw()
         return moonT * purkinje;
     }
 
-    vec3 sunT = skyHilTransmittanceToSun(skyTransmittanceTex, rCam, elevation) *
-        smoothstep(-0.012, 0.015, elevation);
-    return sunT;
+    return solarDiskTransmittance(skyTransmittanceTex, rCam, elevation);
+#endif
 }
 
 // 2026-10-05 末地月食：直射光的颜色项乘上遮挡因子 —— 太阳被地球完全挡住时整条
@@ -7492,10 +7885,7 @@ vec3 getTimeDrivenSkyLightColor()
     // ⇒ 其余场景逐位不变。
     // 2026-10-10 亮度滑杆：乘 auroraParams.y（用户「极光亮度」，默认 1），
     // 否则把亮度拉到 0 时天空极光灭了、这里的环境补光还留着（不一致）。
-    float auroraNight = smoothstep(0.06, -0.20, getTimeDrivenSunElevation());
-    color += AURORA_LIGHT_COLOR *
-        (0.35 * AURORA_AMBIENT_STRENGTH * clamp(cam.auroraParams.x, 0.0, 1.0) *
-         clamp(cam.auroraParams.y, 0.0, 3.0) * auroraNight);
+    color += solarAuroraFill(getTimeDrivenSunElevation());
 
     return color;
 }
@@ -10149,6 +10539,9 @@ bool tryOpaqueSunVisibilityQuery(
         dir,
         maxDist
     );
+#ifndef ORION_INLINE_VIS_OPAQUE_PROOF
+#define ORION_INLINE_VIS_OPAQUE_PROOF 1
+#endif
     if(!rayQueryProceedEXT(sunVisQuery))
     {
         #ifdef ORION_RT_STAGE_COUNTERS
@@ -10161,6 +10554,33 @@ bool tryOpaqueSunVisibilityQuery(
         return true;
     }
     rayQueryTerminateEXT(sunVisQuery);
+#if ORION_INLINE_VIS_OPAQUE_PROOF && defined(ORION_K2_SUNB_COMPUTE)
+    // 2026-12-24/25 (§136/§137): 仅在纯 Compute 内联快路（需要踢回独立 RT-Fallback 管线时）启用；
+    // 现役直出 .rgen 撞到树叶/玻璃可直接就地 traceRayEXT（0 屏障），不额外增加第 3 条 BVH 遍历。
+    {
+        rayQueryEXT opaqueBlockQ;
+        rayQueryInitializeEXT(
+            opaqueBlockQ,
+            topLevelAS,
+            gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT,
+            g_secondaryCullMask & 0x04u,
+            origin,
+            SUN_SHADOW_RAY_TMIN,
+            dir,
+            maxDist
+        );
+        while(rayQueryProceedEXT(opaqueBlockQ)) {}
+        if(rayQueryGetIntersectionTypeEXT(opaqueBlockQ, true) !=
+           gl_RayQueryCommittedIntersectionNoneEXT)
+        {
+            #ifdef ORION_RT_STAGE_COUNTERS
+            rtCntRayIssued();
+            #endif
+            outHitDist = rayQueryGetIntersectionTEXT(opaqueBlockQ, true);
+            return true;
+        }
+    }
+#endif
     outHitDist = 1.0;
     return false;
 }
@@ -10183,9 +10603,7 @@ const float PI = 3.14159265358979323846;
 #if !defined(ORION_K2_DIRECT_SUN_STAGE_B)
 #include "rgen_local_lights.glsl"
 #endif
-#if !defined(ORION_K2I_COMPOSE_COMPUTE)
 #include "rgen_far_voxel_rt.glsl"
-#endif
 #if !defined(ORION_K2I_COMPOSE_COMPUTE) && !defined(ORION_K1_DEFER_GLASS) && !defined(ORION_K2_LOC_NEE_ONLY) && !defined(ORION_K2_LOC_GLOSSY_ONLY) && !defined(ORION_K2_INDIRECT_TRACE_ONLY) && !defined(ORION_K1_GLASS_ONLY) && !SHARC_UPDATE
 #include "rgen_water_caustic_pattern.glsl"
 #endif

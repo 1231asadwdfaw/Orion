@@ -4,6 +4,9 @@
 // Distances in blocks. All coefficients are artistic, not measured materials.
 #ifndef ORION_LOCAL_SSS_GLSL
 #define ORION_LOCAL_SSS_GLSL
+#ifndef ORION_SSS_S163_OPT
+#define ORION_SSS_S163_OPT 1
+#endif
 float sssPhase(float c)
 {
     // Two HG lobes, normalized to a unit spherical mean before limiting.
@@ -147,6 +150,11 @@ vec3 sssSunEval(vec3 hitPos,vec3 shadingN,vec3 geomN,vec3 eyeDir,vec3 sunDir,
                 float wet,float dist,vec3 sunTransmission,vec3 sunRadiance,vec3 ambientRadiance,bool trueSss)
 {
     if(metallic>=0.5 || dot(geomN,geomN)<0.5) return vec3(0);
+#if ORION_SSS_S163_OPT
+    const bool sssCanSun = (sunDir.y>0.02) && (any(greaterThan(sunTransmission,vec3(0))) || dist<40.0);
+    const bool sssCanAmb = trueSss && (dist<40.0);
+    if(!sssCanSun && !sssCanAmb) return vec3(0);
+#endif
     vec3 gn=normalize(geomN);
     float skinW=sssSkinWeight(glassAlpha,parallaxTravel);
     uint word=(skinW>0.01)?0u:vliReadSourceVoxel(ivec3(floor(hitPos-gn*0.004)));
@@ -166,6 +174,10 @@ vec3 sssSunEval(vec3 hitPos,vec3 shadingN,vec3 geomN,vec3 eyeDir,vec3 sunDir,
     {
         vec3 sssL=normalize(sunDir);
         float rawNoL=dot(shadingN,sssL);
+#if ORION_SSS_S163_OPT
+        bool sunRadValid = false;
+        vec3 effSunRad = vec3(0.0);
+#endif
         // 1) Smooth wrapped diffusion bridging lit face -> shadow terminator
         if(any(greaterThan(sunTransmission,vec3(0))))
         {
@@ -174,7 +186,16 @@ vec3 sssSunEval(vec3 hitPos,vec3 shadingN,vec3 geomN,vec3 eyeDir,vec3 sunDir,
             float wrapGain=max(wrapNoL-max(rawNoL,0.0),0.0);
             float sssViewFwd=pow(clamp(dot(eyeDir,sssL),0.0,1.0),3.0);
             float backLift=(1.0-smoothstep(-0.55,0.35,rawNoL))*sssViewFwd*strength*0.24;
+#if ORION_SSS_S163_OPT
+            effSunRad = getTimeDrivenSkyLightColor() *
+                3.2 *
+                getTimeDrivenSkyLightRadianceScale() *
+                c3CloudSunTransmittance(hitPos + sssL * 0.001, sssL);
+            sunRadValid = true;
+            result+=effSunRad*sunTransmission*tint*((wrapGain*0.72+backLift)*(1.0-metallic)*seam);
+#else
             result+=sunRadiance*sunTransmission*tint*((wrapGain*0.72+backLift)*(1.0-metallic)*seam);
+#endif
         }
         // 2) True backlit thickness transmission (works even on self-shadowed back faces)
         float distFade=sssDistanceWeight(dist);
@@ -213,7 +234,19 @@ vec3 sssSunEval(vec3 hitPos,vec3 shadingN,vec3 geomN,vec3 eyeDir,vec3 sunDir,
                         float phase=min(1.35,0.45+0.55*sssPhase(dot(eyeDir,sssL)));
                         vec3 filterColor=mix(vec3(1),sunTransmission,
                             smoothstep(0.0,0.10,max(sunTransmission.r,max(sunTransmission.g,sunTransmission.b))));
+#if ORION_SSS_S163_OPT
+                        if(!sunRadValid)
+                        {
+                            effSunRad = getTimeDrivenSkyLightColor() *
+                                3.2 *
+                                getTimeDrivenSkyLightRadianceScale() *
+                                c3CloudSunTransmittance(hitPos + sssL * 0.001, sssL);
+                            sunRadValid = true;
+                        }
+                        result+=effSunRad*filterColor*tint*response*(0.48*strength*distFade*backAng*phase*seam*(1.0-metallic));
+#else
                         result+=sunRadiance*filterColor*tint*response*(0.48*strength*distFade*backAng*phase*seam*(1.0-metallic));
+#endif
                     }
                 }
             }
@@ -223,7 +256,11 @@ vec3 sssSunEval(vec3 hitPos,vec3 shadingN,vec3 geomN,vec3 eyeDir,vec3 sunDir,
     if(trueSss && dist<40.0)
     {
         float ambFade=sssDistanceWeight(dist);
+#if ORION_SSS_S163_OPT
+        result+=getSurfaceAmbientRadiance()*tint*(0.15*strength*seam*ambFade*(1.0-metallic));
+#else
         result+=ambientRadiance*tint*(0.15*strength*seam*ambFade*(1.0-metallic));
+#endif
     }
     return result;
 }
@@ -231,6 +268,54 @@ vec3 sssSunEval(vec3 hitPos,vec3 shadingN,vec3 geomN,vec3 eyeDir,vec3 sunDir,
 
 #if defined(ORION_K2_DIRECT_LOCAL_STAGE) && !defined(ORION_K2_LOC_GLOSSY_ONLY)
 struct SssLamp { vec3 p; vec3 power; float score; bool moving; };
+#if ORION_SSS_S163_OPT
+SssLamp sssPickLampPreloaded(vec3 p,vec3 n,uint base,uint count,uint dyn,out SssLamp second)
+{
+    SssLamp best=SssLamp(vec3(0),vec3(0),0.0,false);
+    second=best;
+    for(uint k=0u;k<count+dyn;++k)
+    {
+        vec3 pos,tint;
+        float level;
+        uint kind;
+        bool moving=k>=count;
+        if(moving)
+        {
+            DynamicLightRecord rec=dynamicLights.lights[k-count];
+            pos=rec.worldPosEmission.xyz;
+            level=rec.worldPosEmission.w;
+            kind=rec.meta.x;
+            tint=dynamicLightColor(kind,rec.meta.y)*dynamicLightIntensity();
+        }
+        else
+        {
+            uvec4 item=vptLightGridBuffer.slots[base+k];
+            kind=(item.y>>16u)&31u;
+            level=float((item.y>>21u)&15u);
+            pos=vec3(ivec3(int(item.x),int(item.y&65535u)-32768,int(item.z)))+0.5;
+            tint=vliDecodeEmitterColor(kind);
+        }
+        vec3 delta=pos-p;
+        float dist2=dot(delta,delta);
+        if(dist2>=256.0 || dist2<0.0004) continue;
+        float d=sqrt(dist2);
+        float ndl=dot(n,delta/d);
+        if(ndl>=0.35 || level<=0.0 || d>=vptLocalLightRange(kind,level)) continue;
+        vec3 power=tint*(3.2*LOCAL_LIGHT_ENERGY_SCALE*localLightIntensity()*
+            localLightProfileBrightness(kind,level)*vptLocalLightDistanceAttenuation(d)*
+            vptLocalLightRangeFade(d,kind,level)*sssLampFade(d));
+        float score=dot(power,vec3(0.25,0.6,0.15))*(1.0-smoothstep(-0.35,0.35,ndl));
+        if(score>best.score)
+        {
+            second=best;
+            best=SssLamp(pos,power,score,moving);
+        }
+        else if(score>second.score) second=SssLamp(pos,power,score,moving);
+    }
+    return best;
+}
+#endif
+
 SssLamp sssPickLamp(vec3 p,vec3 n,out SssLamp second)
 {
     SssLamp best=SssLamp(vec3(0),vec3(0),0.0,false);
@@ -347,6 +432,21 @@ vec3 sssLocal(vec3 direct,vec3 p,vec3 n,vec3 eyeDir,vec3 color,float lab,
               bool leaf,float skinW,float wet,float dist)
 {
     if(dist>=40.0 || dot(n,n)<0.5) return direct;
+#if ORION_SSS_S163_OPT
+    uint lgBase=0u, lgCount=0u;
+#if VPT_LOCAL_LIGHT_GRID
+    ivec3 lgCell=ivec3(floor(p*0.25))-ivec3(vptLightGridBuffer.header.xyz);
+    if(vptLightGridBuffer.header.w!=0u && all(greaterThanEqual(lgCell,ivec3(0))) &&
+       all(lessThan(lgCell,ivec3(40,20,40))))
+    {
+        uint lgIdx=uint(lgCell.y*1600+lgCell.z*40+lgCell.x);
+        lgBase=lgIdx*32u;
+        lgCount=min(4u,vptLightGridBuffer.cellMeta[lgIdx].x);
+    }
+#endif
+    uint lgDyn=min(dynamicLights.header.x,2u);
+    if(lab<=0.02 && (lgCount+lgDyn)==0u) return direct;
+#endif
     n=normalize(n);
     uint word=(skinW>0.01 || leaf)?0u:vliReadSourceVoxel(ivec3(floor(p-n*0.004)));
     uint id=(skinW>0.01)?9u:(leaf?8u:sssClass(word));
@@ -359,10 +459,17 @@ vec3 sssLocal(vec3 direct,vec3 p,vec3 n,vec3 eyeDir,vec3 color,float lab,
         float gain=0.16*sssStrength(10u,0.0,lab)*sssDistanceWeight(dist);
         return direct + direct*sssChromaTint(10u,color)*gain;
     }
+#if ORION_SSS_S163_OPT
+    if((lgCount+lgDyn)==0u) return direct;
+#endif
     bool solid=(word&3u)==1u && id!=8u && id!=9u;
     if(solid) n=vptDominantBlockFaceNormal(n);
     SssLamp second;
+#if ORION_SSS_S163_OPT
+    SssLamp first=sssPickLampPreloaded(p,n,lgBase,lgCount,lgDyn,second);
+#else
     SssLamp first=sssPickLamp(p,n,second);
+#endif
     if(first.score<=1e-6) return direct;
     vec3 invMfp=sssDensity(p)/(sssLength(id)*mix(1.0,1.18,wet));
     vec3 scatter=sssLampResponse(first,p,n,eyeDir,id,solid,invMfp,dist);

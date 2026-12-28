@@ -306,7 +306,7 @@ layout(binding = 4, set = 0) uniform sampler2D normalAtlas;
 // 全部槽，否则新槽位上的实体几何会被当成"全不透明"。
 // 2026-10-13：32 → 64。三处（本文件、rt_test.rchit、VulkanCore.cpp 的
 // ENTITY_RT_TEXTURE_SLOT_COUNT / 描述符池）必须同步，下面的 switch 也要补满。
-layout(binding = 36, set = 0) uniform sampler2D entityAtlases[128];
+layout(binding = 36, set = 0) uniform sampler2D entityAtlases[512];
 #if !ORION_SECONDARY_RAHIT
 layout(binding = 37, set = 0) uniform sampler2D particleAtlases[3];
 layout(binding = 40, set = 0) uniform sampler2D rainStreakAtlas;
@@ -319,7 +319,7 @@ layout(binding = 40, set = 0) uniform sampler2D rainStreakAtlas;
 vec4 sampleEntityAlphaAtlas(uint textureSlot, vec2 uv)
 {
 #if ORION_ATLAS_DYNAMIC_INDEX
-    if(textureSlot == 0u || textureSlot > 128u)
+    if(textureSlot == 0u || textureSlot > 512u)
     {
         return vec4(1.0);
     }
@@ -1552,6 +1552,8 @@ if(
                 float(GI_GLASS_VISIBILITY_MAX_FACES)
         )
         {
+            // Accepted glass visibility termination (attenuation or face budget).
+            if(payload.pomSelfShadow == 2.0) payload.pomSelfShadow = 4.0;
             return;
         }
 #endif
@@ -1560,4 +1562,9 @@ if(
         ignoreIntersectionEXT;
         return;
     }
+    // Solar visibility sets 2 on entry. Only mark an accepted alpha-tested
+    // hit, never an ignored candidate. No change to intersection decisions.
+    if(glassVisibilityOnly && payload.pomSelfShadow == 2.0 &&
+       !uncutoutEntity && !glassFullCoverage)
+        payload.pomSelfShadow = 3.0;
 }

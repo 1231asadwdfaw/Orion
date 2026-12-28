@@ -305,6 +305,27 @@ vec3 getTimeDrivenSunDirection3D()
     );
 }
 
+#ifndef MEGA_COMPACT_NIGHT_MOON_CULL_S166_OPT
+#define MEGA_COMPACT_NIGHT_MOON_CULL_S166_OPT 1
+#endif
+#if MEGA_COMPACT_NIGHT_MOON_CULL_S166_OPT
+vec3 getTimeDrivenMoonDirection3D()
+{
+    if(abs(cam.weatherParams.z - 3.0) < 0.25)
+    {
+        return vec3(0.0, 1.0, 0.0);
+    }
+    const float TWO_PI = 6.28318530718;
+    const float moonAngle = fract(
+        fract(cam.historyParams.w) + cam.sssParams.z + 0.5) * TWO_PI;
+    return normalize(vec3(
+        cos(moonAngle),
+        SOLAR_LATITUDE_COS * sin(moonAngle),
+        SOLAR_LATITUDE_SIN * sin(moonAngle)
+    ));
+}
+#endif
+
 bool computeRtLodDiffuseGi(ivec2 pixelCoord, float primaryHitDistance, out float outWeight)
 {
     const uint perfStage = cam.perfAblationStage.x;
@@ -642,7 +663,15 @@ bool isConservativeSunUmbraMega(
 
     const float solarSlope = tan(radians(0.5 * clamp(cam.skyParams0.z, 0.10, 2.0)));
     const float tMin = 2.0;
-    const float tMax = 48.0;
+    // 2026-12-25 (§143): 城景高楼本影常落在 48-96m；4x4x4 空子块跳步 + 既有 rPlane<=0.85
+    // 太阳盘全覆盖整数证明保持 100% 严格保守，且穿出 Y>320 世界顶自动早退。
+    const float tMax = (safeSun.y > 0.001)
+        ? min(96.0, max((cam.cloudDensityRandParams.w - origin.y) / safeSun.y, 0.0))
+        : 96.0;
+    if(tMax <= tMin)
+    {
+        return false;
+    }
 
     const ivec3 stepDir = ivec3(
         safeSun.x >= 0.0 ? 1 : -1,
@@ -672,9 +701,9 @@ bool isConservativeSunUmbraMega(
     uint coarseHi = 0u;
     int faceAxis = -1;
 
-    for(int step = 0; step < 32; ++step)
+    for(int step = 0; step < 48; ++step)
     {
-        if(tCur > tMax)
+        if(tCur > tMax || (safeSun.y > 0.0 && cell.y >= 321))
         {
             return false;
         }
@@ -1151,7 +1180,14 @@ void main()
                         const vec2 thCenterXZ = vec2(0.0);
 #endif
                         const vec3 sunDir = getTimeDrivenSunDirection3D();
+#if MEGA_COMPACT_NIGHT_MOON_CULL_S166_OPT
+                        const vec3 skyLightDir = (sunDir.y >= 0.0) ? sunDir : getTimeDrivenMoonDirection3D();
+                        const vec3 directCelestialDir = skyLightDir;
+                        const bool skyLightCullSafe =
+                            (sunDir.y > 0.04) || (sunDir.y < -0.04 && skyLightDir.y > 0.04);
+#else
                         const vec3 directCelestialDir = (sunDir.y > 0.01) ? sunDir : -sunDir;
+#endif
                         if(abs(cam.weatherParams.z - 1.0) < 0.25 &&
                            directCelestialDir.y > 0.01 &&
                            dot(hitNormal, directCelestialDir) > -0.02)
@@ -1366,6 +1402,21 @@ void main()
                         // now masks all solar terms, including independent sky fill.
                         const bool skipSparseSun = mode1 == 2u && !maskBitActive &&
                             cam.sparseParams.y > 0.0 && cam.sparseParams.y < 100.0;
+#if MEGA_COMPACT_NIGHT_MOON_CULL_S166_OPT
+                        const bool skipBackfaceSun =
+                           !isGlassHandoff &&
+                           mode3 != 0u &&
+                           hitClass == 0u &&
+                           abs(cam.weatherParams.z - 1.0) < 0.25 &&
+                           skyLightCullSafe &&
+                           !rainCanReach &&
+                           !realWetPossible &&
+                           cam.waterSimState.w == 0u &&
+                           primaryHitDistance < 160.0 * tierScale &&
+                           (mr.a.y & ((1u << 16u) | (1u << 18u) | (1u << 20u))) == 0u &&
+                           !(((mr.a.y & (1u << 23u)) != 0u) && (((mr.a.y >> 24u) & 0xFFu) >= 65u)) &&
+                           dot(hitNormal, skyLightDir) <= -0.02;
+#else
                         const bool skipBackfaceSun =
                            !isGlassHandoff &&
                            mode3 != 0u &&
@@ -1379,6 +1430,7 @@ void main()
                            (mr.a.y & ((1u << 16u) | (1u << 18u) | (1u << 20u))) == 0u &&
                            !(((mr.a.y & (1u << 23u)) != 0u) && (((mr.a.y >> 24u) & 0xFFu) >= 65u)) &&
                            dot(hitNormal, sunDir) <= -0.02;
+#endif
                         if(skipSparseSun && !rainCanReach)
                             active1 = false;
                         if(active1 && skipBackfaceSun)
@@ -1393,7 +1445,11 @@ void main()
                                     primaryHitDistance >= 40.0 ||
                                     f0MetalCode >= 230 ||
                                     (mr.a.y & ((1u << 16u) | (1u << 20u) | (1u << 13u))) != 0u ||
+#if MEGA_COMPACT_NIGHT_MOON_CULL_S166_OPT
+                                    (skyLightDir.y <= 0.02 && cam.sssParams.x <= 0.5))
+#else
                                     (sunDir.y <= 0.02 && cam.sssParams.x <= 0.5))
+#endif
                             {
                                 canCullSunB = true;
                             }
@@ -1431,7 +1487,7 @@ void main()
                                     imageStore(k2DirectImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
                                 }
                                 imageStore(nrdDiffuseColorImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
-                                imageStore(nrdSpecularColorImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
+                                imageStore(nrdSpecularColorImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1064.0)); // LOD solar audit: compact cull
                             }
                         }
 #if MEGA_COMPACT_SUNB_UMBRA_CULL_OPT
@@ -1440,14 +1496,22 @@ void main()
                                 mode3 != 0u &&
                                 hitClass == 0u &&
                                 abs(cam.weatherParams.z - 1.0) < 0.25 &&
+#if MEGA_COMPACT_NIGHT_MOON_CULL_S166_OPT
+                                skyLightCullSafe &&
+#else
                                 sunDir.y > 0.04 &&
-                                rainStrength <= 0.01 &&
-                                !wetPossible &&
+#endif
+                                !rainCanReach &&
+                                !realWetPossible &&
                                 cam.waterSimState.w == 0u &&
                                 primaryHitDistance < 160.0 * tierScale &&
                                 (mr.a.y & ((1u << 16u) | (1u << 18u) | (1u << 20u) | (1u << 13u))) == 0u &&
                                 !(((mr.a.y & (1u << 23u)) != 0u) && (((mr.a.y >> 24u) & 0xFFu) >= 65u)) &&
+#if MEGA_COMPACT_NIGHT_MOON_CULL_S166_OPT
+                                dot(hitNormal, skyLightDir) > -0.02)
+#else
                                 dot(hitNormal, sunDir) > -0.02)
+#endif
                         {
                             const uint rawAlphaByteU = (mr.b.w >> 16u) & 0xFFu;
                             const bool skinPossibleU = (rawAlphaByteU > 152u && rawAlphaByteU < 236u);
@@ -1467,7 +1531,11 @@ void main()
                                 umbraExactHitPos = cam.viewInverse[3].xyz + rayDirWorldu * primaryHitDistance;
                                 umbraRayDir = rayDirWorldu;
                                 umbraHitNormal = hitNormal;
+#if MEGA_COMPACT_NIGHT_MOON_CULL_S166_OPT
+                                umbraSunDir = skyLightDir;
+#else
                                 umbraSunDir = sunDir;
+#endif
                                 umbraNeedSssCheck = (primaryHitDistance < 40.0) && (f0MetalCode < 230);
                                 umbraEligible = true;
                             }
@@ -1639,7 +1707,7 @@ void main()
                 imageStore(k2DirectImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
             }
             imageStore(nrdDiffuseColorImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
-            imageStore(nrdSpecularColorImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(nrdSpecularColorImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1065.0)); // LOD solar audit: compact cull
         }
     }
 #endif

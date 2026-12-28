@@ -277,7 +277,13 @@ void recordHillaireLutBakeInternal(VkCommandBuffer cmd, bool initialUndefined)
         0u, 0u, nullptr, 0u, nullptr, 2u, toSample);
 }
 
-void recordAerialLutInternal(VkCommandBuffer cmd)
+// 2026-12-25 (§148): Overlap sky_aerial_lut.comp (4x4 WGs = 64 WGs) with K1-Primary
+// (which never reads skyAerialPerspectiveTex), folding its post-barrier into k1GlassBarrier.
+// Rollback: set kAERIAL_LUT_K1_OVERLAP_OPT = false.
+static constexpr bool kAERIAL_LUT_K1_OVERLAP_OPT = true;
+bool g_skyAerialPostBarrierPending = false;
+
+void recordAerialLutInternal(VkCommandBuffer cmd, bool deferPostBarrier = false)
 {
     if(g_skyAerialPipeline == VK_NULL_HANDLE || g_skyAerialImage == VK_NULL_HANDLE)
     {
@@ -305,8 +311,15 @@ void recordAerialLutInternal(VkCommandBuffer cmd)
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_skyAerialPipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
         g_skyAerialPipelineLayout, 0u, 1u, &g_skyAerialSet, 0u, nullptr);
-    vkCmdDispatch(cmd, (HIL_AERIAL_W + 7u) / 8u, (HIL_AERIAL_H + 7u) / 8u, 1u);
+    vkCmdDispatch(cmd, (HIL_AERIAL_W + 3u) / 4u, (HIL_AERIAL_H + 3u) / 4u, 1u);
 
+    if(deferPostBarrier && kAERIAL_LUT_K1_OVERLAP_OPT)
+    {
+        g_skyAerialPostBarrierPending = true;
+        return;
+    }
+
+    g_skyAerialPostBarrierPending = false;
     VkImageMemoryBarrier toRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     toRead.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
     toRead.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -939,7 +952,7 @@ void createSkyAtmospherePipeline()
     RTLog("[SKY] atmosphere SkyView pipeline created");
 }
 
-void recordSkyAtmosphere(VkCommandBuffer cmd)
+void recordSkyAtmosphere(VkCommandBuffer cmd, bool deferAerialPostBarrier)
 {
     if(cmd == VK_NULL_HANDLE || g_skyAtmospherePipeline == VK_NULL_HANDLE)
     {
@@ -1048,7 +1061,40 @@ void recordSkyAtmosphere(VkCommandBuffer cmd)
     }
 
     // Aerial Perspective 3D LUT depends on camera orientation/position every frame
-    recordAerialLutInternal(cmd);
+    recordAerialLutInternal(cmd, deferAerialPostBarrier);
+}
+
+bool consumeDeferredAerialLutBarrier()
+{
+    const bool pending = g_skyAerialPostBarrierPending;
+    g_skyAerialPostBarrierPending = false;
+    return pending;
+}
+
+void flushDeferredAerialLutBarrier(VkCommandBuffer cmd)
+{
+    if(!g_skyAerialPostBarrierPending)
+    {
+        return;
+    }
+    g_skyAerialPostBarrierPending = false;
+    if(cmd == VK_NULL_HANDLE || g_skyAerialImage == VK_NULL_HANDLE)
+    {
+        return;
+    }
+    VkImageMemoryBarrier toRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toRead.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    toRead.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    toRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toRead.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    toRead.image = g_skyAerialImage;
+    toRead.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
+    vkCmdPipelineBarrier(cmd,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0u, 0u, nullptr, 0u, nullptr, 1u, &toRead);
 }
 
 // End-only display-resolution pass. The original miss path remains

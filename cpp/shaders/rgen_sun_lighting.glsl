@@ -92,6 +92,17 @@ vec3 evaluateDirectSunLightingInMedium(
         return vec3(0.0);
     }
 
+    // 2026-12-25 (§141): 零辐射度/POM 全自遮挡在打太阳阴影射线前直接早退（100% 数学无损）。
+    const float clampedPomShadow = clamp(pomSelfShadow, 0.0, 1.0);
+    const vec3 baseSunRadiance =
+        getTimeDrivenSkyLightColor() *
+        (3.2 * getTimeDrivenSkyLightRadianceScale() * clampedPomShadow);
+    if(!g_captureDirectSunTrans &&
+       max(baseSunRadiance.r, max(baseSunRadiance.g, baseSunRadiance.b)) <= 1.0e-5)
+    {
+        return vec3(0.0);
+    }
+
     vec3 shadowL = L;
 #if !SUN_SHADOW_HARD && WATER_TRANSMITTED_SOFT_SHADOW && !defined(ORION_K2I_COMPOSE_COMPUTE)
     if(g_useSoftSunDiskShadow && L.y > 0.01)
@@ -141,16 +152,9 @@ vec3 evaluateDirectSunLightingInMedium(
     }
 
     vec3 sunLightColor =
-        getTimeDrivenSkyLightColor() *
-        3.2 *
-        getTimeDrivenSkyLightRadianceScale() *
+        baseSunRadiance *
         sunTransmittance *
-        c3CloudSunTransmittance(sunRayOrigin, L) *
-        clamp(
-            pomSelfShadow,
-            0.0,
-            1.0
-        );
+        c3CloudSunTransmittance(sunRayOrigin, L);
 
 
     int f0MetalCode =
@@ -289,6 +293,17 @@ vec3 evaluateDirectSunLightingDiffuseInMedium(
         return vec3(0.0);
     }
 
+    // 2026-12-25 (§141): 零辐射度/零反照率/POM 全自遮挡在打阴影射线前直接早退（100% 数学无损）。
+    const float clampedPomShadow = clamp(pomSelfShadow, 0.0, 1.0);
+    const vec3 baseSunRadiance =
+        getTimeDrivenSkyLightColor() *
+        (3.2 * getTimeDrivenSkyLightRadianceScale() * clampedPomShadow);
+    if(max(baseSunRadiance.r, max(baseSunRadiance.g, baseSunRadiance.b)) <= 1.0e-5 ||
+       max(hitAlbedo.r, max(hitAlbedo.g, hitAlbedo.b)) <= 1.0e-5)
+    {
+        return vec3(0.0);
+    }
+
     const vec3 sunRayOrigin =
         hitPos +
         N * SUN_RAY_NORMAL_BIAS +
@@ -308,16 +323,9 @@ vec3 evaluateDirectSunLightingDiffuseInMedium(
     }
 
     vec3 sunLightColor =
-        getTimeDrivenSkyLightColor() *
-        3.2 *
-        getTimeDrivenSkyLightRadianceScale() *
+        baseSunRadiance *
         sunTransmittance *
-        c3CloudSunTransmittance(sunRayOrigin, L) *
-        clamp(
-            pomSelfShadow,
-            0.0,
-            1.0
-        );
+        c3CloudSunTransmittance(sunRayOrigin, L);
 
     int f0MetalCode =
         decodeF0MetalCode(

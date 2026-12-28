@@ -3,6 +3,8 @@
 package com.example.client.gui;
 
 import com.example.vulkan.NativeVulkan;
+import com.example.client.ClientWeather;
+import com.example.client.config.SkyPreset;
 
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.input.KeyEvent;
@@ -115,6 +117,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                         @Override
                         protected void applyValue() {
+                                RTXSettingsScreen.this.runSliderApply(() -> {
                                 final float value = this.snapped();
 
                                 this.value = (value - min) / (max - min);
@@ -122,6 +125,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 RTXSettingsScreen.this.pendingUeCloud[index] = value;
 
                                 this.updateMessage();
+                                });
                         }
                 };
         }
@@ -416,14 +420,26 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
         private int pendingCloudResFloorPercent;
         private float pendingCloudFarBandSplitDistance;
+        private float pendingYunjingBand = RTXSettingsConfig.getYunjingFarBandDistance();
         private float pendingCloudFogCoupling;
         private float pendingFogNeuralMsStrength;
         private float pendingCloudVirgaStrength;
         private float pendingCloudAlpenglowContrast;
         private float pendingCloudDriftSpeedMul;
+        private boolean pendingCirrusEnabled;
+        private float pendingCirrusAltitude;
+        private float pendingCirrusCoverageBias;
+        private float pendingCirrusDensity;
+        private float pendingCirrusScale;
+        private float pendingCirrusStretch;
+        private float pendingCirrusSpeed;
+        private float pendingCirrusBrightness;
+        private float[] pendingYunjing = RTXSettingsConfig.getYunjing();
+        private float[] lastYunjing = RTXSettingsConfig.yunjingPreset(4);
         private int pendingCloudMorphMode;
         private int pendingDynamicSkyCloudMode;
-        private int pendingUdwWeatherPreset;
+        private int pendingSkyWeatherPreset;
+        private int pendingSkyWeatherMinutes;
         private float pendingUdwTransitionSeconds;
         private float pendingCloudAnvilStrength;
         private float pendingCloudWaveDeckStrength;
@@ -466,6 +482,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         // 2026-12-10 P1：原「收起/展开」组改为独立入口页。
         private static final int PAGE_ADV_UPSCALER = 20;
         private static final int PAGE_ADV_SKY = 21;
+        private static final int PAGE_CIRRUS = 22;
 
         private static final int PAGE_ADV_CLOUD = 23;
         private static final int PAGE_ADV_FOG = 24;
@@ -720,9 +737,11 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingCloudVirgaStrength = RTXSettingsConfig.getCloudVirgaStrength();
                 this.pendingCloudAlpenglowContrast = RTXSettingsConfig.getCloudAlpenglowContrast();
                 this.pendingCloudDriftSpeedMul = RTXSettingsConfig.getCloudDriftSpeedMul();
+                this.loadCirrusSettings();
                 this.pendingCloudMorphMode = RTXSettingsConfig.getCloudMorphMode();
                 this.pendingDynamicSkyCloudMode = RTXSettingsConfig.getDynamicSkyCloudMode();
-                this.pendingUdwWeatherPreset = RTXSettingsConfig.getUdwWeatherPreset();
+                this.pendingSkyWeatherPreset = RTXSettingsConfig.getSkyWeatherPreset();
+                this.pendingSkyWeatherMinutes = RTXSettingsConfig.getSkyWeatherMinutes();
                 this.pendingUdwTransitionSeconds = RTXSettingsConfig.getUdwTransitionSeconds();
                 this.pendingCloudAnvilStrength = RTXSettingsConfig.getCloudAnvilStrength();
                 this.pendingCloudWaveDeckStrength = RTXSettingsConfig.getCloudWaveDeckStrength();
@@ -744,6 +763,10 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingDirectLightMode = RTXSettingsConfig.getDirectLightMode();
                 this.pendingIndirectMode = RTXSettingsConfig.getIndirectMode();
                 this.pendingSparseRatePercent = RTXSettingsConfig.getSparseRatePercent();
+                this.pendingColorDiagnosticMode = NativeVulkan.isLoaded()
+                                ? NativeVulkan.getColorDiagnosticMode()
+                                : 0;
+                this.refreshCommittedButtonCaches();
         }
 
         @Override
@@ -990,9 +1013,11 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                         @Override
                         protected void applyValue() {
+                                RTXSettingsScreen.this.runSliderApply(() -> {
                                 final int pct = customUpscaleFromSlider(this.value);
                                 this.value = customUpscaleToSlider(pct);
                                 RTXSettingsScreen.this.pendingCustomUpscalePercent = pct;
+                                });
                         }
                 };
 
@@ -1000,19 +1025,23 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.addOptionRow(rrQualityButton);
                 this.addOptionRow(customUpscaleSlider);
 
-                // 2026-12-05：降噪器选择。三档都不会退回原版光栅化：
-                //   DLSS RR = 现状；NRD = 实验（当前无全屏降噪输入，等价未降噪）；
+                // 2026-12-05 / 2026-12-28：降噪器选择。四档都不会退回原版光栅化：
+                //   DLSS RR = 现状；OIDN v3 = 开源跨卡光追时域降噪+超分（vk_oidn）；
+                //   NRD = 实验（当前无全屏降噪输入，等价未降噪）；
                 //   关闭 = 原始 1-spp RT 输出直接上屏（无降噪、无超分）。
                 CycleButton<Integer> denoiserButton = CycleButton.builder(
                                 value -> Component.literal(
                                                 value == RTXSettingsConfig.DENOISER_MODE_DLSS_RR
                                                                 ? "DLSS RR"
-                                                                : (value == RTXSettingsConfig.DENOISER_MODE_NRD
-                                                                                ? "NRD（实验，暂等同未降噪）"
-                                                                                : "关闭（未降噪原始输出）")),
+                                                                : (value == RTXSettingsConfig.DENOISER_MODE_OIDN3
+                                                                                ? "OIDN v3（开源时域降噪/超分）"
+                                                                                : (value == RTXSettingsConfig.DENOISER_MODE_NRD
+                                                                                                ? "NRD（实验，暂等同未降噪）"
+                                                                                                : "关闭（未降噪原始输出）"))),
                                 this.pendingDenoiserMode)
                                 .withValues(
                                                 RTXSettingsConfig.DENOISER_MODE_DLSS_RR,
+                                                RTXSettingsConfig.DENOISER_MODE_OIDN3,
                                                 RTXSettingsConfig.DENOISER_MODE_NRD,
                                                 RTXSettingsConfig.DENOISER_MODE_OFF)
                                 .create(
@@ -1081,7 +1110,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.addOptionRow(CycleButton.builder(
                                 chunks -> Component.literal(chunks + " 区块"),
                                 this.pendingBuiltinLodDistanceChunks)
-                                .withValues(32, 48, 64, 96, 128, 160, 192, 256)
+                                .withValues(32, 48, 64, 96, 128, 160, 192, 256, 320, 384, 448, 512, 640, 768, 896, 1024)
                                 .create(Component.literal("远景 LOD 视距"),
                                                 (button, value) -> this.pendingBuiltinLodDistanceChunks = value));
                 this.addOptionRow(CycleButton.builder(
@@ -1341,6 +1370,64 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 }
         }
 
+        private void addCirrusOptions() {
+                this.section = PAGE_CIRRUS;
+                this.group("高层平面卷云");
+                this.addOptionRow(CycleButton.builder(
+                                enabled -> Component.literal(enabled ? "开" : "关"),
+                                this.pendingCirrusEnabled)
+                                .withValues(false, true)
+                                .create(Component.literal("高层卷云"),
+                                                (button, enabled) -> this.pendingCirrusEnabled = enabled));
+                this.group("高度与云量（至少高出云顶 3200 米）");
+                this.addOptionRow(cloudSlider("最低高度", 5000, 18000, 100,
+                                pendingCirrusAltitude, "%.0f 米", value -> pendingCirrusAltitude = (float) value));
+                this.addOptionRow(cloudSlider("云量偏移", -1, 1, 0.05,
+                                pendingCirrusCoverageBias, "%+.2f", value -> pendingCirrusCoverageBias = (float) value));
+                this.addOptionRow(cloudSlider("卷云密度", 0, 3, 0.05,
+                                pendingCirrusDensity, "%.2f 倍", value -> pendingCirrusDensity = (float) value));
+                this.group("形态与光照");
+                this.addOptionRow(cloudSlider("云片尺度", 0.25, 4, 0.05,
+                                pendingCirrusScale, "%.2f 倍", value -> pendingCirrusScale = (float) value));
+                this.addOptionRow(cloudSlider("沿风拉伸", 0.25, 3, 0.05,
+                                pendingCirrusStretch, "%.2f 倍", value -> pendingCirrusStretch = (float) value));
+                this.addOptionRow(cloudSlider("飘移速度", 0, 3, 0.05,
+                                pendingCirrusSpeed, "%.2f 倍", value -> pendingCirrusSpeed = (float) value));
+                this.addOptionRow(cloudSlider("卷云亮度", 0, 2, 0.05,
+                                pendingCirrusBrightness, "%.2f 倍", value -> pendingCirrusBrightness = (float) value));
+        }
+
+        private void addYunjingOptions() {
+                this.group("体积云模型");
+                this.addOptionRow(CycleButton.builder(
+                                on -> Component.literal(on ? "云境 V17" : "原版动态云"), pendingYunjing[0] != 0)
+                                .withValues(false, true)
+                                .create(Component.literal("模型"), (button, on) -> {
+                                        if (!on) lastYunjing = pendingYunjing;
+                                        pendingYunjing = on ? lastYunjing : RTXSettingsConfig.yunjingPreset(0);
+                                        if (on) pendingCloudEnabled = true;
+                                        scheduleRebuild();
+                                }));
+                if (pendingYunjing[0] == 0) return;
+                this.group("选择云形会载入预设");
+                String[] names = {"原版动态云", "晴天疏积云", "连片层积云", "成群高积云",
+                                  "浓积云", "铁砧积雨云", "波状云街"};
+                this.addOptionRow(CycleButton.builder(
+                                mode -> Component.literal(names[mode]), (int) pendingYunjing[0])
+                                .withValues(1, 2, 3, 4, 5, 6)
+                                .create(Component.literal("云形"), (button, mode) -> {
+                                        pendingYunjing = RTXSettingsConfig.yunjingPreset(mode);
+                                        pendingCloudEnabled = true;
+                                        scheduleRebuild();
+                                }));
+                this.addOptionRow(cloudSlider("大云直径", 1, 10, .05, pendingYunjing[1], "%.2f km", v -> pendingYunjing[1] = (float)v));
+                this.addOptionRow(cloudSlider("大云数量", 0, 300, 1, pendingYunjing[3], "%.0f", v -> pendingYunjing[3] = (float)v));
+                this.addOptionRow(cloudSlider("小云直径", .35, 3, .01, pendingYunjing[2], "%.2f km", v -> pendingYunjing[2] = (float)v));
+                this.addOptionRow(cloudSlider("小云数量", 0, 2500, 1, pendingYunjing[4], "%.0f", v -> pendingYunjing[4] = (float)v));
+                this.addOptionRow(cloudSlider("小云厚度上限", .2, 2, .01, pendingYunjing[6], "%.2f km", v -> pendingYunjing[6] = (float)v));
+                this.addOptionRow(cloudSlider("云团连贯度", 0, 1, .01, pendingYunjing[5], "%.2f", v -> pendingYunjing[5] = (float)v));
+        }
+
         private void addCloudOptions() {
                 this.section = PAGE_CLOUD;
                 this.addOptionRow(CycleButton.builder(
@@ -1353,18 +1440,21 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                                         this.scheduleRebuild();
                                                 }));
                 this.addPageLink(PAGE_ADV_CLOUD);
+                this.addPageLink(PAGE_CIRRUS);
+                if (this.page == PAGE_CIRRUS) {
+                        this.addCirrusOptions();
+                        return;
+                }
                 if (this.pendingDynamicSkyCloudMode == 1) {
 
-                        this.addOptionRow(this.presetCycle("云天气预设",
-                                        new String[] { "经典积云 · 晴朗多云", "晴空疏云 · 清透", "史诗云海 · 高耸积云",
-                                                        "阴云密布 · 浓层云", "暴雨雷云 · 积雨云", "黄昏晚霞 · 火烧云" },
-                                        this::applyDynamicCloudStylePreset, this.dynamicCloudStyleIndex));
+                        this.addSkySelector();
                         this.addOptionRow(CycleButton.builder(
                                         enabled -> Component.literal(enabled ? "开" : "关"),
                                         this.pendingCloudEnabled)
                                         .withValues(false, true)
                                         .create(Component.literal("体积云"),
                                                         (button, enabled) -> this.pendingCloudEnabled = enabled));
+                        this.addYunjingOptions();
                         this.addOptionRow(cloudSlider("云量", 0.05, 0.85, 0.01,
                                         pendingCloudCoverage, "%.2f", value -> pendingCloudCoverage = (float) value));
                         this.addOptionRow(cloudSlider("云层密度", 0.10, 12.00, 0.05,
@@ -1417,7 +1507,10 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.group("高度与厚度");
                         this.addOptionRow(cloudSlider("云底高度", 100.0, 8000.0, 50.0,
                                         pendingCloudBottom, "%.0f", value -> pendingCloudBottom = (float) value));
-                        this.addOptionRow(cloudSlider("云层厚度", 300.0, 12000.0, 50.0,
+                        if (pendingYunjing[0] != 0)
+                                this.addOptionRow(cloudSlider("云境云层厚度", 300, 12000, 10,
+                                                pendingYunjing[7], "%.0f 米", v -> pendingYunjing[7] = (float)v));
+                        else this.addOptionRow(cloudSlider("云层厚度", 300.0, 12000.0, 50.0,
                                         pendingCloudThickness, "%.0f", value -> pendingCloudThickness = (float) value));
                         this.addOptionRow(cloudSlider("云层球面曲率", 1.00, 10.00, 0.25,
                                         pendingCloudCurvature, "%.2f 倍", value -> pendingCloudCurvature = (float) value));
@@ -1446,11 +1539,13 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                                 @Override
                                 protected void applyValue() {
-                                        double g2 = Math.round((this.value * 1.60 - 0.80) * 20.0) / 20.0;
-                                        this.value = (g2 + 0.80) / 1.60;
-                                        RTXSettingsScreen.this.pendingCloudPowderEffect = (float) (g2 + 1.0);
-                                        this.updateMessage();
-                                }
+                                RTXSettingsScreen.this.runSliderApply(() -> {
+                                double g2 = Math.round((this.value * 1.60 - 0.80) * 20.0) / 20.0;
+                                this.value = (g2 + 0.80) / 1.60;
+                                RTXSettingsScreen.this.pendingCloudPowderEffect = (float) (g2 + 1.0);
+                                this.updateMessage();
+                                });
+                        }
                         });
                         this.addOptionRow(cloudSlider("前后相函数混合", 0.00, 1.00, 0.05,
                                         pendingCloudSilver, "%.2f",
@@ -1501,7 +1596,11 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.addOptionRow(cloudSliderWithZero("体积云神经超分", 0.00, 1.25, 0.05,
                                         pendingCloudNeuralSrStrength, "%.2f", "关（双三次）",
                                         value -> pendingCloudNeuralSrStrength = (float) value));
-                        this.addOptionRow(cloudSliderWithZero("远云脱离降噪距离", 0, 20000, 250,
+                        if (pendingYunjing[0] != 0)
+                                this.addOptionRow(cloudSliderWithZero("云境远云脱离 RR", 0, 20000, 250,
+                                                pendingYunjingBand, "%.0f 格", "全部进 RR",
+                                                value -> pendingYunjingBand = (float)value));
+                        else this.addOptionRow(cloudSliderWithZero("远云脱离降噪距离", 0, 20000, 250,
                                         pendingCloudFarBandSplitDistance, "%.0f 格", "全部进入降噪",
                                         value -> pendingCloudFarBandSplitDistance = (float) value));
 
@@ -1529,21 +1628,17 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         }
                 } else {
 
-                        this.addOptionRow(this.presetCycle("云风格",
-                                        new String[] { "神经云 · 史诗积云", "晴朗 · 轻积云", "阴沉 · 积雨层云", "日落 · 火烧云", "层积波浪 · 云街",
-                                                        "高空荚状 · 奇观" },
-                                        this::applyCloudStylePreset, this.cloudStyleIndex));
+                        this.addSkySelector();
                         this.addOptionRow(CycleButton.builder(
                                         mode -> Component.literal(switch (mode) {
                                                 case 1 -> "积雨云砧 + 乳状底";
                                                 case 2 -> "波浪层积云 / 云街";
-                                                case 3 -> "高积云 / 荚状波云";
-                                                case 4 -> "四形态同天共存";
-                                                case 5 -> "日落火烧云 (疏积云+高积)";
+                                                case 4 -> "三形态同天共存";
+                                                case 5 -> "日落火烧云 (疏积云)";
                                                 default -> "自然积云 (经典)";
                                         }),
                                         this.pendingCloudMorphMode)
-                                        .withValues(0, 1, 2, 3, 4, 5)
+                                        .withValues(0, 1, 2, 4, 5)
                                         .create(Component.literal("云形态模式"),
                                                         (button, mode) -> this.pendingCloudMorphMode = mode));
                         this.addOptionRow(CycleButton.builder(
@@ -1579,7 +1674,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.group("特殊云型");
                         this.addOptionRow(cloudSlider("积雨云砧顶 / 乳状底", 0.00, 1.50, 0.05,
                                         pendingCloudAnvilStrength, "%.2f", value -> pendingCloudAnvilStrength = (float) value));
-                        this.addOptionRow(cloudSlider("层积波浪 / 荚状带", 0.00, 1.50, 0.05,
+                        this.addOptionRow(cloudSlider("层积波浪", 0.00, 1.50, 0.05,
                                         pendingCloudWaveDeckStrength, "%.2f",
                                         value -> pendingCloudWaveDeckStrength = (float) value));
                         this.addOptionRow(cloudSlider("地形抬升 / 山帽云强度", 0.00, 1.50, 0.05,
@@ -1660,13 +1755,15 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                                 @Override
                                 protected void applyValue() {
-                                        double s = Math.round(this.value * 30.0) / 20.0;
-                                        this.value = s / 1.5;
-                                        RTXSettingsScreen.this.pendingCloudSilverSpread = (float) s;
-                                        RTXSettingsScreen.this.pendingCloudSilver = (float) Math.min(Math.max(0.5 * s, 0.0),
-                                                        1.0);
-                                        this.updateMessage();
-                                }
+                                RTXSettingsScreen.this.runSliderApply(() -> {
+                                double s = Math.round(this.value * 30.0) / 20.0;
+                                this.value = s / 1.5;
+                                RTXSettingsScreen.this.pendingCloudSilverSpread = (float) s;
+                                RTXSettingsScreen.this.pendingCloudSilver = (float) Math.min(Math.max(0.5 * s, 0.0),
+                                1.0);
+                                this.updateMessage();
+                                });
+                        }
                         });
                         this.group("散射与光照");
                         this.addOptionRow(cloudSliderWithZero("逆光银边强度", 0.00, 2.00, 0.05,
@@ -1758,34 +1855,69 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 value -> pendingCloudGapWidth = (float) value));
         }
 
+        private void loadCirrusSettings() {
+                var cirrus = RTXSettingsConfig.getCirrusSettings();
+                this.pendingCirrusEnabled = cirrus.enabled();
+                this.pendingCirrusAltitude = cirrus.altitude();
+                this.pendingCirrusCoverageBias = cirrus.coverageBias();
+                this.pendingCirrusDensity = cirrus.density();
+                this.pendingCirrusScale = cirrus.scale();
+                this.pendingCirrusStretch = cirrus.stretch();
+                this.pendingCirrusSpeed = cirrus.speed();
+                this.pendingCirrusBrightness = cirrus.brightness();
+        }
+
+        private void addSkySelector() {
+                String[] names = new String[SkyPreset.count() + 1];
+                String active = ClientWeather.activeName();
+                names[0] = active.isEmpty() || pendingSkyWeatherPreset != 0
+                                ? "自动随机" : "自动随机 · " + active;
+                for (int id = 1; id < names.length; id++) names[id] = SkyPreset.get(id).name();
+                this.addOptionRow(this.presetCycle("天气预设", names, this::selectSky, pendingSkyWeatherPreset));
+        }
+
+        private void selectSky(int mode) {
+                // 天气预设同属按钮切换类：只暂存选择，底部「确认」后再切换天气并下发。
+                this.pendingSkyWeatherPreset = mode;
+                this.scheduleRebuild();
+        }
+
+        private void applySelectedSkyPresetNow() {
+                ClientWeather.select(this.pendingSkyWeatherPreset);
+                this.loadCloudSettings(RTXSettingsConfig.getCloudSettings());
+                this.loadCirrusSettings();
+                this.loadCloudShape2Settings(RTXSettingsConfig.getCloudShape2Settings());
+                this.loadCloudLight2Settings(RTXSettingsConfig.getCloudLight2Settings());
+                this.loadCloudDetailSettings(RTXSettingsConfig.getCloudDetailSettings());
+                this.loadCloudWeatherStyleSettings(RTXSettingsConfig.getCloudWeatherStyleSettings());
+                this.loadCloudAerialSettings(RTXSettingsConfig.getCloudAerialSettings());
+                var gap = RTXSettingsConfig.getCloudGapSettings();
+                pendingCloudGapEnabled = gap.enabled();
+                pendingCloudGapStrength = gap.strength();
+                pendingCloudGapWidth = gap.width();
+                pendingCloudDensityRandomEnabled = RTXSettingsConfig.isCloudDensityRandomEnabled();
+                pendingCloudDensityRandomMin = RTXSettingsConfig.getCloudDensityRandomMin();
+                pendingCloudMorphMode = RTXSettingsConfig.getCloudMorphMode();
+                pendingCloudAnvilStrength = RTXSettingsConfig.getCloudAnvilStrength();
+                pendingCloudWaveDeckStrength = RTXSettingsConfig.getCloudWaveDeckStrength();
+                pendingCloudType = RTXSettingsConfig.getCloudType();
+                pendingCloudSilver = RTXSettingsConfig.getCloudSilver();
+                pendingCloudErosionScale = RTXSettingsConfig.getCloudErosionScale();
+                pendingCloudWeatherScale = RTXSettingsConfig.getCloudWeatherScale();
+                pendingCloudViewDistance = RTXSettingsConfig.getCloudViewDistance();
+                pendingCloudClusterBreakup = RTXSettingsConfig.getCloudClusterBreakup();
+                pendingCloudCurvature = RTXSettingsConfig.getCloudCurvature();
+        }
+
         private void addWeatherOptions() {
                 this.section = PAGE_FOG;
 
-                this.addOptionRow(CycleButton.builder(
-                                preset -> Component.literal(switch (preset) {
-                                        case 0 -> "跟随世界";
-                                        case 1 -> "晴空";
-                                        case 2 -> "少云";
-                                        case 3 -> "多云";
-                                        case 4 -> "阴天";
-                                        case 5 -> "大雾";
-                                        case 6 -> "小雨";
-                                        case 7 -> "中雨";
-                                        case 8 -> "雷暴雨";
-                                        case 9 -> "小雪";
-                                        case 10 -> "中雪";
-                                        case 11 -> "暴风雪";
-                                        case 12 -> "扬尘";
-                                        case 13 -> "沙尘暴";
-                                        default -> "跟随世界";
-                                }),
-                                this.pendingUdwWeatherPreset)
-                                .withValues(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
-                                .create(Component.literal("动态天气预设"),
-                                                (button, preset) -> {
-                                                        this.pendingUdwWeatherPreset = preset;
-                                                        RTXSettingsConfig.setUdwWeatherPreset(preset);
-                                                }));
+                this.addSkySelector();
+                this.addOptionRow(cloudSlider("自动随机间隔", 1, 60, 1,
+                                pendingSkyWeatherMinutes, "%.0f 分钟", value -> {
+                                        pendingSkyWeatherMinutes = (int) Math.round(value);
+                                        RTXSettingsConfig.setSkyWeatherMinutes(pendingSkyWeatherMinutes);
+                                }));
                 this.addOptionRow(cloudSlider("天气过渡时长", 1.0, 60.0, 1.0,
                                 pendingUdwTransitionSeconds, "%.0f 秒",
                                 value -> {
@@ -1798,50 +1930,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.addOptionRow(this.presetCycle("雾氛围",
                                 new String[] { "现役 · 电影晨雾", "通透 · 高能见度", "浓密 · 林间薄雾", "剧场 · 强丁达尔" },
                                 this::applyFogStylePreset, this.fogStyleIndex));
-                this.addOptionRow(this.presetCycle("天气氛围",
-                                new String[] { "暴雨 · 现役", "阴天 · 柔和", "雪天 · 冷白" },
-                                this::applyWeatherMoodPreset, this.weatherMoodIndex));
-                this.addOptionRow(new AbstractSliderButton(0, 0, 310, 20, Component.empty(),
-                                Math.min(Math.max(this.weatherMoodW, 0.0f), 2.0f) / 2.0) {
-                        {
-                                this.updateMessage();
-                        }
-
-                        // 2026-11-21 精简批（顾问 §3.3）：天气氛围总强度 w —— 先选"天气氛围"
-                        // 预设定基线 B，再拖本滑条按 lane = B·w 联动；未选预设时以当前存档为基线。
-                        @Override
-                        protected void updateMessage() {
-                                double w = Math.round(this.value * 200.0) / 100.0;
-                                this.setMessage(Component.literal(String.format(
-                                                java.util.Locale.ROOT, "天气氛围强度: %.2f×", w)));
-                        }
-
-                        @Override
-                        protected void applyValue() {
-                                double w = Math.round(this.value * 200.0) / 100.0;
-                                this.value = w / 2.0;
-                                RTXSettingsScreen.this.weatherMoodW = (float) w;
-                                if (RTXSettingsScreen.this.weatherMoodBase == null) {
-                                        RTXSettingsConfig.CloudWeatherStyleSettings weather = RTXSettingsConfig
-                                                        .getCloudWeatherStyleSettings();
-                                        RTXSettingsConfig.FogGroundMistSettings mist = RTXSettingsConfig
-                                                        .getFogGroundMistSettings();
-                                        RTXSettingsScreen.this.weatherMoodBase = new float[] {
-                                                        RTXSettingsConfig.getPhysicalAtmosphereSettings()
-                                                                        .rainSkyDimScale(),
-                                                        RTXSettingsConfig.getVolumetricFogSettings().rainBoost(),
-                                                        weather.stormDarkness(), weather.lightningStrength(),
-                                                        mist.extinction() };
-                                }
-                                float[] b = RTXSettingsScreen.this.weatherMoodBase;
-                                RTXSettingsScreen.this.pushWeatherMoodLanes(
-                                                b[0] * (float) w, b[1] * (float) w, b[2] * (float) w,
-                                                b[3] * (float) w, b[4] * (float) w,
-                                                RTXSettingsConfig.getCloudWeatherStyleSettings().weatherCoupling());
-                                RTXSettingsConfig.flush();
-                                this.updateMessage();
-                        }
-                });
 
                 this.group("雾与能见度");
                 this.addOptionRow(CycleButton.builder(
@@ -2122,15 +2210,16 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                         @Override
                         protected void applyValue() {
-
+                                RTXSettingsScreen.this.runSliderApply(() -> {
                                 double snapped = Math.round(
-                                                this.value * 10000.0) / 10000.0;
+                                this.value * 10000.0) / 10000.0;
 
                                 this.value = snapped;
 
                                 RTXSettingsScreen.this.pendingNoDirectLightAmbient = (float) snapped;
 
                                 this.updateMessage();
+                                });
                         }
                 };
 
@@ -2171,6 +2260,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                         @Override
                         protected void applyValue() {
+                                RTXSettingsScreen.this.runSliderApply(() -> {
                                 double depth = this.snappedDepth();
 
                                 this.value = depth / 0.20;
@@ -2178,6 +2268,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 RTXSettingsScreen.this.pendingPOMDepth = (float) depth;
 
                                 this.updateMessage();
+                                });
                         }
                 };
 
@@ -2220,6 +2311,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                         @Override
                         protected void applyValue() {
+                                RTXSettingsScreen.this.runSliderApply(() -> {
                                 double scale = this.snappedScale();
 
                                 this.value = (scale - 0.25) / 1.75;
@@ -2227,6 +2319,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 RTXSettingsScreen.this.pendingLocalLightMaxDistance = (float) scale;
 
                                 this.updateMessage();
+                                });
                         }
                 };
 
@@ -2263,6 +2356,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                         @Override
                         protected void applyValue() {
+                                RTXSettingsScreen.this.runSliderApply(() -> {
                                 double intensity = this.snappedIntensity();
 
                                 this.value = intensity / 4.0;
@@ -2270,6 +2364,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 RTXSettingsScreen.this.pendingLocalLightIntensity = (float) intensity;
 
                                 this.updateMessage();
+                                });
                         }
                 };
 
@@ -2371,14 +2466,16 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                                 @Override
                                 protected void applyValue() {
-                                        double intensity = this.snappedIntensity();
+                                RTXSettingsScreen.this.runSliderApply(() -> {
+                                double intensity = this.snappedIntensity();
 
-                                        this.value = intensity / 4.0;
+                                this.value = intensity / 4.0;
 
-                                        RTXSettingsScreen.this.pendingDynamicLightIntensity = (float) intensity;
+                                RTXSettingsScreen.this.pendingDynamicLightIntensity = (float) intensity;
 
-                                        this.updateMessage();
-                                }
+                                this.updateMessage();
+                                });
+                        }
                         };
 
                         this.addOptionRow(
@@ -2410,14 +2507,10 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                         case 1 -> "原设置测量";
                                         case 2 -> "中性对照";
                                         default -> "关闭（原设置）";
-                                }), NativeVulkan.getColorDiagnosticMode())
+                                }), this.pendingColorDiagnosticMode)
                                 .withValues(0, 1, 2)
-                                .create(Component.literal("色彩诊断"), (button, mode) -> {
-                                        final int previous = NativeVulkan.getColorDiagnosticMode();
-                                        if (!NativeVulkan.setColorDiagnosticMode(mode)) {
-                                                button.setValue(previous);
-                                        }
-                                });
+                                .create(Component.literal("色彩诊断"),
+                                                (button, mode) -> this.pendingColorDiagnosticMode = mode);
                 colorDiagnosticButton.active = NativeVulkan.isLoaded();
                 this.addOptionRow(colorDiagnosticButton);
                 if (this.section == this.page) {
@@ -2494,6 +2587,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                         @Override
                         protected void applyValue() {
+                                RTXSettingsScreen.this.runSliderApply(() -> {
                                 double ev = this.snappedEV();
 
                                 this.value = (ev + 2.0) / 4.0;
@@ -2501,6 +2595,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 RTXSettingsScreen.this.pendingAutoExposureCompensation = (float) ev;
 
                                 this.updateMessage();
+                                });
                         }
                 };
 
@@ -2681,12 +2776,24 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.applyPendingSettings(flushToDisk);
                 } catch (RuntimeException ex) {
                         System.err.println("[RTX CONFIG] apply aborted: " + ex);
+                        ex.printStackTrace();
+                } finally {
+                        // 即使中途某组抛异常，前面已写入 Config 的组也必须落盘，不能整批丢弃。
+                        if (flushToDisk) {
+                                try {
+                                        RTXSettingsConfig.flush();
+                                } catch (RuntimeException flushEx) {
+                                        flushEx.printStackTrace();
+                                }
+                        }
                 }
         }
 
         private void applyPendingSettings(boolean flushToDisk) {
 
                 boolean allApplied = true;
+                final RTXSettingsConfig.CloudSettings cloudSettingsBefore = RTXSettingsConfig.getCloudSettings();
+                final RTXSettingsConfig.CirrusSettings cirrusSettingsBefore = RTXSettingsConfig.getCirrusSettings();
 
                 final boolean reflexAvailable = NativeVulkan.isLoaded()
                                 && NativeVulkan.isReflexAvailable();
@@ -3039,12 +3146,14 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.pendingCloudNeuralSrStrength = NativeVulkan.getCloudNeuralSrStrength();
                         allApplied = false;
                 }
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudFarBandSplitDistance(
-                                this.pendingCloudFarBandSplitDistance)) {
-                        RTXSettingsConfig.setCloudFarBandSplitDistance(
-                                        this.pendingCloudFarBandSplitDistance);
+                boolean useYunjingBand = pendingDynamicSkyCloudMode == 1 && pendingYunjing[0] != 0;
+                float split = useYunjingBand ? pendingYunjingBand : pendingCloudFarBandSplitDistance;
+                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudFarBandSplitDistance(split)) {
+                        RTXSettingsConfig.setCloudFarBandSplitDistance(pendingCloudFarBandSplitDistance);
+                        RTXSettingsConfig.setYunjingFarBandDistance(pendingYunjingBand);
                 } else {
-                        this.pendingCloudFarBandSplitDistance = NativeVulkan.getCloudFarBandSplitDistance();
+                        if (useYunjingBand) pendingYunjingBand = NativeVulkan.getCloudFarBandSplitDistance();
+                        else pendingCloudFarBandSplitDistance = NativeVulkan.getCloudFarBandSplitDistance();
                         allApplied = false;
                 }
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudFogCoupling(
@@ -3079,6 +3188,13 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.pendingCloudAlpenglowContrast = NativeVulkan.getCloudAlpenglowContrast();
                         allApplied = false;
                 }
+                var cirrus = new RTXSettingsConfig.CirrusSettings(
+                                pendingCirrusEnabled, pendingCirrusAltitude, pendingCirrusCoverageBias,
+                                pendingCirrusDensity, pendingCirrusScale, pendingCirrusStretch,
+                                pendingCirrusSpeed, pendingCirrusBrightness);
+                if (!NativeVulkan.isLoaded() || NativeVulkan.applyCirrusSettings(cirrus)) {
+                        RTXSettingsConfig.setCirrusSettings(cirrus);
+                }
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudDriftSpeedMul(
                                 this.pendingCloudDriftSpeedMul)) {
                         RTXSettingsConfig.setCloudDriftSpeedMul(
@@ -3103,7 +3219,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         this.pendingDynamicSkyCloudMode = NativeVulkan.getDynamicSkyCloudMode();
                         allApplied = false;
                 }
-                RTXSettingsConfig.setUdwWeatherPreset(this.pendingUdwWeatherPreset);
+                RTXSettingsConfig.setSkyWeatherPreset(this.pendingSkyWeatherPreset);
+                RTXSettingsConfig.setSkyWeatherMinutes(this.pendingSkyWeatherMinutes);
                 RTXSettingsConfig.setUdwTransitionSeconds(this.pendingUdwTransitionSeconds);
                 if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudAnvilStrength(
                                 this.pendingCloudAnvilStrength)) {
@@ -3802,21 +3919,15 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         RTXSettingsConfig.setGlossyRoughLod(this.pendingGlossyRoughLod);
                 }
 
-                for (int i = 0; i < RTXSettingsConfig.UE_CLOUD_PARAM_COUNT; i++) {
-
-                        if (!NativeVulkan.isLoaded()
-                                        || NativeVulkan.setUeCloudParam(
-                                                        i,
-                                                        this.pendingUeCloud[i])) {
-                                RTXSettingsConfig.setUeCloud(
-                                                i,
-                                                this.pendingUeCloud[i]);
-                        } else {
-                                this.pendingUeCloud[i] = NativeVulkan.getUeCloudParam(i);
-
-                                allApplied = false;
+                float[] upload = RTXSettingsConfig.cloudShapeUpload(pendingYunjing);
+                boolean shapeApplied = true;
+                if (NativeVulkan.isLoaded()) {
+                        for (int i = 0; i < upload.length; i++) {
+                                shapeApplied &= NativeVulkan.setUeCloudParam(i, upload[i]);
                         }
                 }
+                if (shapeApplied) RTXSettingsConfig.setYunjing(pendingYunjing);
+                else allApplied = false;
 
                 // 2026-11-07：补 !isLoaded() 逃逸 —— 原来 native 未就绪时 set 必然失败，
                 // 走失败分支把 pending 回滚成旧值，这一项等于永远不生效。
@@ -3919,6 +4030,22 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 RTXSettingsConfig.setBuiltinLodNeuralMode(this.pendingBuiltinLodNeuralMode);
                 if (lodChanged) {
                         com.example.client.lod.OrionLodManager.onSettingsChanged();
+                }
+
+                // 仅当用户真正修改了云/卷云参数时才结束原生天气预览；单纯开关设置页面保持当前预览不变。
+                if (!cloudSettingsBefore.equals(RTXSettingsConfig.getCloudSettings())
+                                || !cirrusSettingsBefore.equals(RTXSettingsConfig.getCirrusSettings())) {
+                        ClientWeather.onManualCloudConfigApplied();
+                }
+
+                if (NativeVulkan.isLoaded()
+                                && NativeVulkan.getColorDiagnosticMode() != this.pendingColorDiagnosticMode) {
+                        if (NativeVulkan.setColorDiagnosticMode(this.pendingColorDiagnosticMode)) {
+                                // applied
+                        } else {
+                                this.pendingColorDiagnosticMode = NativeVulkan.getColorDiagnosticMode();
+                                allApplied = false;
+                        }
                 }
 
                 if (flushToDisk) {
@@ -4177,16 +4304,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         // 2026-11-21 现役基线（"一键回家"）。HP 宏只覆盖 v5 活槽位（18-23 是死槽）。
         // =====================================================================
 
-        private int cloudStyleIndex;
-        private int dynamicCloudStyleIndex;
         private int fogStyleIndex;
-        private int weatherMoodIndex;
         private int lightStyleIndex;
-        // 天气氛围总强度 w（会话内）：lane = B * w。首次拖动时快照当前 lane 为基线。
-        private float weatherMoodW = 1.0f;
-        private float[] weatherMoodBase;
-        private float[] weatherMoodLastB;
-
         /** HP 单槽按锚点 lerp 并钳制到该槽合法范围。 */
         private static void lerpHp(float[] hp, int slot, float lo, float hi, float u) {
                 float[] range = RTXSettingsConfig.CLOUD_HP_RANGES[slot];
@@ -4248,17 +4367,19 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                         @Override
                         protected void applyValue() {
+                                RTXSettingsScreen.this.runSliderApply(() -> {
                                 float v = (float) this.value;
                                 float[] next = RTXSettingsConfig.getCloudHpSettings().toParamArray();
                                 for (int i = 0; i < slots.length && i < anchors.length; ++i) {
-                                        float lo = anchors[i][0];
-                                        float hi = anchors[i][1];
-                                        float val = lo + (hi - lo) * v;
-                                        float[] range = RTXSettingsConfig.CLOUD_HP_RANGES[slots[i]];
-                                        next[slots[i]] = Math.min(Math.max(val, range[0]), range[1]);
+                                float lo = anchors[i][0];
+                                float hi = anchors[i][1];
+                                float val = lo + (hi - lo) * v;
+                                float[] range = RTXSettingsConfig.CLOUD_HP_RANGES[slots[i]];
+                                next[slots[i]] = Math.min(Math.max(val, range[0]), range[1]);
                                 }
                                 pushHp(new RTXSettingsConfig.CloudHpSettings(next));
                                 this.updateMessage();
+                                });
                         }
                 };
         }
@@ -4277,578 +4398,6 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 .withValues(values)
                                 .create(Component.literal(label),
                                                 (button, i) -> applier.accept(i));
-        }
-
-        // —— 云风格（顾问 §4.2 A 表） ——
-
-        private void applyCloudStylePreset(int i) {
-                final float coverage;
-                final float density;
-                final float bottom;
-                final float thickness;
-                final float size;
-                final float cloudType;
-                final float silver;
-                final float sunsetWarmth;
-                final float aerial;
-                final float stormDarkness;
-                final float gapStrength;
-                final float erosionScale;
-                final float msStrength;
-                final float clusterBreakup;
-                final float baseErosion;
-                final float weatherScale;
-                final float profileCurve;
-                final float wispy;
-                final float powder;
-                final int morphMode;
-                final float anvilStrength;
-                final float waveDeckStrength;
-                switch (i) {
-                        case 1 -> {
-                                coverage = 0.32f;
-                                density = 1.35f;
-                                bottom = 1800f;
-                                thickness = 1600f;
-                                size = 0.60f;
-                                cloudType = 0.25f;
-                                silver = 0.90f;
-                                sunsetWarmth = 0.30f;
-                                aerial = 0.90f;
-                                stormDarkness = 0.70f;
-                                gapStrength = 1.50f;
-                                erosionScale = 1.20f;
-                                msStrength = 0.85f;
-                                clusterBreakup = 1.15f;
-                                baseErosion = 1.00f;
-                                weatherScale = 0.78f;
-                                profileCurve = 0.85f;
-                                wispy = 1.15f;
-                                powder = 0.65f;
-                                morphMode = 0;
-                                anvilStrength = 0.25f;
-                                waveDeckStrength = 0.45f;
-                        }
-                        case 2 -> {
-                                coverage = 0.82f;
-                                density = 2.40f;
-                                bottom = 1100f;
-                                thickness = 2600f;
-                                size = 0.75f;
-                                cloudType = 0.88f;
-                                silver = 0.55f;
-                                sunsetWarmth = 0.20f;
-                                aerial = 1.15f;
-                                stormDarkness = 1.50f;
-                                gapStrength = 0.85f;
-                                erosionScale = 0.85f;
-                                msStrength = 0.75f;
-                                clusterBreakup = 0.35f;
-                                baseErosion = 0.60f;
-                                weatherScale = 0.35f;
-                                profileCurve = 1.55f;
-                                wispy = 0.65f;
-                                powder = 1.00f;
-                                morphMode = 1;
-                                anvilStrength = 1.35f;
-                                waveDeckStrength = 0.35f;
-                        }
-                        case 3 -> {
-                                coverage = 0.52f;
-                                density = 1.65f;
-                                bottom = 1600f;
-                                thickness = 2200f;
-                                size = 0.55f;
-                                cloudType = 0.40f;
-                                silver = 1.45f;
-                                sunsetWarmth = 1.60f;
-                                aerial = 1.25f;
-                                stormDarkness = 1.10f;
-                                gapStrength = 3.00f;
-                                erosionScale = 1.15f;
-                                msStrength = 0.95f;
-                                clusterBreakup = 0.95f;
-                                baseErosion = 0.90f;
-                                weatherScale = 0.62f;
-                                profileCurve = 1.15f;
-                                wispy = 1.10f;
-                                powder = 0.85f;
-                                morphMode = 5;
-                                anvilStrength = 0.85f;
-                                waveDeckStrength = 1.35f;
-                        }
-                        case 4 -> {
-                                coverage = 0.62f;
-                                density = 1.60f;
-                                bottom = 1250f;
-                                thickness = 1650f;
-                                size = 0.65f;
-                                cloudType = 0.32f;
-                                silver = 0.85f;
-                                sunsetWarmth = 0.40f;
-                                aerial = 1.00f;
-                                stormDarkness = 0.85f;
-                                gapStrength = 2.20f;
-                                erosionScale = 0.95f;
-                                msStrength = 0.90f;
-                                clusterBreakup = 0.80f;
-                                baseErosion = 0.75f;
-                                weatherScale = 0.68f;
-                                profileCurve = 0.90f;
-                                wispy = 0.85f;
-                                powder = 0.75f;
-                                morphMode = 2;
-                                anvilStrength = 0.20f;
-                                waveDeckStrength = 1.35f;
-                        }
-                        case 5 -> {
-                                coverage = 0.44f;
-                                density = 1.50f;
-                                bottom = 1900f;
-                                thickness = 2400f;
-                                size = 0.50f;
-                                cloudType = 0.30f;
-                                silver = 1.25f;
-                                sunsetWarmth = 0.85f;
-                                aerial = 1.10f;
-                                stormDarkness = 0.70f;
-                                gapStrength = 2.40f;
-                                erosionScale = 0.70f;
-                                msStrength = 0.95f;
-                                clusterBreakup = 1.05f;
-                                baseErosion = 0.65f;
-                                weatherScale = 0.60f;
-                                profileCurve = 1.05f;
-                                wispy = 0.75f;
-                                powder = 0.70f;
-                                morphMode = 3;
-                                anvilStrength = 0.15f;
-                                waveDeckStrength = 1.30f;
-                        }
-                        default -> {
-                                coverage = 0.46f;
-                                density = 1.80f;
-                                bottom = 1500f;
-                                thickness = 2400f;
-                                size = 0.55f;
-                                cloudType = 0.55f;
-                                silver = 0.95f;
-                                sunsetWarmth = 0.45f;
-                                aerial = 1.00f;
-                                stormDarkness = 0.90f;
-                                gapStrength = 2.50f;
-                                erosionScale = 1.05f;
-                                msStrength = 0.90f;
-                                clusterBreakup = 1.05f;
-                                baseErosion = 0.85f;
-                                weatherScale = 0.65f;
-                                profileCurve = 1.15f;
-                                wispy = 0.95f;
-                                powder = 0.80f;
-                                morphMode = 0;
-                                anvilStrength = 0.75f;
-                                waveDeckStrength = 0.55f;
-                        }
-                }
-
-                RTXSettingsConfig.CloudSettings old = RTXSettingsConfig.getCloudSettings();
-                RTXSettingsConfig.CloudSettings clouds = new RTXSettingsConfig.CloudSettings(
-                                old.enabled(), bottom, thickness, coverage, density,
-                                old.detailStrength(), old.quality(),
-                                size, old.distribution(), old.baseFeather(), old.sunlightStrength());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudSettings(
-                                clouds.enabled(), clouds.bottom(), clouds.thickness(), clouds.coverage(),
-                                clouds.density(), clouds.detailStrength(), clouds.quality(), clouds.size(),
-                                clouds.distribution(), clouds.baseFeather(), clouds.sunlightStrength())) {
-                        RTXSettingsConfig.setCloudSettings(clouds);
-                }
-
-                RTXSettingsConfig.setCloudType(cloudType);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudType(cloudType);
-                RTXSettingsConfig.setCloudErosionScale(erosionScale);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudErosionScale(erosionScale);
-                RTXSettingsConfig.setCloudFarStepDensity(msStrength);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudFarStepDensity(msStrength);
-
-                RTXSettingsConfig.CloudWeatherStyleSettings oldWeather = RTXSettingsConfig
-                                .getCloudWeatherStyleSettings();
-                RTXSettingsConfig.CloudWeatherStyleSettings weather = new RTXSettingsConfig.CloudWeatherStyleSettings(
-                                stormDarkness, oldWeather.lightningStrength(),
-                                sunsetWarmth, oldWeather.weatherCoupling());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudSkyHueParams(weather.toParamArray())) {
-                        RTXSettingsConfig.setCloudWeatherStyleSettings(weather);
-                }
-
-                RTXSettingsConfig.CloudAerialSettings oldAerial = RTXSettingsConfig.getCloudAerialSettings();
-                RTXSettingsConfig.CloudAerialSettings aerialSettings = new RTXSettingsConfig.CloudAerialSettings(
-                                aerial, oldAerial.groundAerialStrength(),
-                                oldAerial.groundAerialOcclusion());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudAerialParams(aerialSettings.toParamArray())) {
-                        RTXSettingsConfig.setCloudAerialSettings(aerialSettings);
-                }
-
-                RTXSettingsConfig.CloudGapSettings oldGap = RTXSettingsConfig.getCloudGapSettings();
-                RTXSettingsConfig.CloudGapSettings gap = new RTXSettingsConfig.CloudGapSettings(
-                                oldGap.enabled(), gapStrength, oldGap.width());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudGapParams(gap.toParamArray())) {
-                        RTXSettingsConfig.setCloudGapSettings(gap);
-                }
-
-                RTXSettingsConfig.setCloudSilver(0.60f);
-                if (NativeVulkan.isLoaded()) {
-                        NativeVulkan.setCloudSilver(0.60f);
-                }
-                RTXSettingsConfig.CloudLight2Settings oldLight2 = RTXSettingsConfig.getCloudLight2Settings();
-                RTXSettingsConfig.setCloudWeatherScale(weatherScale);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudWeatherScale(weatherScale);
-                RTXSettingsConfig.setCloudClusterBreakup(clusterBreakup);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudClusterBreakup(clusterBreakup);
-                RTXSettingsConfig.CloudShape2Settings oldShape2 = RTXSettingsConfig.getCloudShape2Settings();
-                RTXSettingsConfig.CloudShape2Settings shape2 = new RTXSettingsConfig.CloudShape2Settings(
-                                oldShape2.detailScale(), oldShape2.detailContrast(), profileCurve);
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudShape2Params(shape2.toParamArray())) {
-                        RTXSettingsConfig.setCloudShape2Settings(shape2);
-                }
-                RTXSettingsConfig.CloudDetailSettings oldDetail = RTXSettingsConfig.getCloudDetailSettings();
-                RTXSettingsConfig.CloudDetailSettings detail = new RTXSettingsConfig.CloudDetailSettings(
-                                wispy, oldDetail.wispyEdgeWidth(), oldDetail.wispyReach(), oldDetail.wispyTopHeight());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudDetailParams(detail.toParamArray())) {
-                        RTXSettingsConfig.setCloudDetailSettings(detail);
-                }
-                RTXSettingsConfig.CloudLight2Settings light2 = new RTXSettingsConfig.CloudLight2Settings(
-                                powder, silver,
-                                oldLight2.sharpness(), baseErosion);
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudLight2Params(light2.toParamArray())) {
-                        RTXSettingsConfig.setCloudLight2Settings(light2);
-                }
-
-                this.loadCloudSettings(RTXSettingsConfig.getCloudSettings());
-                this.loadCloudWeatherStyleSettings(RTXSettingsConfig.getCloudWeatherStyleSettings());
-                this.loadCloudAerialSettings(RTXSettingsConfig.getCloudAerialSettings());
-                this.loadCloudLight2Settings(RTXSettingsConfig.getCloudLight2Settings());
-                this.pendingCloudType = cloudType;
-                this.pendingCloudErosionScale = erosionScale;
-                this.pendingCloudFarStepDensity = msStrength;
-                this.pendingCloudWeatherScale = weatherScale;
-                this.pendingCloudClusterBreakup = clusterBreakup;
-                this.shapeProfileCurve = profileCurve;
-                this.wispyStrength = wispy;
-                this.pendingCloudPowderEffect = powder;
-                this.pendingCloudBaseErosion = baseErosion;
-                this.pendingCloudGapStrength = gap.strength();
-                this.pendingCloudSilver = 0.60f;
-                this.pendingCloudSilverSpread = silver;
-                RTXSettingsConfig.setCloudMorphMode(morphMode);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudMorphMode(morphMode);
-                RTXSettingsConfig.setCloudAnvilStrength(anvilStrength);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudAnvilStrength(anvilStrength);
-                RTXSettingsConfig.setCloudWaveDeckStrength(waveDeckStrength);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudWaveDeckStrength(waveDeckStrength);
-                this.pendingCloudMorphMode = morphMode;
-                this.pendingCloudAnvilStrength = anvilStrength;
-                this.pendingCloudWaveDeckStrength = waveDeckStrength;
-                this.cloudStyleIndex = i;
-                RTXSettingsConfig.flush();
-                this.scheduleRebuild();
-        }
-
-        // —— Dynamic 云天气预设 ——
-
-        private void applyDynamicCloudStylePreset(int i) {
-                final float coverage;
-                final float density;
-                final float bottom;
-                final float thickness;
-                final float size;
-                final float weatherScale;
-                final float clusterBreakup;
-                final float erosionScale;
-                final float profileCurve;
-                final float detailScale;
-                final float detailContrast;
-                final float sharpness;
-                final float baseErosion;
-                final float anvilStrength;
-                final float wispy;
-                final float msStrength;
-                final float waveDeckStrength;
-                final float cloudType;
-                final float powder;
-                final float silver;
-                final float sunsetWarmth;
-                final float stormDarkness;
-                final float aerial;
-                final float gapStrength;
-                switch (i) {
-                        case 1 -> {
-                                coverage = 0.28f;
-                                density = 1.35f;
-                                bottom = 1650f;
-                                thickness = 1550f;
-                                size = 0.60f;
-                                weatherScale = 0.75f;
-                                clusterBreakup = 0.95f;
-                                erosionScale = 1.15f;
-                                profileCurve = 1.10f;
-                                detailScale = 1.05f;
-                                detailContrast = 0.95f;
-                                sharpness = 0.80f;
-                                baseErosion = 0.85f;
-                                anvilStrength = 0.35f;
-                                wispy = 0.85f;
-                                msStrength = 1.00f;
-                                waveDeckStrength = 0.45f;
-                                cloudType = 0.60f;
-                                powder = 0.65f;
-                                silver = 0.90f;
-                                sunsetWarmth = 0.35f;
-                                stormDarkness = 0.55f;
-                                aerial = 0.90f;
-                                gapStrength = 1.60f;
-                        }
-                        case 2 -> {
-                                coverage = 0.62f;
-                                density = 2.25f;
-                                bottom = 1200f;
-                                thickness = 2800f;
-                                size = 0.50f;
-                                weatherScale = 0.55f;
-                                clusterBreakup = 0.95f;
-                                erosionScale = 1.05f;
-                                profileCurve = 0.90f;
-                                detailScale = 1.10f;
-                                detailContrast = 1.25f;
-                                sharpness = 0.85f;
-                                baseErosion = 0.80f;
-                                anvilStrength = 1.05f;
-                                wispy = 0.55f;
-                                msStrength = 1.05f;
-                                waveDeckStrength = 0.60f;
-                                cloudType = 0.70f;
-                                powder = 0.95f;
-                                silver = 1.15f;
-                                sunsetWarmth = 0.65f;
-                                stormDarkness = 1.00f;
-                                aerial = 1.05f;
-                                gapStrength = 2.80f;
-                        }
-                        case 3 -> {
-                                coverage = 0.82f;
-                                density = 2.10f;
-                                bottom = 1100f;
-                                thickness = 2200f;
-                                size = 0.48f;
-                                weatherScale = 0.40f;
-                                clusterBreakup = 0.35f;
-                                erosionScale = 0.75f;
-                                profileCurve = 1.20f;
-                                detailScale = 0.90f;
-                                detailContrast = 0.85f;
-                                sharpness = 0.60f;
-                                baseErosion = 0.55f;
-                                anvilStrength = 1.15f;
-                                wispy = 0.45f;
-                                msStrength = 0.85f;
-                                waveDeckStrength = 0.75f;
-                                cloudType = 0.45f;
-                                powder = 0.65f;
-                                silver = 0.45f;
-                                sunsetWarmth = 0.25f;
-                                stormDarkness = 1.25f;
-                                aerial = 1.15f;
-                                gapStrength = 1.00f;
-                        }
-                        case 4 -> {
-                                coverage = 0.85f;
-                                density = 2.85f;
-                                bottom = 950f;
-                                thickness = 3100f;
-                                size = 0.46f;
-                                weatherScale = 0.35f;
-                                clusterBreakup = 0.45f;
-                                erosionScale = 0.85f;
-                                profileCurve = 0.95f;
-                                detailScale = 1.00f;
-                                detailContrast = 1.15f;
-                                sharpness = 0.75f;
-                                baseErosion = 0.95f;
-                                anvilStrength = 1.45f;
-                                wispy = 0.30f;
-                                msStrength = 0.75f;
-                                waveDeckStrength = 0.95f;
-                                cloudType = 0.50f;
-                                powder = 1.05f;
-                                silver = 0.55f;
-                                sunsetWarmth = 0.20f;
-                                stormDarkness = 1.50f;
-                                aerial = 1.20f;
-                                gapStrength = 0.80f;
-                        }
-                        case 5 -> {
-                                coverage = 0.54f;
-                                density = 1.75f;
-                                bottom = 1450f;
-                                thickness = 2300f;
-                                size = 0.55f;
-                                weatherScale = 0.60f;
-                                clusterBreakup = 0.90f;
-                                erosionScale = 1.10f;
-                                profileCurve = 1.05f;
-                                detailScale = 1.10f;
-                                detailContrast = 1.15f;
-                                sharpness = 0.80f;
-                                baseErosion = 0.75f;
-                                anvilStrength = 0.85f;
-                                wispy = 1.05f;
-                                msStrength = 1.00f;
-                                waveDeckStrength = 0.50f;
-                                cloudType = 0.80f;
-                                powder = 0.85f;
-                                silver = 1.40f;
-                                sunsetWarmth = 1.55f;
-                                stormDarkness = 0.95f;
-                                aerial = 1.20f;
-                                gapStrength = 3.00f;
-                        }
-                        default -> {
-                                coverage = 0.52f;
-                                density = 1.80f;
-                                bottom = 1300f;
-                                thickness = 2100f;
-                                size = 0.55f;
-                                weatherScale = 0.60f;
-                                clusterBreakup = 0.75f;
-                                erosionScale = 1.00f;
-                                profileCurve = 1.00f;
-                                detailScale = 1.00f;
-                                detailContrast = 1.00f;
-                                sharpness = 0.75f;
-                                baseErosion = 0.70f;
-                                anvilStrength = 0.75f;
-                                wispy = 0.65f;
-                                msStrength = 0.95f;
-                                waveDeckStrength = 0.55f;
-                                cloudType = 0.65f;
-                                powder = 0.75f;
-                                silver = 0.95f;
-                                sunsetWarmth = 0.55f;
-                                stormDarkness = 0.80f;
-                                aerial = 1.00f;
-                                gapStrength = 2.40f;
-                        }
-                }
-
-                RTXSettingsConfig.CloudSettings old = RTXSettingsConfig.getCloudSettings();
-                RTXSettingsConfig.CloudSettings clouds = new RTXSettingsConfig.CloudSettings(
-                                old.enabled(), bottom, thickness, coverage, density,
-                                old.detailStrength(), old.quality(),
-                                size, old.distribution(), old.baseFeather(), old.sunlightStrength());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudSettings(
-                                clouds.enabled(), clouds.bottom(), clouds.thickness(), clouds.coverage(),
-                                clouds.density(), clouds.detailStrength(), clouds.quality(), clouds.size(),
-                                clouds.distribution(), clouds.baseFeather(), clouds.sunlightStrength())) {
-                        RTXSettingsConfig.setCloudSettings(clouds);
-                }
-
-                RTXSettingsConfig.setCloudType(cloudType);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudType(cloudType);
-                RTXSettingsConfig.setCloudErosionScale(erosionScale);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudErosionScale(erosionScale);
-                RTXSettingsConfig.setCloudFarStepDensity(msStrength);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudFarStepDensity(msStrength);
-
-                RTXSettingsConfig.CloudWeatherStyleSettings oldWeather = RTXSettingsConfig
-                                .getCloudWeatherStyleSettings();
-                RTXSettingsConfig.CloudWeatherStyleSettings weather = new RTXSettingsConfig.CloudWeatherStyleSettings(
-                                stormDarkness, oldWeather.lightningStrength(),
-                                sunsetWarmth, oldWeather.weatherCoupling());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudSkyHueParams(weather.toParamArray())) {
-                        RTXSettingsConfig.setCloudWeatherStyleSettings(weather);
-                }
-
-                RTXSettingsConfig.CloudAerialSettings oldAerial = RTXSettingsConfig.getCloudAerialSettings();
-                RTXSettingsConfig.CloudAerialSettings aerialSettings = new RTXSettingsConfig.CloudAerialSettings(
-                                aerial, oldAerial.groundAerialStrength(),
-                                oldAerial.groundAerialOcclusion());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudAerialParams(aerialSettings.toParamArray())) {
-                        RTXSettingsConfig.setCloudAerialSettings(aerialSettings);
-                }
-
-                RTXSettingsConfig.CloudGapSettings oldGap = RTXSettingsConfig.getCloudGapSettings();
-                RTXSettingsConfig.CloudGapSettings gap = new RTXSettingsConfig.CloudGapSettings(
-                                oldGap.enabled(), gapStrength, oldGap.width());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudGapParams(gap.toParamArray())) {
-                        RTXSettingsConfig.setCloudGapSettings(gap);
-                }
-
-                RTXSettingsConfig.setCloudSilver(0.60f);
-                if (NativeVulkan.isLoaded()) {
-                        NativeVulkan.setCloudSilver(0.60f);
-                }
-                RTXSettingsConfig.setCloudWeatherScale(weatherScale);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudWeatherScale(weatherScale);
-                RTXSettingsConfig.setCloudClusterBreakup(clusterBreakup);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudClusterBreakup(clusterBreakup);
-                RTXSettingsConfig.CloudShape2Settings shape2 = new RTXSettingsConfig.CloudShape2Settings(
-                                detailScale, detailContrast, profileCurve);
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudShape2Params(shape2.toParamArray())) {
-                        RTXSettingsConfig.setCloudShape2Settings(shape2);
-                }
-                RTXSettingsConfig.CloudDetailSettings oldDetail = RTXSettingsConfig.getCloudDetailSettings();
-                RTXSettingsConfig.CloudDetailSettings detail = new RTXSettingsConfig.CloudDetailSettings(
-                                wispy, oldDetail.wispyEdgeWidth(), oldDetail.wispyReach(), oldDetail.wispyTopHeight());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudDetailParams(detail.toParamArray())) {
-                        RTXSettingsConfig.setCloudDetailSettings(detail);
-                }
-                RTXSettingsConfig.CloudLight2Settings light2 = new RTXSettingsConfig.CloudLight2Settings(
-                                powder, silver, sharpness, baseErosion);
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudLight2Params(light2.toParamArray())) {
-                        RTXSettingsConfig.setCloudLight2Settings(light2);
-                }
-
-                this.loadCloudSettings(RTXSettingsConfig.getCloudSettings());
-                this.loadCloudWeatherStyleSettings(RTXSettingsConfig.getCloudWeatherStyleSettings());
-                this.loadCloudAerialSettings(RTXSettingsConfig.getCloudAerialSettings());
-                this.loadCloudLight2Settings(RTXSettingsConfig.getCloudLight2Settings());
-                this.pendingCloudType = cloudType;
-                this.pendingCloudErosionScale = erosionScale;
-                this.pendingCloudFarStepDensity = msStrength;
-                this.pendingCloudWeatherScale = weatherScale;
-                this.pendingCloudClusterBreakup = clusterBreakup;
-                this.shapeDetailScale = detailScale;
-                this.shapeDetailContrast = detailContrast;
-                this.shapeProfileCurve = profileCurve;
-                this.pendingCloudSharpness = sharpness;
-                this.wispyStrength = wispy;
-                this.pendingCloudPowderEffect = powder;
-                this.pendingCloudBaseErosion = baseErosion;
-                this.pendingCloudGapStrength = gap.strength();
-                this.pendingCloudSilver = 0.60f;
-                this.pendingCloudSilverSpread = silver;
-                RTXSettingsConfig.setCloudAnvilStrength(anvilStrength);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudAnvilStrength(anvilStrength);
-                RTXSettingsConfig.setCloudWaveDeckStrength(waveDeckStrength);
-                if (NativeVulkan.isLoaded())
-                        NativeVulkan.setCloudWaveDeckStrength(waveDeckStrength);
-                this.pendingCloudAnvilStrength = anvilStrength;
-                this.pendingCloudWaveDeckStrength = waveDeckStrength;
-                this.dynamicCloudStyleIndex = i;
-                RTXSettingsConfig.flush();
-                this.scheduleRebuild();
         }
 
         // —— 雾氛围（顾问 §4.2 B 表） ——
@@ -4919,171 +4468,19 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 curlStrength = 0.70f;
                         }
                 }
-
-                RTXSettingsConfig.VolumetricFogSettings oldFog = RTXSettingsConfig.getVolumetricFogSettings();
-                RTXSettingsConfig.VolumetricFogSettings fog = new RTXSettingsConfig.VolumetricFogSettings(
-                                oldFog.enabled(), density, height, scaleHeight, oldFog.anisotropy(),
-                                sunStrength, ambientStrength, maxDistance,
-                                oldFog.startDistance(), oldFog.sunSteps(), oldFog.rainBoost());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setVolumetricFogSettings(
-                                fog.enabled(), fog.density(), fog.height(), fog.scaleHeight(),
-                                fog.anisotropy(), fog.sunStrength(), fog.ambientStrength(),
-                                fog.maxDistance(), fog.startDistance(), fog.sunSteps(), fog.rainBoost())) {
-                        RTXSettingsConfig.setVolumetricFogSettings(fog);
-                }
-
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setFogMoodSettings(shapeStrength, dawnBoost)) {
-                        RTXSettingsConfig.setFogShapeStrength(shapeStrength);
-                        RTXSettingsConfig.setFogDawnBoost(dawnBoost);
-                }
-
-                RTXSettingsConfig.VolumetricLightSettings oldGodRay = RTXSettingsConfig.getVolumetricLightSettings();
-                RTXSettingsConfig.VolumetricLightSettings godRay = new RTXSettingsConfig.VolumetricLightSettings(
-                                oldGodRay.enabled(), oldGodRay.steps(),
-                                oldGodRay.occlusionSamples(), godRayIntensity,
-                                oldGodRay.reprojection());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setVolumetricLightSettings(
-                                godRay.enabled(), godRay.steps(), godRay.occlusionSamples(),
-                                godRay.intensity())) {
-                        RTXSettingsConfig.setVolumetricLightSettings(godRay);
-                        if (NativeVulkan.isLoaded()) {
-                                NativeVulkan.setGodRayReprojection(godRay.reprojection());
-                        }
-                }
-
-                RTXSettingsConfig.FogGroundMistSettings oldMist = RTXSettingsConfig.getFogGroundMistSettings();
-                RTXSettingsConfig.FogGroundMistSettings mist = new RTXSettingsConfig.FogGroundMistSettings(
-                                groundMistEnabled, oldMist.height(), oldMist.extinction(),
-                                oldMist.distance(), oldMist.speed());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setFogGroundMistParams(mist.toParamArray())) {
-                        RTXSettingsConfig.setFogGroundMistSettings(mist);
-                }
-
-                RTXSettingsConfig.FogOpticsSettings oldOptics = RTXSettingsConfig.getFogOpticsSettings();
-                RTXSettingsConfig.FogOpticsSettings optics = new RTXSettingsConfig.FogOpticsSettings(
-                                curlStrength, oldOptics.tintR(), oldOptics.tintG(), oldOptics.tintB());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setFogOpticsParams(optics.toParamArray())) {
-                        RTXSettingsConfig.setFogOpticsSettings(optics);
-                }
-
-                this.pendingFogDensity = fog.density();
-                this.pendingFogHeight = fog.height();
-                this.pendingFogScaleHeight = fog.scaleHeight();
-                this.pendingFogSunStrength = fog.sunStrength();
-                this.pendingFogAmbientStrength = fog.ambientStrength();
-                this.pendingFogMaxDistance = fog.maxDistance();
+                this.pendingFogDensity = density;
+                this.pendingFogHeight = height;
+                this.pendingFogScaleHeight = scaleHeight;
+                this.pendingFogSunStrength = sunStrength;
+                this.pendingFogAmbientStrength = ambientStrength;
+                this.pendingFogMaxDistance = maxDistance;
                 this.pendingFogShapeStrength = shapeStrength;
                 this.pendingFogDawnBoost = dawnBoost;
-                this.pendingGodRayIntensity = godRay.intensity();
-                this.pendingFogGroundMistEnabled = mist.enabled();
-                this.pendingFogCurlStrength = optics.curlStrength();
+                this.pendingGodRayIntensity = godRayIntensity;
+                this.pendingFogGroundMistEnabled = groundMistEnabled;
+                this.pendingFogCurlStrength = curlStrength;
                 this.fogStyleIndex = i;
-                RTXSettingsConfig.flush();
                 this.scheduleRebuild();
-        }
-
-        // —— 天气氛围（顾问 §3.3：5 lane = B × w，coupling 独立） ——
-
-        private void applyWeatherMoodPreset(int i) {
-                final float sky;
-                final float fogBoost;
-                final float storm;
-                final float bolt;
-                final float mist;
-                final float coupling;
-                switch (i) {
-                        case 1 -> {
-                                sky = 1.15f;
-                                fogBoost = 1.30f;
-                                storm = 1.00f;
-                                bolt = 0.40f;
-                                mist = 0.50f;
-                                coupling = 0.80f;
-                        }
-                        case 2 -> {
-                                sky = 0.65f;
-                                fogBoost = 2.60f;
-                                storm = 0.75f;
-                                bolt = 0.00f;
-                                mist = 0.85f;
-                                coupling = 0.70f;
-                        }
-                        default -> {
-                                sky = 2.00f;
-                                fogBoost = 2.00f;
-                                storm = 2.00f;
-                                bolt = 2.30f;
-                                mist = 1.20f;
-                                coupling = 0.95f;
-                        }
-                }
-                this.weatherMoodLastB = new float[] { sky, fogBoost, storm, bolt, mist };
-                this.weatherMoodW = Math.max(this.weatherMoodW, 0.0f);
-                pushWeatherMoodLanes(
-                                sky * this.weatherMoodW,
-                                fogBoost * this.weatherMoodW,
-                                storm * this.weatherMoodW,
-                                bolt * this.weatherMoodW,
-                                mist * this.weatherMoodW,
-                                coupling);
-                this.weatherMoodIndex = i;
-                RTXSettingsConfig.flush();
-                this.scheduleRebuild();
-        }
-
-        private void pushWeatherMoodLanes(
-                        float skyDim, float fogBoost, float storm, float bolt, float mist, float coupling) {
-                float clampedDim = Math.min(Math.max(skyDim, 0f), 2f);
-                RTXSettingsConfig.PhysicalAtmosphereSettings oldAtmo = RTXSettingsConfig
-                                .getPhysicalAtmosphereSettings();
-                RTXSettingsConfig.PhysicalAtmosphereSettings newAtmo = new RTXSettingsConfig.PhysicalAtmosphereSettings(
-                                oldAtmo.rayleighScale(), oldAtmo.mieDensityScale(), oldAtmo.mieAnisotropy(),
-                                oldAtmo.ozoneScale(), oldAtmo.multiScatterScale(), oldAtmo.aerialPerspectiveScale(),
-                                oldAtmo.nightAirglowScale(), clampedDim, oldAtmo.starIntensity());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setPhysicalAtmosphereSettings(
-                                newAtmo.rayleighScale(), newAtmo.mieDensityScale(), newAtmo.mieAnisotropy(),
-                                newAtmo.ozoneScale(), newAtmo.multiScatterScale(), newAtmo.aerialPerspectiveScale(),
-                                newAtmo.nightAirglowScale(), newAtmo.rainSkyDimScale(), newAtmo.starIntensity())) {
-                        RTXSettingsConfig.setPhysicalAtmosphereSettings(newAtmo);
-                        this.pendingRainSkyDimScale = clampedDim;
-                }
-
-                RTXSettingsConfig.VolumetricFogSettings oldFog = RTXSettingsConfig.getVolumetricFogSettings();
-                RTXSettingsConfig.VolumetricFogSettings fog = new RTXSettingsConfig.VolumetricFogSettings(
-                                oldFog.enabled(), oldFog.density(), oldFog.height(),
-                                oldFog.scaleHeight(), oldFog.anisotropy(), oldFog.sunStrength(),
-                                oldFog.ambientStrength(), oldFog.maxDistance(),
-                                oldFog.startDistance(), oldFog.sunSteps(),
-                                Math.min(Math.max(fogBoost, 0f), 8f));
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setVolumetricFogSettings(
-                                fog.enabled(), fog.density(), fog.height(), fog.scaleHeight(),
-                                fog.anisotropy(), fog.sunStrength(), fog.ambientStrength(),
-                                fog.maxDistance(), fog.startDistance(), fog.sunSteps(), fog.rainBoost())) {
-                        RTXSettingsConfig.setVolumetricFogSettings(fog);
-                }
-
-                RTXSettingsConfig.CloudWeatherStyleSettings oldWeather = RTXSettingsConfig
-                                .getCloudWeatherStyleSettings();
-                RTXSettingsConfig.CloudWeatherStyleSettings weather = new RTXSettingsConfig.CloudWeatherStyleSettings(
-                                Math.min(Math.max(storm, 0f), 2f), Math.min(Math.max(bolt, 0f), 3f),
-                                oldWeather.sunsetWarmth(), Math.min(Math.max(coupling, 0f), 2f));
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setCloudSkyHueParams(weather.toParamArray())) {
-                        RTXSettingsConfig.setCloudWeatherStyleSettings(weather);
-                }
-
-                RTXSettingsConfig.FogGroundMistSettings oldMist = RTXSettingsConfig.getFogGroundMistSettings();
-                RTXSettingsConfig.FogGroundMistSettings mistSettings = new RTXSettingsConfig.FogGroundMistSettings(
-                                oldMist.enabled(), oldMist.height(),
-                                Math.min(Math.max(mist, 0f), 2f),
-                                oldMist.distance(), oldMist.speed());
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setFogGroundMistParams(mistSettings.toParamArray())) {
-                        RTXSettingsConfig.setFogGroundMistSettings(mistSettings);
-                }
-
-                this.pendingRainSkyDimScale = Math.min(Math.max(skyDim, 0f), 2f);
-                this.pendingFogRainBoost = fog.rainBoost();
-                this.loadCloudWeatherStyleSettings(weather);
-                this.pendingFogGroundMistExtinction = mistSettings.extinction();
         }
 
         private void applyLightStylePreset(int i) {
@@ -5162,57 +4559,20 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 aurora = 0.50f;
                         }
                 }
-
-                RTXSettingsConfig.PhysicalAtmosphereSettings oldAtmo = RTXSettingsConfig
-                                .getPhysicalAtmosphereSettings();
-                RTXSettingsConfig.PhysicalAtmosphereSettings atmo = new RTXSettingsConfig.PhysicalAtmosphereSettings(
-                                rayleigh, mieDensity, mieG, ozone,
-                                oldAtmo.multiScatterScale(), aerial, airglow,
-                                oldAtmo.rainSkyDimScale(), star);
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setPhysicalAtmosphereSettings(
-                                atmo.rayleighScale(), atmo.mieDensityScale(), atmo.mieAnisotropy(),
-                                atmo.ozoneScale(), atmo.multiScatterScale(), atmo.aerialPerspectiveScale(),
-                                atmo.nightAirglowScale(), atmo.rainSkyDimScale(), atmo.starIntensity())) {
-                        RTXSettingsConfig.setPhysicalAtmosphereSettings(atmo);
-                }
-
-                RTXSettingsConfig.SunVisualSettings sun = new RTXSettingsConfig.SunVisualSettings(
-                                sunDisk, sunAngle, pendingSolarPreset, pendingSunDiffuseStrength);
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setSunVisualSettings(
-                                sun.diskLuminance(), sun.angularDiameterDegrees(), sun.preset().hemisphere, sun.diffuseStrength())) {
-                        RTXSettingsConfig.setSunVisualSettings(sun);
-                }
-
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setNoDirectLightAmbient(noDirect)) {
-                        RTXSettingsConfig.setNoDirectLightAmbient(noDirect);
-                }
-
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setLocalLightIntensity(localLightBrightness)) {
-                        RTXSettingsConfig.setLocalLightIntensity(localLightBrightness);
-                }
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setLocalLightMaxDistance(localLightRange)) {
-                        RTXSettingsConfig.setLocalLightMaxDistance(localLightRange);
-                }
-
-                if (!NativeVulkan.isLoaded() || NativeVulkan.setAuroraBrightness(aurora)) {
-                        RTXSettingsConfig.setAuroraBrightness(aurora);
-                }
-
-                this.pendingAtmoRayleighScale = atmo.rayleighScale();
-                this.pendingAtmoMieDensityScale = atmo.mieDensityScale();
-                this.pendingAtmoMieAnisotropy = atmo.mieAnisotropy();
-                this.pendingAtmoOzoneScale = atmo.ozoneScale();
-                this.pendingAtmoAerialPerspectiveScale = atmo.aerialPerspectiveScale();
-                this.pendingAtmoNightAirglowScale = atmo.nightAirglowScale();
-                this.pendingStarIntensity = atmo.starIntensity();
-                this.pendingSunDiskLuminance = sun.diskLuminance();
-                this.pendingSunAngularDiameterDegrees = sun.angularDiameterDegrees();
+                this.pendingAtmoRayleighScale = rayleigh;
+                this.pendingAtmoMieDensityScale = mieDensity;
+                this.pendingAtmoMieAnisotropy = mieG;
+                this.pendingAtmoOzoneScale = ozone;
+                this.pendingAtmoAerialPerspectiveScale = aerial;
+                this.pendingAtmoNightAirglowScale = airglow;
+                this.pendingStarIntensity = star;
+                this.pendingSunDiskLuminance = sunDisk;
+                this.pendingSunAngularDiameterDegrees = sunAngle;
                 this.pendingNoDirectLightAmbient = noDirect;
                 this.pendingLocalLightIntensity = localLightBrightness;
                 this.pendingLocalLightMaxDistance = localLightRange;
                 this.pendingAuroraBrightness = aurora;
                 this.lightStyleIndex = i;
-                RTXSettingsConfig.flush();
                 this.scheduleRebuild();
         }
 
@@ -5474,9 +4834,14 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                 final int panelWidth = this.sidebarPanelWidth();
                 final int top = 8;
-                final int listHeight = Math.max(80, this.height - top - 8);
+                // 底部固定 32px 留给「确认」按钮，不随设置列表滚动隐藏。
+                final int listHeight = Math.max(80, this.height - top - 40);
 
                 this.list.updateSizeAndPosition(panelWidth, listHeight, 0, top);
+                if (this.confirmButton != null) {
+                        this.confirmButton.setWidth(this.sidebarWidgetWidth());
+                        this.confirmButton.setPosition(SIDEBAR_PADDING_LEFT, this.height - 30);
+                }
                 if (this.list instanceof SidebarOptionsList sidebarList) {
                         sidebarList.syncSidebarWidgets();
                 }
@@ -5491,6 +4856,11 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.list = new SidebarOptionsList();
                 this.layout.addToContents(this.list);
                 this.addOptions();
+                this.confirmButton = this.addRenderableWidget(
+                                Button.builder(Component.literal("确认按钮切换"), b -> this.confirmButtonChanges())
+                                                .width(this.sidebarWidgetWidth())
+                                                .build());
+                this.updateConfirmButtonState();
         }
 
         @Override
@@ -5582,6 +4952,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 }
 
                 final float[] params = buildPostDisplayParams();
+                // lane 0（色彩映射）来自切换按钮：未确认前实时预览只推已生效值，滑条 lane 照常实时预览。
+                params[0] = (float) this.committedPostTonemapMode;
                 boolean changed = !this.postLivePrimed;
                 if (!changed) {
                         for (int i = 0; i < params.length; ++i) {
@@ -5600,9 +4972,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         System.arraycopy(params, 0, this.postLiveSentParams, 0, params.length);
                 }
 
-                if (!this.postLivePrimed || this.postContrastCurve != this.postLiveSentCurve) {
-                        NativeVulkan.setPostContrastCurve(this.postContrastCurve);
-                        this.postLiveSentCurve = this.postContrastCurve;
+                if (!this.postLivePrimed || this.committedPostContrastCurve != this.postLiveSentCurve) {
+                        NativeVulkan.setPostContrastCurve(this.committedPostContrastCurve);
+                        this.postLiveSentCurve = this.committedPostContrastCurve;
                 }
 
                 if (!this.postLivePrimed
@@ -5626,9 +4998,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 enabled -> Component.literal(enabled ? "开" : "关"),
                                 current)
                                 .withValues(false, true)
-                                .create(Component.literal(label), (button, enabled) -> {
+                                                .create(Component.literal(label), (button, enabled) -> {
+                                        // 按钮切换类只暂存字段；底部「确认」统一提交并下发镜头特效。
                                         setter.accept(enabled);
-                                        this.syncCameraFxLive();
                                 });
         }
 
@@ -5649,29 +5021,39 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 if (!NativeVulkan.isLoaded()) {
                         return;
                 }
-                final int mask = this.buildCamFxMask();
+                final int mask = this.committedCamFxMask;
                 if (!this.postLivePrimed || mask != this.postLiveSentCamFxMask) {
                         NativeVulkan.setCameraFxParams(
-                                        this.camFxDofEnabled ? 1.0f : 0.0f,
-                                        this.camFxMotionBlurEnabled ? 1.0f : 0.0f,
-                                        this.camFxAberrationEnabled ? 1.0f : 0.0f,
-                                        this.camFxHeatHazeEnabled ? 1.0f : 0.0f,
-                                        this.camFxWetLensEnabled ? 1.0f : 0.0f,
-                                        this.camFxLensFlareEnabled ? 1.0f : 0.0f,
-                                        this.camFxLensDirtEnabled ? 1.0f : 0.0f,
-                                        this.camFxFilmGrainEnabled ? 1.0f : 0.0f);
+                                        (mask & 1) != 0 ? 1.0f : 0.0f,
+                                        (mask & 2) != 0 ? 1.0f : 0.0f,
+                                        (mask & 4) != 0 ? 1.0f : 0.0f,
+                                        (mask & 8) != 0 ? 1.0f : 0.0f,
+                                        (mask & 16) != 0 ? 1.0f : 0.0f,
+                                        (mask & 32) != 0 ? 1.0f : 0.0f,
+                                        (mask & 64) != 0 ? 1.0f : 0.0f,
+                                        (mask & 128) != 0 ? 1.0f : 0.0f);
                         this.postLiveSentCamFxMask = mask;
                 }
         }
 
+        // ===== 2026-12-28 交互规则：滑条拖拽即生效；按钮切换类暂存、底部「确认」后生效 =====
+        private Button confirmButton;
+        private int pendingColorDiagnosticMode;
+        private int committedPostTonemapMode;
+        private int committedPostContrastCurve;
+        private int committedCamFxMask;
+
         private long lastLiveApplyMillis;
-        private long lastLiveFlushMillis;
         private long lastLiveInteractionMillis;
         private boolean liveDirty;
 
         private static final long LIVE_APPLY_INTERVAL_MS = 90L;
-        private static final long LIVE_FLUSH_INTERVAL_MS = 700L;
         private static final long LIVE_IDLE_MS = 1200L;
+
+        /** 有未确认按钮改动的字段及其“已生效基线值”（标量为旧值，数组存基线数组配合按下标记录）。 */
+        private final java.util.Map<Field, Object> stagedButtonBaselines = new java.util.LinkedHashMap<>();
+        private final java.util.Map<Field, java.util.Set<Integer>> stagedButtonArrayIndices = new java.util.HashMap<>();
+        private static List<Field> trackedValueFieldsCache;
 
         @Override
         public void tick() {
@@ -5680,74 +5062,434 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         sidebar.populate();
                 }
                 this.refreshHDRStatusLine();
+                this.updateConfirmButtonState();
                 this.syncPostDisplayLive();
                 this.tickLiveApply();
         }
 
-        /** P0：拖拽/点击后的去抖即时应用；空闲 1.2s 后停止轮询。 */
+        private void refreshCommittedButtonCaches() {
+                this.committedPostTonemapMode = this.postTonemapMode;
+                this.committedPostContrastCurve = this.postContrastCurve;
+                this.committedCamFxMask = buildCamFxMask();
+        }
+
+        /** 只按滑条改动触发实时下发；点击按钮/折叠组/翻页不会再触发整屏提交。 */
         private void tickLiveApply() {
                 final long now = System.currentTimeMillis();
                 if (!this.liveDirty) {
                         return;
                 }
-                if (now - this.lastLiveInteractionMillis > LIVE_IDLE_MS) {
-                        // 松手/最后一次改动后补一次最终应用，再停止轮询。
-                        if (now - this.lastLiveApplyMillis >= LIVE_APPLY_INTERVAL_MS) {
-                                this.lastLiveApplyMillis = now;
-                                this.applyPendingSettingsSafe(false);
-                                RTXSettingsConfig.flush();
-                        }
-                        this.liveDirty = false;
-                        return;
-                }
                 if (now - this.lastLiveApplyMillis < LIVE_APPLY_INTERVAL_MS) {
                         return;
                 }
+                final boolean idle = now - this.lastLiveInteractionMillis > LIVE_IDLE_MS;
                 this.lastLiveApplyMillis = now;
-                this.applyPendingSettingsSafe(false);
-                if (now - this.lastLiveFlushMillis >= LIVE_FLUSH_INTERVAL_MS) {
-                        RTXSettingsConfig.flush();
-                        this.lastLiveFlushMillis = now;
+                this.applySliderChangesNow(idle);
+                if (idle) {
+                        this.liveDirty = false;
                 }
         }
 
-        private void markLiveInteraction() {
+        private void markSliderLiveInteraction() {
                 this.liveDirty = true;
                 this.lastLiveInteractionMillis = System.currentTimeMillis();
         }
 
+        /** 滑条 applyValue 统一入口：执行字段写入，滑条接管的字段从按钮暂存集移除并立即实时下发。 */
+        private void runSliderApply(Runnable applyAction) {
+                final java.util.Map<Field, Object> before = this.captureTrackedFields();
+                try {
+                        applyAction.run();
+                } finally {
+                        final java.util.Map<Field, Object> after = this.captureTrackedFields();
+                        for (Field f : trackedValueFields()) {
+                                final Object b = before.get(f);
+                                final Object a = after.get(f);
+                                if (fieldValuesEqual(b, a)) {
+                                        continue;
+                                }
+                                if (a instanceof float[] aa && b instanceof float[] ba) {
+                                        this.unstageSliderTouchedIndices(f, changedFloatIndices(aa, ba));
+                                } else if (a instanceof int[] aa && b instanceof int[] ba) {
+                                        this.unstageSliderTouchedIndices(f, changedIntIndices(aa, ba));
+                                } else {
+                                        this.stagedButtonBaselines.remove(f);
+                                }
+                        }
+                        this.markSliderLiveInteraction();
+                        this.updateConfirmButtonState();
+                }
+        }
+
+        private void unstageSliderTouchedIndices(Field f, java.util.Set<Integer> changedIndices) {
+                if (changedIndices.isEmpty()) {
+                        return;
+                }
+                final java.util.Set<Integer> staged = this.stagedButtonArrayIndices.get(f);
+                if (staged != null) {
+                        staged.removeAll(changedIndices);
+                        if (staged.isEmpty()) {
+                                this.stagedButtonArrayIndices.remove(f);
+                                this.stagedButtonBaselines.remove(f);
+                        }
+                } else if (!f.getType().isArray()) {
+                        this.stagedButtonBaselines.remove(f);
+                }
+        }
+
+        /** 只把滑条最新值提交到 Config/native（按钮暂存字段临时还原为已生效基线值，提交后恢复界面暂存值）。 */
+        private void applySliderChangesNow(boolean flushToDisk) {
+                if (this.stagedButtonBaselines.isEmpty()) {
+                        this.applyPendingSettingsSafe(flushToDisk);
+                        return;
+                }
+                final java.util.Map<Field, Object> savedUiValues = new java.util.HashMap<>();
+                final List<Field> touched = new ArrayList<>();
+                for (java.util.Map.Entry<Field, Object> entry : this.stagedButtonBaselines.entrySet()) {
+                        final Field f = entry.getKey();
+                        savedUiValues.put(f, this.readTrackedField(f));
+                        touched.add(f);
+                        this.writeTrackedField(f, this.fieldValueWithBaseline(f, entry.getValue()));
+                }
+                try {
+                        this.applyPendingSettingsSafe(flushToDisk);
+                } finally {
+                        for (Field f : touched) {
+                                this.writeTrackedField(f, savedUiValues.get(f));
+                        }
+                }
+        }
+
+        /** 底部「确认」按钮：一次性提交所有暂存的按钮切换并落盘。 */
+        private void confirmButtonChanges() {
+                this.liveDirty = false;
+                final Field skyPresetField = findFieldByName("pendingSkyWeatherPreset");
+                if (skyPresetField != null && this.stagedButtonBaselines.containsKey(skyPresetField)) {
+                        this.applySelectedSkyPresetNow();
+                }
+                this.applyPendingSettingsSafe(true);
+                RTXSettingsConfig.flush();
+                this.clearStagedButtonState();
+                this.refreshCommittedButtonCaches();
+                this.postLivePrimed = false;
+                this.syncPostDisplayLive();
+                this.updateConfirmButtonState();
+                this.scheduleRebuild();
+        }
+
+        private void clearStagedButtonState() {
+                this.stagedButtonBaselines.clear();
+                this.stagedButtonArrayIndices.clear();
+        }
+
+        private void updateConfirmButtonState() {
+                if (this.confirmButton == null) {
+                        return;
+                }
+                final int count = this.stagedButtonBaselines.size();
+                if (count > 0) {
+                        this.confirmButton.setMessage(Component.literal("确认按钮切换（" + count + " 项待生效）"));
+                        this.confirmButton.active = true;
+                } else {
+                        this.confirmButton.setMessage(Component.literal("确认按钮切换（无待生效项）"));
+                        this.confirmButton.active = false;
+                }
+        }
+
+        private static Field findFieldByName(String name) {
+                for (Field f : trackedValueFields()) {
+                        if (f.getName().equals(name)) {
+                                return f;
+                        }
+                }
+                return null;
+        }
+
+        private static List<Field> trackedValueFields() {
+                final List<Field> cached = trackedValueFieldsCache;
+                if (cached != null) {
+                        return cached;
+                }
+                final List<Field> fields = new ArrayList<>();
+                for (Field f : RTXSettingsScreen.class.getDeclaredFields()) {
+                        final int mod = f.getModifiers();
+                        final Class<?> type = f.getType();
+                        final String name = f.getName();
+                        if (Modifier.isStatic(mod) || Modifier.isTransient(mod)) {
+                                continue;
+                        }
+                        if (name.equals("page") || name.equals("section") || name.equals("lastYunjing")
+                                        || name.equals("liveDirty") || name.equals("postLivePrimed")
+                                        || name.startsWith("postLiveSent")) {
+                                continue;
+                        }
+                        final boolean supported = type == int.class || type == float.class || type == boolean.class
+                                        || type == long.class || type == double.class || type == float[].class
+                                        || type == int[].class || Enum.class.isAssignableFrom(type);
+                        if (!supported || (Modifier.isFinal(mod) && type != float[].class && type != int[].class)) {
+                                continue;
+                        }
+                        try {
+                                f.setAccessible(true);
+                                fields.add(f);
+                        } catch (RuntimeException ignored) {
+                                // 跳过无法访问的字段
+                        }
+                }
+                trackedValueFieldsCache = List.copyOf(fields);
+                return trackedValueFieldsCache;
+        }
+
+        private java.util.Map<Field, Object> captureTrackedFields() {
+                final java.util.Map<Field, Object> map = new java.util.HashMap<>();
+                for (Field f : trackedValueFields()) {
+                        map.put(f, this.readTrackedField(f));
+                }
+                return map;
+        }
+
+        private Object readTrackedField(Field f) {
+                try {
+                        final Object v = f.get(this);
+                        if (v instanceof float[] arr) {
+                                return arr.clone();
+                        }
+                        if (v instanceof int[] arr) {
+                                return arr.clone();
+                        }
+                        return v;
+                } catch (IllegalAccessException ex) {
+                        return null;
+                }
+        }
+
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        private void writeTrackedField(Field f, Object value) {
+                if (value == null) {
+                        return;
+                }
+                try {
+                        if (value instanceof float[] fa) {
+                                final Object cur = f.get(this);
+                                if (cur instanceof float[] curArr) {
+                                        System.arraycopy(fa, 0, curArr, 0, Math.min(fa.length, curArr.length));
+                                        return;
+                                }
+                        }
+                        if (value instanceof int[] ia) {
+                                final Object cur = f.get(this);
+                                if (cur instanceof int[] curArr) {
+                                        System.arraycopy(ia, 0, curArr, 0, Math.min(ia.length, curArr.length));
+                                        return;
+                                }
+                        }
+                        if (!Modifier.isFinal(f.getModifiers())) {
+                                f.set(this, value);
+                        }
+                } catch (IllegalAccessException ignored) {
+                        // 忽略写入失败，不阻断界面交互
+                }
+        }
+
+        private static boolean fieldValuesEqual(Object a, Object b) {
+                if (a instanceof float[] fa && b instanceof float[] fb) {
+                        return java.util.Arrays.equals(fa, fb);
+                }
+                if (a instanceof int[] ia && b instanceof int[] ib) {
+                        return java.util.Arrays.equals(ia, ib);
+                }
+                return java.util.Objects.equals(a, b);
+        }
+
+        private static java.util.Set<Integer> changedFloatIndices(float[] a, float[] b) {
+                final java.util.Set<Integer> out = new java.util.HashSet<>();
+                final int n = Math.min(a.length, b.length);
+                for (int i = 0; i < n; ++i) {
+                        if (Float.compare(a[i], b[i]) != 0) {
+                                out.add(i);
+                        }
+                }
+                return out;
+        }
+
+        private static java.util.Set<Integer> changedIntIndices(int[] a, int[] b) {
+                final java.util.Set<Integer> out = new java.util.HashSet<>();
+                final int n = Math.min(a.length, b.length);
+                for (int i = 0; i < n; ++i) {
+                        if (a[i] != b[i]) {
+                                out.add(i);
+                        }
+                }
+                return out;
+        }
+
+        private void recordButtonFieldDiff(java.util.Map<Field, Object> before) {
+                final java.util.Map<Field, Object> after = this.captureTrackedFields();
+                for (Field f : trackedValueFields()) {
+                        final Object b = before.get(f);
+                        final Object a = after.get(f);
+                        if (fieldValuesEqual(b, a)) {
+                                continue;
+                        }
+                        if (a instanceof float[] aa && b instanceof float[] ba) {
+                                this.stagedButtonBaselines.putIfAbsent(f, b);
+                                final java.util.Set<Integer> idxs = this.stagedButtonArrayIndices
+                                                .computeIfAbsent(f, k -> new java.util.HashSet<>());
+                                idxs.addAll(changedFloatIndices(aa, ba));
+                        } else if (a instanceof int[] aa && b instanceof int[] ba) {
+                                this.stagedButtonBaselines.putIfAbsent(f, b);
+                                final java.util.Set<Integer> idxs = this.stagedButtonArrayIndices
+                                                .computeIfAbsent(f, k -> new java.util.HashSet<>());
+                                idxs.addAll(changedIntIndices(aa, ba));
+                        } else {
+                                this.stagedButtonBaselines.putIfAbsent(f, b);
+                        }
+                }
+                this.pruneRevertedStagedFields();
+        }
+
+        /** 用户把按钮又切回原值时，自动从暂存集移除，「确认」按钮随之回到无待生效状态。 */
+        private void pruneRevertedStagedFields() {
+                final var it = this.stagedButtonBaselines.entrySet().iterator();
+                while (it.hasNext()) {
+                        final var entry = it.next();
+                        final Field f = entry.getKey();
+                        final Object base = entry.getValue();
+                        final Object cur = this.readTrackedField(f);
+                        if (base instanceof float[] baseArr && cur instanceof float[] curArr) {
+                                final java.util.Set<Integer> idxs = this.stagedButtonArrayIndices.get(f);
+                                if (idxs == null) {
+                                        it.remove();
+                                        continue;
+                                }
+                                idxs.removeIf(i -> i < 0 || i >= curArr.length || i >= baseArr.length
+                                                || Float.compare(curArr[i], baseArr[i]) == 0);
+                                if (idxs.isEmpty()) {
+                                        it.remove();
+                                }
+                        } else if (base instanceof int[] baseArr && cur instanceof int[] curArr) {
+                                final java.util.Set<Integer> idxs = this.stagedButtonArrayIndices.get(f);
+                                if (idxs == null) {
+                                        it.remove();
+                                        continue;
+                                }
+                                idxs.removeIf(i -> i < 0 || i >= curArr.length || i >= baseArr.length
+                                                || curArr[i] == baseArr[i]);
+                                if (idxs.isEmpty()) {
+                                        it.remove();
+                                }
+                        } else if (fieldValuesEqual(cur, base)) {
+                                it.remove();
+                        }
+                }
+        }
+
+        private Object fieldValueWithBaseline(Field f, Object baseline) {
+                final Object cur = this.readTrackedField(f);
+                if (baseline instanceof float[] baseArr && cur instanceof float[] curArr) {
+                        final float[] merged = curArr.clone();
+                        final java.util.Set<Integer> idxs = this.stagedButtonArrayIndices.get(f);
+                        if (idxs != null) {
+                                for (Integer idx : idxs) {
+                                        if (idx != null && idx >= 0 && idx < merged.length && idx < baseArr.length) {
+                                                merged[idx] = baseArr[idx];
+                                        }
+                                }
+                        }
+                        return merged;
+                }
+                if (baseline instanceof int[] baseArr && cur instanceof int[] curArr) {
+                        final int[] merged = curArr.clone();
+                        final java.util.Set<Integer> idxs = this.stagedButtonArrayIndices.get(f);
+                        if (idxs != null) {
+                                for (Integer idx : idxs) {
+                                        if (idx != null && idx >= 0 && idx < merged.length && idx < baseArr.length) {
+                                                merged[idx] = baseArr[idx];
+                                        }
+                                }
+                        }
+                        return merged;
+                }
+                return baseline;
+        }
+
+        /** 找鼠标位置下的切换按钮（OptionsList 的焦点挂在条目上，不能只看 Screen.getFocused()）。 */
+        private CycleButton<?> cycleButtonAt(double mouseX, double mouseY) {
+                if (!(this.list instanceof SidebarOptionsList sidebar)) {
+                        return null;
+                }
+                final int top = this.list.getY();
+                final int bottom = top + this.list.getHeight();
+                if (mouseY < top || mouseY >= bottom) {
+                        return null;
+                }
+                for (GuiEventListener entry : sidebar.children()) {
+                        for (GuiEventListener child : ((net.minecraft.client.gui.components.events.ContainerEventHandler) entry).children()) {
+                                if (child instanceof CycleButton<?> cb && cb.visible && cb.active
+                                                && mouseX >= cb.getX() && mouseX < cb.getRight()
+                                                && mouseY >= cb.getY() && mouseY < cb.getBottom()) {
+                                        return cb;
+                                }
+                        }
+                }
+                return null;
+        }
+
+        /** 键盘操作时沿容器焦点找到最里层控件。 */
+        private GuiEventListener focusedLeafWidget() {
+                GuiEventListener focused = this.getFocused();
+                while (focused instanceof net.minecraft.client.gui.components.events.ContainerEventHandler ceh
+                                && ceh.getFocused() != null && ceh.getFocused() != focused) {
+                        focused = ceh.getFocused();
+                }
+                return focused;
+        }
+
         @Override
         public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+                final boolean onCycleButton = this.cycleButtonAt(event.x(), event.y()) != null;
+                final java.util.Map<Field, Object> before = onCycleButton ? this.captureTrackedFields() : null;
                 final boolean handled = super.mouseClicked(event, doubleClick);
-                this.markLiveInteraction();
+                if (before != null) {
+                        this.recordButtonFieldDiff(before);
+                        this.updateConfirmButtonState();
+                }
                 return handled;
         }
 
         @Override
         public boolean mouseReleased(MouseButtonEvent event) {
                 final boolean handled = super.mouseReleased(event);
-                this.markLiveInteraction();
+                if (this.liveDirty) {
+                        // 松开滑条立即做最终下发并落盘，不留在内存里等空闲。
+                        this.liveDirty = false;
+                        this.applySliderChangesNow(true);
+                }
                 return handled;
         }
 
         @Override
         public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
-                final boolean handled = super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
-                this.markLiveInteraction();
-                return handled;
+                return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
         }
 
         @Override
         public boolean keyPressed(KeyEvent event) {
+                final boolean onCycleButton = this.focusedLeafWidget() instanceof CycleButton<?>;
+                final java.util.Map<Field, Object> before = onCycleButton ? this.captureTrackedFields() : null;
                 final boolean handled = super.keyPressed(event);
-                this.markLiveInteraction();
+                if (before != null) {
+                        this.recordButtonFieldDiff(before);
+                        this.updateConfirmButtonState();
+                }
                 return handled;
         }
 
         @Override
         public void onClose() {
-                this.applyPendingSettingsSafe();
-                RTXSettingsConfig.flush();
+                // 滑条保持拖拽时已生效的结果并落盘；未按「确认」的按钮切换不提交，随关闭放弃。
+                this.liveDirty = false;
+                this.applySliderChangesNow(true);
                 super.onClose();
         }
 
@@ -5826,7 +5568,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         @Override
                         protected void updateMessage() {
                                 final double shown = this.snapped();
-                                this.setMessage(Component.literal(label + ": " + (shown < 0.0
+                                this.setMessage(Component.literal(label + ": " + (shown < 0.0 && !format.startsWith("%+")
                                                 ? "内置默认"
                                                 : zeroText != null && shown <= 0.0
                                                                 ? zeroText
@@ -5837,10 +5579,12 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                         @Override
                         protected void applyValue() {
+                                RTXSettingsScreen.this.runSliderApply(() -> {
                                 double value = Math.clamp(this.snapped(), minimum, maximum);
                                 this.value = (value - minimum) / (maximum - minimum);
                                 setter.accept(value);
                                 this.updateMessage();
+                                });
                         }
                 };
         }
@@ -5872,8 +5616,9 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         }
 
         private void openPage(int target) {
-                this.applyPendingSettingsSafe();
-                RTXSettingsConfig.flush();
+                // 翻页只落盘已实时生效的滑条值；未确认的按钮切换保留在暂存区，按「确认」才生效。
+                this.liveDirty = false;
+                this.applySliderChangesNow(true);
                 this.pageScroll.put(this.page, this.list.scrollAmount());
                 this.page = target;
                 this.minecraft.execute(this::rebuildPage);
@@ -5918,6 +5663,10 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.applyPendingSettingsSafe();
                 RTXSettingsConfig.flush();
                 this.liveDirty = false;
+                this.clearStagedButtonState();
+                this.refreshCommittedButtonCaches();
+                this.postLivePrimed = false;
+                this.updateConfirmButtonState();
                 this.scheduleRebuild();
         }
 
@@ -6043,6 +5792,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                                 || name.startsWith("wind")
                                                 || name.equals("moonStrength")
                                                 || name.equals("moonPhase");
+                        case PAGE_CIRRUS:
+                                return name.startsWith("pendingCirrus");
                         case PAGE_CLOUD:
                                 return name.startsWith("pendingCloud")
                                                 || name.startsWith("pendingDynamic")
@@ -6063,7 +5814,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                                 || name.startsWith("pendingSnow")
                                                 || name.startsWith("pendingRainWall")
                                                 || name.startsWith("pendingGodRay")
-                                                || name.startsWith("pendingUdw")
+                                                || name.startsWith("pendingUdw") || name.startsWith("pendingSkyWeather")
                                                 || name.equals("pendingPuddleRippleStrength")
                                                 || name.startsWith("fogExtras");
                         case PAGE_WATER:
@@ -6196,6 +5947,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         case PAGE_ADV_UPSCALER -> "高级性能";
                         case PAGE_ADV_GATES -> "实验与调试";
                         case PAGE_ADV_SKY -> "大气与月光";
+                        case PAGE_CIRRUS -> "高层卷云";
                         case PAGE_ADV_CLOUD -> "云层动态与细节";
                         case PAGE_ADV_FOG -> "雾与雨雪细节";
                         case PAGE_ADV_WATER -> "波浪、材质与照明";
@@ -6213,6 +5965,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         case PAGE_ADV_SKY:
 
                                 return PAGE_SKY;
+                        case PAGE_CIRRUS:
                         case PAGE_ADV_CLOUD:
                                 return PAGE_CLOUD;
                         case PAGE_ADV_FOG:

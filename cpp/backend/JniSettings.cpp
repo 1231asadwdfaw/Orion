@@ -7,6 +7,37 @@
 #include "OrionInternal.h"
 #include "TrackingHooks.h"
 
+namespace {
+std::mutex cirrusMutex;
+// enabled, minimum altitude, coverage bias, density, scale, stretch, speed, brightness
+float cirrusParams[16] = {1.f, 9500.f, 0.f, 1.f, 1.f, 1.f, 1.f, 1.f};
+}
+
+void populateCirrusParams(float* params)
+{
+    std::lock_guard<std::mutex> lock(cirrusMutex);
+    std::copy_n(cirrusParams, 16, params);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_example_vulkan_NativeVulkan_setCirrusSettings(
+    JNIEnv*, jclass, jboolean enabled, jfloat altitude, jfloat coverageBias,
+    jfloat density, jfloat scale, jfloat stretch, jfloat speed, jfloat brightness)
+{
+    // Reject NaNs as well as out-of-range values before publishing a full set.
+    if (!(altitude >= 5000 && altitude <= 18000 &&
+          coverageBias >= -1 && coverageBias <= 1 &&
+          density >= 0 && density <= 3 && scale >= 0.25f && scale <= 4 &&
+          stretch >= 0.25f && stretch <= 3 && speed >= 0 && speed <= 3 &&
+          brightness >= 0 && brightness <= 2)) return JNI_FALSE;
+    const float next[] = {enabled ? 1.f : 0.f, altitude, coverageBias, density,
+                          scale, stretch, speed, brightness};
+    std::lock_guard<std::mutex> lock(cirrusMutex);
+    std::copy_n(next, 8, cirrusParams);
+    return JNI_TRUE;
+}
+
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_example_vulkan_NativeVulkan_setPostContrastCurve(
     JNIEnv*, jclass, jint mode)
@@ -3073,14 +3104,15 @@ extern "C" JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getCustom
 }
 
 // =====================================================
-// 2026-12-05：降噪器选择。0 = DLSS RR（默认）/ 1 = NRD（实验）/ 2 = 关闭（未降噪）。
-// 三档都不会让整帧退回原版光栅化：见 Frame.cpp 的 rawNoDenoise 分支。
+// 2026-12-05 / 2026-12-28：降噪器选择。
+//   0 = DLSS RR（默认）/ 1 = NRD（实验）/ 2 = 关闭（未降噪）/
+//   3 = OIDN v3（开源跨卡光追时域降噪+超分，vk_oidn）。
 // =====================================================
 extern "C" JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setDenoiserMode(
     JNIEnv*, jclass, jint mode)
 {
     const int requested = static_cast<int>(mode);
-    if(requested < DENOISER_MODE_DLSS_RR || requested > DENOISER_MODE_OFF)
+    if(requested < DENOISER_MODE_DLSS_RR || requested > DENOISER_MODE_OIDN3)
     {
         return JNI_FALSE;
     }
@@ -3093,7 +3125,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setDe
             std::to_string(oldVal) +
             " -> " +
             std::to_string(requested) +
-            " (0=DLSS-RR 1=NRD 2=OFF/未降噪)"
+            " (0=DLSS-RR 1=NRD 2=OFF/未降噪 3=OIDN3)"
         );
     }
     return JNI_TRUE;

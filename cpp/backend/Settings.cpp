@@ -670,12 +670,15 @@ float cloudFarBandSplitDistance() {
   return std::max(g_cloudFarBandSplitDistance.load(), 0.0f);
 }
 float effectiveFogFroxelMaxDistance() {
+  // Keep the layer count unchanged. Extend the world-lit shaft carrier
+  // beyond the 112-block screen pass even at short vanilla view distances.
+  const float minimum = g_godRayEnabled.load() && g_godRayIntensity.load()>0.001f ? 224.f : 128.f;
   const float vanillaBlocks = orionLodVanillaDistanceBlocks();
   if (vanillaBlocks > 1.0f) {
     // 近场 Froxel 完整覆盖全部 RT 区块，不再被远雾能见度滑条截断在 96m
-    return std::clamp(vanillaBlocks * 1.05f, 128.0f, 256.0f);
+    return std::clamp(vanillaBlocks * 1.05f, minimum, 256.0f);
   }
-  return std::clamp(g_fogMaxDistance.load(), 128.0f, 256.0f);
+  return std::clamp(g_fogMaxDistance.load(), minimum, 256.0f);
 }
 
 float effectiveFogLodStartDistance() {

@@ -8,7 +8,7 @@
 vec4 sampleEntityAtlas(uint textureSlot, vec2 uv)
 {
 #if ORION_ATLAS_DYNAMIC_INDEX
-    if(textureSlot == 0u || textureSlot > 128u)
+    if(textureSlot == 0u || textureSlot > 512u)
     {
         return vec4(1.0);
     }
@@ -160,7 +160,7 @@ void sampleEntityPbr(
 )
 {
 #if ORION_ATLAS_DYNAMIC_INDEX
-    if(textureSlot == 0u || textureSlot > 128u)
+    if(textureSlot == 0u || textureSlot > 512u)
     {
         normalTexel = vec4(0.0, 0.0, 0.0, 1.0);
         specularTexel = vec4(0.0, 0.0, 0.0, 1.0);

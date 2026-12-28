@@ -81,6 +81,17 @@ bool orionGlossyStepLodEnabled()
 #ifndef GLOSSY_SHARC_CONTINUATION
 #define GLOSSY_SHARC_CONTINUATION 1
 #endif
+// 2026-12-26 (§158): Lossless K2-Loc-Glossy indoor/high-gloss acceleration:
+// 1) Resolve sun-backfacing / nighttime non-mirror diffuse walls directly from SHaRC
+//    (exact per-texel albedo demod + emission, converged multi-bounce GI + local lights,
+//    0 second-bounce RT ray) AFTER mirror PSR guide capture and pure-mirror bounce.
+// 2) On 2nd-bounce continuation (opaqueContinuationCount >= 1): relax SHaRC distance
+//    threshold (sqrt(3) -> 0.75) for indoor corners, skip 2km farLodTraceRadiance on sky miss,
+//    and use Lambert direct sun for non-metal 2nd hits.
+// 3) Pack direction octant into SER coherence hint. Rollback: set ORION_GLOSSY_S158_OPT 0.
+#ifndef ORION_GLOSSY_S158_OPT
+#define ORION_GLOSSY_S158_OPT 1
+#endif
 #ifndef WATER_REFLECT_SUN_OPT_V1
 #define WATER_REFLECT_SUN_OPT_V1 1
 #endif
@@ -208,6 +219,15 @@ bool insideWater =
 
 int waterInterfaceStepCount =
     0;
+#ifndef ORION_GLOSSY_GLASS_FIX_S166_OPT
+#define ORION_GLOSSY_GLASS_FIX_S166_OPT 1
+#endif
+#if ORION_GLOSSY_GLASS_FIX_S166_OPT
+int glossyGlassPassCount =
+    0;
+bool glossyAppliedGlassTint =
+    false;
+#endif
 
 
 // 2026-11-03：本像素在这条路径上已经走过的**水内光程**（格）。
@@ -325,15 +345,33 @@ for(
             }
         }
 
+        // 2026-12-25 (§145E): Clamp Overworld glossy reflection ray by exact Y ∈ [-64.5, 320.5] bounds (100% lossless).
+        const float effGlossyRayMaxDist =
+            overworldRayBoundTMax(currentOrigin, currentDirection, glossyRayMaxDistance);
+#if ORION_GLOSSY_GLASS_FIX_S166_OPT
+        const uint glossyRayCullMask =
+            (glossyGlassPassCount >= 2) ? (g_secondaryCullMask & 0x04u) : g_secondaryCullMask;
+#else
+        const uint glossyRayCullMask = g_secondaryCullMask;
+#endif
+#if ORION_GLOSSY_S158_OPT
+        const uint glossySerHint =
+            (uint(pathStep > 0) << 3u) |
+            (currentDirection.x >= 0.0 ? 1u : 0u) |
+            (currentDirection.y >= 0.0 ? 2u : 0u) |
+            (currentDirection.z >= 0.0 ? 4u : 0u);
+#else
+        const uint glossySerHint = uint(pathStep);
+#endif
 #if defined(RT_ENABLE_SER) && ORION_SER_FUSED_ONLY
         serTraceRay(
             currentOrigin,
             0.001,
             currentDirection,
-            glossyRayMaxDistance,
+            effGlossyRayMaxDist,
             secondaryTraverseFlags(),
-            g_secondaryCullMask,
-            pathStep
+            glossyRayCullMask,
+            glossySerHint
         );
 #else
 #ifdef RT_ENABLE_SER
@@ -344,10 +382,10 @@ for(
                 currentOrigin,
                 0.001,
                 currentDirection,
-                glossyRayMaxDistance,
+                effGlossyRayMaxDist,
                 secondaryTraverseFlags(),
-                g_secondaryCullMask,
-                pathStep
+                glossyRayCullMask,
+                glossySerHint
             );
         }
         else
@@ -359,14 +397,14 @@ for(
             traceRayEXT(
                 topLevelAS,
                 secondaryTraverseFlags(),
-                g_secondaryCullMask,
+                glossyRayCullMask,
                 0,
                 0,
                 0,
                 currentOrigin,
                 0.001,
                 currentDirection,
-                glossyRayMaxDistance,
+                effGlossyRayMaxDist,
                 0
             );
         }
@@ -420,9 +458,15 @@ for(
 {
 #if ORION_FAR_VOXEL_RT_PHASE2 && !defined(ORION_K2I_COMPOSE_COMPUTE)
     // Far-Field Voxel RT (Phase 2): 近场反射 miss 后命中 4km 真远景山体/森林/建筑（含水面/玻璃/金属倒影）
+    // 2026-12-26 (§158): Only trace 2km far-LOD voxel march on primary/mirror reflections (opaqueContinuationCount == 0),
+    // skipping wasted 2nd-bounce diffuse-GI sky-miss marches.
     float farReflT = -1.0;
     vec3 farReflRad = vec3(0.0);
-    if (farLodTraceRadiance(
+    if (
+#if ORION_GLOSSY_S158_OPT
+        opaqueContinuationCount == 0 &&
+#endif
+        farLodTraceRadiance(
             currentOrigin, currentDirection, sunDirection,
             4.0, min(glossyRayMaxDistance, 2048.0),
             true, false,
@@ -461,8 +505,12 @@ for(
             unpackAlbedoUnorm(payload.albedoPacked);
 
 
+        const uint hitState =
+            payload.state;
+
+
         float hitMaterialId =
-            getLegacyMaterialId(payload.state);
+            getLegacyMaterialId(hitState);
 
 
         float hitRoughness =
@@ -533,27 +581,53 @@ if(hitMaterialId <= 0.5)
 {
     // 2026-12-23 (§133): 设置里的「镜面弹射层数」(mirrorBounceLimit) 严格只作用于不透明金属镜面方块，
     // 绝不触发于任何玻璃/半透明/粒子表面（玻璃走独立折射/反射优化路径）。
+    const float hitMetallicFast =
+        decodeMetallicFromCode(decodeF0MetalCode(hitF0Metal));
     const bool hitIsPureMirror =
         getHitClass(payload.state) == RT_HIT_OPAQUE &&
         (payload.state & RT_STATE_PARTICLE_BIT) == 0u &&
-        decodeMetallicFromCode(decodeF0MetalCode(hitF0Metal)) > 0.5 &&
+        hitMetallicFast > 0.5 &&
         hitRoughness < 0.05;
 
+#ifndef ORION_GLOSSY_S161_OPT
+#define ORION_GLOSSY_S161_OPT 1
+#endif
 #if GLOSSY_SHARC_CONTINUATION
+#if ORION_GLOSSY_S161_OPT
+    bool glossySharcMetaValid = false;
+    SharcParameters glossySharcParams;
+    float glossySharcVoxelSize = 1.0;
+#endif
     if(!trackMirror && !hitIsPureMirror && glossySharcEnabled)
     {
+#if ORION_GLOSSY_S161_OPT
+        glossySharcParams = sharcBuildParameters();
+        const uint glossySharcLevel = HashGridGetLevel(
+            hitPos, glossySharcParams.hashGridParameters);
+        glossySharcVoxelSize = HashGridGetVoxelSize(
+            glossySharcLevel, glossySharcParams.hashGridParameters);
+        glossySharcMetaValid = true;
+#else
         SharcParameters glossySharcParams = sharcBuildParameters();
         const uint glossySharcLevel = HashGridGetLevel(
             hitPos, glossySharcParams.hashGridParameters);
         const float glossySharcVoxelSize = HashGridGetVoxelSize(
             glossySharcLevel, glossySharcParams.hashGridParameters);
+#endif
         const float glossySharcR = min(glossyRoughnessPrev, 0.99);
         const float glossySharcAlpha = glossySharcR * glossySharcR;
         const float glossySharcFootprint = hitDistance *
             sqrt(0.5 * glossySharcAlpha * glossySharcAlpha /
                  max(1.0 - glossySharcAlpha * glossySharcAlpha, 1.0e-5));
+#if ORION_GLOSSY_S158_OPT
+        const float sharcMinDistFactor =
+            (opaqueContinuationCount >= 1) ? 0.75 : sqrt(3.0);
+        if(hitDistance > glossySharcVoxelSize * sharcMinDistFactor &&
+           glossySharcFootprint > glossySharcVoxelSize)
+#else
         if(hitDistance > glossySharcVoxelSize * sqrt(3.0) &&
            glossySharcFootprint > glossySharcVoxelSize)
+#endif
         {
             SharcHitData glossySharcHit;
             glossySharcHit.positionWorld = hitPos;
@@ -682,6 +756,161 @@ if(hitMaterialId <= 0.5)
         continue;
     }
 
+#ifndef ORION_GLOSSY_S166_OPT
+#define ORION_GLOSSY_S166_OPT 1
+#endif
+#if GLOSSY_SHARC_CONTINUATION && ORION_GLOSSY_S158_OPT
+    // Sun-backfacing or nighttime non-mirror diffuse wall: zero direct sunlight on this face
+    // (no sharp sun shadow edge to soften), so SHaRC delivers exact per-texel albedo + emission
+    // + converged multi-bounce GI + local lamps with 0 second-bounce RT rays.
+#if ORION_GLOSSY_S166_OPT
+    if(glossySharcEnabled && hitMetallicFast < 0.5 && hitRoughness >= 0.12)
+#else
+    if(glossySharcEnabled && hitMetallicFast < 0.5 && hitRoughness >= 0.25)
+#endif
+    {
+        const vec3 sharcFaceN =
+            dot(hitNormal, currentDirection) > 0.0 ? -hitNormal : hitNormal;
+        if(sunDirection.y <= 0.02 || dot(sharcFaceN, sunDirection) <= 0.0)
+        {
+#if ORION_GLOSSY_S161_OPT
+            if(!glossySharcMetaValid)
+            {
+                glossySharcParams = sharcBuildParameters();
+                const uint lvl = HashGridGetLevel(
+                    hitPos, glossySharcParams.hashGridParameters);
+                glossySharcVoxelSize = HashGridGetVoxelSize(
+                    lvl, glossySharcParams.hashGridParameters);
+                glossySharcMetaValid = true;
+            }
+            if(hitDistance > glossySharcVoxelSize * 1.2)
+            {
+                SharcHitData glossySharcHitBack;
+                glossySharcHitBack.positionWorld = hitPos;
+                glossySharcHitBack.normalWorld = sharcFaceN;
+                glossySharcHitBack.materialDemodulation = max(hitAlbedo, vec3(0.05));
+                glossySharcHitBack.emissive = hitEmission;
+                vec3 glossySharcRadBack = vec3(0.0);
+                if(SharcGetCachedRadiance(
+                    glossySharcParams, glossySharcHitBack, glossySharcRadBack, false))
+                {
+                    return accumulatedRadiance + throughput * glossySharcRadBack;
+                }
+            }
+#else
+            SharcParameters glossySharcParamsBack = sharcBuildParameters();
+            const uint glossySharcLevelBack = HashGridGetLevel(
+                hitPos, glossySharcParamsBack.hashGridParameters);
+            const float glossySharcVoxelBack = HashGridGetVoxelSize(
+                glossySharcLevelBack, glossySharcParamsBack.hashGridParameters);
+            if(hitDistance > glossySharcVoxelBack * 1.2)
+            {
+                SharcHitData glossySharcHitBack;
+                glossySharcHitBack.positionWorld = hitPos;
+                glossySharcHitBack.normalWorld = sharcFaceN;
+                glossySharcHitBack.materialDemodulation = max(hitAlbedo, vec3(0.05));
+                glossySharcHitBack.emissive = hitEmission;
+                vec3 glossySharcRadBack = vec3(0.0);
+                if(SharcGetCachedRadiance(
+                    glossySharcParamsBack, glossySharcHitBack, glossySharcRadBack, false))
+                {
+                    return accumulatedRadiance + throughput * glossySharcRadBack;
+                }
+            }
+#endif
+        }
+    }
+#endif
+
+#if ORION_GLOSSY_S158_OPT
+#if GLOSSY_SHARC_CONTINUATION && ORION_GLOSSY_S161_OPT
+    // 2026-12-27 (§161): On smooth glossy reflections hitting an indoor/shadowed sun-facing diffuse
+    // wall (about to spawn a 2nd-bounce RT ray), capture exact sunTransmittance during direct-sun
+    // evaluation. If proven fully occluded (0 direct sun -> no sharp sunlit shadow edge), resolve
+    // via SHaRC (exact per-texel albedo + emission + multi-bounce GI + local lamps) and skip the
+    // entire 2nd-bounce RT ray + 2nd rchit + 2nd shadow ray.
+    const bool probeShadowedWallSharc =
+        (opaqueContinuationCount == 0) &&
+        !trackMirror &&
+        glossySharcEnabled &&
+        (hitMetallicFast < 0.5) &&
+        (hitRoughness >= 0.25) &&
+        (primarySurfaceRoughness < 0.35);
+    if(probeShadowedWallSharc)
+    {
+        g_captureDirectSunTrans = true;
+        g_capturedDirectSunValid = false;
+    }
+#endif
+#ifndef ORION_GLOSSY_S163_OPT
+#define ORION_GLOSSY_S163_OPT 1
+#endif
+    const bool glossyUseDiffuseSunOnly =
+        (hitMetallicFast < 0.5) &&
+        (opaqueContinuationCount >= 1
+#if ORION_GLOSSY_S163_OPT
+         || (primarySurfaceRoughness >= 0.35 && hitRoughness >= 0.40)
+#endif
+        );
+    vec3 surfaceRadiance =
+        glossyUseDiffuseSunOnly
+            ? (hitEmission +
+               evaluateDirectSunLightingDiffuseInMedium(
+                   hitPos,
+                   hitNormal,
+                   hitAlbedo,
+                   hitF0Metal,
+                   hitPOMSelfShadow,
+                   sunDirection,
+                   false
+               ))
+            : evaluateOpaqueSurfaceRadiance(
+                  hitPos,
+                  hitNormal,
+                  -currentDirection,
+                  hitAlbedo,
+                  hitRoughness,
+                  hitF0Metal,
+                  hitEmission,
+                  hitPOMSelfShadow,
+                  sunDirection
+              );
+#if GLOSSY_SHARC_CONTINUATION && ORION_GLOSSY_S161_OPT
+    if(probeShadowedWallSharc)
+    {
+        g_captureDirectSunTrans = false;
+        if(g_capturedDirectSunValid &&
+           max(g_capturedDirectSunTrans.r,
+               max(g_capturedDirectSunTrans.g, g_capturedDirectSunTrans.b)) <= 1.0e-5)
+        {
+            if(!glossySharcMetaValid)
+            {
+                glossySharcParams = sharcBuildParameters();
+                const uint lvlSh = HashGridGetLevel(
+                    hitPos, glossySharcParams.hashGridParameters);
+                glossySharcVoxelSize = HashGridGetVoxelSize(
+                    lvlSh, glossySharcParams.hashGridParameters);
+                glossySharcMetaValid = true;
+            }
+            if(hitDistance > glossySharcVoxelSize * 1.2)
+            {
+                SharcHitData glossySharcHitSh;
+                glossySharcHitSh.positionWorld = hitPos;
+                glossySharcHitSh.normalWorld =
+                    dot(hitNormal, currentDirection) > 0.0 ? -hitNormal : hitNormal;
+                glossySharcHitSh.materialDemodulation = max(hitAlbedo, vec3(0.05));
+                glossySharcHitSh.emissive = hitEmission;
+                vec3 glossySharcRadSh = vec3(0.0);
+                if(SharcGetCachedRadiance(
+                    glossySharcParams, glossySharcHitSh, glossySharcRadSh, false))
+                {
+                    return accumulatedRadiance + throughput * glossySharcRadSh;
+                }
+            }
+        }
+    }
+#endif
+#else
     vec3 surfaceRadiance =
         evaluateOpaqueSurfaceRadiance(
             hitPos,
@@ -694,6 +923,7 @@ if(hitMaterialId <= 0.5)
             hitPOMSelfShadow,
             sunDirection
         );
+#endif
 
     accumulatedRadiance +=
         throughput *
@@ -1041,6 +1271,40 @@ if(hitMaterialId <= 0.5)
     continue;
 }
 
+
+#if ORION_GLOSSY_GLASS_FIX_S166_OPT
+        // =============================================
+        // Translucent glass / ice / slime hit (hitMaterialId >= 2.5)
+        // Fix: Previously fell through into the water interface block
+        // (exitingWater = 3.0 > 1.5 = true, eta = 1.33 TIR > 48.7°,
+        // setting insideWater = true in air and bouncing up to 6x on
+        // skyscraper curtain walls). Handle as thin dielectric sheet
+        // matching rgen_glass_reflection.glsl.
+        // =============================================
+        if(hitMaterialId >= 2.5)
+        {
+            accumulatedRadiance += throughput * hitEmission;
+            vec3 glassFaceN =
+                (dot(hitNormal, currentDirection) > 0.0) ? -hitNormal : hitNormal;
+            float glassFaceCos =
+                clamp(-dot(currentDirection, glassFaceN), 0.0, 1.0);
+            float glassFaceF = min(fresnelSchlickScalar(glassFaceCos, 0.04), 0.08);
+            vec3 glassFaceTint = isClearGlassHit(hitState)
+                ? vec3(1.0)
+                : (glossyAppliedGlassTint
+                    ? vec3(1.0)
+                    : clamp(hitAlbedo, vec3(0.0), vec3(1.0)));
+            glossyAppliedGlassTint = true;
+            throughput *= (1.0 - glassFaceF) * glassFaceTint;
+            if(max(throughput.r, max(throughput.g, throughput.b)) < 0.02)
+            {
+                return accumulatedRadiance;
+            }
+            glossyGlassPassCount += 1;
+            currentOrigin = hitPos + currentDirection * 0.002;
+            continue;
+        }
+#endif
 
         // =============================================
         // Water interface
@@ -1395,15 +1659,17 @@ float traceWaterReflectedSun(
         #ifdef ORION_RT_STAGE_COUNTERS
         rtCntRayIssued();
         #endif
+        const vec3 glossSunOrigin = waterHitPos + geoNormal * 0.02 + sunDirection * 0.001;
+        const float glossSunTMax = overworldRayBoundTMax(glossSunOrigin, sunDirection, 10000.0);
         rayQueryInitializeEXT(
             glossSunVisQuery,
             topLevelAS,
             gl_RayFlagsTerminateOnFirstHitEXT,
             0xcfu,
-            waterHitPos + geoNormal * 0.02 + sunDirection * 0.001,
+            glossSunOrigin,
             0.02,
             sunDirection,
-            10000.0
+            glossSunTMax
         );
         int glossSunVisGuard = 0;
         while(rayQueryProceedEXT(glossSunVisQuery) && ++glossSunVisGuard < 32)

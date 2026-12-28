@@ -731,7 +731,7 @@ void createCameraUBO() {
     populateGroundMistParams(ubo->godRayParams + 4);
     populateRainWallParams(ubo->rainWallParams);
     populateWaterStyleParams(ubo->waterStyleParams);
-    std::fill_n(ubo->highCloudParams, 16, 0.0f);
+    populateCirrusParams(ubo->highCloudParams);
     std::fill_n(ubo->surfacePrecipitation, 4, 0.0f);
     populateCloudMsParams(ubo->cloudMsParams);
     populateCloudMarchParams(ubo->cloudMarchParams);

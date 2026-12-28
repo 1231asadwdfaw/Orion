@@ -678,6 +678,12 @@ struct ColorDiagnosticData {
 };
 static_assert(sizeof(ColorDiagnosticData) == 2068u,
               "Match ColorProbe GLSL std430");
+// std430 aligns the three flare vec4s after the 2068-byte diagnostic prefix.
+// Only that prefix is cleared/copied by diagnostic capture.
+constexpr VkDeviceSize kFlareOffset = (sizeof(ColorDiagnosticData) + 15u) & ~size_t(15u);
+constexpr VkDeviceSize kProbeBytes = kFlareOffset + 3u * 16u;
+bool s_flareReady = false;
+uint32_t s_flareFrame = 0;
 VkBuffer s_colorProbeBuffer = VK_NULL_HANDLE;
 VkDeviceMemory s_colorProbeMemory = VK_NULL_HANDLE;
 VkBuffer s_colorReadbackBuffer = VK_NULL_HANDLE;
@@ -697,7 +703,8 @@ bool s_colorCapturedHdr = false;
 void createColorDiagnosticResources() {
   if (s_colorProbeBuffer != VK_NULL_HANDLE)
     return;
-  createBuffer(g_device, g_physicalDevice, sizeof(ColorDiagnosticData),
+  s_flareReady = false;
+  createBuffer(g_device, g_physicalDevice, kProbeBytes,
                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -734,6 +741,36 @@ float colorDiagnosticPercentile(const uint32_t *bins, uint32_t total,
 
 bool colorNeutralDiagnosticActive() {
   return g_colorDiagnosticMode.load() == 2;
+}
+
+// Single workgroup before display writes, including the in-place RCAS-off path.
+void recordFlareProbe(VkCommandBuffer cmd, PostDisplayPush push) {
+  const auto *cam = static_cast<const CameraUBO *>(g_cameraUboMapped);
+  const bool reuse = s_flareReady && cam->historyValid &&
+                     s_flareFrame + 1u == cam->frameCount;
+  push.flags = 2 | (reuse ? 4 : 0);
+  // Reuse sharpness only in the probe dispatch (solar radius in vertical UV).
+  const float angle = std::clamp(g_sunAngularDiameterDegrees.load(),0.1f,2.0f);
+  push.sharpness = 0.5f * std::abs(cam->projectionMatrix[5]) *
+                   std::tan(angle * 0.00872664626f);
+  VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+  b.buffer = s_colorProbeBuffer;
+  b.offset = kFlareOffset;
+  b.size = kProbeBytes - kFlareOffset;
+  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+  b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,nullptr,1,&b,0,nullptr);
+  vkCmdPushConstants(cmd, g_displayPostPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                     0, sizeof(push), &push);
+  vkCmdDispatch(cmd, 1, 1, 1);
+  b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,nullptr,1,&b,0,nullptr);
+  s_flareFrame = cam->frameCount;
+  s_flareReady = true;
 }
 
 bool beginColorDiagnosticCapture(VkCommandBuffer cmd,
@@ -944,6 +981,12 @@ PostDisplayUbo snapshotPostDisplayUbo() {
   u.vignetteRadius = g_cgVignetteRadius.load();
   u.hueRotate = g_cgHueRotate.load();
   u.tintGreen = g_cgTintGreen.load();
+  // Negative values select the dry-overcast grade. Zero preserves the
+  // neutral path, positive values remain available for the legacy TOD flag.
+  if (g_cameraUboHost.weatherParams[2] == 1.0f &&
+      g_cameraUboHost.cameraInWater == 0u) {
+    u.reserved4 = g_cameraUboHost.skyParams[6] - 1.0f;
+  }
   return u;
 }
 
@@ -1613,8 +1656,7 @@ void updateDisplayPostDescriptor() {
 
   vkUpdateDescriptorSets(g_device, writeCount, writes, 0, nullptr);
 
-  VkDescriptorBufferInfo colorProbeInfo{s_colorProbeBuffer, 0u,
-                                        sizeof(ColorDiagnosticData)};
+  VkDescriptorBufferInfo colorProbeInfo{s_colorProbeBuffer, 0u, kProbeBytes};
   VkWriteDescriptorSet colorProbeWrite{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
   colorProbeWrite.dstSet = g_displayPostDescriptorSet;
   colorProbeWrite.dstBinding = 6u;

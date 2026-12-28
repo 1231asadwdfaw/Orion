@@ -49,6 +49,7 @@ float hgPhase(float cosine, float g)
 }
 
 #include "sky_model_common.glsl"
+#include "fog_sun.glsl"
 #include "sky_sun_common.glsl"
 #include "clear_sky_aerial.glsl"
 
@@ -191,7 +192,7 @@ void main()
         // sunElevation >= 0 处硬翻方向，而 dayAmount 在翻转点只有 0.5 ⇒ 雾的
         // 太阳散射项还有 0.75 能量时整束换方向 ⇒ 夕阳时地平线上那团暖光
         // 突然跳到天的另一边。新式交接点下移到 -0.05 且两侧在该点同时归零。
-        const float sunDirectAmount = skyDirectSunAmount(sunElevation);
+        const float sunDirectAmount = fogDirectSunAmount(sunElevation);
         const float moonDirectAmount = skyDirectMoonAmount(sunElevation);
         const bool sunIsDirectLight = skyDirectIsSun(sunElevation);
         const vec3 lightDirection =

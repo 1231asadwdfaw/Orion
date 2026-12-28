@@ -47,6 +47,7 @@ layout(std140, set = 0, binding = 8) uniform SkyNeuralWeights
 
 #include "sky_sun_common.glsl"
 #include "sky_model_common.glsl"
+#include "sky_overcast.glsl"
 #include "star_map_common.glsl"
 #include "aurora_common.glsl"
 #include "end_sky_common.glsl"
@@ -54,6 +55,23 @@ layout(std140, set = 0, binding = 8) uniform SkyNeuralWeights
 
 #ifndef SKY_NEURAL_ATMO_V1
 #define SKY_NEURAL_ATMO_V1 1
+#endif
+#ifndef ORION_HIGH_ALT_FIX
+#define ORION_HIGH_ALT_FIX 1
+#endif
+// 2026-12-27 Twilight v4 Physical Scattering Integration (Step 1: Sky/Belt/Shadow):
+// Ported 1:1 from cloud_lab/twilight/physical/{shadow.glsl, light.comp, sun.glsl}.
+// Evaluates frame-uniform upper-atmosphere return, zenith & sun-horizon references
+// once per workgroup in shared memory (0 extra per-pixel raymarch cost).
+// Rollback: set SKY_TWILIGHT_V4_OPT 0.
+#ifndef SKY_TWILIGHT_V4_OPT
+#define SKY_TWILIGHT_V4_OPT 1
+#endif
+#if SKY_TWILIGHT_V4_OPT
+shared vec3 s_v4Upper;
+shared vec3 s_v4Zenith;
+shared vec3 s_v4SunHorizon;
+shared uint s_v4Active;
 #endif
 
 vec3 directionForPixel(ivec2 pixel, ivec2 size)
@@ -76,6 +94,7 @@ void skyHilEvaluateLightDynamic(
     vec3 lightDirection,
     float lightIrradianceTOA,
     int steps,
+    bool applyTwilightShadowOpt,
     out vec3 radiance,
     out vec3 singleMieExcess)
 {
@@ -100,12 +119,14 @@ void skyHilEvaluateLightDynamic(
     float groundExit;
     bool hitsGround = skyHilRaySphere(origin, rayDirection, SKY_HIL_BOTTOM_KM, groundEntry, groundExit);
 
+    float marchStart = max(atmosphereEntry, 0.0);
     float marchEnd = atmosphereExit;
     if(hitsGround && groundEntry > 0.0)
     {
         marchEnd = min(marchEnd, groundEntry);
     }
-    if(marchEnd <= 0.0)
+    float marchDist = marchEnd - marchStart;
+    if(marchDist <= 0.0)
     {
         return;
     }
@@ -124,8 +145,8 @@ void skyHilEvaluateLightDynamic(
     {
         float s0 = float(i) * invSteps;
         float s1 = float(i + 1) * invSteps;
-        float t0 = marchEnd * (s0 * s0);
-        float t1 = marchEnd * (s1 * s1);
+        float t0 = marchStart + marchDist * (s0 * s0);
+        float t1 = marchStart + marchDist * (s1 * s1);
         float stepLength = max(t1 - t0, 1.0e-5);
         float t = 0.5 * (t0 + t1);
         vec3 position = origin + rayDirection * t;
@@ -143,6 +164,22 @@ void skyHilEvaluateLightDynamic(
 
         vec3 singleScatter = (sigmaR * rayleighPhase + sigmaMs * miePhase) * lightTrans;
         vec3 msScatter = (sigmaR + sigmaMs) * (multiScatter * atmo.multiScatterScale);
+#if SKY_TWILIGHT_V4_OPT
+        if(applyTwilightShadowOpt)
+        {
+            // Ported 1:1 from cloud_lab/twilight/physical/shadow.glsl:
+            // grazing upper-air enhancement + anti-solar earth-shadow limb weighting.
+            float negMu = min(0.0, muLight);
+            float limb = radius * (1.0 - 0.5 * negMu * negMu) - SKY_HIL_BOTTOM_KM;
+            float grazing = 1.0 - smoothstep(3.0, 16.0, limb);
+            float back = smoothstep(0.35, 0.94, -cosTheta);
+            float dusk = (1.0 - smoothstep(0.01, 0.08, lightDirection.y)) * smoothstep(-0.15, -0.075, lightDirection.y);
+            float veil = dusk * back;
+            float sunlitAir = smoothstep(3.0, 13.0, altitude);
+            singleScatter *= 1.0 + veil * grazing * sunlitAir * 2.4;
+            msScatter *= 1.0 + dusk * sunlitAir * 1.1 - 0.22 * veil * (1.0 - smoothstep(-3.0, 3.0, limb));
+        }
+#endif
         vec3 source = lightIrradianceTOA * (singleScatter + msScatter);
 
         vec3 stepTrans = exp(-stepLength * sigmaExt);
@@ -211,8 +248,25 @@ float dynamicFbm3(vec3 p)
     return v;
 }
 
-vec3 evalDynamicMilkyWay(vec3 dir, float sunEl, vec3 moonDir, float moonIllum, float cloudCov, float rain)
+vec3 evalDynamicMilkyWay(vec3 dir, float sunEl, vec3 moonDir, float moonIllum, float cloudCov, float rain, float camAltKm, float horizonMu)
 {
+#if ORION_HIGH_ALT_FIX
+    float altT = smoothstep(1.0, 12.0, camAltKm);
+    float minDirY = mix(-0.02, horizonMu, altT);
+    if(sunEl > 0.02 || dir.y < minDirY)
+    {
+        return vec3(0.0);
+    }
+    float weatherAltFade = 1.0 - smoothstep(4.0, 12.0, camAltKm);
+    float horizFade = mix(
+        smoothstep(-0.02, 0.14, dir.y),
+        smoothstep(horizonMu + 0.012, horizonMu + 0.095, dir.y),
+        altT);
+    float nightVis = smoothstep(0.01, -0.14, sunEl) * horizFade;
+    nightVis *= (1.0 - smoothstep(0.45, 0.95, cloudCov * weatherAltFade) * 0.85) * (1.0 - rain * weatherAltFade * 0.92);
+    nightVis *= mix(1.0, 0.30, moonIllum * smoothstep(horizonMu - 0.05, horizonMu + 0.30, moonDir.y));
+    nightVis *= (1.0 - smoothstep(0.995, 0.999, dot(dir, moonDir)));
+#else
     if(sunEl > 0.02 || dir.y < -0.02)
     {
         return vec3(0.0);
@@ -221,6 +275,7 @@ vec3 evalDynamicMilkyWay(vec3 dir, float sunEl, vec3 moonDir, float moonIllum, f
     nightVis *= (1.0 - smoothstep(0.45, 0.95, cloudCov) * 0.85) * (1.0 - rain * 0.92);
     nightVis *= mix(1.0, 0.30, moonIllum * smoothstep(-0.05, 0.30, moonDir.y));
     nightVis *= (1.0 - smoothstep(0.995, 0.999, dot(dir, moonDir)));
+#endif
     if(nightVis <= 1.0e-4)
     {
         return vec3(0.0);
@@ -257,16 +312,16 @@ void main()
 {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(skyScatteringOutput);
-    if(any(greaterThanEqual(pixel, size)))
-    {
-        return;
-    }
+    bool inBounds = all(lessThan(pixel, size));
 
-    vec3 direction = directionForPixel(pixel, size);
-
-    // Non-Overworld dimensions
+    // Non-Overworld dimensions (uniform across entire dispatch)
     if(abs(cam.weatherParams.z - 1.0) >= 0.25)
     {
+        if(!inBounds)
+        {
+            return;
+        }
+        vec3 direction = directionForPixel(pixel, size);
         if(abs(cam.weatherParams.z - 3.0) < 0.25)
         {
             vec3 beltSky = endSkyRadiance(direction, 3.14159265/float(size.y), false);
@@ -300,6 +355,61 @@ void main()
         ? dynamicBuildSkyAtmoExact(atmo, sunDir.y, cloudCover, rain, thunder, udwDust)
         : atmo;
 
+#if SKY_TWILIGHT_V4_OPT
+    // Precompute frame-uniform twilight v4 high-altitude return, zenith, and sun-horizon
+    // once per 8x8 workgroup (must run before any divergent early-out).
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        s_v4Active = 0u;
+        s_v4Upper = vec3(0.0);
+        s_v4Zenith = vec3(0.0);
+        s_v4SunHorizon = vec3(0.0);
+        if(cam.skyModelParams.x > 0.5 && sunDir.y > -0.18 && sunDir.y < 0.11 && cameraAltitudeKm < 12.0)
+        {
+            vec3 upper = vec3(0.0);
+            for(int k = 0; k < 8; ++k)
+            {
+                float hKm = 8.0 + float(k) * 2.5;
+                upper += skyHilTransmittanceToSun(skyHilTransmittanceLut, SKY_HIL_BOTTOM_KM + hKm, sunDir.y + 0.008) * 0.125;
+            }
+            vec3 high = vec3(0.0);
+            for(int k = 0; k < 6; ++k)
+            {
+                float hKm = 32.0 + float(k) * 4.2;
+                high += skyHilTransmittanceToSun(skyHilTransmittanceLut, SKY_HIL_BOTTOM_KM + hKm, sunDir.y + 0.01) * (1.0 / 6.0);
+            }
+            upper += high * (0.52 * (1.0 - smoothstep(-0.065, -0.007, sunDir.y)));
+            upper += high * (0.14 * (1.0 - smoothstep(-0.104, -0.066, sunDir.y)));
+            s_v4Upper = upper;
+
+            // Match sun.glsl v=0.89 (el=54.76 deg) zenith & v=0.648 (el=7.89 deg) sun-horizon taps
+            vec2 sunHoriz2 = sunDir.xz;
+            float shLen = length(sunHoriz2);
+            sunHoriz2 = (shLen > 1.0e-4) ? (sunHoriz2 / shLen) : vec2(1.0, 0.0);
+            vec3 zenDir = vec3(-sunHoriz2.y * 0.5770, 0.8167, sunHoriz2.x * 0.5770);
+            vec3 horDir = vec3(sunHoriz2.x * 0.99054, 0.13719, sunHoriz2.y * 0.99054);
+            vec3 dummyMie;
+            vec3 zenSun = vec3(0.0);
+            vec3 horSun = vec3(0.0);
+            vec3 ovFac = dynamicOvercastLuminanceFactor(sunDir.y, dynamicOvercast, rain);
+            skyHilEvaluateLightDynamic(dynamicAtmo, skyHilTransmittanceLut, skyHilMultiScatterLut,
+                cameraAltitudeKm, zenDir, sunDir, dynamicAtmo.sunIrradianceTOA, 16, true, zenSun, dummyMie);
+            skyHilEvaluateLightDynamic(dynamicAtmo, skyHilTransmittanceLut, skyHilMultiScatterLut,
+                cameraAltitudeKm, horDir, sunDir, dynamicAtmo.sunIrradianceTOA, 16, true, horSun, dummyMie);
+            s_v4Zenith = zenSun * ovFac;
+            s_v4SunHorizon = horSun * ovFac;
+            s_v4Active = 1u;
+        }
+    }
+    barrier();
+#endif
+
+    if(!inBounds)
+    {
+        return;
+    }
+    vec3 direction = directionForPixel(pixel, size);
+
     vec3 sunSky = vec3(0.0);
     vec3 sunMieExcess = vec3(0.0);
     if(sunDir.y > -0.25)
@@ -315,6 +425,7 @@ void main()
                 sunDir,
                 dynamicAtmo.sunIrradianceTOA,
                 SKY_HIL_MARCH_STEPS,
+                true,
                 sunSky,
                 sunMieExcess);
         }
@@ -351,6 +462,7 @@ void main()
                 moonDir,
                 moonEffIrradiance,
                 16,
+                false,
                 moonSky,
                 moonMieExcess);
         }
@@ -385,6 +497,46 @@ void main()
     if(cam.skyModelParams.x > 0.5)
     {
         sunSky *= dynamicOvercastLuminanceFactor(sunEl, dynamicOvercast, rain);
+#if SKY_TWILIGHT_V4_OPT
+        if(s_v4Active != 0u)
+        {
+            float altGate = 1.0 - smoothstep(2.0, 12.0, cameraAltitudeKm);
+            float clearGate = (1.0 - rain * 0.85) * (1.0 - thunder * 0.85)
+                            * (1.0 - udwDust * 0.75) * (1.0 - dynamicOvercast * 0.55);
+            float v4Mask = altGate * clearGate;
+            if(v4Mask > 1.0e-4)
+            {
+                float muPos = max(sunDot, 0.0);
+                float forward = muPos * muPos * muPos;
+                float back = smoothstep(0.35, 0.95, -sunDot);
+                float lowSun = smoothstep(-0.17, -0.091, sunEl) * (1.0 - smoothstep(0.0, 0.091, sunEl));
+                vec3 highAir = s_v4Upper * mix(0.26, 0.21, smoothstep(-0.080, -0.024, sunEl));
+                vec3 twilight = lowSun * (s_v4Zenith * 1.52 + (0.42 + 0.58 * forward) * (s_v4SunHorizon * 0.22 + highAir));
+                float edge = exp(-abs(direction.y - 0.14) * 3.9);
+
+                // Anti-solar curved Earth shadow & Belt of Venus (19 km tangent projection)
+                float cKm = rCamKm;
+                float r19 = SKY_HIL_BOTTOM_KM + 19.0;
+                if(back > 0.001 && direction.y > 0.0 && r19 > cKm)
+                {
+                    float d19 = (r19 - cKm) * (r19 + cKm) / (sqrt(cKm * cKm * direction.y * direction.y + (r19 - cKm) * (r19 + cKm)) + cKm * direction.y);
+                    float pathMu = (sunEl * cKm + d19 * sunDot) / r19;
+                    float negPathMu = min(pathMu, 0.0);
+                    float tangent = r19 * sqrt(max(0.0, 1.0 - negPathMu * negPathMu)) - SKY_HIL_BOTTOM_KM;
+                    float gate = lowSun * back * smoothstep(-0.003, 0.029, -sunEl) * v4Mask;
+                    float shadow = 1.0 - smoothstep(0.2, 6.0, tangent);
+                    float belt = (1.0 - smoothstep(0.115, 0.36, direction.y))
+                               * smoothstep(0.1, 6.0, tangent)
+                               * (1.0 - smoothstep(6.0, 14.0, tangent));
+                    vec3 amber = skyHilTransmittanceToSun(skyHilTransmittanceLut, r19, pathMu);
+                    vec3 blue = s_v4Zenith + s_v4Upper * vec3(0.025, 0.05, 0.095);
+                    sunSky += gate * (belt * amber * 0.82 + blue * (0.65 * shadow + 0.36 * belt));
+                    twilight *= 1.0 - gate * 0.32 * shadow;
+                }
+                sunSky += twilight * ((0.28 + 0.72 * edge) * v4Mask);
+            }
+        }
+#endif
         float dynamicTwMoonSuppress = smoothstep(-0.12, -0.04, sunEl) * (1.0 - smoothstep(-0.01, 0.06, sunEl));
         moonSky *= mix(1.0, 0.25, dynamicTwMoonSuppress);
     }
@@ -457,15 +609,40 @@ void main()
 #endif
     }
 
-    vec3 radiance = sunSky + moonSky;
+    vec3 radiance = dryOvercastLight(sunSky + moonSky, sunEl);
 
     // Physical van Rhijn night airglow (clean deep sapphire-indigo, zero muddy wash)
+    float horizonMu = skyHilHorizonMu(rCamKm);
     float airglowMask = (cam.skyModelParams.x > 0.5)
         ? smoothstep(-0.07, -0.18, sunDir.y)
         : smoothstep(0.05, -0.15, sunDir.y);
     if(airglowMask > 0.0 && atmo.nightAirglowScale > 0.0)
     {
         float vanRhijn = 1.0 / sqrt(max(direction.y * direction.y, 0.0) + 0.08);
+#if ORION_HIGH_ALT_FIX
+        // Sea-level upward van Rhijn must NOT paint over the night planet face or vacuum zenith at high altitude.
+        float highAltBlend = smoothstep(2.0, 18.0, cameraAltitudeKm);
+        float abovePlanet = smoothstep(horizonMu - 0.010, horizonMu + 0.008, direction.y);
+        // At stratospheric/orbital altitudes, airglow collapses into a thin luminous arc hugging the curved limb.
+        float limbDelta = direction.y - (horizonMu + 0.014);
+        float limbArc = exp(-limbDelta * limbDelta / (0.026 * 0.026)) * abovePlanet;
+        float groundAirglowW = (1.0 - highAltBlend) * mix(1.0, abovePlanet, smoothstep(0.5, 4.0, cameraAltitudeKm));
+        if(cam.skyModelParams.x > 0.5)
+        {
+            const vec3 dynamicNightGlowCol = vec3(0.093045, 0.141694, 0.255208);
+            const vec3 limbAirglowCol = vec3(0.085, 0.175, 0.195);
+            float dynamicGlow = (0.6 * 0.020 * 0.50)
+                * clamp(vanRhijn * 0.55, 0.55, 1.65)
+                * (1.0 - dynamicOvercast * 0.55);
+            radiance += dynamicNightGlowCol * (dynamicGlow * groundAirglowW * airglowMask * atmo.nightAirglowScale);
+            radiance += limbAirglowCol * (0.0042 * limbArc * highAltBlend * airglowMask * atmo.nightAirglowScale);
+        }
+        else
+        {
+            radiance += vec3(0.00042, 0.00078, 0.00168) * vanRhijn * groundAirglowW * airglowMask * atmo.nightAirglowScale * nnAirglowMod;
+            radiance += vec3(0.00045, 0.00105, 0.00120) * (limbArc * highAltBlend * airglowMask * atmo.nightAirglowScale * nnAirglowMod);
+        }
+#else
         if(cam.skyModelParams.x > 0.5)
         {
             const vec3 dynamicNightGlowCol = vec3(0.093045, 0.141694, 0.255208);
@@ -478,13 +655,14 @@ void main()
         {
             radiance += vec3(0.00042, 0.00078, 0.00168) * vanRhijn * airglowMask * atmo.nightAirglowScale * nnAirglowMod;
         }
+#endif
     }
 
     // Aurora (scaled to unified 5.04 anchor)
     radiance += 0.35 * evaluateAurora(direction, sunDir.y);
     if(cam.skyModelParams.x > 0.5)
     {
-        radiance += evalDynamicMilkyWay(direction, sunDir.y, moonDir, moonIllum, cloudCover, rain);
+        radiance += evalDynamicMilkyWay(direction, sunDir.y, moonDir, moonIllum, cloudCover, rain, cameraAltitudeKm, horizonMu);
     }
 
     // Weather overcast attenuation and UDW dust haze

@@ -1324,6 +1324,72 @@ vec3 tracePrimaryDielectricGlassRadiance(
         const float stepTmin = 0.01;
 #endif
 
+        const float slabRayTMax = overworldRayBoundTMax(travelOrigin, travelDirection, 10000.0);
+// 2026-12-26 (§153): Enable hardware SER thread reordering on K1-Glass transmission loop
+// (matches rgen_glass_reflection.glsl; eliminates warp divergence across k1_primary/translucent/rmiss
+// on dense skyscraper glass curtain walls). Rollback: set ORION_GLASS_TRANSMIT_SER_OPT 0.
+#ifndef ORION_GLASS_TRANSMIT_SER_OPT
+#define ORION_GLASS_TRANSMIT_SER_OPT 1
+#endif
+#ifndef ORION_GLASS_S161_OPT
+#define ORION_GLASS_S161_OPT 1
+#endif
+#if defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF && defined(RT_ENABLE_SER) && ORION_GLASS_TRANSMIT_SER_OPT
+#if ORION_GLASS_S161_OPT
+        const uint glassSlabSerHint =
+            (uint(slabStep > 0) << 3u) |
+            (travelDirection.x >= 0.0 ? 1u : 0u) |
+            (travelDirection.y >= 0.0 ? 2u : 0u) |
+            (travelDirection.z >= 0.0 ? 4u : 0u);
+#else
+        const uint glassSlabSerHint = uint(slabStep);
+#endif
+#if ORION_SER_FUSED_ONLY
+        serTraceRayOffset(
+            travelOrigin,
+            stepTmin,
+            travelDirection,
+            slabRayTMax,
+            gl_RayFlagsNoneEXT,
+            stepCullMask,
+            glassSlabSerHint,
+            5u
+        );
+#else
+        if(cam.perfSerAb.z != 0u)
+        {
+            serTraceRayOffset(
+                travelOrigin,
+                stepTmin,
+                travelDirection,
+                slabRayTMax,
+                gl_RayFlagsNoneEXT,
+                stepCullMask,
+                glassSlabSerHint,
+                5u
+            );
+        }
+        else
+        {
+            #ifdef ORION_RT_STAGE_COUNTERS
+            rtCntRayIssued();
+            #endif
+            traceRayEXT(
+                topLevelAS,
+                gl_RayFlagsNoneEXT,
+                stepCullMask,
+                5u,
+                0,
+                0,
+                travelOrigin,
+                stepTmin,
+                travelDirection,
+                slabRayTMax,
+                0
+            );
+        }
+#endif
+#else
         #ifdef ORION_RT_STAGE_COUNTERS
         rtCntRayIssued();
         #endif
@@ -1341,9 +1407,10 @@ vec3 tracePrimaryDielectricGlassRadiance(
             travelOrigin,
             stepTmin,
             travelDirection,
-            10000.0,
+            slabRayTMax,
             0
         );
+#endif
 
 #if GLASS_MEDIA_ACTIVE
 #if GLASS_PROFILE_DIAG
@@ -1493,9 +1560,23 @@ vec3 tracePrimaryDielectricGlassRadiance(
                     crossesVoxelBoundary &&
 #endif
                     vptReadSourceVoxel(outVoxelCoord, extVoxel);
+#ifndef ORION_GLASS_S166_OPT
+#define ORION_GLASS_S166_OPT 1
+#endif
+#if GLASS_MEDIA_ACTIVE && ORION_GLASS_MEDIUM_CONTACT
+                // A class-2 voxel alone can be foliage, a pane or water.
+                // Require a tagged body on the far side of the actual face.
+                int nextProfile = extVoxelValid ? glassContactProfile(extVoxel) : -1;
+                bool front = getWaterEvent(hitState) == RT_WATER_AIR_TO_WATER;
+                if(!extVoxelValid && crossesVoxelBoundary && front && hit.hitDistance < 1.15)
+                    nextProfile = int(getTransparentProfile(hitState));
                 bool nonGlassBehindGlass = false;
 #if ORION_OPAQUE_VIS_FASTPATH && !defined(ORION_K2I_COMPOSE_COMPUTE)
+#if ORION_GLASS_S166_OPT
+                if(crossesVoxelBoundary && nextProfile >= 0 && (!extVoxelValid || ((extVoxel & 3u) == 2u)))
+#else
                 if(crossesVoxelBoundary && (!extVoxelValid || ((extVoxel & 3u) == 2u)))
+#endif
                 {
                     rayQueryEXT nonGlassProbe;
                     rayQueryInitializeEXT(
@@ -1514,13 +1595,6 @@ vec3 tracePrimaryDielectricGlassRadiance(
                          gl_RayQueryCommittedIntersectionNoneEXT);
                 }
 #endif
-#if GLASS_MEDIA_ACTIVE && ORION_GLASS_MEDIUM_CONTACT
-                // A class-2 voxel alone can be foliage, a pane or water.
-                // Require a tagged body on the far side of the actual face.
-                int nextProfile = extVoxelValid ? glassContactProfile(extVoxel) : -1;
-                bool front = getWaterEvent(hitState) == RT_WATER_AIR_TO_WATER;
-                if(!extVoxelValid && crossesVoxelBoundary && front && hit.hitDistance < 1.15)
-                    nextProfile = int(getTransparentProfile(hitState));
                 if(!nonGlassBehindGlass && crossesVoxelBoundary && nextProfile >= 0)
                 {
                     float nextIndex = glassStraightGel(nextProfile) ? 1.0 : glassIorForProfile(nextProfile);
@@ -1580,15 +1654,40 @@ vec3 tracePrimaryDielectricGlassRadiance(
                 // would invert insideGlass parity on the next pane.
                 const int extContactProfile =
                     extVoxelValid ? glassContactProfile(extVoxel) : -1;
-                if(!nonGlassBehindGlass &&
-                   ((extContactProfile >= 0)
+                const bool extContactCandidate =
+                    (extContactProfile >= 0)
 #if ORION_GLASS_CAUSTICA_VOLUME
-                   || (!extVoxelValid && crossesVoxelBoundary &&
-                       getWaterEvent(hitState) == RT_WATER_AIR_TO_WATER &&
-                       hit.hitDistance < 1.15)
+                    || (!extVoxelValid && crossesVoxelBoundary &&
+                        getWaterEvent(hitState) == RT_WATER_AIR_TO_WATER &&
+                        hit.hitDistance < 1.15)
 #endif
-                   )
-                )
+                    ;
+                bool nonGlassBehindGlass = false;
+#if ORION_OPAQUE_VIS_FASTPATH && !defined(ORION_K2I_COMPOSE_COMPUTE)
+#if ORION_GLASS_S166_OPT
+                if(crossesVoxelBoundary && extContactCandidate && (!extVoxelValid || ((extVoxel & 3u) == 2u)))
+#else
+                if(crossesVoxelBoundary && (!extVoxelValid || ((extVoxel & 3u) == 2u)))
+#endif
+                {
+                    rayQueryEXT nonGlassProbe;
+                    rayQueryInitializeEXT(
+                        nonGlassProbe,
+                        topLevelAS,
+                        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                        0x04u,
+                        hitPosition + faceNormal * 0.004,
+                        0.0005,
+                        -faceNormal,
+                        0.20
+                    );
+                    while(rayQueryProceedEXT(nonGlassProbe)) {}
+                    nonGlassBehindGlass =
+                        (rayQueryGetIntersectionTypeEXT(nonGlassProbe, true) !=
+                         gl_RayQueryCommittedIntersectionNoneEXT);
+                }
+#endif
+                if(!nonGlassBehindGlass && extContactCandidate)
                 {
                     if(extContactProfile >= 0)
                     {
@@ -2169,6 +2268,8 @@ vec3 tracePrimaryDielectricGlassRadiance(
                     #ifdef ORION_RT_STAGE_COUNTERS
                     rtCntRayIssued();
                     #endif
+                    const float gwReflTMax = overworldRayBoundTMax(
+                        hitPosition + waterGeoN * 0.015, waterReflDir, 10000.0);
                     traceRayEXT(
                         topLevelAS,
                         secondaryTraverseFlags(),
@@ -2177,7 +2278,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
                         hitPosition + waterGeoN * 0.015,
                         0.01,
                         waterReflDir,
-                        10000.0,
+                        gwReflTMax,
                         0
                     );
                     if(hit.hitDistance < 0.0)
@@ -2238,17 +2339,27 @@ vec3 tracePrimaryDielectricGlassRadiance(
                     RT_STATE_GI_SKIP_CLOUDS_BIT |
                     RT_STATE_GI_NO_POM_BIT |
                     (gwInside ? 0u : RT_STATE_EXACT_RECEIVER_BIT);
+                const float gwStepTMax = overworldRayBoundTMax(gwOrigin, gwDir, 10000.0);
+#if ORION_GLASS_S161_OPT
+                const uint gwSerHint =
+                    (uint(gwStep > 0) << 3u) |
+                    (gwDir.x >= 0.0 ? 1u : 0u) |
+                    (gwDir.y >= 0.0 ? 2u : 0u) |
+                    (gwDir.z >= 0.0 ? 4u : 0u);
+#else
+                const uint gwSerHint = uint(gwStep);
+#endif
 #if defined(RT_ENABLE_SER) && ORION_SER_FUSED_ONLY
                 serTraceRay(
-                    gwOrigin, 0.01, gwDir, 10000.0,
-                    secondaryTraverseFlags(), 0xcdu, uint(gwStep));
+                    gwOrigin, 0.01, gwDir, gwStepTMax,
+                    secondaryTraverseFlags(), 0xcdu, gwSerHint);
 #else
 #ifdef RT_ENABLE_SER
                 if(cam.perfSerAb.z != 0u)
                 {
                     serTraceRay(
-                        gwOrigin, 0.01, gwDir, 10000.0,
-                        secondaryTraverseFlags(), 0xcdu, uint(gwStep));
+                        gwOrigin, 0.01, gwDir, gwStepTMax,
+                        secondaryTraverseFlags(), 0xcdu, gwSerHint);
                 }
                 else
 #endif
@@ -2261,7 +2372,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
                         secondaryTraverseFlags(),
                         0xcdu,
                         0, 0, 0,
-                        gwOrigin, 0.01, gwDir, 10000.0, 0);
+                        gwOrigin, 0.01, gwDir, gwStepTMax, 0);
                 }
 #endif
 
@@ -2456,6 +2567,59 @@ vec3 tracePrimaryDielectricGlassRadiance(
 #if defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF
         hit.state |= RT_STATE_K1_LANDING_BIT | RT_STATE_GLASS_HANDOFF_BIT;
 #endif
+        const float fbGlassTMax = overworldRayBoundTMax(travelOrigin, fallbackDir, 10000.0);
+#if ORION_GLASS_S166_OPT && defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF && defined(RT_ENABLE_SER) && ORION_GLASS_TRANSMIT_SER_OPT
+        const uint fbGlassSerHint =
+            (1u << 3u) |
+            (fallbackDir.x >= 0.0 ? 1u : 0u) |
+            (fallbackDir.y >= 0.0 ? 2u : 0u) |
+            (fallbackDir.z >= 0.0 ? 4u : 0u);
+#if ORION_SER_FUSED_ONLY
+        serTraceRayOffset(
+            travelOrigin,
+            0.002,
+            fallbackDir,
+            fbGlassTMax,
+            gl_RayFlagsNoneEXT,
+            0x04u,
+            fbGlassSerHint,
+            5u
+        );
+#else
+        if(cam.perfSerAb.z != 0u)
+        {
+            serTraceRayOffset(
+                travelOrigin,
+                0.002,
+                fallbackDir,
+                fbGlassTMax,
+                gl_RayFlagsNoneEXT,
+                0x04u,
+                fbGlassSerHint,
+                5u
+            );
+        }
+        else
+        {
+            #ifdef ORION_RT_STAGE_COUNTERS
+            rtCntRayIssued();
+            #endif
+            traceRayEXT(
+                topLevelAS,
+                gl_RayFlagsNoneEXT,
+                0x04u,
+                5u,
+                0,
+                0,
+                travelOrigin,
+                0.002,
+                fallbackDir,
+                fbGlassTMax,
+                0
+            );
+        }
+#endif
+#else
         #ifdef ORION_RT_STAGE_COUNTERS
         rtCntRayIssued();
         #endif
@@ -2473,9 +2637,10 @@ vec3 tracePrimaryDielectricGlassRadiance(
             travelOrigin,
             0.002,
             fallbackDir,
-            10000.0,
+            fbGlassTMax,
             0
         );
+#endif
         if(hit.hitDistance < 0.0)
         {
             transmittedRadiance += throughput * unpackAlbedoUnorm(hit.albedoPacked);

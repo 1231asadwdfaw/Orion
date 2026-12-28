@@ -33,9 +33,29 @@
 
 #ifdef LOD_NN_NEED_EVAL
 
+// Use the existing direct-label acceptance bounds for the whole head.
+// log([0.45, 2.4]) fits inside [-1, 1], so neither endpoint needs
+// a saturated sigmoid. A zero logit remains neutral (gain 1).
+const float LOD_NN_DIRECT_MIN = 0.45;
+const float LOD_NN_DIRECT_MAX = 2.4;
+const float LOD_NN_DIRECT_LOG_SPAN = 2.0;
+
+float lodNnEncodeDirectGain(float gain)
+{
+    return 0.5 + log(clamp(gain, LOD_NN_DIRECT_MIN, LOD_NN_DIRECT_MAX))
+               / LOD_NN_DIRECT_LOG_SPAN;
+}
+
+float lodNnDecodeDirectGain(float value)
+{
+    return clamp(exp((value - 0.5) * LOD_NN_DIRECT_LOG_SPAN),
+                 LOD_NN_DIRECT_MIN, LOD_NN_DIRECT_MAX);
+}
+
 #include "sky_model_common.glsl"
 #include "sky_sun_common.glsl"
 #include "sky_hillaire_lut.glsl"
+#include "solar_radiance_common.glsl"
 
 #ifdef LOD_NN_USE_SHARED_MLP
 shared float s_mlpW[LOD_NN_MLP_PARAMS];
@@ -124,22 +144,30 @@ vec3 lodNnLightDir()
     return moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
 }
 
+#ifndef RT_SUN_MOON_HANDOVER_FIX
+#define RT_SUN_MOON_HANDOVER_FIX 1
+#endif
+
 vec3 lodNnDirectSunRadiance(sampler2D transLut, bool hasTrans)
 {
-    vec3 sunDir0 = sunDirection();
-    if(sunDir0.y <= -0.012)
-    {
-        return vec3(0.0);
-    }
+    float elevation = solarElevationOverworld();
+#if RT_SUN_MOON_HANDOVER_FIX
+    if(elevation <= 0.0) return vec3(0.0);
+#else
+    if(elevation <= -0.012) return vec3(0.0);
+#endif
     SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
-    float rCam = SKY_HIL_BOTTOM_KM + max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
-    vec3 sunT = hasTrans
-        ? skyHilTransmittanceToSun(transLut, rCam, sunDir0.y) * smoothstep(-0.012, 0.015, sunDir0.y)
-        : skySunPhysicalBaseColor(sunDir0.y);
-    float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
-    float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
-    float weatherFactor = clamp(1.0 - 0.72 * rain - 0.20 * thunder, 0.12, 1.0);
-    return max(sunT * (atmo.sunIrradianceTOA / SKY_HIL_PI) * weatherFactor, vec3(0.0));
+    vec3 color = hasTrans
+        ? solarDiskTransmittance(transLut, solarCameraRadius(), elevation)
+        : skySunPhysicalBaseColor(elevation);
+#if RT_SUN_MOON_HANDOVER_FIX
+    color *= smoothstep(0.0, 0.016, elevation);
+#endif
+    // Keep the solar-only horizon cutoff. Moonlight is not a direct label.
+    if(elevation >= 0.0) color += solarAuroraFill(elevation);
+    float scale = solarClearScale(atmo.sunIrradianceTOA);
+    if(elevation >= 0.0) scale *= solarWeatherFactor();
+    return max(color * 3.2 * scale, vec3(0.0));
 }
 
 void lodNnAnalyticIndirect(

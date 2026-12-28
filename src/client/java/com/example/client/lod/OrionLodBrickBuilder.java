@@ -476,13 +476,16 @@ public final class OrionLodBrickBuilder {
                 byte[] matIdArr,
                 byte[] wdArr,
                 int[] sideTileArr,
-                int[] sideRgbArr
+                int[] sideRgbArr, OrionMcaChunkDecoder.DecodedChunk[] sources, int[] night,
+                OrionLodVertical vertical
         ) {
+            vertical.beginBuild();
             reset();
             final int dim = 32;
 
             final int[] cellTop = new int[1024];
             final int[] cellBot = new int[1024];
+            final int[] flux = new int[8];
             for (int z = 0; z < dim; z++) {
                 for (int x = 0; x < dim; x++) {
                     final int idx = (z << 5) | x;
@@ -496,11 +499,13 @@ public final class OrionLodBrickBuilder {
                     cellTop[idx] = topVox;
                     if (matIdArr[idx] == 1) {
                         cellBot[idx] = topVox;
+                        vertical.water();
                         continue;
                     }
                     int botVox = topVox;
                     if (x == 0 || x == dim - 1 || z == 0 || z == dim - 1) {
-                        botVox = Math.min(botVox, topVox - 2);
+                        // Seal height differences at coarse region edges without thickening water.
+                        botVox = Math.min(botVox, topVox - (xzStep >= 32 ? xzStep / 4 : 2));
                     }
                     if (x > 0 && topY[idx - 1] > -32000) botVox = Math.min(botVox, topY[idx - 1] - 1);
                     if (x + 1 < dim && topY[idx + 1] > -32000) botVox = Math.min(botVox, topY[idx + 1] - 1);
@@ -509,10 +514,11 @@ public final class OrionLodBrickBuilder {
                     if (topVox - botVox > 64) {
                         botVox = topVox - 64;
                     }
-                    cellBot[idx] = botVox;
+                    cellBot[idx] = vertical.resolve(idx, xzStep, topVox, botVox);
                 }
             }
 
+            vertical.finishScan();
             for (int bz = 0; bz < 4; bz++) {
                 final int z0 = bz * 8;
                 for (int bx = 0; bx < 4; bx++) {
@@ -539,6 +545,8 @@ public final class OrionLodBrickBuilder {
 
                     for (int brickY = minBrickY; brickY <= maxBrickY; brickY++) {
                         final int yBase = brickY * 8;
+                        Arrays.fill(flux, 0);
+                        int strongest = 0;
                         Arrays.fill(subMasks, 0L);
                         int minX = 8, minY = 8, minZ = 8;
                         int maxX = 0, maxY = 0, maxZ = 0;
@@ -562,7 +570,44 @@ public final class OrionLodBrickBuilder {
                                     continue;
                                 }
 
+                                OrionLodVertical.Profile profile = vertical.profiles[idx];
+                                int upperBot = segBot;
+                                if (profile != null) {
+                                    // Emit the lower layers with their own materials. Keep air
+                                    // out of masks, AABBs, facade shading and roof light summaries.
+                                    while (upperBot <= segTop) {
+                                        int packed = profile.rows[cTop - upperBot];
+                                        if (packed == OrionLodVertical.TOP) break;
+                                        if (packed != 0) {
+                                            int ly = upperBot - yBase;
+                                            int sub = ((lz >> 2) << 2) | ((ly >> 2) << 1) | (lx >> 2);
+                                            int bit = ((lz & 3) << 4) | ((ly & 3) << 2) | (lx & 3);
+                                            subMasks[sub] |= 1L << bit;
+                                            brickMats[(sub << 6) | bit] = packed;
+                                            int cls = (packed >>> 23) & 7;
+                                            flags |= cls == 1 ? 1 : cls == 4 ? 2 : cls == 2 ? 4 : 0;
+                                            minX = Math.min(minX, lx);
+                                            minY = Math.min(minY, ly);
+                                            minZ = Math.min(minZ, lz);
+                                            maxX = Math.max(maxX, lx + 1);
+                                            maxY = Math.max(maxY, ly + 1);
+                                            maxZ = Math.max(maxZ, lz + 1);
+                                            profile.mark(upperBot);
+                                            kept++;
+                                        }
+                                        upperBot++;
+                                    }
+                                    if (upperBot > segTop) continue;
+                                }
                                 final int mId = matIdArr[idx] & 7;
+                                if (mId == 0 && night[idx] != 0) {
+                                    // Each horizontal cell contributes once per occupied vertical half.
+                                    int q = ((lz >> 2) << 2) | (lx >> 2);
+                                    int energy = night[idx] & 255;
+                                    if (upperBot < yBase + 4) flux[q] += energy;
+                                    if (segTop >= yBase + 4) flux[q + 2] += energy;
+                                    if (energy > (strongest & 255)) strongest = night[idx];
+                                }
                                 final int aux4 = wdArr[idx] & 15;
                                 final int topTile = tileIdArr[idx];
                                 int topRgb = rgbArr[idx] & 0xFFFFFF;
@@ -598,12 +643,29 @@ public final class OrionLodBrickBuilder {
                                 else if (mId == 4) flags |= 2;
                                 else if (mId == 2) flags |= 4;
 
-                                for (int wy = segBot; wy <= segTop; wy++) {
+                                for (int wy = upperBot; wy <= segTop; wy++) {
+                                    if (profile != null) profile.mark(wy);
                                     final int ly = wy - yBase;
                                     final int subIdx = ((lz >> 2) << 2) | ((ly >> 2) << 1) | (lx >> 2);
                                     final int bitIdx = ((lz & 3) << 4) | ((ly & 3) << 2) | (lx & 3);
                                     subMasks[subIdx] |= (1L << bitIdx);
-                                    brickMats[(subIdx << 6) | bitIdx] = (wy == cTop) ? topPacked : sidePacked;
+                                    int packed = (wy == cTop) ? topPacked : sidePacked;
+                                    if (wy < cTop && mId == 0 && effSideTile == NO_TILE_SENTINEL
+                                            && sources[idx] != null && xzStep >= 4) {
+                                        int faces = (x > 0 && cellTop[idx - 1] < wy ? 1 : 0)
+                                                | (x < 31 && cellTop[idx + 1] < wy ? 2 : 0)
+                                                | (z > 0 && cellTop[idx - 32] < wy ? 4 : 0)
+                                                | (z < 31 && cellTop[idx + 32] < wy ? 8 : 0);
+                                        if (faces != 0) {
+                                            int wall = sources[idx].facadeSample((x * xzStep) & 15, (z * xzStep) & 15,
+                                                    Math.min(16, xzStep), wy, faces);
+                                            if (wall >= 0) {
+                                                int wallMat = (wall & OrionMcaChunkDecoder.FACADE_GLASS) != 0 ? 3 : sMat;
+                                                packed = packVoxelMat(NO_TILE_SENTINEL, wall & 0xFFFFFF, wallMat, sAux, sideSkyAo4);
+                                            }
+                                        }
+                                    }
+                                    brickMats[(subIdx << 6) | bitIdx] = packed;
                                     if (lx < minX) minX = lx;
                                     if (ly < minY) minY = ly;
                                     if (lz < minZ) minZ = lz;
@@ -616,12 +678,24 @@ public final class OrionLodBrickBuilder {
                         }
 
                         if (kept > 0) {
-                            emitBrick(bx, brickY, bz, minX, minY, minZ, maxX, maxY, maxZ, flags);
+                            // Bounds use 18 bits, flags use 3. Carry eight 2-bit density
+                            // tiers and one 3-bit family without enlarging the brick ABI.
+                            int summary = ((strongest >>> 8) & 7) << 16;
+                            for (int q = 0; q < 8; q++) {
+                                int tier = flux[q] >= 96 ? 3 : flux[q] >= 16 ? 2 : flux[q] > 0 ? 1 : 0;
+                                summary |= tier << (q * 2);
+                            }
+                            emitBrick(bx, brickY, bz, minX, minY, minZ, maxX, maxY, maxZ,
+                                    flags | ((summary >>> 14) << 3));
+                            metaBuf[metaPos - 2] |= (byte) (summary << 2);
+                            metaBuf[metaPos - 1] = (byte) (summary >>> 6);
                         }
                     }
                 }
             }
-            return finish();
+            ColumnBricks result = finish();
+            vertical.finishBuild(result.voxelMats().length, result.brickCount());
+            return result;
         }
     }
 

@@ -15,7 +15,16 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform CameraProperties
 {
     #include "camera_ubo.glsl"
+    uvec4 lodFactorAddress;
+    vec4 cityOrigins;
+    uvec4 cityRGB[320];
+    #include "cloud_storm_ubo.glsl"
 } cam;
+#include "cloud_storm.glsl"
+// Shared project blue_noise_128x128x64.r8. See cloud_lab/blue15.js.
+layout(std430,set=0,binding=42) readonly buffer YjNoise { uint words[]; } yjNoise;
+#define CLOUD_LOD_BINDING 39
+#include "cloud_lod_distance.glsl"
 
 layout(set = 0, binding = 1) uniform sampler3D cloudShapeNoise;
 layout(set = 0, binding = 2) uniform sampler3D cloudCurlNoise;
@@ -32,7 +41,28 @@ layout(set = 0, binding = 32) uniform sampler3D skyAerialPerspectiveLut;
 layout(set = 0, binding = 33) uniform sampler3D froxelLight0;
 layout(set = 0, binding = 34) uniform sampler3D froxelLight1;
 layout(set = 0, binding = 37) uniform sampler2D dynamicProfile2dTex;
+// V10 2-Tier Dynamic Streaming Cloud Shadow Density Cache (23.0 MiB R8) + V10 Neural MS Grid (2.53 MiB)
+layout(set = 0, binding = 43) uniform sampler3D cloudShadowTier1Tex;
+layout(set = 0, binding = 44) uniform sampler3D cloudShadowTier2Tex;
+layout(std140, set = 0, binding = 45) uniform CloudShadowCacheParams
+{
+    vec4 basisA0; // xy = fOriginA (m, camAlt), zw = fFwdA
+    vec4 basisA1; // xy = fRightA, z = fSplitZ (0..64), w = tier1Ready (0/1)
+    vec4 basisB0; // xy = fOriginB (m, camAlt), zw = fFwdB
+    vec4 basisB1; // xy = fRightB, zw = ringCenter (m, camAlt)
+    vec4 flags;   // x = cacheActive (0/1), y = ringReady (0/1), z = tier1Depth (64), w = v10MsReady (0/1)
+} v10Shadow;
+layout(set = 0, binding = 46) uniform sampler3D cloudV10MsTex;
 #define DYNAMIC_PROFILE_2D_LUT 1
+#ifndef CLOUD_V10_SHADOW_CACHE_OPT
+#define CLOUD_V10_SHADOW_CACHE_OPT 1
+#endif
+#ifndef CLOUD_V10_NEURAL_MS_OPT
+#define CLOUD_V10_NEURAL_MS_OPT 1
+#endif
+#ifndef CLOUD_V10_JITTER_OPT
+#define CLOUD_V10_JITTER_OPT 1
+#endif
 
 #include "sky_hillaire_lut.glsl"
 #include "sky_model_common.glsl"
@@ -47,6 +77,7 @@ layout(set = 0, binding = 37) uniform sampler2D dynamicProfile2dTex;
 #define NC_MARCH_FIXED_OCTAVES 1
 #define NC_MARCH_ZERO_FADE 1
 #include "cloud_neural_core.glsl"
+#include "cloud_v12_filter.glsl"
 
 const float V4_EMPTY = 1000000.0;
 
@@ -98,10 +129,20 @@ shared vec2 s_windUV;
 shared vec3 s_eL;
 shared vec3 s_eU;
 shared vec3 s_eS;
-shared vec3 s_lightningPosA;
-shared vec3 s_lightningPosB;
-shared vec3 s_lightningColor;
-shared float s_boltEnv;
+// 2026-12-27 Twilight v4 Cloud Optics Integration (Step 2):
+// Ported from cloud_lab/twilight/physical/{light.comp, sun.glsl, cloud.glsl}.
+// Adds per-sample spherical high-altitude solar transmittance, underside grazing
+// boost, stratospheric twilight ambient return, ground bounce, and removes harsh
+// purple-black twilight silhouette crushing. Rollback: set CLOUD_TWILIGHT_V4_OPT 0.
+#ifndef CLOUD_TWILIGHT_V4_OPT
+#define CLOUD_TWILIGHT_V4_OPT 1
+#endif
+#if CLOUD_TWILIGHT_V4_OPT
+shared vec3  s_v4CloudUpper;
+shared vec3  s_v4CloudSunScale;
+shared float s_v4CloudGroundAlbedo;
+shared uint  s_v4CloudTwilightActive;
+#endif
 // 2026-12-21 高压城区无损优化：先按 sceneDepth/云壳相交判定全 8x8 tile 是否被大楼完全遮挡，
 // 全遮挡工作组直接跳过 170 行 Hillaire LUT 采样 + ToD/闪电计算（0=回退）。
 #ifndef CLOUD_MARCH_EMPTY_WG_EARLYOUT_OPT
@@ -123,6 +164,14 @@ float ign12(vec2 px, uint frame)
     return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))) + 0.61803398875 * float(frame & 31u));
 }
 
+float sceneDistanceForDepthFast(vec4 pXY, float depthValue)
+{
+    if(depthValue <= 1.0e-5) return 1.0e30;
+    vec4 p = pXY + cam.projInverse[2] * depthValue;
+    if(abs(p.w) <= 1.0e-6) return 1.0e30;
+    return length(p.xyz / p.w);
+}
+
 float sceneDistanceForDepth(vec2 ndc, float depthValue)
 {
     if(depthValue <= 1.0e-5) return 1.0e30;
@@ -135,6 +184,55 @@ void storeEmptyPixel(ivec2 pixel)
 {
     imageStore(cloudOutput, pixel, vec4(0.0, 0.0, 0.0, 1.0));
     imageStore(cloudDepthOutput, pixel, vec4(V4_EMPTY, V4_EMPTY, 0.0, 0.0));
+}
+
+#if CLOUD_V10_SHADOW_CACHE_OPT
+// Decode log2(1 + 350 * rho) / log2(12.2) back to m^-1 (exact roundtrip for [0, 0.032] m^-1).
+#include "cloud_shadow_stream.glsl"
+
+float v10SampleShadowCache(vec3 q, vec3 camAlt, float mip, NcCloudParams p)
+{
+    if (v10Shadow.flags.x > 0.5) {
+        float height = ncHeight01(q, camAlt, p);
+        if (height <= 0.0 || height >= 1.0) return 0.0;
+        float cached = cloudStreamDensity(q.xz, height);
+        if (cached >= 0.0) return cached;
+    }
+    float dh = 0.0;
+    return ncSampleDensity(q, camAlt, mip, true, p, cloudAtlas, baseTex, cloudWorley, dh);
+}
+
+#endif
+
+#include "cloud_storm_optics.glsl"
+
+// CloudCityField.h stores four RGB8 nodes per std140 vector.
+vec3 cityNode(int index)
+{
+    vec3 encoded = unpackUnorm4x8(cam.cityRGB[index >> 2][index & 3]).rgb;
+    return encoded * encoded;
+}
+
+vec3 cityLayer(vec2 uv, int size, int base)
+{
+    uv = clamp(uv, vec2(0), vec2(size - 1));
+    ivec2 ij = min(ivec2(uv), ivec2(size - 2));
+    vec2 t = uv - vec2(ij);
+    int i = base + ij.y * size + ij.x;
+    return mix(mix(cityNode(i), cityNode(i+1), t.x),
+               mix(cityNode(i+size), cityNode(i+size+1), t.x), t.y);
+}
+
+vec3 cityUplight(vec2 groundXZ, float distanceXZ)
+{
+    vec3 light = vec3(0);
+    if (distanceXZ < 7168.0)
+        light += cityLayer(groundXZ / 512.0 - cam.cityOrigins.xy, 32, 0)
+               * (1.0 - smoothstep(5120.0, 7168.0, distanceXZ));
+    if (distanceXZ < 14336.0)
+        light += cityLayer(groundXZ / 2048.0 - cam.cityOrigins.zw, 16, 1024)
+               * (0.65 * (1.0 - smoothstep(10240.0, 14336.0, distanceXZ)));
+    return light;
 }
 
 void main()
@@ -192,12 +290,14 @@ void main()
     {
         ndc = (vec2(pixel) + 0.5) / vec2(size) * 2.0 - 1.0;
         ndc.y = -ndc.y;
-        vec4 viewPosition = cam.projInverse * vec4(ndc, 1.0, 1.0);
+        vec4 pXY = cam.projInverse * vec4(ndc, 0.0, 1.0);
+        vec4 viewPosition = pXY + cam.projInverse[2];
         vec3 viewTarget = abs(viewPosition.w) > 1.0e-6
             ? viewPosition.xyz / viewPosition.w : viewPosition.xyz;
         worldDirection = normalize((cam.viewInverse * vec4(normalize(viewTarget), 0.0)).xyz);
 
         // Jitter-aligned conservative sceneDepth lookup (Reversed-Z: max = nearest blocker)
+        float lodNearest = 1.0e30;
         float rawSceneDepth;
         ivec2 sceneSizeI = textureSize(sceneDepth, 0);
         if(sceneSizeI != size || dot(cam.cloudLightParams.xy, cam.cloudLightParams.xy) > 1.0e-8)
@@ -210,15 +310,23 @@ void main()
             for(int oy = 0; oy < 2; ++oy)
             for(int ox = 0; ox < 2; ++ox)
             {
-                nearest = max(nearest, texelFetch(sceneDepth, clamp(base + ivec2(ox, oy), ivec2(0), limit), 0).r);
+                {
+                ivec2 tap = clamp(base + ivec2(ox, oy), ivec2(0), limit);
+                float raw = texelFetch(sceneDepth, tap, 0).r;
+                nearest = max(nearest, raw);
+                lodNearest = min(lodNearest, cloudLodDistance(tap, raw));
+            }
             }
             rawSceneDepth = nearest;
         }
         else
         {
             rawSceneDepth = texelFetch(sceneDepth, pixel, 0).r;
+            lodNearest = cloudLodDistance(pixel, rawSceneDepth);
         }
-        sceneDistance = sceneDistanceForDepth(ndc, rawSceneDepth);
+        sceneDistance = sceneDistanceForDepthFast(pXY, rawSceneDepth);
+        if (lodNearest < 1.0e29)
+            sceneDistance = rawSceneDepth == 2.0e-5 ? lodNearest : min(lodNearest, sceneDistance);
 
         oroEnd = min(sceneDistance, 420.0);
         marchOro = !isDynamicGlobal && p.orographicStrength > 0.01 && cameraPosition.y < 420.0
@@ -291,10 +399,19 @@ void main()
             float subHorizBlend = smoothstep(0.04, -0.04, sunElevation);
             if(isDynamic0)
             {
+#if CLOUD_TWILIGHT_V4_OPT
+                // Preserve natural low-sun solar energy; per-sample spherical Earth visibility
+                // and transmittance handle the true altitude-dependent dusk transition.
+                float dynamicSunTrans = smoothstep(-0.055, 0.025, sunElevation);
+                effectiveCloudSunAmt = mix(sunDirectAmount * 0.55, sunDirectAmount, dynamicSunTrans);
+                cloudSubHorizSunAmt *= smoothstep(-0.085, 0.010, sunElevation) * 0.55;
+                subHorizBlend *= 0.45;
+#else
                 float dynamicSunTrans = smoothstep(-0.025, 0.045, sunElevation);
                 effectiveCloudSunAmt = mix(sunDirectAmount * 0.22, sunDirectAmount, dynamicSunTrans);
                 cloudSubHorizSunAmt *= smoothstep(-0.045, 0.015, sunElevation) * 0.22;
                 subHorizBlend *= 0.25;
+#endif
             }
 
             vec3 sunTBotHigh = skyHilTransmittanceToSun(skyTransmittanceLut, rCloudBotKm, lightDir0.y);
@@ -397,34 +514,33 @@ void main()
             s_eL = eL0;
             s_eU = eU0;
             s_eS = eS0;
-
-            vec3 camPos0 = cam.viewInverse[3].xyz;
-            vec3 camAlt0 = vec3(camPos0.x - p0.anchorXZ.x, camPos0.y, camPos0.z - p0.anchorXZ.y);
-            float boltCellA;
-            float boltEnv0 = lightningFlashEnvelope(p0.timeSec, boltCellA) * p0.lightningStrength;
-            s_boltEnv = boltEnv0;
-            s_lightningPosA = vec3(0.0);
-            s_lightningPosB = vec3(0.0);
-            s_lightningColor = vec3(0.0);
-            if(boltEnv0 > 0.0001)
+#if CLOUD_TWILIGHT_V4_OPT
+            s_v4CloudTwilightActive = 0u;
+            s_v4CloudUpper = vec3(0.0);
+            s_v4CloudSunScale = vec3(0.0);
+            s_v4CloudGroundAlbedo = atmo.groundAlbedo;
+            if(isDynamic0 && sunElevation > -0.175 && sunElevation < 0.145)
             {
-                float h1 = fract(sin(boltCellA * 127.1 + 31.7) * 43758.5453);
-                float h2 = fract(sin(boltCellA * 269.5 + 183.3) * 43758.5453);
-                float h3 = fract(sin(boltCellA * 419.2 + 91.1) * 43758.5453);
-                float angleA = h1 * 6.2831853;
-                float radiusA = mix(350.0, 1900.0, h2);
-                s_lightningPosA = vec3(camAlt0.x + cos(angleA) * radiusA, mix(p0.bottomHeight + 120.0, p0.topHeight - 120.0, h3), camAlt0.z + sin(angleA) * radiusA);
-
-                float boltCellB = boltCellA + 4.7;
-                float g1 = fract(sin(boltCellB * 311.7 + 73.1) * 43758.5453);
-                float g2 = fract(sin(boltCellB * 197.3 + 241.9) * 43758.5453);
-                float g3 = fract(sin(boltCellB * 523.1 + 17.3) * 43758.5453);
-                float angleB = g1 * 6.2831853;
-                float radiusB = mix(500.0, 2600.0, g2);
-                s_lightningPosB = vec3(camAlt0.x + cos(angleB) * radiusB, mix(p0.bottomHeight + 120.0, p0.topHeight - 120.0, g3), camAlt0.z + sin(angleB) * radiusB);
-
-                s_lightningColor = vec3(0.58, 0.68, 1.00) * boltEnv0;
+                vec3 upper0 = vec3(0.0);
+                for(int k = 0; k < 8; ++k)
+                {
+                    float hKm = 8.0 + float(k) * 2.5;
+                    upper0 += skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + hKm, sunElevation + 0.008) * 0.125;
+                }
+                vec3 high0 = vec3(0.0);
+                for(int k = 0; k < 6; ++k)
+                {
+                    float hKm = 32.0 + float(k) * 4.2;
+                    high0 += skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + hKm, sunElevation + 0.01) * (1.0 / 6.0);
+                }
+                upper0 += high0 * (0.52 * (1.0 - smoothstep(-0.065, -0.007, sunElevation)));
+                upper0 += high0 * (0.14 * (1.0 - smoothstep(-0.104, -0.066, sunElevation)));
+                s_v4CloudUpper = upper0;
+                s_v4CloudSunScale = weatherScale * (atmo.sunIrradianceTOA * clamp(cam.cloudParams5.z, 0.0, 3.0));
+                s_v4CloudTwilightActive = 1u;
             }
+#endif
+
         }
     }
     barrier();
@@ -581,11 +697,41 @@ void main()
     float transmittance = 1.0;
     float cloudDistance = V4_EMPTY;
     float meanDistance = V4_EMPTY;
+    float cityReceiver = 0.0;
+    float cityDistanceSum = 0.0;
 
     if(cloudDeckEnabled)
     {
         vec3 camAlt = vec3(cameraPosition.x - p.anchorXZ.x, cameraPosition.y, cameraPosition.z - p.anchorXZ.y);
         float rayJitter = ign12(vec2(gid), cam.frameCount);
+#if CLOUD_V10_JITTER_OPT
+        {
+            // V10: Full-resolution 128x128 blue noise with temporal-mode-aware 8-phase
+            // stratification across ALL cloud types (eliminates backlit slicing bands
+            // on stratocumulus & cloud streets and removes 2x2 block downsampling).
+            uint visit = uint(cam.frameCount) >> uint(temporalMode);
+            uvec2 cell = uvec2(pixel) & 127u;
+            uint idx = cell.y * 128u + cell.x;
+            uint rank = (yjNoise.words[idx >> 2u] >> ((idx & 3u) * 8u)) & 255u;
+            float seed = (float(rank) + 0.5) * (1.0 / 256.0);
+            rayJitter = fract(seed + float(visit & 7u) * 0.625);
+        }
+#else
+        if(yjEnabled()){
+            // V16 four strata, indexed by dispatched ray (not Bayer pixel).
+            // A Bayer pixel is revisited every 2/4 frames. Rotate the cycle
+            // so that it eventually sees all eight STBN planes, not just two.
+            uint frameYj=uint(cam.frameCount);
+            uint n=(frameYj+(frameYj>>3u))&7u;
+            uvec2 cell=uvec2(gid)&127u;
+            if(n!=0u)cell>>=1u;
+            uint index=n*16384u+cell.y*128u+cell.x;
+            uint rank=(yjNoise.words[index>>2u]>>((index&3u)*8u))&255u;
+            uint stratum=((uint(gid.x)^uint(gid.y))&1u)*2u+(uint(gid.y)&1u);
+            uint sampleRank=n==0u?rank:(64u*stratum+(rank>>2u)+160u*n)&255u;
+            rayJitter=(float(sampleRank)+.5)/256.;
+        }
+#endif
 #if CLOUD_MARCH_WG_SHARED_OPT
         vec2 windDir = s_windDir;
         vec2 windUV = s_windUV;
@@ -597,6 +743,8 @@ void main()
         p.densityWindDir = windDir;
         p.densityWindOffset = windUV;
         p.densityViewDistance = effViewDist;
+        vec2 pixelAngle=2.*abs(vec2(cam.projInverse[0][0],cam.projInverse[1][1]))*vec2(tileSpan)/vec2(size);
+        p.rayFootprint=max(pixelAngle.x,pixelAngle.y);
         float cosTheta = dot(worldDirection, lightDirection);
         float meanDistAccum = 0.0;
         float meanDistWeight = 0.0;
@@ -674,39 +822,9 @@ void main()
                 dynamicBasePhase = ncEvalDualHG(cosTheta, dynamicPhaseG, dynamicPhaseG2, dynamicPhaseBlend);
             }
 
-            // Dual-cell volumetric thunderstorm lightning
 #if CLOUD_MARCH_WG_SHARED_OPT
-            vec3 lightningPosA = s_lightningPosA;
-            vec3 lightningPosB = s_lightningPosB;
-            vec3 lightningColor = s_lightningColor;
-            float boltEnv = s_boltEnv;
             vec3 eL = s_eL, eU = s_eU, eS = s_eS;
 #else
-            vec3 lightningPosA = vec3(0.0);
-            vec3 lightningPosB = vec3(0.0);
-            vec3 lightningColor = vec3(0.0);
-            float boltCellA;
-            float boltEnv = lightningFlashEnvelope(p.timeSec, boltCellA) * p.lightningStrength;
-            if(boltEnv > 0.0001)
-            {
-                float h1 = fract(sin(boltCellA * 127.1 + 31.7) * 43758.5453);
-                float h2 = fract(sin(boltCellA * 269.5 + 183.3) * 43758.5453);
-                float h3 = fract(sin(boltCellA * 419.2 + 91.1) * 43758.5453);
-                float angleA = h1 * 6.2831853;
-                float radiusA = mix(350.0, 1900.0, h2);
-                lightningPosA = vec3(camAlt.x + cos(angleA) * radiusA, mix(p.bottomHeight + 120.0, p.topHeight - 120.0, h3), camAlt.z + sin(angleA) * radiusA);
-
-                float boltCellB = boltCellA + 4.7;
-                float g1 = fract(sin(boltCellB * 311.7 + 73.1) * 43758.5453);
-                float g2 = fract(sin(boltCellB * 197.3 + 241.9) * 43758.5453);
-                float g3 = fract(sin(boltCellB * 523.1 + 17.3) * 43758.5453);
-                float angleB = g1 * 6.2831853;
-                float radiusB = mix(500.0, 2600.0, g2);
-                lightningPosB = vec3(camAlt.x + cos(angleB) * radiusB, mix(p.bottomHeight + 120.0, p.topHeight - 120.0, g3), camAlt.z + sin(angleB) * radiusB);
-
-                lightningColor = vec3(0.58, 0.68, 1.00) * boltEnv;
-            }
-
             vec3 eL, eU, eS;
             ncSunBasis(lightDirection, eL, eU, eS);
 #endif
@@ -737,7 +855,6 @@ void main()
             const float rainStormProdInv = clamp(p.stormBuild, 0.0, 1.0) * p.rain;
             const bool hasRainBaseInv = rainStormProdInv > 1.0e-4;
             const bool hasBlueWindowInv = blueWindowTod > 1.0e-4;
-            const bool hasLightningInv = dot(lightningColor, vec3(1.0)) > 1.0e-4;
             const float albedoStormInv = clamp(0.015 * p.stormDarkness + 0.08 * p.stormBuild, 0.0, 0.10);
             const float dynamicTwilightSilInv = isDynamicGlobal ? dynamicTod.twilightSilW : 0.0;
             const float dynamicSunsetLowWInv = isDynamicGlobal
@@ -771,6 +888,48 @@ void main()
             const vec3 shOff560Inv = lightDirection * 560.0;
             const vec3 shOff680Inv = lightDirection * 680.0;
             const bool cloudCanHaveIceInv = (p.bottomHeight + p.thickness) > 5000.0;
+            // 2026-12-26 (§154): Zero-LDS pure-register inner-loop cleanup (0 new shared vars,
+            // 0 NcCloudParams changes): hoist silverCoeff/evalSilverLoop, ph0/ph1/ph2 when
+            // !cloudCanHaveIceInv, goldenW underlit gate, and sink dead daytime nightAnalyticOd exp().
+            // Rollback: set CLOUD_MARCH_S154_PURE_ALU_OPT 0.
+#ifndef CLOUD_MARCH_S154_PURE_ALU_OPT
+#define CLOUD_MARCH_S154_PURE_ALU_OPT 1
+#endif
+#if CLOUD_MARCH_S154_PURE_ALU_OPT
+            const float silverCoeffInv = silverLobe * silverFwdGate * p.backlitSilverLining * 0.22;
+            const bool evalSilverLoopInv = useSilver && (silverCoeffInv > 1.0e-6);
+            const float ph0DynInv = max(dynamicBasePhase, phaseFloor);
+            const float ph1DynInv = max(mix(NC_INV_4PI, dynamicBasePhase, dynamicMsPInv), phaseFloor);
+            const float ph2DynInv = max(mix(NC_INV_4PI, dynamicBasePhase, dynamicMsP2Inv), phaseFloor);
+            const bool hasDynGoldenUnderlitInv = isDynamicGlobal && (dynamicTod.goldenW > 1.0e-4);
+            const float nightOdScaleInv = p.thickness * 0.14;
+#endif
+#if CLOUD_TWILIGHT_V4_OPT
+            // Frame+ray invariant twilight v4 high-altitude ambient return & ground bounce
+            const bool v4TwActiveInv = isDynamicGlobal && (s_v4CloudTwilightActive != 0u);
+            const float v4TwBlendInv = v4TwActiveInv
+                ? (smoothstep(-0.17, -0.091, sunElevation) * (1.0 - smoothstep(0.06, 0.14, sunElevation)))
+                : 0.0;
+            const float v4ClearWeatherInv = (1.0 - p.rain * 0.72) * (1.0 - p.thunder * 0.60);
+            const float v4SunDotRay = max(dot(worldDirection, lightDir0), 0.0);
+            const float v4ForwardRay = v4SunDotRay * v4SunDotRay * v4SunDotRay;
+            const float v4LowSunEnv = v4TwActiveInv
+                ? (smoothstep(-0.17, -0.091, sunElevation) * (1.0 - smoothstep(0.0, 0.091, sunElevation)))
+                : 0.0;
+            const vec3 v4HighAirRay = v4TwActiveInv
+                ? (s_v4CloudUpper * mix(0.26, 0.21, smoothstep(-0.080, -0.024, sunElevation)))
+                : vec3(0.0);
+            // Calibrated to avoid double-counting Step 1 twilight already baked into skyScatteringLut
+            const vec3 v4TwilightAmbInv = v4LowSunEnv * v4ClearWeatherInv
+                * (skyZenithColor * 0.78 + (0.42 + 0.58 * v4ForwardRay) * (skySunSideColor * 0.15 + v4HighAirRay));
+            const vec3 v4GroundRetInv = v4TwActiveInv
+                ? ((skyZenithColor + skySunSideColor * 0.24 + v4TwilightAmbInv) * (max(s_v4CloudGroundAlbedo, 0.10) * 1.45) * (1.0 - p.rain * 0.55))
+                : vec3(0.0);
+            const float v4SunCosRay = dot(worldDirection, lightDir0);
+            const float v4AfterglowPhase = v4TwActiveInv
+                ? (0.55 * ncHG(v4SunCosRay, 0.68) + 0.45 * NC_INV_4PI)
+                : 0.0;
+#endif
 #endif
             bool froxelReady = cam.cloudLightParams.w > 0.5;
             bool inCloud = false;
@@ -780,21 +939,99 @@ void main()
 
             // M1 Nighttime Lossless Cloud Perf Opt: smooth step-count & step-size relaxation
             // when sunElevation drops below horizon (0.02 -> -0.08); zero visual pop at twilight.
+            // 2026-12-26 (§152): Zero-LDS pure-ALU lossless inner-loop cleanup
+            // (0 extra shared vars, 0 NcCloudParams bloat). Rollback: -DCLOUD_MARCH_S152_PURE_ALU_OPT=0.
+#ifndef CLOUD_MARCH_S152_PURE_ALU_OPT
+#define CLOUD_MARCH_S152_PURE_ALU_OPT 1
+#endif
+#if CLOUD_TWILIGHT_V4_OPT
+            // Keep full twilight cloud shadow & step precision down through -3.5..-8.5 deg dusk;
+            // only relax into nighttime perf mode once civil/nautical twilight actually ends.
+            const float fNightCloud = smoothstep(-0.06, -0.15, sunElevation);
+#else
             const float fNightCloud = smoothstep(0.02, -0.08, sunElevation);
+#endif
             const float nightDtFineMul = mix(1.0, 2.35, fNightCloud);
             const float nightDtCoarseMul = mix(1.0, 1.75, fNightCloud);
+            const float nightCoarseRatio = nightDtCoarseMul / nightDtFineMul;
+            const float emptyMaxDt = min(p.thickness * 0.45, 900.0);
+            const float weatherTileWorld = NC_WEATHER_TILE * p.weatherScale;
+            const float invHorizSpeed = 1.0 / max(length(worldDirection.xz), 0.15);
             int baseIter = (p.viewSteps >= 80) ? 96 : ((p.viewSteps >= 60) ? 72 : 56);
             int maxIter = int(round(mix(float(baseIter), 32.0, fNightCloud)));
             float thickScale = dynamicCloudModeActive() ? clamp(sqrt(max(p.thickness / 2400.0, 1.0)), 1.0, 1.85) : 1.0;
             float dtFine0 = (insideShell ? 10.0 : clamp(26.0 * thickScale + marchStart * 0.0065, 26.0, 520.0)) * nightDtFineMul;
-            float dist = rayJitter * (dtFine0 * 3.2);
+            // Refine cloud boundaries, not the entire empty horizon. Keep
+            // the iteration ceiling and use conservative atlas skips below.
+            bool yj=yjEnabled();
+            float yjDay=yj ? 1.-.75*fNightCloud : 0.;
+#if CLOUD_V10_NEURAL_MS_OPT
+            // V10 28->32->16->1 neural multiple-scattering active in trained twilight/golden window (-2.5..+10 deg)
+            const float v10MsElevWInv = (yj && isDynamicGlobal && v10Shadow.flags.w > 0.5)
+                ? (smoothstep(-0.044, -0.017, sunElevation) * (1.0 - smoothstep(0.105, 0.175, sunElevation)))
+                : 0.0;
+            const vec2 v10MsSnap0Inv = (floor(camAlt.xz / NC_CLIP_V0) + 0.5) * NC_CLIP_V0;
+#endif
+            float lastIntegrated=0.;
+            // Keep full-interval stratification through adaptive steps and hit
+            // retreats. Shifting only the ray origin used to drop the first
+            // 0..3.2 fine steps and re-lock subsequent probes to midpoints.
+            const bool stratify = yj && (CLOUD_V10_JITTER_OPT != 0);
+            float dist = stratify ? 0.0 : rayJitter * dtFine0 * mix(3.2,1.25,yjDay*smoothstep(5000.,14000.,marchStart));
             float fineUntilDist = -1.0;
 
             for(int iter = 0; iter < maxIter && dist < totalDist; ++iter)
             {
                 float absDist = marchStart + dist;
                 float fineFloor = insideShell ? mix(10.0, 26.0 * thickScale, smoothstep(0.0, 220.0, absDist)) : (26.0 * thickScale);
-                float dtFine = clamp(fineFloor + absDist * 0.0065 * thickScale, fineFloor, 520.0) * nightDtFineMul;
+                float dtFine = clamp(fineFloor + absDist * (0.0065 * thickScale), fineFloor, 520.0) * nightDtFineMul;
+#if CLOUD_V10_JITTER_OPT
+                if(yj && cam.ueCloudA.x == 4.0)
+                {
+                    dtFine *= mix(1.0, 0.93, smoothstep(0.13, 0.37, worldDirection.y));
+                }
+#endif
+#if CLOUD_MARCH_S152_PURE_ALU_OPT
+                float dtCoarse = 0.0;
+                float dt;
+                if(inCloud)
+                {
+// 2026-12-27 Far-Cloud Quality Opt #6a: Delay and moderate farStepMul so
+// 10..25 km cloud shapes stay crisper with minimal step-count growth.
+#ifndef CLOUD_FAR_STEP_QUALITY_OPT
+#define CLOUD_FAR_STEP_QUALITY_OPT 1
+#endif
+#if CLOUD_FAR_STEP_QUALITY_OPT
+                    float farStepMul = isDynamicGlobal ? mix(1.0, 1.32, smoothstep(15000.0, 34000.0, absDist)) : 1.0;
+#else
+                    float farStepMul = isDynamicGlobal ? mix(1.0, 1.55, smoothstep(10000.0, 28000.0, absDist)) : 1.0;
+#endif
+                    dt = dtFine * farStepMul;
+#ifndef CLOUD_MARCH_INTERIOR_OPT
+#define CLOUD_MARCH_INTERIOR_OPT 1
+#endif
+#if CLOUD_MARCH_INTERIOR_OPT
+                    if(emptyFine == 0 && dist >= fineUntilDist && transmittance < 0.80)
+                    {
+                        float covered = 1.0 - smoothstep(0.12, 0.80, transmittance);
+                        float boost = mix(0.18, 0.42, smoothstep(1200.0, 7000.0, absDist));
+                        dt = min(dt * (1.0 + boost * covered), totalDist - dist);
+                    }
+#endif
+                }
+                else
+                {
+                    dtCoarse = dtFine * mix(3.2, 5.0, smoothstep(4000.0, 18000.0, absDist)) * nightCoarseRatio;
+#if CLOUD_MARCH_EMPTY_SKIP_OPT
+                    if(emptyCoarse >= 2)
+                    {
+                        float emptyAccel = (emptyCoarse >= 4) ? 1.85 : 1.50;
+                        dtCoarse = min(dtCoarse * emptyAccel, emptyMaxDt);
+                    }
+#endif
+                    dt = dtCoarse;
+                }
+#else
                 float dtCoarse = dtFine * mix(3.2, 5.0, smoothstep(4000.0, 18000.0, absDist)) * (nightDtCoarseMul / nightDtFineMul);
 #if CLOUD_MARCH_EMPTY_SKIP_OPT
                 if(!inCloud && emptyCoarse >= 2)
@@ -818,9 +1055,30 @@ void main()
                     dt = min(dt * (1.0 + boost * covered), totalDist - dist);
                 }
 #endif
+#endif
 
-                // Interval-midpoint sampling (zero asymmetric step bias)
-                float sampleDist = absDist + 0.5 * dt;
+                float yjFar=yjDay*smoothstep(5500.,17500.,absDist);
+                if(yjFar>0.){
+                    // Progressively return the budget to the original march
+                    // if a grazing ray is still travelling near its limit.
+                    float budget=1.-smoothstep(.59,.91,float(iter)/float(maxIter));
+                    float refine=yjFar*budget;
+                    if(inCloud){
+                        float edge=dist<fineUntilDist||emptyFine>0 ? 1. :
+                                   smoothstep(.32,.93,transmittance);
+                        float target=dtFine*mix(1.16,.76,edge);
+                        dt=mix(dt,min(dt,target),refine*(.37+.63*edge));
+                    }else{
+                        // Probe thin distant layers before accelerating through gaps.
+                        float probe=min(dtFine*3.1,max(225.,.31*p.thickness));
+                        dtCoarse=mix(dt,min(dt,probe),refine);
+                        dt=dtCoarse;
+                    }
+                }
+                // Clamp the last coarse and fine intervals too. A loop-start
+                // test alone lets the final midpoint fall behind a building.
+                dt = min(dt, totalDist - dist);
+                float sampleDist = absDist + (stratify ? rayJitter : 0.5) * dt;
                 vec3 posAlt = camAlt + worldDirection * sampleDist;
                 bool useSimple = (!inCloud) || (transmittance < 0.12);
 #if CLOUD_MARCH_EMPTY_SKIP_OPT
@@ -840,11 +1098,16 @@ void main()
                     if(!inCloud)
                     {
                         fineUntilDist = dist + dtCoarse;
-                        dist = max(dist - max(dtCoarse - dtFine, dtFine), rayJitter * dtFine0);
+                        dist = max(dist - max(dtCoarse - dtFine, dtFine), stratify ? 0.0 : rayJitter * dtFine0);
+                        // Retreat into the gap, never re-integrate the previous lobe.
+                        if(yj)dist=max(dist,lastIntegrated);
                         inCloud = true;
                         continue;
                     }
 
+                    // h01 follows the local plume or satellite profile. The
+                    // lighting volumes are built in the full curved shell.
+                    float shellH = yj ? clamp(ncHeight01(posAlt, camAlt, p), 0.0, 1.0) : h01;
                     hitDist = min(hitDist, sampleDist);
 
                     float dh = 0.0;
@@ -878,6 +1141,82 @@ void main()
                             nearShW = 0.0;
                         }
 #endif
+#if CLOUD_MARCH_S154_PURE_ALU_OPT
+// 2026-12-27 Far-Cloud Quality Opt #2+#5:
+// - Opt #2 (0 extra taps): fuse already-computed local `density` into odMid1
+//   so distant cloud surfaces retain 0m self-shadowing instead of relying solely on 150m.
+// - Opt #5 (~0.04-0.08ms): skin-only 2-tap sun shadow (0m free + 150m + 480m cheap simpleMode)
+//   for outer sunlit cloud skin (T > 0.42) up to 26 km, C0-continuous with nearShW.
+#ifndef CLOUD_FAR_SHADOW_QUALITY_OPT
+#define CLOUD_FAR_SHADOW_QUALITY_OPT 1
+#endif
+                        if(fNightCloud > 0.85)
+                        {
+                            localSunOd = density * nightOdScaleInv * exp(-h01 * 1.35);
+                        }
+                        else
+                        {
+#if CLOUD_V10_SHADOW_CACHE_OPT
+                            float baseShadow = v10SampleShadowCache(posAlt + shOffBaseDynInv, camAlt, max(mip, 0.8), p);
+#else
+                            float baseShadow = ncSampleDensity(posAlt + shOffBaseDynInv, camAlt, max(mip, 0.8), true, p, cloudAtlas, baseTex, cloudWorley, dh);
+#endif
+#if CLOUD_FAR_SHADOW_QUALITY_OPT
+                            float dSelfNear = density * (shWeightNearDynInv * 1.15);
+                            float odMid1 = dSelfNear + baseShadow * (shWeightBaseMidDynInv * 0.88);
+                            float farSkinW = (1.0 - smoothstep(18000.0, 26000.0, absDist)) * smoothstep(0.42, 0.65, transmittance);
+                            float farShW = max(nearShW, farSkinW);
+                            if(farShW > 0.01 && fNightCloud < 0.55)
+                            {
+#if CLOUD_V10_SHADOW_CACHE_OPT
+                                float dFar = v10SampleShadowCache(posAlt + shOffFarDynInv, camAlt, 1.2, p) * shWeightFarDynInv;
+#else
+                                float dFar = ncSampleDensity(posAlt + shOffFarDynInv, camAlt, 1.2, true, p, cloudAtlas, baseTex, cloudWorley, dh) * shWeightFarDynInv;
+#endif
+                                float dNearTerm = dSelfNear;
+                                if(nearShW > 0.01)
+                                {
+#if CLOUD_MARCH_R10_OPT
+                                    bool nearShadowSimple = (absDist > 2500.0) || (transmittance < 0.45);
+                                    float dNear = ncSampleDensity(posAlt + shOffNearDynInv, camAlt, max(mip, 0.45), nearShadowSimple, p, cloudAtlas, baseTex, cloudWorley, dh) * shWeightNearDynInv;
+#else
+                                    float dNear = ncSampleDensity(posAlt + shOffNearDynInv, camAlt, max(mip, 0.3), false, p, cloudAtlas, baseTex, cloudWorley, dh) * shWeightNearDynInv;
+#endif
+                                    dNearTerm = mix(dSelfNear, dNear, nearShW);
+                                }
+                                float od2or3 = dNearTerm + baseShadow * shWeightBaseNearDynInv + dFar;
+                                localSunOd = mix(odMid1, od2or3, farShW);
+                            }
+                            else
+                            {
+                                localSunOd = odMid1;
+                            }
+#else
+                            if(nearShW > 0.01 && fNightCloud < 0.55)
+                            {
+#if CLOUD_MARCH_R10_OPT
+                                bool nearShadowSimple = (absDist > 2500.0) || (transmittance < 0.45);
+                                float dNear = ncSampleDensity(posAlt + shOffNearDynInv, camAlt, max(mip, 0.45), nearShadowSimple, p, cloudAtlas, baseTex, cloudWorley, dh) * shWeightNearDynInv;
+#else
+                                float dNear = ncSampleDensity(posAlt + shOffNearDynInv, camAlt, max(mip, 0.3), false, p, cloudAtlas, baseTex, cloudWorley, dh) * shWeightNearDynInv;
+#endif
+                                float dFar  = ncSampleDensity(posAlt + shOffFarDynInv, camAlt, 1.2, true, p, cloudAtlas, baseTex, cloudWorley, dh) * shWeightFarDynInv;
+                                float odNear3 = dNear + baseShadow * shWeightBaseNearDynInv + dFar;
+                                float odMid1  = baseShadow * shWeightBaseMidDynInv;
+                                localSunOd = mix(odMid1, odNear3, nearShW);
+                            }
+                            else
+                            {
+                                localSunOd = baseShadow * shWeightBaseMidDynInv;
+                            }
+#endif
+                            if(fNightCloud > 0.55)
+                            {
+                                float nightAnalyticOd = density * nightOdScaleInv * exp(-h01 * 1.35);
+                                localSunOd = mix(localSunOd, nightAnalyticOd, smoothstep(0.55, 0.85, fNightCloud));
+                            }
+                        }
+#else
                         float nightAnalyticOd = density * (p.thickness * 0.14) * exp(-h01 * 1.35);
                         if(fNightCloud > 0.85)
                         {
@@ -908,6 +1247,7 @@ void main()
                                 localSunOd = mix(localSunOd, nightAnalyticOd, smoothstep(0.55, 0.85, fNightCloud));
                             }
                         }
+#endif
 #else
                         float shScale = clamp(p.thickness / 2200.0, 0.85, 2.6);
 #if CLOUD_MARCH_R10_OPT
@@ -995,9 +1335,20 @@ void main()
 
                     // The clipmap writes both vectors in full, including its cascade blend.
                     vec4 f0, f1;
-                    if(froxelReady)
+                    // Within 7 km only cascade 0 contributes (including the
+                    // 180 m fallback grid up to 6.7 km). No extra density reads.
+                    float soft12 = yj ? 1.-smoothstep(3200.,6600.,sampleDist) : 0.;
+                    vec2 rows12 = vec2(0.);
+                    if (soft12 > 0.)
+                        rows12 = (cloudV12Rows(shellH*float(NC_CLIP_Y-1),float(NC_CLIP_Y-1),soft12)+.5)/float(NC_CLIP_Y);
+                    if (froxelReady && soft12 > 0.) {
+                        vec2 uv12=fract(posAlt.xz/(float(NC_CLIP_XZ)*NC_CLIP_V0));
+                        f0=cloudV12Sample(froxelLight0,uv12,rows12*.5);
+                        f1=cloudV12Sample(froxelLight1,uv12,rows12*.5);
+                    }
+                    else if(froxelReady)
                     {
-                        ncSampleWorldClipmap(posAlt, h01, camAlt, froxelLight0, froxelLight1, f0, f1);
+                        ncSampleWorldClipmap(posAlt, shellH, camAlt, froxelLight0, froxelLight1, f0, f1);
                     }
                     else
                     {
@@ -1019,6 +1370,21 @@ void main()
                     // Per-sample curved-Earth horizon shadow & fiery sub-horizon under-lighting
                     float earthShadowVis = 1.0;
                     float limbRed = 0.0;
+#if CLOUD_TWILIGHT_V4_OPT
+                    float v4LocalSunElev = sunElevation;
+                    float v4AltKm = clamp((p.bottomHeight + shellH * p.thickness) * 0.001, 0.1, 14.0);
+                    if(evalEarthShadow || v4TwActiveInv)
+                    {
+                        vec3 planetVec = posAlt + vec3(0.0, NC_PLANET_RADIUS, 0.0);
+                        float rLocal = length(planetVec);
+                        v4LocalSunElev = dot(planetVec / max(rLocal, 1.0), lightDir0);
+                        float altAboveSurf = max(rLocal - NC_PLANET_RADIUS, 10.0);
+                        v4AltKm = clamp(altAboveSurf * 0.001, 0.1, 14.0);
+                        float earthHorizSin = -sqrt(max(2.0 * altAboveSurf / NC_PLANET_RADIUS, 0.0)) - 0.010;
+                        earthShadowVis = smoothstep(earthHorizSin - 0.010, earthHorizSin + 0.016, v4LocalSunElev);
+                        limbRed = 1.0 - smoothstep(earthHorizSin - 0.005, earthHorizSin + 0.085, v4LocalSunElev);
+                    }
+#else
 #if CLOUD_MARCH_HOIST_INVARIANT_OPT
                     if(evalEarthShadow)
 #else
@@ -1033,6 +1399,7 @@ void main()
                         earthShadowVis = smoothstep(earthHorizSin - 0.010, earthHorizSin + 0.016, localSunElev);
                         limbRed = 1.0 - smoothstep(earthHorizSin - 0.005, earthHorizSin + 0.085, localSunElev);
                     }
+#endif
 
 #if CLOUD_MARCH_HOIST_INVARIANT_OPT
                     vec3 limbSpectrum = fireGoldInv;
@@ -1049,20 +1416,58 @@ void main()
                     float topCrownDim = (subHorizUnderlit > 1.0e-4) ? mix(1.0, 0.42, subHorizUnderlit * smoothstep(0.45, 0.92, h01)) : 1.0;
 
                     float iceFrac = cloudCanHaveIceInv
-                        ? smoothstep(5.0, 7.8, (p.bottomHeight + h01 * p.thickness) * 0.001)
+                        ? smoothstep(5.0, 7.8, (p.bottomHeight + shellH * p.thickness) * 0.001)
                         : 0.0;
 
                     // Parallel-sunlight physical direct + backscatter + calibrated powder contrast
+#if CLOUD_MARCH_S152_PURE_ALU_OPT
+                    float powder = 1.0;
+                    float sunlitDiffuse = 0.0;
+                    if(!isDynamic)
+                    {
+                        float farGuard = mix(1.0, 1.22, smoothstep(15000.0, 22000.0, absDist) * clamp(density * 60.0, 0.0, 1.0));
+                        powder = 1.0 - (powderCoeffInv * farGuard) * (t1Local * t1Local);
+                        sunlitDiffuse = t1 * sunlitDiffuseCoeffInv * powder;
+                    }
+#else
                     float farGuard = mix(1.0, 1.22, smoothstep(15000.0, 22000.0, absDist) * clamp(density * 60.0, 0.0, 1.0));
                     float powder = 1.0 - (powderCoeffInv * farGuard) * exp(-localSunOd * 2.0);
                     float sunlitDiffuse = t1 * sunlitDiffuseCoeffInv * powder;
+#endif
                     float deepGlowBoost = 1.0 + 0.35 * meanOrder;
                     vec3 fireTint = (limbRed > 1.0e-4 && !isDynamic) ? mix(vec3(1.0), limbSpectrum, limbRed * fireTintScaleInv) : vec3(1.0);
                     vec3 orionMod = (!isDynamic && sunIsDirectLight)
                         ? (fireTint * underBoost * topCrownDim * earthShadowVis)
                         : (sunIsDirectLight ? vec3(earthShadowVis) : vec3(1.0));
-                    vec3 localSunColor = mix(sunColorBot, sunColorTop, smoothstep(0.08, 0.85, h01)) * orionMod;
+                    vec3 localSunColor = mix(sunColorBot, sunColorTop, smoothstep(0.08, 0.85, shellH)) * orionMod;
+#if CLOUD_TWILIGHT_V4_OPT
+                    vec3 v4BeamColor = vec3(0.0);
+                    float v4Underside = 0.0;
+                    float v4LightBase = 1.0;
+                    if(v4TwActiveInv)
+                    {
+                        float rLocalKm = SKY_HIL_BOTTOM_KM + v4AltKm;
+                        vec3 v4LocalSunT = skyHilTransmittanceToSun(skyTransmittanceLut, rLocalKm, v4LocalSunElev);
+                        v4BeamColor = v4LocalSunT * s_v4CloudSunScale;
+                        v4Underside = 1.0 - smoothstep(0.08, 0.58, h01);
+                        float v4LowGraz = 1.0 - smoothstep(0.018, 0.125, v4LocalSunElev);
+                        v4LightBase = mix(1.0, 0.72 + 0.62 * v4LowGraz * v4Underside, v4TwBlendInv);
+                        if(sunIsDirectLight)
+                        {
+                            // Smoothly transition into exact per-sample curved-Earth solar transmittance
+                            localSunColor = mix(localSunColor, v4BeamColor, v4TwBlendInv);
+                        }
+                    }
+#endif
                     vec3 backlitSilverAdd = vec3(0.0);
+#if CLOUD_MARCH_S154_PURE_ALU_OPT
+                    if(evalSilverLoopInv)
+                    {
+                        float silverEdge = smoothstep(0.015, 0.24, t1) * (1.0 - smoothstep(0.58, 0.97, t1))
+                                         + 0.45 * exp(-localSunOd * 0.75) * (1.0 - exp(-localSunOd * 3.2));
+                        backlitSilverAdd = localSunColor * (silverEdge * silverCoeffInv);
+                    }
+#else
                     if(useSilver)
                     {
                         float silverEdge = smoothstep(0.015, 0.24, t1) * (1.0 - smoothstep(0.58, 0.97, t1))
@@ -1070,6 +1475,7 @@ void main()
                         backlitSilverAdd = localSunColor
                             * (silverLobe * silverEdge * silverFwdGate * p.backlitSilverLining * 0.22);
                     }
+#endif
                     vec3 directL = vec3(0.0);
                     float dynamicFloorDark = 1.0;
                     const float dynamicTwilightSil = dynamicTwilightSilInv;
@@ -1083,28 +1489,125 @@ void main()
                         const float msP = dynamicMsPInv;
                         const float msP2 = dynamicMsP2Inv;
                         float farT = clamp(f0.r, 0.0, 1.0);
-                        float basePhase = mix(dynamicBasePhase, icePhase, iceFrac * 0.45);
                         float p2Mie = dynamicHigherPhases.x;
                         float p3pMie = mix(dynamicHigherPhases.y, NC_INV_4PI * 1.15, meanOrder * 0.35);
                         float t0  = t1;
                         float t1o = exp(-localSunOd * msE) * mix(1.0, farT, msE);
                         float t2o = exp(-localSunOd * msE2) * mix(1.0, farT, msE2);
+#if CLOUD_MARCH_S154_PURE_ALU_OPT
+                        float ph0 = ph0DynInv;
+                        float ph1 = ph1DynInv;
+                        float ph2 = ph2DynInv;
+                        if(cloudCanHaveIceInv && iceFrac > 1.0e-5)
+                        {
+                            float basePhase = mix(dynamicBasePhase, icePhase, iceFrac * 0.45);
+                            ph0 = max(basePhase, phaseFloor);
+                            ph1 = max(mix(NC_INV_4PI, basePhase, msP), phaseFloor);
+                            ph2 = max(mix(NC_INV_4PI, basePhase, msP2), phaseFloor);
+                        }
+#else
+                        float basePhase = mix(dynamicBasePhase, icePhase, iceFrac * 0.45);
                         float ph0 = max(basePhase, phaseFloor);
                         float ph1 = max(mix(NC_INV_4PI, basePhase, msP), phaseFloor);
                         float ph2 = max(mix(NC_INV_4PI, basePhase, msP2), phaseFloor);
+#endif
                         dynamicFloorDark = dynamicFloorColorDarken(h01, p.coverage, p.anvilStrength);
                         dynamicShadowCore = 1.0 - smoothstep(0.02, 0.42, t1 * mix(0.65, 1.0, farT));
+#if CLOUD_TWILIGHT_V4_OPT
+                        // Preserve natural shadow contrast without crushing dusk clouds into black silhouettes
+                        float msDeepDamp = (dynamicSunsetLowW > 0.001)
+                            ? mix(1.0, mix(0.62, 0.85, dynamicHorizRim), dynamicSunsetLowW * dynamicShadowCore * (1.0 - v4TwBlendInv * 0.65))
+                            : 1.0;
+#else
                         float msDeepDamp = (dynamicSunsetLowW > 0.001) ? mix(1.0, mix(0.20, 0.48, dynamicHorizRim), dynamicSunsetLowW * dynamicShadowCore) : 1.0;
-                        float msOct = t0 * ph0 + (msS * t1o * ph1 + (msS * msS) * t2o * ph2) * (0.72 * dynamicEffMsInv * msDeepDamp);
+#endif
+                        float ms1st = t0 * ph0;
+                        float msOctHigher = (msS * t1o * ph1 + (msS * msS) * t2o * ph2) * (0.72 * dynamicEffMsInv * msDeepDamp);
                         float msNeural = (f0.g * shMod2 * p2Mie + f0.b * shMod3p * p3pMie * deepGlowBoost) * (0.55 * dynamicEffMsInv * msDeepDamp);
+                        vec3 msHigher = vec3(msOctHigher) + msNeural * msWarmTint;
+#if CLOUD_V10_NEURAL_MS_OPT
+                        float v10MsGain = 0.0;
+                        float v10MsW = 0.0;
+                        if(v10MsElevWInv > 0.001)
+                        {
+                            vec2 rel0 = abs(posAlt.xz - v10MsSnap0Inv);
+                            float edge0 = max(rel0.x, rel0.y) / (float(NC_CLIP_XZ) * 0.5 * NC_CLIP_V0);
+                            if(edge0 < 0.96)
+                            {
+                                vec2 uw0 = fract(posAlt.xz / (float(NC_CLIP_XZ) * NC_CLIP_V0));
+                                float v0 = (0.5 + clamp(shellH, 0.0, 1.0) * float(NC_CLIP_Y - 1)) / float(NC_CLIP_Y);
+                                vec2 v10Cached = soft12 > 0. ? cloudV12Sample(cloudV10MsTex,uw0,rows12).rg : textureLod(cloudV10MsTex, vec3(uw0.x, v0, uw0.y), 0.0).rg;
+                                float border = 1.0 - smoothstep(0.82, 0.96, edge0);
+                                v10MsW = v10MsElevWInv * border * smoothstep(0.01, 0.48, v10Cached.g);
+                                if(v10MsW > 0.001)
+                                {
+                                    v10MsGain = v10Cached.r / max(0.001, v10Cached.g);
+                                    if(sunIsDirectLight)
+                                    {
+                                        float v10Scale = clamp(dynamicEffMsInv, 0.45, 1.45) * msDeepDamp;
+                                        msHigher = mix(msHigher, vec3(v10MsGain * v10Scale) * msWarmTint, v10MsW);
+                                    }
+                                }
+                            }
+                        }
+#endif
+#if CLOUD_MARCH_S154_PURE_ALU_OPT
+                        float dynamicUnderlit = hasDynGoldenUnderlitInv
+                            ? mix(1.0, mix(1.16, 0.92, smoothstep(0.12, 0.82, h01)), dynamicTod.goldenW * (1.0 - dynamicShadowCore))
+                            : 1.0;
+#else
                         float dynamicUnderlit = mix(1.0, mix(1.16, 0.92, smoothstep(0.12, 0.82, h01)), dynamicTod.goldenW * (1.0 - dynamicShadowCore));
+#endif
+#if CLOUD_TWILIGHT_V4_OPT
+                        vec3 dynamicScaledSun = localSunColor * dynamicDirectTintScaleInv * (dynamicFloorDark * dynamicUnderlit * v4LightBase);
+                        directL = dynamicScaledSun * (ms1st + msHigher);
+                        if(sunIsDirectLight)
+                        {
+                            directL += backlitSilverAdd * dynamicDirectTintScaleInv * (dynamicFloorDark * dynamicUnderlit * v4LightBase);
+                            // Ease legacy 0.06..0.38 twilight silhouette crush when v4 per-sample transmittance is active
+                            float v4SilMul = mix(dynamicTwilightMulInv, mix(0.62, 0.92, dynamicHorizRim), v4TwBlendInv);
+                            directL *= v4SilMul;
+                        }
+                        else if(v4TwActiveInv)
+                        {
+                            // Sub-horizon high-altitude solar rays still illuminate cloud undersides even after lunar handover
+                            float beamMax = max(v4BeamColor.r, max(v4BeamColor.g, v4BeamColor.b));
+                            if(beamMax > 1.0e-4)
+                            {
+                                float msSub = (f0.g * shMod2 * 0.42 + f0.b * shMod3p * 0.55) * (0.55 * dynamicEffMsInv);
+                                float msSubSr = msSub * NC_INV_4PI * 1.45;
+#if CLOUD_V10_NEURAL_MS_OPT
+                                if(v10MsW > 0.001)
+                                {
+                                    msSubSr = mix(msSubSr, v10MsGain * clamp(dynamicEffMsInv, 0.45, 1.45), v10MsW);
+                                }
+#endif
+                                directL += v4BeamColor * (v4LightBase * dynamicFloorDark)
+                                    * (t1 * v4AfterglowPhase + msSubSr);
+                            }
+                        }
+                        // Soft translucent rim glow along sunlit twilight cloud edges (cloud.frag rim term)
+#ifndef CLOUD_WARM_COOL_CONTRAST_OPT
+#define CLOUD_WARM_COOL_CONTRAST_OPT 1
+#endif
+                        if(v4TwActiveInv && v4TwBlendInv > 0.001)
+                        {
+                            float v4Rim = exp(-density * 55.0) * smoothstep(0.0, 0.006, density);
+#if CLOUD_WARM_COOL_CONTRAST_OPT
+                            directL += v4BeamColor * (0.062 * f1.r * v4Rim * (0.35 + 0.65 * v4ForwardRay) * v4TwBlendInv);
+#else
+                            directL += v4BeamColor * (0.045 * f1.r * v4Rim * (0.35 + 0.65 * v4ForwardRay) * v4TwBlendInv);
+#endif
+                        }
+#else
                         vec3 dynamicScaledSun = localSunColor * dynamicDirectTintScaleInv * (dynamicFloorDark * dynamicUnderlit);
-                        directL = dynamicScaledSun * (msOct + msNeural * msWarmTint);
+                        directL = dynamicScaledSun * (ms1st + msHigher);
                         if(sunIsDirectLight)
                         {
                             directL += backlitSilverAdd * dynamicDirectTintScaleInv * (dynamicFloorDark * dynamicUnderlit);
                             directL *= dynamicTwilightMulInv;
                         }
+#endif
                     }
                     else
                     {
@@ -1124,7 +1627,7 @@ void main()
                           + backlitSilverAdd * 0.85;
                     }
 
-                    if(!sunIsDirectLight && cloudHasSunAfterglow)
+                    if(!sunIsDirectLight && cloudHasSunAfterglow && !isDynamic)
                     {
                         float cosThetaSun = dot(worldDirection, lightDir0);
                         float afterglowPhase = 0.45 * ncHG(cosThetaSun, 0.68) + 0.14;
@@ -1154,6 +1657,62 @@ void main()
                         skyL *= mix(vec3(1.0), vec3(0.72, 0.79, 0.88), rainBase);
                     }
                     vec3 groundL = (localSunColor * groundAlbSunScaleInv * groundAlb + groundSkyHorizInv) * f1.g;
+#if CLOUD_TWILIGHT_V4_OPT
+                    if(isDynamic && v4TwActiveInv)
+                    {
+#if CLOUD_WARM_COOL_CONTRAST_OPT
+                        // Natural underside AO + cleaner cool sky-blue/indigo undersides vs warm sunlit rims
+                        float v4BaseAO = (1.0 - smoothstep(0.05, 0.46, h01)) * (1.0 - exp(-density * 65.0));
+                        skyL *= (1.0 - 0.24 * v4BaseAO)
+                              * mix(vec3(0.84, 0.90, 1.05), vec3(1.04, 1.01, 0.98), smoothstep(0.08, 0.62, h01));
+                        float coolShadowW = clamp(max(dynamicSunsetLowW, dynamicTod.goldenW * 0.85) * dynamicShadowCore, 0.0, 1.0);
+                        if(coolShadowW > 0.001)
+                        {
+                            float thickCoreSun = smoothstep(0.0004, 0.0085, density);
+                            float backDark = coolShadowW * mix(0.45, 0.86, thickCoreSun);
+                            skyL *= mix(vec3(1.0), vec3(0.68, 0.77, 0.98), backDark * 0.78);
+                            groundL *= mix(1.0, 0.48, backDark * 0.68);
+                        }
+                        // Keep high-altitude ambient clean cool-blue inside shadowed bellies while warming sunlit crests
+                        vec3 v4AmbShadeTint = mix(vec3(1.0), vec3(0.76, 0.85, 1.06), coolShadowW * 0.70);
+                        skyL += v4TwilightAmbInv * v4AmbShadeTint * (0.24 + 0.30 * f1.r + 0.34 * h01);
+                        groundL += v4GroundRetInv * mix(1.0, 0.62, coolShadowW * v4Underside) * ((0.25 + 0.75 * v4Underside) * f1.g);
+#else
+                        // Natural underside AO + subtle cool-underside / warm-crest balance (cloud.frag)
+                        float v4BaseAO = (1.0 - smoothstep(0.05, 0.46, h01)) * (1.0 - exp(-density * 65.0));
+                        skyL *= (1.0 - 0.24 * v4BaseAO)
+                              * mix(vec3(0.90, 0.93, 1.00), vec3(1.03, 1.01, 0.99), smoothstep(0.08, 0.62, h01));
+                        // Gentle shadow depth without the old purple-black silhouette crush
+                        if(dynamicSunsetLowW > 0.001)
+                        {
+                            float thickCoreSun = smoothstep(0.0004, 0.009, density);
+                            float backDark = dynamicSunsetLowW * dynamicShadowCore * mix(0.45, 0.85, thickCoreSun);
+                            skyL *= mix(vec3(1.0), vec3(0.72, 0.74, 0.84), backDark * 0.55);
+                            groundL *= mix(1.0, 0.62, backDark * 0.55);
+                        }
+                        // Add v4 high-altitude stratospheric twilight ambient + ground diffuse return
+                        skyL += v4TwilightAmbInv * (0.24 + 0.30 * f1.r + 0.34 * h01);
+                        groundL += v4GroundRetInv * ((0.25 + 0.75 * v4Underside) * f1.g);
+#endif
+                    }
+                    else
+                    {
+                        if(isDynamic && dynamicSunsetLowW > 0.001)
+                        {
+                            float thickCoreSun = smoothstep(0.0004, 0.009, density);
+                            float backDark = dynamicSunsetLowW * dynamicShadowCore * mix(0.55, 1.0, thickCoreSun);
+                            skyL *= mix(vec3(1.0), vec3(0.24, 0.20, 0.32), backDark);
+                            groundL *= mix(1.0, 0.18, backDark);
+                        }
+                        if(isDynamic && dynamicTwilightSil > 0.001)
+                        {
+                            float thickCore = smoothstep(0.0004, 0.010, density);
+                            vec3 silTint = mix(vec3(0.28, 0.21, 0.28), vec3(0.14, 0.08, 0.12), thickCore);
+                            skyL *= mix(vec3(1.0), silTint, dynamicTwilightSil);
+                            groundL *= mix(1.0, 0.15, dynamicTwilightSil);
+                        }
+                    }
+#else
                     if(isDynamic && dynamicSunsetLowW > 0.001)
                     {
                         float thickCoreSun = smoothstep(0.0004, 0.009, density);
@@ -1168,20 +1727,9 @@ void main()
                         skyL *= mix(vec3(1.0), silTint, dynamicTwilightSil);
                         groundL *= mix(1.0, 0.15, dynamicTwilightSil);
                     }
+#endif
 
-                    vec3 lightningTerm = vec3(0.0);
-                    if(hasLightningInv)
-                    {
-                        vec3 toBoltA = posAlt - lightningPosA;
-                        vec3 toBoltB = posAlt - lightningPosB;
-                        float d2A = dot(toBoltA, toBoltA);
-                        float d2B = dot(toBoltB, toBoltB);
-                        float falloffA = exp(-density * sqrt(d2A) * 0.045) / (1.0 + d2A * (1.0 / (520.0 * 520.0)));
-                        float falloffB = 0.72 * exp(-density * sqrt(d2B) * 0.045) / (1.0 + d2B * (1.0 / (620.0 * 620.0)));
-                        float coreA = exp(-d2A * (1.0 / (210.0 * 210.0)));
-                        vec3 boltTint = mix(vec3(0.42, 0.62, 1.05), vec3(0.95, 0.92, 1.25), coreA);
-                        lightningTerm = boltTint * boltEnv * (falloffA + falloffB) * mix(0.45, 1.0, h01);
-                    }
+                    vec3 lightningTerm = stormCloud14(posAlt,camAlt,density,h01,p);
 
                     float albedo = mix(0.996, 0.90, clamp((1.0 - h01) * albedoStormInv * 3.5, 0.0, 1.0));
                     albedo = mix(albedo, min(albedo + 0.018, 0.998), iceFrac);
@@ -1209,7 +1757,7 @@ void main()
                     float underBoost = mix(1.0, 2.25, subHorizUnderlit * underBaseMask * clamp(p.alpenglowContrast, 0.0, 1.5));
                     float topCrownDim = mix(1.0, 0.42, subHorizUnderlit * smoothstep(0.45, 0.92, h01));
 
-                    float iceFrac = smoothstep(5.0, 7.8, (p.bottomHeight + h01 * p.thickness) * 0.001);
+                    float iceFrac = smoothstep(5.0, 7.8, (p.bottomHeight + shellH * p.thickness) * 0.001);
 
                     // Parallel-sunlight physical direct + backscatter + calibrated powder contrast
                     float farGuard = mix(1.0, 1.22, smoothstep(15000.0, 22000.0, absDist) * clamp(density * 60.0, 0.0, 1.0));
@@ -1220,7 +1768,7 @@ void main()
                     vec3 orionMod = (!isDynamic && sunIsDirectLight)
                         ? (fireTint * underBoost * topCrownDim * earthShadowVis)
                         : (sunIsDirectLight ? vec3(earthShadowVis) : vec3(1.0));
-                    vec3 localSunColor = mix(sunColorBot, sunColorTop, smoothstep(0.08, 0.85, h01)) * orionMod;
+                    vec3 localSunColor = mix(sunColorBot, sunColorTop, smoothstep(0.08, 0.85, shellH)) * orionMod;
                     vec3 backlitSilverAdd = vec3(0.0);
                     if(useSilver)
                     {
@@ -1285,7 +1833,7 @@ void main()
                           + backlitSilverAdd * 0.85;
                     }
 
-                    if(!sunIsDirectLight && cloudHasSunAfterglow)
+                    if(!sunIsDirectLight && cloudHasSunAfterglow && !isDynamic)
                     {
                         float cosThetaSun = dot(worldDirection, lightDir0);
                         float afterglowPhase = 0.45 * ncHG(cosThetaSun, 0.68) + 0.14;
@@ -1326,19 +1874,7 @@ void main()
                         groundL *= mix(1.0, 0.15, dynamicTwilightSil);
                     }
 
-                    vec3 lightningTerm = vec3(0.0);
-                    if(dot(lightningColor, vec3(1.0)) > 1.0e-4)
-                    {
-                        vec3 toBoltA = posAlt - lightningPosA;
-                        vec3 toBoltB = posAlt - lightningPosB;
-                        float d2A = dot(toBoltA, toBoltA);
-                        float d2B = dot(toBoltB, toBoltB);
-                        float falloffA = exp(-density * sqrt(d2A) * 0.045) / (1.0 + d2A * (1.0 / (520.0 * 520.0)));
-                        float falloffB = 0.72 * exp(-density * sqrt(d2B) * 0.045) / (1.0 + d2B * (1.0 / (620.0 * 620.0)));
-                        float coreA = exp(-d2A * (1.0 / (210.0 * 210.0)));
-                        vec3 boltTint = mix(vec3(0.42, 0.62, 1.05), vec3(0.95, 0.92, 1.25), coreA);
-                        lightningTerm = boltTint * boltEnv * (falloffA + falloffB) * mix(0.45, 1.0, h01);
-                    }
+                    vec3 lightningTerm = stormCloud14(posAlt,camAlt,density,h01,p);
 
                     float albedoStorm = clamp(0.015 * p.stormDarkness + 0.08 * p.stormBuild, 0.0, 0.10);
                     float albedo = mix(0.996, 0.90, clamp((1.0 - h01) * albedoStorm * 3.5, 0.0, 1.0));
@@ -1354,6 +1890,16 @@ void main()
                         dynamicEmissive *= mix(1.0, 0.16, dynamicSunsetLowW * dynamicShadowCore);
                     }
 #endif
+                    if(yjFar>0. && sunIsDirectLight){
+                        // Use the same clipmap visibility and higher-order scatter
+                        // as the neural lighting above. Preserve sky fill in shadow,
+                        // leave atmospheric perspective and lightning untouched.
+                        vec2 relief=cloudV12Relief(yjFar,sunElevation,cosTheta,t1,
+                            clamp(f0.g+f0.b,0.,1.),h01,transmittance);
+                        directL*=relief.x;
+                        skyL*=relief.y;
+                    }
+                    lastIntegrated=dist+dt;
                     vec3 stepL = (directL + skyL + groundL + lightningTerm) * albedoRgb + dynamicEmissive;
 
                     float sT = exp(-density * dt);
@@ -1361,6 +1907,9 @@ void main()
                     scattering += stepL * w;
                     meanDistAccum += sampleDist * w;
                     meanDistWeight += w;
+                    float receiver = w * (1.0 - smoothstep(0.06, 0.64, h01));
+                    cityReceiver += receiver;
+                    cityDistanceSum += receiver * sampleDist;
                     transmittance *= sT;
 
 #if CLOUD_MARCH_R10_OPT
@@ -1385,16 +1934,22 @@ void main()
                             float skipFrac = weatherSkip;
                             if(h01 <= 0.0 || h01 >= 1.0)
                             {
-                                vec2 mapXZ = posAlt.xz - windUV - windDir * (normH * (260.0 * p.windShearMul));
+                                vec2 mapXZ = posAlt.xz - windUV;
+                                if(!yj)mapXZ -= windDir * (normH * (260.0 * p.windShearMul));
                                 skipFrac = textureLod(cloudAtlas, mapXZ / (NC_WEATHER_TILE * p.weatherScale) + 0.5, 0.0).a;
                             }
                             if(skipFrac > 0.001)
                             {
+#if CLOUD_MARCH_S152_PURE_ALU_OPT
+                                float safeSkip = max(skipFrac * weatherTileWorld * invHorizSpeed - dtCoarse, dt);
+                                dist += min(safeSkip, 3600.0);
+#else
                                 float skipWorld = skipFrac * (NC_WEATHER_TILE * p.weatherScale);
                                 float horizSpeed = max(length(worldDirection.xz), 0.15);
                                 float safeSkip = max(skipWorld / horizSpeed - dtCoarse, dt);
                                 float maxSkip = 3600.0;
                                 dist += min(safeSkip, maxSkip);
+#endif
                                 continue;
                             }
                         }
@@ -1421,10 +1976,10 @@ void main()
             meanDistance = (meanDistWeight > 0.0) ? (meanDistAccum / meanDistWeight) : hitDist;
         }
 
-        if(cloudDistance >= V4_EMPTY && oroDistWeight > 0.15)
+        if(oroDistWeight > 0.0 && oroHitDist < cloudDistance)
         {
             cloudDistance = oroHitDist;
-            meanDistance = oroDistAccum / oroDistWeight;
+            if (meanDistance >= V4_EMPTY) meanDistance = oroDistAccum / oroDistWeight;
         }
     }
 
@@ -1440,6 +1995,15 @@ void main()
     if(cloudDistance > 0.0 && cloudDistance < V4_EMPTY)
     {
         float apDist = (meanDistance < V4_EMPTY) ? meanDistance : cloudDistance;
+        // Integrate cloud-base visibility during marching, then filter the light map once.
+        if (overworldDimension && sunElevation < 0.0 && cityReceiver > 0.0)
+        {
+            vec2 offsetXZ = worldDirection.xz * (cityDistanceSum / max(cityReceiver, 1e-8));
+            vec3 light = cityUplight(cameraPosition.xz + offsetXZ, length(offsetXZ));
+            float night = 1.0 - smoothstep(-0.15, 0.0, sunElevation);
+            float heightFade = min(1.5, 2000.0 / max(p.bottomHeight, 1.0));
+            scattering += 0.052 * light * (cityReceiver * night * heightFade);
+        }
         float extraDist = max(apDist - 16000.0, 0.0);
         float cloudOpacity = clamp(1.0 - transmittance, 0.0, 1.0);
         if(aerialStrength > 0.001)
@@ -1461,11 +2025,27 @@ void main()
 #if CLOUD_MARCH_WG_SHARED_OPT
                 vec3 skyRayColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(worldDirection), 0.0).rgb, vec3(0.0));
 #endif
+// 2026-12-27 Far-Cloud Quality Opt #1 (0.00ms, 0 extra taps):
+// Beyond 16 km the ray travels in thin high-altitude air (cloud deck altitude),
+// not dense ground-level Mie haze. Scale extrapolated extinction by physical
+// Mie/Rayleigh altitude density and cap secondary aerialStrength compounding.
+#ifndef CLOUD_FAR_AP_ALTITUDE_OPT
+#define CLOUD_FAR_AP_ALTITUDE_OPT 1
+#endif
                 float lutT16 = clamp(ap.a, 0.25, 0.995);
+#if CLOUD_FAR_AP_ALTITUDE_OPT
+                float cloudAltKm = clamp((p.bottomHeight + 0.35 * p.thickness) * 0.001, 0.5, 10.0);
+                float highAltDensity = clamp(0.65 * exp(-cloudAltKm * (1.0 / 1.6)) + 0.35 * exp(-cloudAltKm * (1.0 / 8.0)), 0.24, 0.85);
+                float kPerM = clamp(-log(lutT16) / 16000.0, 1.0 / 110000.0, 1.0 / 32000.0) * highAltDensity;
+                float horizonBoost = mix(0.75, 1.0, 1.0 - smoothstep(0.02, 0.22, max(worldDirection.y, 0.0)));
+                float extraRamp = smoothstep(14000.0, 26000.0, apDist);
+                float extraT = exp(-extraDist * kPerM * clamp(aerialStrength, 0.25, 1.0) * horizonBoost * extraRamp);
+#else
                 float kPerM = clamp(-log(lutT16) / 16000.0, 1.0 / 90000.0, 1.0 / 28000.0);
                 float horizonBoost = mix(0.75, 1.05, 1.0 - smoothstep(0.02, 0.22, max(worldDirection.y, 0.0)));
                 float extraRamp = smoothstep(14000.0, 26000.0, apDist);
                 float extraT = exp(-extraDist * kPerM * clamp(aerialStrength, 0.25, 1.5) * horizonBoost * extraRamp);
+#endif
                 scattering = mix(skyRayColor * cloudOpacity, scattering, extraT);
             }
         }

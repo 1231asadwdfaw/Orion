@@ -1549,6 +1549,8 @@ if(
                 float(GI_GLASS_VISIBILITY_MAX_FACES)
         )
         {
+            // Accepted glass visibility termination (attenuation or face budget).
+            if(payload.pomSelfShadow == 2.0) payload.pomSelfShadow = 4.0;
             return;
         }
 #endif
@@ -1557,4 +1559,9 @@ if(
         ignoreIntersectionEXT;
         return;
     }
+    // Solar visibility sets 2 on entry. Only mark an accepted alpha-tested
+    // hit, never an ignored candidate. No change to intersection decisions.
+    if(glassVisibilityOnly && payload.pomSelfShadow == 2.0 &&
+       !lodWaterNoCutout && !lodLeavesNoCutout && !glassFullCoverage)
+        payload.pomSelfShadow = 3.0;
 }

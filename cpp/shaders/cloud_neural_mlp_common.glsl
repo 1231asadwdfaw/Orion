@@ -180,7 +180,7 @@ void ncExtractNeuralFeatures(
     float diagAntiSunUp = ncSampleDensity(posAlt + diagAntiDir * 320.0, camAlt, 1.0, true, p, cloudMapTex, baseTex, detailTex, dh) * 360.0;
 
     vec2 mapUv = (posAlt.xz - ncWindOffsetXZ(p.timeSec) - windDirXZ() * (clamp(h01Raw, 0.0, 1.0) * (260.0 * p.windShearMul))) / (NC_WEATHER_TILE * p.weatherScale) + 0.5;
-    vec4 reg = ncEvalSkyRegimeWeights(mapUv, p.morphMode);
+    vec3 reg = ncEvalSkyRegimeWeights(mapUv, p.morphMode);
     ncComputePhysicalConditioning(clamp(h01Raw, 0.0, 1.0), p, reg, outAlbedo, outIceFrac);
 
     f0 = vec4(1.0 - exp(-d0 * 80.0), clamp(h01Raw, 0.0, 1.0), clamp(lDir.y, -0.2, 1.0), clamp(p.thickness / 3000.0, 0.35, 1.05));

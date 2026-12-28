@@ -255,13 +255,13 @@ layout(binding = 3, set = 0) uniform sampler2D blockAtlas;
 // 2026-10-13：32 → 64。必须与 VulkanCore.cpp 的 ENTITY_RT_TEXTURE_SLOT_COUNT
 // 及 EntityRtCapture.MAX_TEXTURE_SLOTS 同步，并且下面的 switch 必须补满 N 个
 // case（本设备没开 descriptor indexing，只能静态索引）。
-layout(binding = 36, set = 0) uniform sampler2D entityAtlases[128];
+layout(binding = 36, set = 0) uniform sampler2D entityAtlases[512];
 // 2026-10-09：实体 LabPBR（`_n`/`_s`）。与 entityAtlases 同槽、同 UV（Java 按
 // "同一 Identifier 加 _n/_s" 查找），C++ 侧与 binding 36 同构：每槽一个 view。
 // 没有贴图的槽由 C++ 填中性 1×1 兜底（normal=(0,0,0,1)、specular=(0,0,0,1)），
 // 于是下面的内容判据自动判"无贴图"而不需要额外的标志位。
-layout(binding = 63, set = 0) uniform sampler2D entityNormalAtlases[128];
-layout(binding = 64, set = 0) uniform sampler2D entitySpecularAtlases[128];
+layout(binding = 63, set = 0) uniform sampler2D entityNormalAtlases[512];
+layout(binding = 64, set = 0) uniform sampler2D entitySpecularAtlases[512];
 layout(binding = 37, set = 0) uniform sampler2D particleAtlases[3];
 layout(binding = 40, set = 0) uniform sampler2D rainStreakAtlas;
 layout(binding = 45, set = 0) uniform sampler2D voxyLodAtlas;

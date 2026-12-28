@@ -2,6 +2,7 @@
 // Copyright (c) 2026 yani-neko7 (Orion contributors)
 // SPDX-License-Identifier: Apache-2.0
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 #ifndef VPT_LIGHT_GRID_R3_OPT
 #define VPT_LIGHT_GRID_R3_OPT 1
@@ -11,6 +12,12 @@
 // neighbor reads (eliminates 87.5% of hash lookups in 6-face openness checks).
 #ifndef VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
 #define VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT 1
+#endif
+// 2026-12-25 (§146C): 100% lossless 64-voxel solid-cell skip (all queries use hitPos + N*0.25
+// and never enter solid class==1 voxels, so a 4x4x4 cell with all 64 voxels solid is unreachable;
+// also fixes the openProbes==0 solid-cell bitonic-sort bug). Rollback: -DVPT_LIGHT_GRID_SOLID_CELL_SKIP_OPT=0.
+#ifndef VPT_LIGHT_GRID_SOLID_CELL_SKIP_OPT
+#define VPT_LIGHT_GRID_SOLID_CELL_SKIP_OPT 1
 #endif
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -398,6 +405,9 @@ shared uint  s_cornerState[8];
 #if VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
 shared uint  s_cellSectionHasPage;
 shared uint  s_cellSectionPage;
+#if VPT_LIGHT_GRID_SOLID_CELL_SKIP_OPT
+shared uint  s_cellHasOpenVoxel;
+#endif
 #endif
 shared int   s_blockX[64];
 shared uint  s_packedYMeta[64];
@@ -420,7 +430,9 @@ void main()
                         ? (gl_WorkGroupID.x * 16u + (sliceMode - 49u))
                         : ((sliceMode <= 128u)
                             ? (gl_WorkGroupID.x * 64u + (sliceMode - 65u))
-                            : (gl_WorkGroupID.x * 128u + (sliceMode - 129u)))))));
+                            : ((sliceMode <= 256u)
+                                ? (gl_WorkGroupID.x * 128u + (sliceMode - 129u))
+                                : (gl_WorkGroupID.x * 256u + (sliceMode - 257u))))))));
     uint lane = gl_LocalInvocationID.x;
     const uint dimX = 40u;
     const uint dimY = 20u;
@@ -458,11 +470,13 @@ void main()
     s_pCell[lane] = -1.0;
     s_pCell[32u + lane] = -1.0;
 #if VPT_LIGHT_GRID_SEC_UPPER_BOUND_PRUNE
+    float laneProfMax = 1.0e-6;
     {
         vec3 profCol = localLightProfileColor(lane);
         float profLuma = max(dot(profCol, vec3(0.2126, 0.7152, 0.0722)), 0.08);
         float profBright = (lane == 0u) ? 1.0 : max(localLightProfileLumens(lane), 0.0);
-        s_profMaxTmp[lane] = max(profLuma * profBright, 1.0e-6);
+        laneProfMax = max(profLuma * profBright, 1.0e-6);
+        s_profMaxTmp[lane] = laneProfMax;
     }
 #endif
 #if VPT_LIGHT_GRID_R12_FAST_VOXEL_OPT
@@ -472,6 +486,9 @@ void main()
         uint cellPage = 0u;
         s_cellSectionHasPage = vliLookupSectionPage(cellSection, cellPage) ? 1u : 0u;
         s_cellSectionPage = cellPage;
+#if VPT_LIGHT_GRID_SOLID_CELL_SKIP_OPT
+        s_cellHasOpenVoxel = 0u;
+#endif
         s_validSecs = 0u;
         s_count = 0u;
         s_minP = 0.0;
@@ -481,18 +498,60 @@ void main()
 
     barrier();
 
-#if VPT_LIGHT_GRID_SEC_UPPER_BOUND_PRUNE
-    for(uint stride = 16u; stride > 0u; stride >>= 1u)
+#if VPT_LIGHT_GRID_SOLID_CELL_SKIP_OPT
+    if(s_cellSectionHasPage != 0u)
     {
-        if(lane < stride)
+        const uvec3 cellLocalBase = uvec3(cellCoord & 3) * 4u;
+        const uint pageBase = s_cellSectionPage * VLI_PAGE_WORDS;
+        const uint k0 = lane;
+        const uint k1 = lane + 32u;
+        const uint vIdx0 = (cellLocalBase.x + (k0 & 3u)) +
+            16u * ((cellLocalBase.z + ((k0 >> 2u) & 3u)) +
+                   16u * (cellLocalBase.y + ((k0 >> 4u) & 3u)));
+        const uint vIdx1 = (cellLocalBase.x + (k1 & 3u)) +
+            16u * ((cellLocalBase.z + ((k1 >> 2u) & 3u)) +
+                   16u * (cellLocalBase.y + ((k1 >> 4u) & 3u)));
+        const bool open0 = (vliPagesBuffer.words[pageBase + vIdx0] & 3u) != 1u;
+        const bool open1 = (vliPagesBuffer.words[pageBase + vIdx1] & 3u) != 1u;
+        if(open0 || open1)
         {
-            s_profMaxTmp[lane] = max(s_profMaxTmp[lane], s_profMaxTmp[lane + stride]);
+            atomicOr(s_cellHasOpenVoxel, 1u);
         }
         barrier();
+        if(s_cellHasOpenVoxel == 0u)
+        {
+            if(lane == 0u)
+            {
+                vptLightGridBuffer.cellMeta[cellIdx] = uvec4(0u);
+            }
+            return;
+        }
     }
-    if(lane == 0u)
+#endif
+
+#if VPT_LIGHT_GRID_SEC_UPPER_BOUND_PRUNE
+    if(gl_SubgroupSize == 32u)
     {
-        s_maxProfileLumaLumens = s_profMaxTmp[0] * 1.0002;
+        float sgMax = subgroupMax(laneProfMax);
+        if(lane == 0u)
+        {
+            s_maxProfileLumaLumens = sgMax * 1.0002;
+        }
+    }
+    else
+    {
+        for(uint stride = 16u; stride > 0u; stride >>= 1u)
+        {
+            if(lane < stride)
+            {
+                s_profMaxTmp[lane] = max(s_profMaxTmp[lane], s_profMaxTmp[lane + stride]);
+            }
+            barrier();
+        }
+        if(lane == 0u)
+        {
+            s_maxProfileLumaLumens = s_profMaxTmp[0] * 1.0002;
+        }
     }
 #endif
 

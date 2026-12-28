@@ -335,7 +335,7 @@ public final class OrionLodBrickCache {
     }
 
     private static Path regionFile(Path root, int lod, int rx, int rz) {
-        return root.resolve("b_v1").resolve("lod" + lod + "_r." + rx + "." + rz + ".obrk");
+        return root.resolve("b_v1").resolve((lod >= 2 ? "vertical5_lod" : "lod") + lod + "_r." + rx + "." + rz + ".obrk");
     }
 
     private static long packRegionKey(int lod, int rx, int rz) {

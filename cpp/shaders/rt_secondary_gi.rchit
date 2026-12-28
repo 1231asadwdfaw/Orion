@@ -31,6 +31,9 @@ const uint RT_STATE_PROFILE_SHIFT    = 9u;
 const uint RT_STATE_CLEAR_GLASS_BIT  = (1u << 12u);
 const uint RT_STATE_PARTICLE_BIT     = (1u << 16u);
 const uint RT_STATE_HAND_BIT         = (1u << 20u);
+#ifdef ORION_K1_GLASS_LANDING_CHIT
+const uint RT_STATE_K1_LANDING_BIT   = (1u << 21u);
+#endif
 const uint RT_STATE_EXACT_RECEIVER_BIT = (1u << 22u);
 
 const uint RT_PURPOSE_DISTANCE_ONLY  = 2u;
@@ -152,9 +155,9 @@ layout(binding = 2, set = 0) uniform CameraProperties
 
 layout(binding = 3, set = 0) uniform sampler2D blockAtlas;
 layout(binding = 5, set = 0) uniform sampler2D specularAtlas;
-layout(binding = 36, set = 0) uniform sampler2D entityAtlases[128];
-layout(binding = 63, set = 0) uniform sampler2D entityNormalAtlases[128];
-layout(binding = 64, set = 0) uniform sampler2D entitySpecularAtlases[128];
+layout(binding = 36, set = 0) uniform sampler2D entityAtlases[512];
+layout(binding = 63, set = 0) uniform sampler2D entityNormalAtlases[512];
+layout(binding = 64, set = 0) uniform sampler2D entitySpecularAtlases[512];
 layout(binding = 37, set = 0) uniform sampler2D particleAtlases[3];
 layout(binding = 40, set = 0) uniform sampler2D rainStreakAtlas;
 layout(binding = 45, set = 0) uniform sampler2D voxyLodAtlas;
@@ -168,7 +171,11 @@ vec3 materialRayDirection = vec3(0.0, 0.0, -1.0);
 #include "lava.glsl"
 #include "nether_surface.glsl"
 
+#ifdef ORION_K1_GLASS_LANDING_CHIT
+void resolveSecondaryGiMain()
+#else
 void main()
+#endif
 {
     #ifdef ORION_RT_STAGE_COUNTERS
     rtCntHitAccepted();
@@ -255,10 +262,21 @@ void main()
         v0.u * barycentrics.x + v1.u * barycentrics.y + v2.u * barycentrics.z,
         v0.v * barycentrics.x + v1.v * barycentrics.y + v2.v * barycentrics.z
     );
+#ifdef ORION_K1_GLASS_LANDING_CHIT
+    // AGENTS.md #11: When all 3 vertices share identical materialId, take v0.materialId
+    // directly so clear glass (2.0) never rounds to 1.99999988 -> honey (profile 4).
+    const float materialId =
+        (v0.materialId == v1.materialId && v0.materialId == v2.materialId)
+            ? v0.materialId
+            : (v0.materialId * barycentrics.x +
+               v1.materialId * barycentrics.y +
+               v2.materialId * barycentrics.z);
+#else
     const float materialId =
         v0.materialId * barycentrics.x +
         v1.materialId * barycentrics.y +
         v2.materialId * barycentrics.z;
+#endif
     const float voxyLodMarker =
         v0.pad1 * barycentrics.x +
         v1.pad1 * barycentrics.y +
@@ -511,6 +529,21 @@ if(abs(materialId-6.0)<0.5 && hitT<32.0)
     const bool isExactReceiver = (payload.state & RT_STATE_EXACT_RECEIVER_BIT) != 0u;
     const float spriteTexels = max(spriteSpan.x * atlasSize.x, 1.0);
     const float maxLod = max(0.0, min(4.0, log2(spriteTexels) - 1.0));
+#ifndef ORION_PBR_BC7_SAFE_MAX_LOD
+#define ORION_PBR_BC7_SAFE_MAX_LOD 1
+#endif
+#if ORION_PBR_BC7_SAFE_MAX_LOD
+    const vec2 specAtlasSize = vec2(textureSize(specularAtlas, 0));
+    const vec2 specAtlasTexel = 1.0 / max(specAtlasSize, vec2(1.0));
+    const float specSpriteMinTexels = max(
+        min(spriteSpan.x * specAtlasSize.x, spriteSpan.y * specAtlasSize.y),
+        1.0
+    );
+    const float specMaxLod = max(0.0, min(4.0, floor(log2(specSpriteMinTexels)) - 2.0));
+#else
+    const vec2 specAtlasTexel = atlasTexel;
+    const float specMaxLod = maxLod;
+#endif
 #ifndef ORION_RAY_CONE_LOD
 #define ORION_RAY_CONE_LOD 1
 #endif
@@ -519,17 +552,17 @@ if(abs(materialId-6.0)<0.5 && hitT<32.0)
     const float coneWidth = max(gl_HitTEXT * 0.25 / coneNoV, 1.0e-3);
     const float rayConeLod = clamp(log2(max(coneWidth * spriteTexels, 1.0e-4)), 0.0, maxLod);
     const float albedoLod = rayConeLod;
-    const float specLod = min(rayConeLod + 0.5, maxLod);
+    const float specLod = min(rayConeLod + 0.5, specMaxLod);
 #else
     const float albedoLod = min(1.0, maxLod);
-    const float specLod = min(2.0, maxLod);
+    const float specLod = min(2.0, specMaxLod);
 #endif
 
     const vec2 albedoInset = min(0.5 * exp2(ceil(albedoLod)) * atlasTexel, spriteRawSpan * 0.499);
     const vec2 albedoSafeMin = min(spriteMin + albedoInset, spriteCenter);
     const vec2 albedoSafeMax = max(spriteMax - albedoInset, spriteCenter);
 
-    const vec2 specInset = min(0.5 * exp2(ceil(specLod)) * atlasTexel, spriteRawSpan * 0.499);
+    const vec2 specInset = min(0.5 * exp2(ceil(specLod)) * specAtlasTexel, spriteRawSpan * 0.499);
     const vec2 specSafeMin = min(spriteMin + specInset, spriteCenter);
     const vec2 specSafeMax = max(spriteMax - specInset, spriteCenter);
 
@@ -689,3 +722,24 @@ if(abs(materialId-6.0)<0.5 && hitT<32.0)
 if(materialId > 0.02 && materialId < 0.14)
     netherSurface(payload,materialId,rayOrigin+rayDirection*hitT,geoNormal,rayDirection,true);
 }
+
+#ifdef ORION_K1_GLASS_LANDING_CHIT
+void main()
+{
+    const uint k1GlassInState = payload.state;
+    const bool k1LandingRay = (k1GlassInState & RT_STATE_K1_LANDING_BIT) != 0u;
+    resolveSecondaryGiMain();
+    if(k1LandingRay &&
+       payload.hitDistance >= 0.0 &&
+       ((payload.state >> RT_STATE_HIT_CLASS_SHIFT) & 0x3u) != RT_HIT_TRANSLUCENT)
+    {
+        payload.hitDistance = gl_HitTEXT;
+        payload.normal = vec3(
+            float(gl_InstanceCustomIndexEXT + gl_GeometryIndexEXT),
+            float(gl_PrimitiveID),
+            attribs.x
+        );
+        payload.roughness = attribs.y;
+    }
+}
+#endif

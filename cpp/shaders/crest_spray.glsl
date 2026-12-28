@@ -29,7 +29,7 @@ float waterCrestSpray(vec2 flatXZ,vec2 crest,float h,vec3 eye,float dist,
         // All drops have expired by the latest stagger plus max flight.
         if(age>=0.078+(0.78+0.85*r.y+0.68)/4.905) continue;
         float launch=t-age;
-        float level=scale*1.17*tdmHeight((source/spacing)*axes,launch,0.04);
+        float level=scale*1.17*swellLaunchHeight((source/spacing)*axes,launch);
         float strength=local*smoothstep(0.15,0.48,level);
         if(strength<0.01) continue;
         vec2 anchor=source-flatXZ-parallax*level;
@@ -37,11 +37,11 @@ float waterCrestSpray(vec2 flatXZ,vec2 crest,float h,vec3 eye,float dist,
         for(int j=0;j<12;++j)
         {
             vec2 v=swellHash(key+float(j)*17.37+2.6);
-            vec2 fan=swellHash(key-float(j)*7.23-4.5)-0.5;
             float a=age-v.x*0.078;
             float vy=0.78+0.85*r.y+0.68*v.y;
             float y=a*(vy-4.905*a);
             if(y<=0.0 || a<=0.0) continue;
+            vec2 fan=swellHash(key-float(j)*7.23-4.5)-0.5;
             vec2 xz=anchor+fan*0.065+(drift+fan*1.16)*a;
             vec3 d=vec3(xz.x,y,xz.y);
             vec3 velocity=vec3(drift.x+fan.x*1.16,vy-9.81*a,drift.y+fan.y*1.16);

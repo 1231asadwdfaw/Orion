@@ -132,14 +132,8 @@ vec3 clampWaterWaveNormalForRay(vec3 waveNormal, vec3 geoNormal, vec3 rayDir)
     return n;
 }
 
-// 2026-10-06 近水掉帧降本：CLASSIFY 射线专用的降本波面。classify 只消费界面
-// 法线做能量 march（太阳透射 / 水面反射太阳），第 3/4 八度（≈4.4/2.3 格波长）
-// 在 Beer-Lambert 积分里不可见 ⇒ Seascape 封顶（只保留基波，折射方向对透射
-// 能量的影响是角度级的、远低于噪声底）。交互场保留（玩家尾流对透射/反射太阳
-// 仍有贡献，按水面高程门控，与完整路径同一口径）；雨纹本来就被
-// rainImpactRippleGradient 的 purpose 检查跳过，这里不再调用。可见水面着色仍走
-// evaluateWaterWaveSurface，观感不变。
-// 回退：把这个常量改回 4（= 完整波面）。
+// Classification uses FFT slopes and interaction wakes without rain impacts.
+// The octave cap remains part of the shared FFT sampling signature.
 const int WATER_CLASSIFY_WAVE_OCTAVES = 1;
 
 WaterWaveSurface evaluateWaterWaveSurfaceClassify(vec2 worldXZ, float waterY)

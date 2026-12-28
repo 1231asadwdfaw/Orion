@@ -135,12 +135,13 @@ const float WATER_EXTINCTION_DISTANCE =
 #if GI_SKIP_SUN_DISK
         hit.state |= RT_STATE_NO_SUN_DISK_BIT;
 #endif
+        const float giWaterTMax = overworldRayBoundTMax(currentOrigin, currentDirection, 10000.0);
 #if defined(RT_ENABLE_SER) && ORION_SER_FUSED_ONLY
         serTraceRay(
             currentOrigin,
             0.001,
             currentDirection,
-            10000.0,
+            giWaterTMax,
             secondaryTraverseFlags(),
             0xcfu,
             pathStep
@@ -154,7 +155,7 @@ const float WATER_EXTINCTION_DISTANCE =
                 currentOrigin,
                 0.001,
                 currentDirection,
-                10000.0,
+                giWaterTMax,
                 secondaryTraverseFlags(),
                 0xcfu,
                 pathStep
@@ -168,7 +169,7 @@ const float WATER_EXTINCTION_DISTANCE =
             #endif
             traceRayEXT(
                 topLevelAS, secondaryTraverseFlags(), 0xcfu, 0, 0, 0,
-                currentOrigin, 0.001, currentDirection, 10000.0, 0
+                currentOrigin, 0.001, currentDirection, giWaterTMax, 0
             );
         }
 #endif
@@ -423,6 +424,145 @@ int waterTransparentWalkerSteps(float lodDistance)
     return 1;
 }
 
+// 2026-12-25 (§147): Lean dedicated single-ray above-water reflection lobe
+// (zero multi-step loop, zero 28-float WaterTransmissionInfo, zero underwater/caustic state,
+// lazy waterScatterColorAt only on water-on-water hits). 100% bit-for-bit identical to
+// tracePrimaryTransparentRadiance(insideWater=false, reflectionLobe=true).
+#ifndef WATER_SPLIT_REFL_LOBE_OPT
+#define WATER_SPLIT_REFL_LOBE_OPT 1
+#endif
+#if WATER_SPLIT_REFL_LOBE_OPT
+vec3 traceWaterReflectionLobe(
+    vec3 startOrigin,
+    vec3 startDirection,
+    vec3 sunDirection,
+    float waterGILodDistance,
+    bool suppressSkySun,
+    out float outReflHitDist
+)
+{
+    outReflHitDist = 65504.0;
+    const vec3 rayDir = normalize(startDirection);
+
+    hit.hitDistance = 1.0;
+    hit.state = makeTraceState(RT_PURPOSE_FULL) | RT_STATE_GI_NO_POM_BIT | RT_STATE_GI_SKIP_CLOUDS_BIT;
+    if(waterGILodDistance < 32.0)
+    {
+        hit.state |= RT_STATE_EXACT_RECEIVER_BIT;
+    }
+#if WATER_SKY_SUN_OCCLUSION
+    if(suppressSkySun)
+    {
+        hit.state |= RT_STATE_NO_SUN_DISK_BIT | RT_STATE_NO_SUN_GLOW_BIT;
+    }
+#endif
+
+#ifndef WATER_S159_OPT
+#define WATER_S159_OPT 1
+#endif
+    const float walkerTMax = overworldRayBoundTMax(startOrigin, rayDir, 10000.0);
+#if WATER_S159_OPT
+    const uint waterReflSerHint =
+        (rayDir.x >= 0.0 ? 1u : 0u) |
+        (rayDir.y >= 0.0 ? 2u : 0u) |
+        (rayDir.z >= 0.0 ? 4u : 0u);
+#else
+    const uint waterReflSerHint = 0u;
+#endif
+#if defined(RT_ENABLE_SER) && ORION_SER_FUSED_ONLY
+    serTraceRay(startOrigin, 0.01, rayDir, walkerTMax, secondaryTraverseFlags(), 0xcfu, waterReflSerHint);
+#else
+#ifdef RT_ENABLE_SER
+    if(cam.perfSerAb.z != 0u)
+    {
+        serTraceRay(startOrigin, 0.01, rayDir, walkerTMax, secondaryTraverseFlags(), 0xcfu, waterReflSerHint);
+    }
+    else
+#endif
+    {
+        #ifdef ORION_RT_STAGE_COUNTERS
+        rtCntRayIssued();
+        #endif
+        traceRayEXT(topLevelAS, secondaryTraverseFlags(), 0xcfu, 0, 0, 0,
+                    startOrigin, 0.01, rayDir, walkerTMax, 0);
+    }
+#endif
+
+    if(payload.hitDistance < 0.0)
+    {
+        return unpackAlbedoUnorm(payload.albedoPacked);
+    }
+
+    const float hitDistance = payload.hitDistance;
+    outReflHitDist = hitDistance;
+    vec3 hitNormal = normalize(payload.normal);
+    const vec3 hitAlbedo = unpackAlbedoUnorm(payload.albedoPacked);
+    const float hitMaterialId = getLegacyMaterialId(payload.state);
+    const float hitF0Metal = payload.f0Metal;
+    const vec3 hitEmission = payload.emission;
+    const float hitPOMSelfShadow = clamp(payload.pomSelfShadow, 0.0, 1.0);
+    const vec3 hitPos = startOrigin + rayDir * hitDistance;
+
+    if(hitMaterialId <= 0.5)
+    {
+        const vec3 unifiedHitEmission =
+            hitEmission + evaluateVLIEmitterRadianceAtHit(hitPos, hitNormal, hitAlbedo);
+        vec3 reflSurfaceRadiance =
+            unifiedHitEmission +
+            evaluateDirectSunLightingDiffuseInMedium(
+                hitPos, hitNormal, hitAlbedo, hitF0Metal, hitPOMSelfShadow, sunDirection, false) +
+            evaluateVPTExactFaceDirectLighting(hitPos, hitNormal, hitAlbedo) +
+            evaluateDynamicLightDeterministicDirect(hitPos, hitNormal, hitAlbedo, waterGILodDistance) +
+            hitAlbedo * evaluateDeterministicIndirectAmbient(hitNormal, 0.0);
+#ifndef WATER_REFLECTION_AERIAL
+#define WATER_REFLECTION_AERIAL 1
+#endif
+#if WATER_REFLECTION_AERIAL
+        if(hitDistance > 0.0)
+        {
+            reflSurfaceRadiance = applyClearSkyAerialPerspective(
+                reflSurfaceRadiance, startOrigin, rayDir, hitDistance);
+        }
+#endif
+        return reflSurfaceRadiance;
+    }
+
+    if(hitMaterialId >= 2.5)
+    {
+        vec3 gDir = normalize(reflect(rayDir, hitNormal));
+        return mix(
+            hitAlbedo * evaluateDeterministicIndirectAmbient(hitNormal, 0.8),
+            samplePhysicalClearSkyForAerialPerspective(gDir),
+            0.35
+        );
+    }
+
+    hitNormal = waterInterfaceNormalForRay(hitNormal, rayDir);
+    const vec3 mirrorNormal = (dot(rayDir, hitNormal) < 0.0) ? hitNormal : -hitNormal;
+    const float mirrorCos = clamp(-dot(rayDir, mirrorNormal), 0.0, 1.0);
+    const float mirrorOmc = 1.0 - mirrorCos;
+    const float mirrorOmc2 = mirrorOmc * mirrorOmc;
+    const float WATER_F0 = 0.0200593;
+    const float mirrorFresnel = WATER_F0 + (1.0 - WATER_F0) * (mirrorOmc2 * mirrorOmc2 * mirrorOmc);
+
+    vec3 rawMirrorReflDir = reflect(rayDir, mirrorNormal);
+    if(rawMirrorReflDir.y < 0.12)
+    {
+        rawMirrorReflDir.y = sqrt(rawMirrorReflDir.y * rawMirrorReflDir.y + 0.02 * 0.02);
+    }
+    const vec3 mirrorReflDir = normalize(rawMirrorReflDir);
+    const vec3 waterScatterCol = waterScatterColorAt(startOrigin.xz);
+    const vec3 mirrorSky = mix(
+        waterScatterCol * getSurfaceAmbientRadiance() * 0.6,
+        samplePhysicalClearSkyForAerialPerspective(mirrorReflDir),
+        smoothstep(-0.05, 0.25, mirrorReflDir.y)
+    );
+    const vec3 mirrorBase =
+        waterScatterCol * evaluateDeterministicIndirectAmbient(mirrorNormal, 0.85) * 0.75;
+    return mix(mirrorBase, mirrorSky, mirrorFresnel);
+}
+#endif
+
 // =====================================================
 // Primary water transmission radiance
 // =====================================================
@@ -542,6 +682,11 @@ const vec3 WATER_SCATTER_COLOR = waterScatterColorAt(startOrigin.xz);
 
     bool waterSunVisibilityTraced =
         false;
+
+    // 2026-12-25 (§145D): Cache zenith sky LUT lookup once per transparent walker (reused
+    // across deepColumnLight, waterColumnLight, and waterRxIndirect; 100% bit-for-bit identical).
+    bool cachedSkyZenithValid = false;
+    vec3 cachedSkyZenith = vec3(0.0);
 
     const bool entrySunValid = g_waterEntrySunValid;
     const vec3 entrySunTrans = g_waterEntrySunTransmittance;
@@ -715,15 +860,25 @@ const vec3 WATER_SCATTER_COLOR = waterScatterColorAt(startOrigin.xz);
         }
 #endif
 
+        const float walkerTMax = overworldRayBoundTMax(currentOrigin, currentDirection, 10000.0);
+#if WATER_S159_OPT
+        const uint waterWalkSerHint =
+            (uint(step > 0) << 3u) |
+            (currentDirection.x >= 0.0 ? 1u : 0u) |
+            (currentDirection.y >= 0.0 ? 2u : 0u) |
+            (currentDirection.z >= 0.0 ? 4u : 0u);
+#else
+        const uint waterWalkSerHint = uint(step);
+#endif
 #if defined(RT_ENABLE_SER) && ORION_SER_FUSED_ONLY
         serTraceRay(
             currentOrigin,
             0.01,
             currentDirection,
-            10000.0,
+            walkerTMax,
             secondaryTraverseFlags(),
             (reflectionLobe ? 0xcfu : 0xcdu),
-            step
+            waterWalkSerHint
         );
 #else
 #ifdef RT_ENABLE_SER
@@ -734,10 +889,10 @@ const vec3 WATER_SCATTER_COLOR = waterScatterColorAt(startOrigin.xz);
                 currentOrigin,
                 0.01,
                 currentDirection,
-                10000.0,
+                walkerTMax,
                 secondaryTraverseFlags(),
                 (reflectionLobe ? 0xcfu : 0xcdu),
-                step
+                waterWalkSerHint
             );
         }
         else
@@ -756,7 +911,7 @@ const vec3 WATER_SCATTER_COLOR = waterScatterColorAt(startOrigin.xz);
                 currentOrigin,
                 0.01,
                 currentDirection,
-                10000.0,
+                walkerTMax,
                 0
             );
         }
@@ -798,13 +953,14 @@ if(payload.hitDistance < 0.0)
             1.0;
 
         hit.state = makeTraceState(RT_PURPOSE_WATER_MEDIUM) | RT_STATE_GI_NO_POM_BIT;
+        const float fbWaterTMax = overworldRayBoundTMax(currentOrigin, waterEntryDirection, 10000.0);
 
 #if defined(RT_ENABLE_SER) && ORION_SER_FUSED_ONLY
         serTraceRay(
             currentOrigin,
             0.01,
             waterEntryDirection,
-            10000.0,
+            fbWaterTMax,
             secondaryTraverseFlags(),
             (reflectionLobe ? 0xcfu : 0xcdu),
             step
@@ -817,7 +973,7 @@ if(payload.hitDistance < 0.0)
                 currentOrigin,
                 0.01,
                 waterEntryDirection,
-                10000.0,
+                fbWaterTMax,
                 secondaryTraverseFlags(),
                 (reflectionLobe ? 0xcfu : 0xcdu),
                 step
@@ -839,7 +995,7 @@ if(payload.hitDistance < 0.0)
                 currentOrigin,
                 0.01,
                 waterEntryDirection,
-                10000.0,
+                fbWaterTMax,
                 0
             );
         }
@@ -942,7 +1098,12 @@ if(payload.hitDistance < 0.0)
 #if WATER_WORLD_SKY_OPEN_FIX
         if(entrySunValid) skyOpen=max(skyOpen,waterEntrySkyOpen*0.24);
 #endif
-        vec3 zenith=samplePhysicalClearSkyForAerialPerspective(vec3(0,1,0));
+        if(!cachedSkyZenithValid)
+        {
+            cachedSkyZenith = samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
+            cachedSkyZenithValid = true;
+        }
+        vec3 zenith=cachedSkyZenith;
         transmissionInfo.waterPathLength+=64.0;
         return accumulatedWaterScattering + throughput * deepColumnLight(
             WATER_ABSORPTION,WATER_SCATTER_COLOR,waterEntryDirection,64.0,sunVis,skyOpen,zenith);
@@ -1065,8 +1226,12 @@ if(insideWater)
             ? mix(entrySunOpen, 1.0, shoreSky.x * shoreSky.y)
             : waterSunVisibility;
 #endif
-        const vec3 skyZenith =
-            samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
+        if(!cachedSkyZenithValid)
+        {
+            cachedSkyZenith = samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
+            cachedSkyZenithValid = true;
+        }
+        const vec3 skyZenith = cachedSkyZenith;
         accumulatedWaterScattering += throughput * waterColumnLight(
             sigmaT,sigmaS,currentDirection,opticalLength,directSunVis,openSkyGate,skyZenith);
     }
@@ -1379,8 +1544,12 @@ if(hitMaterialId <= 0.5)
             }
         }
 #endif
-        const vec3 rxSkyZenith =
-            samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
+        if(!cachedSkyZenithValid)
+        {
+            cachedSkyZenith = samplePhysicalClearSkyForAerialPerspective(vec3(0.0, 1.0, 0.0));
+            cachedSkyZenithValid = true;
+        }
+        const vec3 rxSkyZenith = cachedSkyZenith;
         vec3 rxSkyHemiDir = mix(hitNormal, vec3(0.0, 1.0, 0.0), 0.45);
         rxSkyHemiDir.y = max(rxSkyHemiDir.y, 0.03);
         const vec3 rxSkySample =
@@ -1703,6 +1872,8 @@ if(hitMaterialId >= 2.5)
                 waterSunVisibilityTraced = true;
                 if(sunDirection.y > 0.0)
                 {
+                    const float rxSunVisTMax = overworldRayBoundTMax(
+                        hitPos + sunDirection * 0.001, sunDirection, 10000.0);
                     hit.hitDistance = 1.0;
                     hit.state =
                         makeTraceState(RT_PURPOSE_VISIBILITY_ONLY);
@@ -1728,7 +1899,7 @@ if(hitMaterialId >= 2.5)
                             hitPos + sunDirection * 0.001,
                             0.02,
                             sunDirection,
-                            10000.0
+                            rxSunVisTMax
                         );
 
                         int receiverSunVisGuard = 0;
@@ -1774,7 +1945,7 @@ if(hitMaterialId >= 2.5)
                             hitPos + sunDirection * 0.001,
                             0.02,
                             sunDirection,
-                            10000.0,
+                            rxSunVisTMax,
                             0
                         );
                     }

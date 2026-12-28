@@ -28,17 +28,21 @@ public final class OrionMcaChunkDecoder {
     private static final int KIND_LEAVES = 4;
     private static final int KIND_SNOW_ICE = 5;
     private static final int KIND_EMISSIVE = 6;
+    private static final int KIND_GLASS = 7;
+    // Internal facade sample only. The brick encoder keeps the existing material layout.
+    static final int FACADE_GLASS = 1 << 24;
 
     private OrionMcaChunkDecoder() {
     }
 
-    public static final class DecodedChunk {
+    public static final class DecodedChunk implements OrionLodVertical.Source {
         final List<DecodedSection> sectionsDesc; // 按 secY 从高到低排列
         final int dimKind;
         final int dominantLightFamily;
         volatile int[] topY256;
         volatile byte[] water256;
         volatile byte[] maxLight256;
+        private byte[] nightFlux256;
 
         DecodedChunk(List<DecodedSection> sectionsDesc, int dimKind, int dominantLightFamily) {
             this.sectionsDesc = sectionsDesc;
@@ -46,8 +50,91 @@ public final class OrionMcaChunkDecoder {
             this.dominantLightFamily = dominantLightFamily;
         }
 
+        // Each 4/8/16-wide surface cell lies entirely within one 16-wide chunk.
+        // Probe from exposed edges inward, avoiding roof tint on every storey.
+        int facadeSample(int x, int z, int span, int y, int faces) {
+            for (int i = 0; i < sectionsDesc.size(); i++) {
+                DecodedSection section = sectionsDesc.get(i);
+                int localY = y - section.baseY;
+                if (localY < 0) continue;
+                if (localY >= 16 || section.allAir) break;
+                int r = 0, g = 0, b = 0, count = 0, glass = 0;
+                for (int face = 0; face < 4; face++) {
+                    if ((faces & (1 << face)) == 0) continue;
+                    for (int u = span / 4; u < span; u += span / 2) {
+                        for (int depth = 0; depth < span / 2; depth++) {
+                            int v = (face & 1) == 0 ? depth : span - 1 - depth;
+                            PaletteEntry e = section.sample(x + (face < 2 ? v : u), localY,
+                                                           z + (face < 2 ? u : v));
+                            if (e == null || e.kind == KIND_AIR) continue;
+                            if (e.kind == KIND_SOLID || e.kind == KIND_GLASS) {
+                                if (e.kind == KIND_GLASS) glass++;
+                                r += (e.rgb >> 16) & 255;
+                                g += (e.rgb >> 8) & 255;
+                                b += e.rgb & 255;
+                                count++;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (count > 0) {
+                    // Two rays per exposed side. Require a majority including missed rays.
+                    int tag = glass > Integer.bitCount(faces) ? FACADE_GLASS : 0;
+                    return tag | ((r / count) << 16) | ((g / count) << 8) | (b / count);
+                }
+                break;
+            }
+            return -1;
+        }
+
         public int dominantLightFamily() {
             return dominantLightFamily;
+        }
+
+        @Override
+        public int row(int x, int z, int span, int y) {
+            // Test the entire decoded footprint. A single pier or wall is
+            // sufficient to keep a support at this horizontal resolution.
+            for (int i = 0; i < sectionsDesc.size(); ++i) {
+                DecodedSection sec = sectionsDesc.get(i);
+                int ly = y - sec.baseY;
+                if (ly < 0) continue;
+                if (ly >= 16 || sec.allAir) break;
+                for (int dz = z; dz < z + span; ++dz) {
+                    for (int dx = x; dx < x + span; ++dx) {
+                        PaletteEntry e = sec.sample(dx, ly, dz);
+                        if (e == null || e.kind == KIND_AIR) continue;
+                        int mat = switch (e.kind) {
+                            case KIND_WATER -> 1;
+                            case KIND_LEAVES -> 2;
+                            case KIND_GLASS -> 3;
+                            case KIND_EMISSIVE, KIND_LAVA -> 4;
+                            default -> 0;
+                        };
+                        int bl = sec.sampleBlockLight(dx, ly, dz);
+                        int aux = mat == 1 ? 1 : mat == 4 ? 15 : bl < 5 ? 0
+                                : (bl >= 11 ? 8 : 1) + dominantLightFamily;
+                        return OrionLodBrickBuilder.packVoxelMat(2047, e.rgb, mat, aux, mat == 4 ? 15 : 9);
+                    }
+                }
+                break;
+            }
+            return 0;
+        }
+
+        // Surface-area proxy from the same shallow scan as the height map.
+        // The high byte carries the chunk's authored light colour family.
+        int nightFootprint(int x, int z, int span) {
+            ensureSummary();
+            int side = Math.min(16, span);
+            int sum = 0;
+            for (int dz = 0; dz < side; ++dz)
+                for (int dx = 0; dx < side; ++dx)
+                    sum += nightFlux256[((z + dz) << 4) | (x + dx)] & 255;
+            if (sum == 0) return 0;
+            int density = Math.max(1, Math.min(255, (sum * 16) / (side * side)));
+            return density | (Math.floorMod(dominantLightFamily, 7) << 8);
         }
 
         void ensureSummary() {
@@ -57,12 +144,14 @@ public final class OrionMcaChunkDecoder {
             final int[] tops = new int[256];
             final byte[] wats = new byte[256];
             final byte[] lights = new byte[256];
+            final byte[] flux = new byte[256];
             java.util.Arrays.fill(tops, -32768);
             for (int lz = 0; lz < 16; lz++) {
                 for (int lx = 0; lx < 16; lx++) {
                     final int cell = (lz << 4) | lx;
                     int topY = -32768;
                     int bestLight = 0;
+                    int signal = 0;
                     boolean hitWater = false;
                     for (int sIdx = 0; sIdx < sectionsDesc.size(); sIdx++) {
                         final DecodedSection sec = sectionsDesc.get(sIdx);
@@ -85,6 +174,11 @@ public final class OrionMcaChunkDecoder {
                             if (e == null || e.kind == KIND_AIR) {
                                 continue;
                             }
+                            if (topY <= -32000 || wy >= topY - 24) {
+                                if (e.kind == KIND_EMISSIVE) signal += 16;
+                                else if (e.kind == KIND_GLASS && bl >= 7) signal += bl >= 11 ? 5 : 2;
+                                else if (e.kind == KIND_SOLID && bl >= 12 && topY <= -32000) signal += 1;
+                            }
                             if (e.kind == KIND_EMISSIVE || e.kind == KIND_LAVA) {
                                 bestLight = 15;
                             }
@@ -99,10 +193,12 @@ public final class OrionMcaChunkDecoder {
                     tops[cell] = topY;
                     wats[cell] = (byte) (hitWater ? 1 : 0);
                     lights[cell] = (byte) Math.min(15, bestLight);
+                    flux[cell] = (byte) Math.min(signal, 48);
                 }
             }
             this.water256 = wats;
             this.maxLight256 = lights;
+            this.nightFlux256 = flux;
             this.topY256 = tops;
         }
     }
@@ -477,6 +573,8 @@ public final class OrionMcaChunkDecoder {
                 scannedNonAir++;
 
                 if (e.kind == KIND_WATER) {
+                    // Water below an overhang is the lower layer, not the roof.
+                    if (topEntry != null && !foundWater) break;
                     if (!foundWater) {
                         foundWater = true;
                         waterTopY = worldY;
@@ -581,7 +679,7 @@ public final class OrionMcaChunkDecoder {
 
         if ("glass".equals(name) || "glass_pane".equals(name) || "tinted_glass".equals(name)
                 || name.endsWith("_stained_glass") || name.endsWith("_stained_glass_pane")) {
-            return new PaletteEntry(KIND_SOLID, 0x9EB4C4);
+            return new PaletteEntry(KIND_GLASS, 0x9EB4C4);
         }
 
         if ("water".equals(name) || "bubble_column".equals(name) || "kelp".equals(name)

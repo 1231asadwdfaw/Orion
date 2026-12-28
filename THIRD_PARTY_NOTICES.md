@@ -46,7 +46,6 @@ See [the provenance review](SOURCE_GAPS.md) for missing evidence.
 
 | Component | Origin and changes | License or evidence |
 |---|---|---|
-| `cpp/shaders/tdm_swell.glsl`, Seascape-derived code in `previews/` and compiled wave implementation | [Seascape](https://www.shadertoy.com/view/Ms2SD1), Alexander Alekseev (TDM), 2014. Adapted wave bands, filtering, intersections and biome response. | [CC BY-NC-SA 3.0](https://creativecommons.org/licenses/by-nc-sa/3.0/). See `SEASCAPE_CREDITS.txt` in the JAR. |
 | `assets/orion/sounds/end/roll_1.ogg` through `roll_3.ogg` | [rbh-thunder-storm](https://freesound.org/people/RHumphries/sounds/2523/) by RHumphries (2005), edited excerpts with pitch, filtering, reflections and fades | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), see adjacent `CREDITS.txt`. |
 | `shaders/lens_water.rgba8` | [ambientCG](https://ambientcg.com/), Lennart Demes. Leaking013C, Leaking014A, Leaking016C and Leaking018C displacement maps rescaled and packed into four channels | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/), individual links in `LENS_WATER_CREDITS.txt`. |
 | `assets/orion/textures/rt_lightning.png` | [lightnings](https://opengameart.org/content/lightnings) by hdst, source file `lighting_0.png`, recorded in EntityRtCapture at commit 9eedc08 | CC0 |
@@ -54,16 +53,6 @@ See [the provenance review](SOURCE_GAPS.md) for missing evidence.
 | `cpp/external/bc7enc/bc7enc.{cpp,h}` | bc7enc (see the vendored header and license), Richard Geldreich, Jr. (2020–2021) | Upstream alternatives in `licenses/bc7enc.txt`. |
 | `com.example.client.cull` | [OcclusionCulling](https://github.com/LogisticsCraft/OcclusionCulling), LogisticsCraft (2021), adapted for Orion. The integration also cites [tr7zw](https://github.com/tr7zw)'s entity culling scheduling and [PlayTechs grid traversal](http://playtechs.blogspot.de/2007/03/raytracing-on-grid.html). | `licenses/OcclusionCulling-MIT.txt` covers LogisticsCraft's code only. |
 | Gradle wrapper scripts and `gradle/wrapper/gradle-wrapper.jar` | [Gradle](https://github.com/gradle/gradle), build tooling | See script headers and `licenses/Apache-2.0.txt`. |
-
-## Cloud weather map
-
-`cloud_weather_nubis_512.rgba8` was reproduced byte for byte from the local
-Godot Volumetric Clouds demo input `lib_godot_clayjohn/cloud_sky/weather.bmp`.
-Input SHA-256: `4956dd6d9b0b95853ecd5e7de0dfa1824ea9d32f5cb6b589a726b2d0304d6af4`.
-Orion remaps RGB, normalizes coverage, applies periodic Gaussian filters
-and derives a height channel. The local generator is generate_nubis_weather_512.py.
-The demo's code notices are preserved in licenses/Godot-Cloud-Demo.txt.
-The bitmap's original authorship and terms remain open.
 
 ## Training and generated resources
 
@@ -234,36 +223,6 @@ Minecraft is not redistributed by this project. Orion is a mod that runs on top
 of a user-supplied, legitimately licensed Minecraft installation. Minecraft is a
 trademark of Mojang Studios; the Fabric loader is a separate project with its
 own license.
-
-## Crest foam texture
-
-`crest_foam.r8` contains the original 450 × 450 grayscale samples of
-[Wave Harmonic's Foam2.png](https://github.com/wave-harmonic/crest/blob/03cad6837584918bfcc9c8cb54b8888b987178cc/crest/Assets/Crest/Crest/Textures/Foam2.png)
-decoded without resampling.
-
-MIT License
-
-Copyright (c) 2019 Wave Harmonic and contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
---------------------------------------------------------------------------------
 
 ## NVIDIA RTX Remix source-level portions (MIT)
 

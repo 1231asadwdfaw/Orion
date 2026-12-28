@@ -22,6 +22,7 @@
 // ============================================================================
 
 #include "sharc_enable.glsl"
+#include "diffuse_gi_fresnel.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -82,6 +83,17 @@ layout(push_constant) uniform VoxelSharcPush
 const uint VLI_SOLID_BITMASK_WORDS = 130u;
 const uint VLI_PAGE_TABLE_MASK = 8191u;
 const float PI = 3.14159265359;
+
+// 2026-12-25: Foliage/leaves/vines (canOcclude()==false -> vClass==2, emission==0, typeCode==8)
+// occlusion in Voxel-SHaRC DDA & sky-openness probe (0 = rollback to pre-fix behavior).
+#ifndef K2I_VOXEL_SHARC_FOLIAGE_OCC
+#define K2I_VOXEL_SHARC_FOLIAGE_OCC 1
+#endif
+
+bool isFoliageVoxelWord(uint w)
+{
+    return ((w & 3u) == 2u) && (((w >> 2u) & 15u) == 0u) && (((w >> 6u) & 31u) == 8u);
+}
 
 uint pcgHash(inout uint state)
 {
@@ -232,7 +244,7 @@ vec3 sampleCosineHemisphere(vec3 N, float u1, float u2)
     return normalize(T * x + B * y + N * z);
 }
 
-bool probeSkyOpenUpward(
+float probeSkyOpenUpward(
     SolidBitmaskRef bm,
     uint pageCap,
     bool hasBitmask,
@@ -242,7 +254,15 @@ bool probeSkyOpenUpward(
     ivec3 cachedSec = ivec3(0x7fffffff);
     uint cachedPage = 0u;
     bool cachedValid = false;
-    for(int step = 1; step <= 8; ++step)
+    uint coarseLo = 0xFFFFFFFFu;
+    uint coarseHi = 0xFFFFFFFFu;
+    float skyVis = 1.0;
+#if K2I_VOXEL_SHARC_FOLIAGE_OCC
+    const int maxProbeSteps = 12;
+#else
+    const int maxProbeSteps = 8;
+#endif
+    for(int step = 1; step <= maxProbeSteps; ++step)
     {
         const ivec3 c = cell + ivec3(0, step, 0);
         const ivec3 sec = c >> 4;
@@ -250,31 +270,82 @@ bool probeSkyOpenUpward(
         {
             cachedSec = sec;
             cachedValid = vliLookupSectionPage(sec, cachedPage) && (cachedPage < pageCap);
+            if(cachedValid && hasBitmask)
+            {
+                const uint base = cachedPage * VLI_SOLID_BITMASK_WORDS;
+                coarseLo = bm.words[base + 128u];
+                coarseHi = bm.words[base + 129u];
+            }
+            else
+            {
+                coarseLo = 0xFFFFFFFFu;
+                coarseHi = 0xFFFFFFFFu;
+            }
         }
         if(!cachedValid)
         {
-            return true;
+            return skyVis;
         }
         const ivec3 loc = c & 15;
         const uint idx = uint(loc.x) + 16u * (uint(loc.z) + 16u * uint(loc.y));
         if(hasBitmask)
         {
+#if K2I_VOXEL_SHARC_FOLIAGE_OCC
+            const uint subIdx = (uint(loc.x) >> 2u) +
+                                4u * ((uint(loc.z) >> 2u) + 4u * (uint(loc.y) >> 2u));
+            const bool subNonEmpty = (subIdx < 32u)
+                ? ((coarseLo & (1u << subIdx)) != 0u)
+                : ((coarseHi & (1u << (subIdx - 32u))) != 0u);
+            if(!subNonEmpty)
+            {
+                continue;
+            }
+#endif
             const uint w = bm.words[cachedPage * VLI_SOLID_BITMASK_WORDS + (idx >> 5u)];
             if((w & (1u << (idx & 31u))) != 0u)
             {
-                return false;
+                return 0.0;
             }
+#if K2I_VOXEL_SHARC_FOLIAGE_OCC
+            const uint vw = vliPagesBuffer.words[cachedPage * 4096u + idx];
+            const uint vCls = vw & 3u;
+            if(vCls == 3u)
+            {
+                skyVis *= float(vw >> 27u) * (1.0 / 31.0);
+            }
+            else if(isFoliageVoxelWord(vw))
+            {
+                skyVis *= 0.25;
+            }
+#endif
         }
         else
         {
-            const uint w = vliPagesBuffer.words[cachedPage * 4096u + idx];
-            if((w & 3u) == 1u)
+            const uint vw = vliPagesBuffer.words[cachedPage * 4096u + idx];
+            const uint vCls = vw & 3u;
+            if(vCls == 1u)
             {
-                return false;
+                return 0.0;
             }
+#if K2I_VOXEL_SHARC_FOLIAGE_OCC
+            else if(vCls == 3u)
+            {
+                skyVis *= float(vw >> 27u) * (1.0 / 31.0);
+            }
+            else if(isFoliageVoxelWord(vw))
+            {
+                skyVis *= 0.25;
+            }
+#endif
         }
+#if K2I_VOXEL_SHARC_FOLIAGE_OCC
+        if(skyVis <= 0.02)
+        {
+            return 0.0;
+        }
+#endif
     }
-    return true;
+    return skyVis;
 }
 
 void main()
@@ -330,11 +401,9 @@ void main()
     const vec3 geoFace = geoFaceNormalFromRay(hitPos, rayDirWorld);
     const vec3 safeGeoN = (dot(geoFace, geoFace) > 0.25) ? geoFace : hitNormal;
 
-    // Exact diffuse brdfWeight matching rgen_main_body.glsl:4237.
+    // Match the primary diffuse GI angular response in rgen_main_body.glsl.
     const float NdotV = max(dot(hitNormal, -rayDirWorld), 0.0);
-    const float oneMinusNdotV = 1.0 - NdotV;
-    const float fPow = oneMinusNdotV * oneMinusNdotV * oneMinusNdotV * oneMinusNdotV * oneMinusNdotV;
-    const vec3 F = f0 + (vec3(1.0) - f0) * fPow;
+    const vec3 F = primaryDiffuseGiFresnel(f0, rf.x, NdotV);
     const vec3 brdfWeight = (vec3(1.0) - F) * (1.0 - metallic) * albedo;
 
     if(max(brdfWeight.r, max(brdfWeight.g, brdfWeight.b)) <= 1.0e-5)
@@ -484,13 +553,29 @@ void main()
                     break;
                 }
             }
-            else if(vClass == 2u && ((word & (1u << 26u)) != 0u))
+            else if(vClass == 2u)
             {
-                const vec3 glassRgb = vec3(
-                    float((word >> 11u) & 31u),
-                    float((word >> 16u) & 31u),
-                    float((word >> 21u) & 31u)) * (1.0 / 31.0);
-                pathTint *= mix(vec3(1.0), glassRgb * glassRgb, 0.5);
+                if((word & (1u << 26u)) != 0u)
+                {
+                    const vec3 glassRgb = vec3(
+                        float((word >> 11u) & 31u),
+                        float((word >> 16u) & 31u),
+                        float((word >> 21u) & 31u)) * (1.0 / 31.0);
+                    pathTint *= mix(vec3(1.0), glassRgb * glassRgb, 0.5);
+                }
+#if K2I_VOXEL_SHARC_FOLIAGE_OCC
+                else if(isFoliageVoxelWord(word))
+                {
+                    // Stochastic leaf/vine occlusion (~75% per-voxel opacity matching OMM_LEAVES cutout)
+                    // so dense forest canopies block open-sky GI beyond 16m just like hardware RT K2-I-Trace.
+                    if(rand01(rng) > 0.25)
+                    {
+                        hitVoxel = true;
+                        hitWord = word;
+                        break;
+                    }
+                }
+#endif
             }
         }
 
@@ -517,7 +602,11 @@ void main()
         else if(hitAxis == 2) nextNormal = vec3(0.0, 0.0, stepDir.z > 0 ? -1.0 : 1.0);
 
         // Unpack already-baked texture-pack RGB555 albedo (sRGB -> linear).
+#if K2I_VOXEL_SHARC_FOLIAGE_OCC
+        vec3 nextAlbedo = isFoliageVoxelWord(hitWord) ? vec3(0.08, 0.18, 0.05) : vec3(0.35);
+#else
         vec3 nextAlbedo = vec3(0.35);
+#endif
         if(((hitWord >> 11u) & 0x7FFFu) != 0u)
         {
             const vec3 srgb5 = vec3(
@@ -572,15 +661,11 @@ void main()
         }
         else
         {
-            // Level-2 fallback (advisor P0-1): 8-step +Y sky visibility check.
-            if(probeSkyOpenUpward(bm, pageCap, hasBitmask, nextHitPos + nextNormal * 0.1))
-            {
-                incomingRad = 0.25 * sampleSkyGiRadiance(vec3(0.0, 1.0, 0.0)) * nextAlbedo + nextEmissive;
-            }
-            else
-            {
-                incomingRad = nextEmissive + 0.015 * nextAlbedo;
-            }
+            // Level-2 fallback (advisor P0-1): upward sky visibility check (solid + foliage canopy).
+            const float skyOpenVis =
+                probeSkyOpenUpward(bm, pageCap, hasBitmask, nextHitPos + nextNormal * 0.1);
+            const vec3 skyFill = 0.25 * sampleSkyGiRadiance(vec3(0.0, 1.0, 0.0)) * nextAlbedo;
+            incomingRad = nextEmissive + mix(0.015 * nextAlbedo, skyFill, skyOpenVis);
         }
     }
 

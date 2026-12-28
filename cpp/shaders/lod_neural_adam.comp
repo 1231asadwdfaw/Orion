@@ -6,11 +6,18 @@
 // ============================================================================
 // Orion NRC-LOD Pass 2: Sparse Adam Optimizer + Inline Gradient Zeroing
 //
-// Updates 1,088 MLP weights + 131,072 Hash Grid entries (517 groups of 256).
+// A separate single-invocation dispatch commits the batch after all updates.
 // ZERO local arrays (funcArr=0).
 // ============================================================================
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#ifdef LOD_NN_FINALIZE
+#define META_ACCESS
+#else
+#define META_ACCESS readonly
+
+layout(push_constant) uniform RecoveryPush {
+    layout(offset=12) uint flags;
+} recovery;
 
 layout(std430, set = 0, binding = 12) buffer LodNeuralWeights
 {
@@ -27,18 +34,62 @@ layout(std430, set = 0, binding = 14) buffer LodNeuralGrads
     int g[];
 } nnGrads;
 
-layout(std430, set = 0, binding = 15) buffer LodNeuralMeta
+#endif
+layout(std430, set = 0, binding = 15) META_ACCESS buffer LodNeuralMeta
 {
     uint trainStep;
     uint validSamples;
     int lossSumFix;
     uint lastValidSamples;
     float lastMeanLoss;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    uint directBase;
+    uint directTickets;
+    uint directWeight10;
+#ifdef LOD_NN_FINALIZE
+    uint seam[24];
+    uint attempts, accepted, candidatesValid, lastAttemptValid;
+    layout(offset=275680) uint refill[12];
+#endif
 } nnMeta;
 
+#ifdef LOD_NN_FINALIZE
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+void main()
+{
+    uint valid = nnMeta.validSamples;
+    nnMeta.attempts++;
+    nnMeta.candidatesValid += valid;
+    nnMeta.lastAttemptValid = valid;
+    if(valid >= 32u)
+    {
+        nnMeta.accepted++;
+        nnMeta.trainStep += 1u;
+        nnMeta.lastValidSamples = valid;
+        nnMeta.lastMeanLoss = (float(nnMeta.lossSumFix) / 1024.0) / float(valid);
+    }
+    // Only this dispatch consumes and resets batch counters, after Adam.
+    uint base = nnMeta.directBase;
+    if(valid >= 32u)
+    {
+        uint added = min(nnMeta.directTickets,256u-min(256u,base));
+        nnMeta.refill[3] += base;
+        nnMeta.refill[4] += nnMeta.directTickets;
+        nnMeta.refill[5] += added;
+        nnMeta.refill[6] += uint(base>=256u);
+        nnMeta.refill[7] += uint(base+added>=256u);
+        nnMeta.refill[8] += uint(base==0u);
+        nnMeta.refill[9] += uint(base+added==0u);
+        nnMeta.refill[10] += nnMeta.directWeight10;
+    }
+    else nnMeta.refill[11] += base;
+    nnMeta.directBase = 0u;
+    nnMeta.directTickets = 0u;
+    nnMeta.directWeight10 = 0u;
+    nnMeta.validSamples = 0u;
+    nnMeta.lossSumFix = 0;
+}
+#else
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(std430, set = 0, binding = 16) buffer LodNeuralInferWeights
 {
     float w[];
@@ -109,7 +160,12 @@ void main()
             return;
         }
 
-        float grad = (float(gFix) / LOD_NN_GRAD_SCALE) / float(valid);
+        // W2 row 3 (24 inputs) and its bias have a separate sample mass.
+        // Freeze momentum, decay and EMA when no direct supervision exists.
+        bool directRow = (idx>=1176u && idx<1200u) || idx==1299u;
+        if(directRow && nnMeta.directWeight10==0u) return;
+        float denom = directRow ? float(nnMeta.directWeight10)*0.1 : float(valid);
+        float grad = (float(gFix) / LOD_NN_GRAD_SCALE) / denom;
 
         vec2 mv = nnAdam.mv[idx];
         mv.x = 0.92 * mv.x + 0.08 * grad;
@@ -133,19 +189,18 @@ void main()
         nnWeights.w[idx] = w;
         nnAdam.mv[idx] = mv;
 
-        float ema = mix(wInfer, w, 0.04);
+        // Only the direct output row follows the recovery ramp. Scale back
+        // immediately on sparse batches, even if the CPU burst is still active.
+        float alpha = 0.04;
+        if(directRow) {
+            uint level = (recovery.flags >> 12u) & 15u;
+            uint base = nnMeta.directBase;
+            uint used = base + min(nnMeta.directTickets, 256u - min(base, 256u));
+            alpha += 0.01 * float(level) * smoothstep(16.0, 128.0, float(used));
+        }
+        float ema = mix(wInfer, w, alpha);
         nnInferWeights.w[idx] = (isnan(ema) || isinf(ema)) ? 0.0 : clamp(ema, -4.0, 4.0);
     }
 
-    if(idx == 0u)
-    {
-        if(valid >= 32u)
-        {
-            nnMeta.trainStep = step;
-            nnMeta.lastValidSamples = valid;
-            nnMeta.lastMeanLoss = (float(nnMeta.lossSumFix) / 1024.0) / float(valid);
-        }
-        nnMeta.validSamples = 0u;
-        nnMeta.lossSumFix = 0;
-    }
 }
+#endif

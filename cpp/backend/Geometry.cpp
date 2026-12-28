@@ -1991,6 +1991,8 @@ bool dirtySectionNearestOrderEnabled()
 
     return enabled;
 }
+std::atomic<bool> g_renderThreadWantsChunkLock{false};
+
 void geometryCaptureWorkerLoop()
 {
     // 2026-10-31：捕获线程整轮都只在 g_chunkMutex 的间隙里干活，与 Java 的
@@ -2041,12 +2043,17 @@ void geometryCaptureWorkerLoop()
             // 2026-11-07c：必须在 lock_guard 之后声明，析构顺序保证它先于解锁。
             const ChunkMutexHoldProbe chunkHoldProbe("capture");
             const auto captureHoldStart = std::chrono::steady_clock::now();
-            std::lock_guard<std::mutex> capturedLock(g_capturedSectionsMutex);
+            // 2026-12-25 (§148): Read queued count under a brief lock instead of nesting
+            // g_capturedSectionsMutex across the entire geometryCaptureSectionLocked loop.
+            size_t queuedCountSnapshot = 0u;
+            {
+                std::lock_guard<std::mutex> capturedLock(g_capturedSectionsMutex);
+                queuedCountSnapshot = g_capturedSections.size() - g_capturedSectionsHead;
+            }
 
             if(!g_forceSectionASReset.load(std::memory_order_acquire) &&
                !g_dirtySectionKeys.empty() &&
-               ((g_capturedSections.size() - g_capturedSectionsHead) +
-                   pendingPack.size()) <
+               (queuedCountSnapshot + pendingPack.size()) <
                    GEOMETRY_CAPTURE_MAX_QUEUED)
             {
                 size_t taken = 0u;
@@ -2210,29 +2217,46 @@ void geometryCaptureWorkerLoop()
                         });
                 }
 
+                // 2026-12-25 (§148): Immediately yield g_chunkMutex after >=1 captured section
+                // if the render thread is waiting on g_chunkMutex or hold time >= 1.5ms,
+                // eliminating 8-20ms pCap mutex stalls without losing idle throughput.
+                static constexpr bool kCAPTURE_WORKER_YIELD_RENDER_OPT = true;
                 for(size_t candidateIndex = 0u;
                     candidateIndex < candidateCount &&
                     taken < geometryCapturePerWake();
                     ++candidateIndex)
                 {
-                    if(taken != 0u && captureTimeGateEnabled())
+                    if(taken != 0u)
                     {
-                        const double captureElapsedMs =
-                            std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() -
-                                    captureBudgetWakeStart
-                            ).count();
-
-                        const double budgetMs =
-                            g_sectionRebuildBudgetMirrorMs.load(
-                                std::memory_order_relaxed);
-
-                        if(captureElapsedMs >=
-                           (budgetMs > 0.0
-                                ? budgetMs
-                                : SECTION_REBUILD_TIME_BUDGET_MS))
+                        if constexpr (kCAPTURE_WORKER_YIELD_RENDER_OPT)
                         {
-                            break;
+                            if(g_renderThreadWantsChunkLock.load(std::memory_order_acquire))
+                            {
+                                break;
+                            }
+                        }
+                        if(captureTimeGateEnabled())
+                        {
+                            const double captureElapsedMs =
+                                std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() -
+                                        captureBudgetWakeStart
+                                ).count();
+
+                            const double budgetMs =
+                                g_sectionRebuildBudgetMirrorMs.load(
+                                    std::memory_order_relaxed);
+                            const double baseBudgetMs =
+                                budgetMs > 0.0 ? budgetMs : SECTION_REBUILD_TIME_BUDGET_MS;
+                            const double effectiveHoldCapMs =
+                                kCAPTURE_WORKER_YIELD_RENDER_OPT
+                                    ? std::min(baseBudgetMs, 1.5)
+                                    : baseBudgetMs;
+
+                            if(captureElapsedMs >= effectiveHoldCapMs)
+                            {
+                                break;
+                            }
                         }
                     }
 
@@ -2315,7 +2339,7 @@ void geometryCaptureWorkerLoop()
                     taken > 0u &&
                     !poolStarved &&
                     !g_dirtySectionKeys.empty() &&
-                    ((g_capturedSections.size() - g_capturedSectionsHead) <
+                    ((queuedCountSnapshot + pendingPack.size()) <
                         GEOMETRY_CAPTURE_MAX_QUEUED);
             }
 
@@ -2947,6 +2971,16 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_uploadChunk(
     Vertex prevWaterQuad[4]{};
     uint64_t droppedWaterQuadsInChunk = 0ull;
 
+    // 2026-12-25: 仅对交叉植被薄片（materialId==0.25）和同段同位同向共面叠层
+    // （如 grass_block 侧面 overlay）保留法线微推；活版门/门/树叶/灯笼等 3D cutout
+    // 盒状块不再沿面法线外推 0.002m，根治 2.8mm 凸棱贯通光缝（false = 逐位回退）。
+    static constexpr bool kCUTOUT_BOX_NO_NORMAL_OFFSET_FIX = true;
+    thread_local std::unordered_set<uint64_t> tlSeenCutoutCoplanarQuads;
+    if(kCUTOUT_BOX_NO_NORMAL_OFFSET_FIX && layerId == 1)
+    {
+        tlSeenCutoutCoplanarQuads.clear();
+    }
+
     for (int q = 0; q < quadCount; ++q) {
         Vertex quadVerts[4];
         uint32_t rainPuddleMarkedVertices = 0u;
@@ -3080,19 +3114,64 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_uploadChunk(
 
             if(quadNormalLength > 1.0e-6f)
             {
-                constexpr float CUTOUT_NORMAL_OFFSET = 0.002f;
-                const float offsetX =
-                    quadNX / quadNormalLength * CUTOUT_NORMAL_OFFSET;
-                const float offsetY =
-                    quadNY / quadNormalLength * CUTOUT_NORMAL_OFFSET;
-                const float offsetZ =
-                    quadNZ / quadNormalLength * CUTOUT_NORMAL_OFFSET;
+                const float nx = quadNX / quadNormalLength;
+                const float ny = quadNY / quadNormalLength;
+                const float nz = quadNZ / quadNormalLength;
 
-                for(int v = 0; v < 4; ++v)
+                float cutoutOffset = 0.0f;
+                if(!kCUTOUT_BOX_NO_NORMAL_OFFSET_FIX)
                 {
-                    quadVerts[v].x += offsetX;
-                    quadVerts[v].y += offsetY;
-                    quadVerts[v].z += offsetZ;
+                    cutoutOffset = 0.002f;
+                }
+                else
+                {
+                    const bool isFlatFoliageCard =
+                        std::fabs(quadVerts[0].materialId - 0.25f) < 0.005f;
+                    if(isFlatFoliageCard)
+                    {
+                        cutoutOffset = 0.002f;
+                    }
+                    else
+                    {
+                        const float localCX =
+                            (quadVerts[0].x + quadVerts[1].x + quadVerts[2].x + quadVerts[3].x) * 0.25f -
+                            (sectionX * 16.0f);
+                        const float localCY =
+                            (quadVerts[0].y + quadVerts[1].y + quadVerts[2].y + quadVerts[3].y) * 0.25f -
+                            (sectionY * 16.0f);
+                        const float localCZ =
+                            (quadVerts[0].z + quadVerts[1].z + quadVerts[2].z + quadVerts[3].z) * 0.25f -
+                            (sectionZ * 16.0f);
+                        const uint64_t qx = static_cast<uint64_t>(std::lround(localCX * 256.0f)) & 0x3FFFull;
+                        const uint64_t qy = static_cast<uint64_t>(std::lround(localCY * 256.0f)) & 0x3FFFull;
+                        const uint64_t qz = static_cast<uint64_t>(std::lround(localCZ * 256.0f)) & 0x3FFFull;
+                        const uint64_t qnx = static_cast<uint64_t>(std::lround(nx * 16.0f) + 16) & 0x3Full;
+                        const uint64_t qny = static_cast<uint64_t>(std::lround(ny * 16.0f) + 16) & 0x3Full;
+                        const uint64_t qnz = static_cast<uint64_t>(std::lround(nz * 16.0f) + 16) & 0x3Full;
+                        const uint64_t coplanarKey =
+                            qx | (qy << 14u) | (qz << 28u) |
+                            (qnx << 42u) | (qny << 48u) | (qnz << 54u);
+                        if(!tlSeenCutoutCoplanarQuads.insert(coplanarKey).second)
+                        {
+                            // Second coplanar same-normal overlay (e.g. grass_block side overlay):
+                            // nudge only the overlay by 0.4mm so the base cube stays watertight.
+                            cutoutOffset = 0.0004f;
+                        }
+                    }
+                }
+
+                if(cutoutOffset > 0.0f)
+                {
+                    const float offsetX = nx * cutoutOffset;
+                    const float offsetY = ny * cutoutOffset;
+                    const float offsetZ = nz * cutoutOffset;
+
+                    for(int v = 0; v < 4; ++v)
+                    {
+                        quadVerts[v].x += offsetX;
+                        quadVerts[v].y += offsetY;
+                        quadVerts[v].z += offsetZ;
+                    }
                 }
             }
         }

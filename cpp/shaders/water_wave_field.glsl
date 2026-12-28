@@ -24,17 +24,9 @@
 // 2026-11-21 统一风场：风向 helper（本文件的全部宿主 TU 都已满足上面的 cam 契约）。
 #include "wind_common.glsl"
 
-#ifndef WATER_WAVE_FIELD_NO_DESCRIPTORS
 layout(binding = 33, set = 0) uniform sampler2DArray waterSimulationState;
-
 layout(binding = 59, set = 0) uniform sampler2DArray waterFftSlope;
-#endif
-#if !defined(WATER_WAVE_FIELD_NO_DESCRIPTORS)
-#define WATER_WAVES_FFT_SWELL 1
 #define WATER_FFT_DETAIL_TILE 32.0
-#endif
-
-
 #define WATER_INTERACTION_WAVES 1
 
 
@@ -143,7 +135,7 @@ vec2 waterDirRotWaveSlopeCapped(vec2 worldXZ, float amplitude, int octaveCap)
 
 
 // pcg2d 格点哈希：uvec2 → uint，已知好的廉价混洗（乘加+移位，零 SFU）。
-float waterSundialHash(ivec2 lattice)
+float waterRippleHash(ivec2 lattice)
 {
     uvec2 v = uvec2(lattice);
     v = v * 1664525u + 1013904223u;
@@ -156,90 +148,6 @@ float waterSundialHash(ivec2 lattice)
     return float(v.x ^ v.y) / 4294967296.0;
 }
 
-// 平滑 value noise（noisetex 的替身）：返回 (值, ∂/∂纹素x, ∂/∂纹素y)。
-// 插值权重 f²(3−2f) 与参考 textureGather 手写插值同式；解析梯度省掉 4 次额外取样。
-vec3 waterSundialValueNoise(ivec2 cell, vec2 f)
-{
-    const float v00 = waterSundialHash(cell);
-    const float v10 = waterSundialHash(cell + ivec2(1, 0));
-    const float v01 = waterSundialHash(cell + ivec2(0, 1));
-    const float v11 = waterSundialHash(cell + ivec2(1, 1));
-    const vec2 wgt = f * f * (3.0 - 2.0 * f);
-    const float value = mix(mix(v00, v10, wgt.x), mix(v01, v11, wgt.x), wgt.y);
-    const vec2 dw = 6.0 * f * (1.0 - f);
-    return vec3(
-        value,
-        ((v10 - v00) * (1.0 - wgt.y) + (v11 - v01) * wgt.y) * dw.x,
-        ((v01 - v00) * (1.0 - wgt.x) + (v11 - v10) * wgt.x) * dw.y
-    );
-}
-
-// gerstnerApproxWaveDerivative 的逐字转写（常数与运算顺序同参考）：
-// 返回该层剖面在 coord 空间的 2D 导数。
-vec2 waterSundialProfileDeriv(vec2 coord, float steepness)
-{
-    const float PI = 3.14159265;
-    const float waveSmoothness = 1.0 - 0.7 * steepness;
-    const float curveOffset1 = (1.0 - waveSmoothness) / PI;
-    const float curveOffset2 = pow(curveOffset1, 1.0 / waveSmoothness);
-    const float coordScale = PI / (pow(1.0 + curveOffset2, waveSmoothness) - curveOffset1);
-
-    const vec2 noiseCoord = coord * (0.003 * 64.0) + 0.5;
-    const ivec2 noiseCell = ivec2(floor(noiseCoord));
-    const vec3 n = waterSundialValueNoise(noiseCell, noiseCoord - vec2(noiseCell));
-    vec2 noiseDerv = n.yz * (0.003 * 64.0 * 6.0);
-    noiseDerv.x += 1.0;
-
-    const float x =
-        fract(coord.x * (0.5 / PI) + n.x * (6.0 * 0.5 / PI)) * 2.0 - 1.0;
-    const float power = pow(abs(x) + curveOffset2, waveSmoothness - 1.0);
-    return sin(coordScale * power * (abs(x) + curveOffset2) - coordScale * curveOffset1)
-        * (x < 0.0 ? -coordScale : coordScale)
-        / PI * noiseDerv * waveSmoothness * power;
-}
-
-vec2 waterSundialWaveSlopeCapped(vec2 worldXZ, float amplitude, int octaveCap)
-{
-    const float lambdaMax = clamp(cam.waterWaveShapeParams.x, 1.0, 8.0);
-    const int layers =
-        clamp(int(cam.waterWaveShapeParams.z + 0.5), 1, min(max(octaveCap, 1), 16));
-    const float steepness = clamp(cam.waterFftParams.z * (1.0 / 3.0), 0.0, 1.0);
-    const float speedMul = clamp(cam.waterFftParams.w, 0.0, 4.0);
-    const float waveTime = uintBitsToFloat(cam.padding) * speedMul;
-    const float waveScale = lambdaMax * (1.0 / 3.6);
-    const float waveHeight = 0.9 * amplitude;
-
-    const float dirRad = radians(cam.waterFftParams2.x);
-    const float dirCos = cos(dirRad);
-    const float dirSin = sin(dirRad);
-
-    const mat2 goldenRotate =
-        mat2(-0.73736888, 0.67549029, -0.67549029, -0.73736888);
-    const mat2 layerRotation = mat2(1.4) * mat2(
-        goldenRotate[0].x, goldenRotate[1].x,
-        goldenRotate[0].y, goldenRotate[1].y);
-    mat2 normalRotation = transpose(goldenRotate) * mat2(32.0);
-
-    const float speed = 2.0 * waveTime;
-    vec2 coord = mat2(dirCos, -dirSin, dirSin, dirCos) * (worldXZ / waveScale);
-
-    vec2 totalNormal = vec2(0.0);
-    float currentWeight = 1.0;
-    for(int i = 0; i < layers; ++i)
-    {
-        coord = goldenRotate * coord;
-        totalNormal += normalRotation * (currentWeight *
-            waterSundialProfileDeriv(coord - vec2(speed, 0.0), steepness));
-        normalRotation *= layerRotation;
-        currentWeight *= 0.6;
-        coord *= 1.4;
-    }
-    const float totalWeight = (1.0 - 0.6) / (1.0 - pow(0.6, float(layers)));
-    return totalNormal * (totalWeight * 0.5) *
-        (0.2 * waveHeight / (32.0 * waveScale));
-}
-
-#if WATER_WAVES_FFT_SWELL
 // 2026-10-18 远海走样修复（方案 A）：斜率图带 mip 链，按屏幕足迹取级。
 // 斜率在**光线追踪阶段**采样，texture() 的隐式 LOD 在 RT 里未定义，故必须显式
 // 传 LOD。本函数把"该水面点的每像素世界足迹"换算成纹素倍数并取 log2：
@@ -410,7 +318,7 @@ vec2 waterFftSwellSlope(vec2 worldXZ, float horizonFade, float waveLod)
 // d(w^4 * dot(g,r)) = w^3 * (w*g - 8*r*dot(g,r)). No texture reads.
 vec2 waterRippleCorner(ivec2 cell, vec2 r)
 {
-    float x = 2.0 * waterSundialHash(cell) - 1.0;
+    float x = 2.0 * waterRippleHash(cell) - 1.0;
     vec2 g = vec2(x - floor(x + 0.5), abs(x) - 0.5);
     float w = max(0.5 - dot(r, r), 0.0);
     return (w * w * w) * (w * g - (8.0 * dot(g, r)) * r);
@@ -473,20 +381,8 @@ vec2 waterFftMicroSlope(vec2 worldXZ, float waveLod)
 #endif
     return total * (amplitude * rippleGain);
 }
-#endif
-// ---------------------------------------------------------------------------
-// 自然波面入口：调用点（rchit / rgen）契约不变。实现见下 —— 有描述符（可见水面）
-// 走 FFT 涌浪；无描述符（体积光波闪）走解析细波层。
-// 旧注释"解析波面已删、返回零斜率"描述的是更早的占位实现，已不适用。
-// out 参数 cameraDistance 恒写 0：调用方按 0 的语义工作。
-// ---------------------------------------------------------------------------
-// 2026-10-06 近水掉帧降本：带八度封顶的变体。无封顶的同名入口是所有既有调用点的
-// 行为契约，逐位不变。
-// 2026-10-15 退役：本函数原是一条 `#if/#elif` 后端天梯（DIRROT/GUNNELL/FBM/AFL/
-//   NOISE/SEASCAPE/FFT）。用户定调"全删，只留 ROUTE C" ⇒ 天梯收成 ROUTE C
-//   + FFT 涌浪层；其余分支的源码已从本文件移除（回退靠 git 历史）。
-// 2026-10-17：可见水面定档 FFT 涌浪，ROUTE C 整体 `#if 0` 屏蔽；
-// 无描述符消费者改走解析细波层（见下面的 #else 分支）。
+
+// All callers sample the FFT. Keep the existing RT call signature.
 vec2 waterNaturalWaveGradientCapped(
     vec2 worldXZ,
     out float cameraDistance,
@@ -503,11 +399,7 @@ vec2 waterNaturalWaveGradientCapped(
         return vec2(0.0);
     }
 
-#if WATER_WAVES_FFT_SWELL
     return waterFftSwellSlope(worldXZ, horizonFade, waveLod);
-#else
-    return waterSundialWaveSlopeCapped(worldXZ, amplitude, octaveCap);
-#endif
 }
 
 const int WATER_WAVE_FULL_OCTAVE_CAP = 16;
@@ -526,7 +418,7 @@ vec2 waterNaturalWaveGradient(vec2 worldXZ, out float cameraDistance, float hori
 #ifndef WATER_LEGACY_MICRO_NOISE
 #define WATER_LEGACY_MICRO_NOISE 0
 #endif
-#if WATER_WAVES_FFT_SWELL && WATER_LEGACY_MICRO_NOISE
+#if WATER_LEGACY_MICRO_NOISE
     slope += waterFftMicroSlope(worldXZ, waveLod);
 #endif
     return slope;
@@ -571,7 +463,7 @@ vec2 waterInteractionSlope(vec2 worldXZ, out float stateAndBorderMask)
 {
     stateAndBorderMask = 0.0;
 
-#if !WATER_INTERACTION_WAVES || defined(WATER_WAVE_FIELD_NO_DESCRIPTORS)
+#if !WATER_INTERACTION_WAVES
     return vec2(0.0);
 #else
     float worldTexel = cam.waterSimSurfaceAndOrigin.w;

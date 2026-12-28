@@ -791,10 +791,10 @@ void createRayTracingDescriptorPoolAndSet() {
       // 会在 g_rayTracingDescriptorSet 分配时直接失败）。
       // 2026-11-21 P0-1：+1 = 主命中世界位移旁路槽 binding 98（25 → 26），+1 =
       // binding 101 Orion LOD normalMat。
-      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32u * RT_DESCRIPTOR_RING_SIZE},
+      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 36u * RT_DESCRIPTOR_RING_SIZE},
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u * RT_DESCRIPTOR_RING_SIZE},
       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-       512u * RT_DESCRIPTOR_RING_SIZE},
+       (3u * ENTITY_RT_TEXTURE_SLOT_COUNT + 128u) * RT_DESCRIPTOR_RING_SIZE},
       // 2026-12-20 Far-Field Voxel RT (Phase 2): +4 SSBO / +1 AS / +1 UBO (bindings 112..117).
       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 48u * RT_DESCRIPTOR_RING_SIZE}};
   VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -4830,29 +4830,34 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd, bool deferComputeBuild) {
   constexpr bool kVptLightGridR11SmoothSlices = true;
   constexpr bool kVptLightGridUrgentSmoothR12Opt = true;
   constexpr bool kVptLightGridDenseUrgentCapOpt = true;
-  // 2026-12-21 高压密灯城区无损消峰：高灯场景（>500 活跃 VLI 页或 >2500 局部光）
-  // 常态流式/移心改走 128 切片（250 格/帧）、紧急改走 64 切片（500 格/帧），
-  // 把 k1p 中 VPT-LightGrid-Build 周期尖峰（1.85ms）腰斩至隐藏在 K1-Primary 后面。回退：置 false。
+  // 2026-12-21/25 (§111/§146C) 高压密灯城区无损消峰：配合 vpt_light_grid_build 64 体素全实心格早退，
+  // 高灯场景常态流式/移心走 256 切片（125 格/帧，实测隐藏在 K1-Primary 0.55ms 后），
+  // 玩家手动插拔火把（urgentLightEdit）保持 32 切片快速响应，非玩家缓存重建走 128 切片零卡顿。回退：置 false。
   constexpr bool kVptLightGridDense128SliceOpt = true;
+  constexpr bool kVptLightGridDense256SliceOpt = true;
   const bool denseCityLightScene =
       kVptLightGridDense128SliceOpt &&
       (g_vliNextPage > 500u ||
        g_totalLocalLights > 2500u ||
        g_vptTotalEmitterCount.load(std::memory_order_relaxed) > 40000u);
   const uint32_t kVptLightGridSlices =
-      denseCityLightScene ? 128u : (kVptLightGridR11SmoothSlices ? 64u : 32u);
+      (denseCityLightScene && kVptLightGridDense256SliceOpt)
+          ? 256u
+          : (denseCityLightScene ? 128u : (kVptLightGridR11SmoothSlices ? 64u : 32u));
   const bool denseEmitterScene =
       kVptLightGridDenseUrgentCapOpt &&
       (g_vptTotalEmitterCount.load(std::memory_order_relaxed) > 40000u ||
        g_vliNextPage > 900u);
   const uint32_t kVptLightGridUrgentSlices =
-      denseCityLightScene
-          ? 64u
-          : (denseEmitterScene
-                 ? 32u
-                 : (kVptLightGridUrgentSmoothR12Opt
-                        ? 16u
-                        : (kVptLightGridR11SmoothSlices ? 8u : 4u)));
+      (denseCityLightScene && kVptLightGridDense256SliceOpt)
+          ? (urgentLightEdit ? 32u : 128u)
+          : (denseCityLightScene
+                 ? 64u
+                 : (denseEmitterScene
+                        ? 32u
+                        : (kVptLightGridUrgentSmoothR12Opt
+                               ? 16u
+                               : (kVptLightGridR11SmoothSlices ? 8u : 4u))));
   const bool hasAnySceneEmitters =
       (g_vptTotalEmitterCount.load(std::memory_order_relaxed) > 0u) ||
       (g_totalLocalLights > 0u);
@@ -4948,20 +4953,23 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd, bool deferComputeBuild) {
     const uint32_t splitCount =
         (s_vptLightGridSplitCount == 4u || s_vptLightGridSplitCount == 8u ||
          s_vptLightGridSplitCount == 16u || s_vptLightGridSplitCount == 32u ||
-         s_vptLightGridSplitCount == 64u || s_vptLightGridSplitCount == 128u)
+         s_vptLightGridSplitCount == 64u || s_vptLightGridSplitCount == 128u ||
+         s_vptLightGridSplitCount == 256u)
             ? s_vptLightGridSplitCount
             : kVptLightGridSlices;
     const uint32_t offset = s_vptLightGridSplitPhase;
-    sliceMode = (splitCount == 128u)
-                    ? (129u + offset)
-                    : ((splitCount == 64u)
-                           ? (65u + offset)
-                           : ((splitCount == 16u)
-                                  ? (49u + offset)
-                                  : ((splitCount == 8u)
-                                         ? (41u + offset)
-                                         : ((splitCount == 4u) ? (33u + offset)
-                                                               : (1u + offset)))));
+    sliceMode = (splitCount == 256u)
+                    ? (257u + offset)
+                    : ((splitCount == 128u)
+                           ? (129u + offset)
+                           : ((splitCount == 64u)
+                                  ? (65u + offset)
+                                  : ((splitCount == 16u)
+                                         ? (49u + offset)
+                                         : ((splitCount == 8u)
+                                                ? (41u + offset)
+                                                : ((splitCount == 4u) ? (33u + offset)
+                                                                      : (1u + offset))))));
     dispatchGroups = (VPT_LIGHT_GRID_CELLS > offset)
                          ? ((VPT_LIGHT_GRID_CELLS - 1u - offset) / splitCount +
                             1u)

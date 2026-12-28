@@ -193,6 +193,20 @@ void traceDiffuseSer(vec3 origin, vec3 direction, uint bouncePhase)
         bouncePhase
     );
 }
+
+// 2026-12-27 (§161): Bounded tMax + octant-packed SER coherence hint variant for K2-I-Trace.
+void traceDiffuseSerBound(vec3 origin, vec3 direction, float rayTMax, uint serHint)
+{
+    serTraceRay(
+        origin,
+        0.001,
+        direction,
+        rayTMax,
+        secondaryTraverseFlags(),
+        g_secondaryCullMask,
+        serHint
+    );
+}
 #endif
 
 // state is the compact transport contract shared by every RT shader.
@@ -413,6 +427,7 @@ vec3 traceVptLocalLightVisibility(
     perfRayStatAdd(12u, 1u);
 
     #if !defined(ORION_K2I_COMPOSE_COMPUTE) && !defined(ORION_K2_SUNB_COMPUTE)
+    const vec3 visDir = segment * (1.0 / distanceToTarget);
 #ifndef ORION_OPAQUE_VIS_FASTPATH
 #define ORION_OPAQUE_VIS_FASTPATH 1
 #endif
@@ -426,7 +441,7 @@ vec3 traceVptLocalLightVisibility(
             cullMask,
             origin,
             0.02,
-            segment / distanceToTarget,
+            visDir,
             rayMaxDistance
         );
         if(!rayQueryProceedEXT(localVisQuery))
@@ -440,6 +455,36 @@ vec3 traceVptLocalLightVisibility(
                 : vec3(1.0);
         }
         rayQueryTerminateEXT(localVisQuery);
+#ifndef ORION_INLINE_VIS_OPAQUE_PROOF
+#define ORION_INLINE_VIS_OPAQUE_PROOF 1
+#endif
+#if ORION_INLINE_VIS_OPAQUE_PROOF && defined(ORION_K2_LOC_NEE_COMPUTE)
+        // 2026-12-24/25 (§136/§137): 仅在纯 Compute 内联快路启用；直出 .rgen 直接就地 traceRayEXT，
+        // 避免透光玻璃/树叶像素多付一次 BVH 遍历。
+        if((cullMask & 0x04u) != 0u)
+        {
+            rayQueryEXT localOpaqueQ;
+            rayQueryInitializeEXT(
+                localOpaqueQ,
+                topLevelAS,
+                gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT,
+                cullMask & 0x04u,
+                origin,
+                0.02,
+                visDir,
+                rayMaxDistance
+            );
+            while(rayQueryProceedEXT(localOpaqueQ)) {}
+            if(rayQueryGetIntersectionTypeEXT(localOpaqueQ, true) !=
+               gl_RayQueryCommittedIntersectionNoneEXT)
+            {
+                #ifdef ORION_RT_STAGE_COUNTERS
+                rtCntRayIssued();
+                #endif
+                return vec3(0.0);
+            }
+        }
+#endif
     }
 #endif
 
@@ -466,7 +511,7 @@ vec3 traceVptLocalLightVisibility(
         0,
         origin,
         0.02,
-        segment / distanceToTarget,
+        visDir,
         rayMaxDistance,
         0
     );

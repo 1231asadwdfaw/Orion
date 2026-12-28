@@ -10,6 +10,8 @@ layout(set = 0, binding = 0) uniform CameraProperties
 {
     #include "camera_ubo.glsl"
 } cam;
+#define CLOUD_LOD_BINDING 39
+#include "cloud_lod_distance.glsl"
 
 layout(set = 0, binding = 1) uniform sampler3D cloudShapeNoise;
 layout(set = 0, binding = 2) uniform sampler3D cloudCurlNoise;
@@ -108,23 +110,34 @@ void main()
     vec3 worldDirection = normalize((cam.viewInverse * vec4(normalize(viewTarget), 0.0)).xyz);
     vec3 cameraPosition = cam.viewInverse[3].xyz;
 
-    float rawSceneDepth = texelFetch(sceneDepth, pixel, 0).r;
-    if(textureSize(sceneDepth, 0) != size)
+    float lodNearest = 1.0e30;
+    float rawSceneDepth;
+    if(textureSize(sceneDepth, 0) != size || dot(cam.cloudLightParams.xy,cam.cloudLightParams.xy) > 1.0e-8)
     {
         const vec2 sceneSize = vec2(textureSize(sceneDepth, 0));
-        const vec2 sceneTexel = (vec2(pixel) + 0.5) / vec2(size) * sceneSize;
+        const vec2 sceneTexel = (vec2(pixel) + 0.5) / vec2(size) * sceneSize - cam.cloudLightParams.xy;
         const ivec2 sceneBase = ivec2(floor(sceneTexel - 0.5));
         const ivec2 sceneLimit = ivec2(sceneSize) - ivec2(1, 1);
         float nearest = 0.0;
         for(int oy = 0; oy < 2; ++oy)
         for(int ox = 0; ox < 2; ++ox)
         {
-            nearest = max(nearest, texelFetch(sceneDepth,
-                clamp(sceneBase + ivec2(ox, oy), ivec2(0, 0), sceneLimit), 0).r);
+            {
+                ivec2 tap = clamp(sceneBase + ivec2(ox, oy), ivec2(0), sceneLimit);
+                float raw = texelFetch(sceneDepth, tap, 0).r;
+                nearest = max(nearest, raw);
+                lodNearest = min(lodNearest, cloudLodDistance(tap, raw));
+            }
         }
         rawSceneDepth = nearest;
     }
+    else {
+        rawSceneDepth = texelFetch(sceneDepth, pixel, 0).r;
+        lodNearest = cloudLodDistance(pixel, rawSceneDepth);
+    }
     float sceneDistance = sceneDistanceForDepth(ndc, rawSceneDepth);
+    if (lodNearest < 1.0e29)
+        sceneDistance = rawSceneDepth == 2.0e-5 ? lodNearest : min(lodNearest, sceneDistance);
 
     vec3 lightDirection0 = sunDirection();
     float sunElevation = lightDirection0.y;

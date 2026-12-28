@@ -63,6 +63,7 @@
 		"RenderTypeAccessor",
 		"RenderSetupAccessor",
 		"TextureBindingAccessor",
+		"TextFeatureRendererMixin",
 		"TextGlyphRendererMixin",
 		"ParticleEngineMixin",
 		"SingleQuadParticleEmissionMixin",

@@ -287,6 +287,7 @@ const float PREDAWN_STAR_FADE = 0.65;
 // 2026-10-06 极光（雪地 / 云杉群系）。必须在相机块之后 —— 它读 cam.auroraParams
 // （CameraUBO 尾部新增字段），而其它消费者没有声明那一格，所以是独立头文件。
 #include "aurora_common.glsl"
+#include "sky_cirrus_sheet.glsl"
 
 
 vec2 rmissDirToOctUv(vec3 n)
@@ -447,6 +448,13 @@ vec3 evaluateSolarDisk(vec3 ray, vec3 sun, float rCamKm, float pixel,
     vec3 profile = mix(max(limb,vec3(0.0)),vec3(solarCubic(r)),0.38);
     vec3 radiance = coverage*profile;
 
+#ifndef ORION_MOON_LOOK_V2
+#define ORION_MOON_LOOK_V2 1
+#endif
+#ifndef ORION_HIGH_ALT_FIX
+#define ORION_HIGH_ALT_FIX 1
+#endif
+
     // DYNAMIC Sun_Centered_Gradient flattens near the horizon. Only fill
     // the narrow gap between limb and atmospheric Mie scattering.
     // Keep additional glare out of GI, water and glass reflection rays.
@@ -456,6 +464,10 @@ vec3 evaluateSolarDisk(vec3 ray, vec3 sun, float rCamKm, float pixel,
         float stretch = 1.0 + 2.0*(1.0-clamp(sun.y,0.0,1.0));
         float wide2 = d2 + (stretch*stretch-1.0)*delta.y*delta.y;
         float wide = solarCubic(wide2/(0.075*0.075));
+#if ORION_HIGH_ALT_FIX
+        float camAltKmSol = max(rCamKm - SKY_HIL_BOTTOM_KM, 0.0);
+        wide *= exp(-camAltKmSol / 12.0);
+#endif
         float above = smoothstep(horizon-radius,horizon+radius,sun.y);
         float weight = (1.0-0.75*mieRatio)*above;
         radiance += vec3(1.0,0.965,0.90)*weight*(0.045*shine+0.0035*wide);
@@ -503,13 +515,31 @@ vec2 lunarTile(vec2 uv, float level)
 
 // Orbit pole fixes lunar north, including at moonrise and moonset.
 // Local +Z points OUT of the visible hemisphere, back toward the camera.
+float evaluateMoonCoverage(vec3 ray, vec3 moon, float radius, float pixel)
+{
+    vec3 north = vec3(0.0, SOLAR_LATITUDE_SIN, -SOLAR_LATITUDE_COS);
+    vec3 east = cross(moon, north);
+    vec2 xy = vec2(dot(ray, east), dot(ray, north)) / radius;
+    float r = length(xy);
+#if ORION_MOON_LOOK_V2
+    float aa = clamp(max(0.85 * pixel / radius, 0.0035), 0.0035, 0.25);
+#else
+    float aa = clamp(0.60 * pixel / radius, 0.001, 0.25);
+#endif
+    return 1.0 - smoothstep(1.0 - aa, 1.0 + aa, r);
+}
+
 vec3 evaluateMoonSurface(vec3 ray, vec3 moon, vec3 sun, float radius, float pixel)
 {
     vec3 north = vec3(0, SOLAR_LATITUDE_SIN, -SOLAR_LATITUDE_COS);
     vec3 east = cross(moon, north);
     vec2 xy = vec2(dot(ray,east),dot(ray,north))/radius;
     float r = length(xy);
+#if ORION_MOON_LOOK_V2
+    float aa = clamp(max(0.85*pixel/radius, 0.0035), 0.0035, 0.25);
+#else
     float aa = clamp(0.60*pixel/radius, 0.001, 0.25);
+#endif
     float coverage = 1.0-smoothstep(1.0-aa,1.0+aa,r);
     if(coverage <= 0.0) return vec3(0);
     xy /= max(r,1.0);
@@ -517,6 +547,29 @@ vec3 evaluateMoonSurface(vec3 ray, vec3 moon, vec3 sun, float radius, float pixe
     vec2 uv = 0.5 + xy*vec2(0.5,-0.5);
     float lod = clamp(log2(192.0*pixel/radius),0.0,5.0);
     vec2 terrain = mix(lunarTile(uv,floor(lod)),lunarTile(uv,ceil(lod)),fract(lod));
+#if ORION_MOON_LOOK_V2
+    float albedo = pow(terrain.x, 2.30) * 1.80;
+    // Subtle authentic lunar mineral tint: cooler basaltic maria vs warm ivory highlands.
+    vec3 mineralTint = mix(vec3(0.86, 0.90, 0.98), vec3(1.04, 1.01, 0.96),
+                           smoothstep(0.30, 0.72, terrain.x));
+    float slope = (terrain.y * 255.0 - 128.0) / 508.0;
+    vec2 light = vec2(dot(sun, east), -dot(sun, moon));
+    float mu = dot(vec2(xy.x, z), light);
+    float relief = dot(vec2(z, -xy.x), light) / max(length(vec2(xy.x, z)), 0.1);
+    // Keep gentle crater micro-relief alive near full moon (real lunar 5.1 deg inclination + cavity).
+    float reliefWeight = max(1.0 - abs(light.y), 0.24);
+    float incidence = mu + slope * relief * reliefWeight;
+    float lit = max(incidence, 0.0);
+    // Balanced Lommel-Seeliger + Lambert + soft spherical limb roll-off so the moon reads
+    // as a 3D sunlit sphere rather than a bright-rimmed 2D cutout sticker.
+    float ls = 2.0 * lit / max(lit + z, 0.001);
+    float scatter = mix(ls, lit, 0.30);
+    float sphericalLimb = mix(0.62, 1.0, pow(z, 0.45));
+    float craterCavity = 1.0 - 0.14 * min(abs(slope) * 2.5, 1.0);
+    scatter *= sphericalLimb * craterCavity * smoothstep(-aa, aa, incidence) * (0.64 + 0.36 * max(light.y, 0.0));
+    float earth = 0.016 * (1.0 - light.y) * 0.5 * (1.0 - smoothstep(-0.15, 0.02, sun.y));
+    return coverage * albedo * mineralTint * (vec3(scatter) + earth * vec3(0.64, 0.78, 1.0));
+#else
     float albedo = pow(terrain.x,2.2)*1.65;
     float slope = (terrain.y*255.0-128.0)/508.0;
     vec2 light = vec2(dot(sun,east),-dot(sun,moon));
@@ -530,7 +583,7 @@ vec3 evaluateMoonSurface(vec3 ray, vec3 moon, vec3 sun, float radius, float pixe
     scatter *= smoothstep(-aa,aa,incidence) * (0.60+0.40*max(light.y,0.0));
     float earth = 0.014*(1.0-light.y)*0.5*(1.0-smoothstep(-0.15,0.02,sun.y));
     return coverage*albedo*(vec3(scatter)+earth*vec3(0.64,0.78,1.0));
-
+#endif
 }
 
 // =============================================================================
@@ -689,6 +742,93 @@ float haloInsideDim(float angle)
         (1.0 - smoothstep(0.30, 0.375, angle));
 }
 
+#ifndef ORION_SUNDOG_BRAVAIS_V2
+#define ORION_SUNDOG_BRAVAIS_V2 1
+#endif
+
+vec3 iceSunDogBravais(vec3 rayDir, vec3 lightDir, vec3 originWorld)
+{
+    const float dEl = rayDir.y - lightDir.y;
+    if(abs(dEl) > 0.14)
+    {
+        return vec3(0.0);
+    }
+
+    vec3 lightAz = normalize(vec3(lightDir.x, 1.0e-5, lightDir.z));
+    vec3 rayAz = normalize(vec3(rayDir.x, 1.0e-5, rayDir.z));
+    float azAngle = acos(clamp(dot(rayAz, lightAz), -1.0, 1.0));
+    if(azAngle < 0.30 || azAngle > 0.85)
+    {
+        return vec3(0.0);
+    }
+
+    // Exact Bravais inclined-prism refraction for 60-deg hexagonal ice plates:
+    // n'(e) = sqrt(n^2 - sin^2(e)) / cos(e), min deviation = 2*asin(0.5*n') - pi/3.
+    // Red bends least (inner sharp edge ~21.7 deg), blue bends most (~22.3+ deg),
+    // and as sun rises, parhelia widen outside the 22-deg halo naturally.
+    const float sinEl = clamp(lightDir.y, 0.0, 0.72);
+    const float cosEl = sqrt(max(1.0 - sinEl * sinEl, 0.04));
+    const vec3 nIce = vec3(1.3070, 1.3116, 1.3175);
+    const vec3 nEff = sqrt(max(nIce * nIce - vec3(sinEl * sinEl), vec3(1.0))) / cosEl;
+    const vec3 halfN = 0.5 * nEff;
+    if(any(greaterThanEqual(halfN, vec3(0.985))))
+    {
+        return vec3(0.0);
+    }
+    const vec3 dogAz = 2.0 * asin(clamp(halfN, vec3(0.0), vec3(0.985))) - vec3(1.04719755);
+
+    // Subtle 22-deg halo arc curvature: slightly bends toward the sun above/below solar elevation.
+    const float curveShift = 0.55 * (dEl * dEl) / max(dogAz.g, 0.25);
+    const float azCurved = azAngle + curveShift;
+
+    const vec3 delta = vec3(azCurved) - dogAz;
+    // Softly widen inner cutoff away from dEl=0 so top/bottom melt organically into cirrus clouds.
+    const float vSoft = 0.35 * abs(dEl);
+    const vec3 sigIn = vec3(0.0115, 0.0125, 0.0140) + vec3(vSoft);
+    const vec3 sigOut = vec3(0.028, 0.034, 0.044);
+    const vec3 sig = mix(sigOut, sigIn, step(delta, vec3(0.0)));
+    const vec3 x = delta / sig;
+    const vec3 fringe = exp(-x * x);
+
+    const float vHead = exp(-(dEl * dEl) / (0.025 * 0.025));
+    const float vCore = exp(-(dEl * dEl) / (0.015 * 0.015));
+    const float vTail = exp(-(dEl * dEl) / (0.016 * 0.016));
+
+    // 1) Dispersed chromatic fringe: crisp red-orange inner edge -> yellow -> pale cyan-blue outer.
+    const vec3 chroma = fringe * vec3(1.32, 0.92, 0.86) * vHead;
+
+    // 2) Bright warm-white mock-sun core just outward of the red rim.
+    const float dCore = delta.g - 0.004;
+    const float sigCore = (dCore < 0.0) ? (0.011 + 0.25 * abs(dEl)) : 0.024;
+    const vec3 core = vec3(1.22, 1.13, 1.00) * (exp(-(dCore * dCore) / (sigCore * sigCore)) * vCore);
+
+    // 3) Asymmetric outward horizontal parhelic circle tail fading away from the sun (5..10 deg).
+    const float tailIn = smoothstep(-0.002, 0.024, delta.g);
+    const float tailEnv = exp(-max(delta.g, 0.0) / 0.105) * tailIn * vTail;
+    const vec3 tail = vec3(0.36, 0.38, 0.44) * tailEnv;
+
+    // Couple sundog visibility to real drifting wispy cirrus filaments (asymmetric left/right!).
+    const float drift = max(uintBitsToFloat(cam.padding), 0.0) * 0.02;
+    float iceVeil = haloPatchiness(rayDir, drift) * 0.50;
+    if(cam.highCloudParams0.x >= 0.5 && cam.highCloudParams0.w > 0.0 && rayDir.y > 0.01)
+    {
+        float height = max(cam.highCloudParams0.y, cam.cloudParams0.x + cam.cloudParams0.y + 3200.0);
+        float gap = height - originWorld.y;
+        if(gap > 0.0)
+        {
+            float radius = SKY_HIL_BOTTOM_KM * 1000.0;
+            float b = (radius + originWorld.y) * rayDir.y;
+            float c = gap * (2.0 * radius + height + originWorld.y);
+            float t = c / (sqrt(b * b + c) + b);
+            vec2 xz = (originWorld.xz - cam.cloudParams3.xy) + t * rayDir.xz;
+            float col = cirrusColumn(xz, t, clamp(cam.cloudParams0.z, 0.0, 1.0));
+            iceVeil = mix(0.16 * haloPatchiness(rayDir, drift), 1.0, smoothstep(0.02, 0.38, col));
+        }
+    }
+
+    return (chroma * 0.70 + core * 0.62 + tail * 0.52) * iceVeil;
+}
+
 float iceSunDog(vec3 rayDir, vec3 lightDir)
 {
     // 幻日：与太阳**同仰角**、水平方位差 ±22° 的两个亮斑（外侧偏红）。
@@ -771,25 +911,49 @@ void main() {
 
 
     SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
-    float rCamKm = SKY_HIL_BOTTOM_KM + max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
+    float camAltKm = max(cam.playerPositionAndWater.y, 0.0) * 0.001;
+    float rCamKm = SKY_HIL_BOTTOM_KM + camAltKm + 0.001;
+    float horizonMu = skyHilHorizonMu(rCamKm);
 
     vec3 moonT = skyHilTransmittanceToSun(skyTransmittanceTex, rCamKm, moonDir.y);
 
     vec3 moonDiskColor = vec3(0.97, 0.95, 0.92) * moonT;
     if(cam.skyModelParams.x > 0.5 && !isEnd)
     {
+#if ORION_HIGH_ALT_FIX
+        vec3 dynamicMoonDiskTint = mix(vec3(1.18, 0.84, 0.52), vec3(0.96, 0.98, 1.04),
+            smoothstep(0.0, 0.24, moonDir.y - horizonMu));
+        dynamicMoonDiskTint = mix(vec3(1.0), dynamicMoonDiskTint, exp(-camAltKm / 8.0));
+#else
         vec3 dynamicMoonDiskTint = mix(vec3(1.18, 0.84, 0.52), vec3(0.96, 0.98, 1.04), smoothstep(0.0, 0.24, moonDir.y));
+#endif
         moonDiskColor *= dynamicMoonDiskTint;
     }
     float diskScale = max(cam.skyParams0.x, 0.0) * atmo.sunIrradianceTOA * 8.5;
+#if ORION_MOON_LOOK_V2
+    float moonDiskScale = max(cam.skyParams0.x, 0.0) * 0.44;
+#else
     float moonDiskScale = max(cam.skyParams0.x, 0.0) * 0.28;
+#endif
 
     vec4 scattering = textureLod(skyScatteringTex,
         skyLutDirectionToUv(rayDir), 0.0);
     vec3 skyColor = max(scattering.rgb, vec3(0.0));
     float skyAureoleRatio = clamp(scattering.a, 0.0, 1.0);
 
-
+    // Keep the moon readable without magnifying it with the solar diameter UI.
+    const float moonRadius = 0.01876048; // sin(2.15 degrees / 2)
+    float skyPixel = 2.0*abs(cam.projInverse[1][1])/max(float(gl_LaunchSizeEXT.y),1.0);
+#if ORION_HIGH_ALT_FIX
+    float moonAboveHorizon = step(horizonMu - moonRadius * 1.5, moonElevation);
+#else
+    float moonAboveHorizon = step(0.0, moonElevation);
+#endif
+    float moonCoverage = 0.0;
+    if(!isEnd && moonAboveHorizon > 0.5 && dot(rayDir, moonDir) > 0.9994)
+    {
+        moonCoverage = evaluateMoonCoverage(rayDir, moonDir, moonRadius, skyPixel);
+    }
 
     // 2026-10-06 极光（雪地 / 云杉群系）：纯天空层叠加。夜间 / 雨雪 / 维度的门控
     // 与帘幕画法都在 aurora_common.glsl 里，这里只加一项辐射。非寒冷群系强度为 0
@@ -802,14 +966,36 @@ void main() {
     nightFactor *= mix(1.0, PREDAWN_STAR_FADE, twilightPredawnWeight(sunElevation));
     // 2026-09-30 P1 雨天：星随雨隐没（穹顶散射已在 sky_atmosphere 压暗，
     // 这里补非穹顶成分）。雨天能量 0.05 ≈ 原版"雨中看不见星"。
+#if ORION_HIGH_ALT_FIX
+    float weatherAltFade = 1.0 - smoothstep(4.0, 12.0, camAltKm);
+    float rainCelestial = mix(1.0, 0.05, clamp(cam.weatherParams.x, 0.0, 1.0) * weatherAltFade);
+#else
     float rainCelestial = mix(1.0, 0.05, clamp(cam.weatherParams.x, 0.0, 1.0));
+#endif
     float dynamicTwilightStar = (cam.skyModelParams.x > 0.5 && !isEnd)
         ? smoothstep(0.05, -0.055, sunDir.y) * smoothstep(0.06, 0.36, rayDir.y) * 0.55
         : 0.0;
     float effStarFactor = max(nightFactor, dynamicTwilightStar);
+#if ORION_HIGH_ALT_FIX
+    if(!isEnd && camAltKm > 14.0)
+    {
+        float highAltStarBoost = smoothstep(14.0, 34.0, camAltKm);
+        float skyLumaHere = dot(skyColor, vec3(0.2126, 0.7152, 0.0722));
+        float darkSkyGate = 1.0 - smoothstep(0.0015, 0.025, skyLumaHere);
+        float sunGlareMask = 1.0 - smoothstep(0.92, 0.995, dot(rayDir, sunDir)) * smoothstep(-0.05, 0.05, sunElevation);
+        effStarFactor = max(effStarFactor, highAltStarBoost * darkSkyGate * sunGlareMask * 0.85);
+    }
+#endif
     if(effStarFactor > 0.001 && cam.skyParams0.w > 0.001)
     {
+#if ORION_HIGH_ALT_FIX
+        float altStarT = smoothstep(1.0, 12.0, camAltKm);
+        float groundHorizFade = smoothstep(-0.05, 0.18, rayDir.y);
+        float spaceHorizFade = smoothstep(horizonMu + 0.004, horizonMu + 0.055, rayDir.y);
+        float horizonFade = mix(groundHorizFade, spaceHorizFade, altStarT);
+#else
         float horizonFade = smoothstep(-0.05, 0.18, rayDir.y);
+#endif
         vec3 stars;
         if(STAR_MAP_ENABLED)
         {
@@ -825,17 +1011,15 @@ void main() {
         }
         // 末地的银河子图里本来就含星点，程序化星场只作为很淡的叠加
         // （END_STAR_STRENGTH；非末地乘 1.0，逐位不变）。
+#if ORION_MOON_LOOK_V2
+        float visibleStars = isEnd ? 1.0 : (1.0 - moonCoverage);
+#else
         float visibleStars = isEnd ? 1.0 : 1.0-smoothstep(0.99980,0.99985,dot(rayDir,moonDir));
+#endif
         skyColor += visibleStars * stars * effStarFactor * horizonFade * cam.skyParams0.w * 0.35 *
             rainCelestial * (isEnd ? END_STAR_STRENGTH : 1.0);
     }
 
-    // Keep the moon readable without magnifying it with the solar diameter UI.
-    const float moonRadius = 0.01876048; // sin(2.15 degrees / 2)
-    float skyPixel = 2.0*abs(cam.projInverse[1][1])/max(float(gl_LaunchSizeEXT.y),1.0);
-
-
-    float moonAboveHorizon = step(0.0, moonElevation);
     float moonDaylightDim = mix(1.0, moonDaylightDimUi(),
         smoothstep(-0.03, 0.10, sunDir.y));
 
@@ -851,9 +1035,17 @@ void main() {
 
     vec3 moonDisk = vec3(0);
     // The projected disk alone would also match the antipodal direction.
-    if(!isEnd && moonAboveHorizon > 0.5 && dot(rayDir,moonDir) > 0.9996)
+    if(!isEnd && moonAboveHorizon > 0.5 && dot(rayDir,moonDir) > 0.9994)
+    {
+#if ORION_HIGH_ALT_FIX
+        float moonAaHoriz = max(0.55 * skyPixel, 0.015 * moonRadius);
+        float moonHorizonClip = smoothstep(horizonMu - moonAaHoriz, horizonMu + moonAaHoriz, rayDir.y);
+#else
+        float moonHorizonClip = 1.0;
+#endif
         moonDisk = moonDiskColor * evaluateMoonSurface(rayDir,moonDir,sunDir,moonRadius,skyPixel)
-                 * moonDiskScale * moonDaylightDim;
+                 * moonDiskScale * moonDaylightDim * moonHorizonClip;
+    }
 
     sunDisk *= rainCelestial;
     moonDisk *= rainCelestial;
@@ -877,6 +1069,43 @@ void main() {
     // A soft silver rim and broad blue aureole, composited behind clouds.
     // Keep the texture and the dark side of a crescent free of additive glow.
     float moonCos = dot(rayDir, moonDir);
+#if ORION_MOON_LOOK_V2
+    if(!isEnd && moonAboveHorizon > 0.5 && moonCos > 0.80 && sunElevation < 0.02 &&
+       (payload.state & RT_STATE_NO_SUN_GLOW_BIT) == 0u)
+    {
+        float phase = clamp(0.5 - 0.5 * dot(sunDir, moonDir), 0.0, 1.0);
+        float night = 1.0 - smoothstep(-0.16, 0.02, sunElevation);
+        float moonAboveHalo = smoothstep(horizonMu - moonRadius, horizonMu + 0.09, moonElevation);
+        float visibility = night * moonAboveHalo *
+            phase * rainCelestial * moonDaylightDim * clamp(moonDiskScale / 0.44, 0.0, 1.5);
+        float angDist = acos(clamp(moonCos, -1.0, 1.0));
+        float dRim = max(angDist - moonRadius, 0.0);
+        // Atmospheric lunar aureole vanishes with altitude; in space only a tight micro-glare remains.
+        float atmoAerosol = exp(-camAltKm / 2.4);
+        float atmoAir = exp(-camAltKm / 9.0);
+        // Seamless (1 - moonCoverage) boundary eliminates the dark drop-shadow moat around the limb.
+        float outsideMoon = 1.0 - moonCoverage;
+        vec3 northH = vec3(0.0, SOLAR_LATITUDE_SIN, -SOLAR_LATITUDE_COS);
+        vec3 eastH = cross(moonDir, northH);
+        vec2 rimDir2 = vec2(dot(rayDir, eastH), dot(rayDir, northH));
+        float rimLen = length(rimDir2);
+        float litSide = 1.0;
+        if(rimLen > 1.0e-5)
+        {
+            float sunEast = dot(sunDir, eastH);
+            float cSide = dot(rimDir2 / rimLen, vec2(sunEast >= 0.0 ? 1.0 : -1.0, 0.0));
+            litSide = mix(1.0, smoothstep(-0.55, 0.65, cSide), (1.0 - phase) * 0.85);
+        }
+        float opticalGlare = 0.011 * exp(-dRim / (moonRadius * 0.48)) * (0.35 + 0.65 * atmoAir);
+        float atmoInner = 0.022 * exp(-dRim / 0.032) * atmoAerosol;
+        float atmoOuter = 0.0055 * exp(-dRim / 0.145) * (0.65 * atmoAerosol + 0.35 * atmoAir);
+        float haloAbovePlanet = smoothstep(horizonMu - 0.01, horizonMu + 0.015, rayDir.y);
+        vec3 tint = mix(vec3(1.04, 0.92, 0.80), vec3(0.84, 0.92, 1.06),
+            smoothstep(0.02, 0.32, moonElevation - horizonMu));
+        sunGlow += moonDiskColor * visibility * outsideMoon * litSide * haloAbovePlanet *
+            ((opticalGlare + atmoInner) * tint + atmoOuter * vec3(0.62, 0.78, 1.06));
+    }
+#else
     if(!isEnd && moonElevation > 0.0 && moonCos > 0.80 && sunElevation < 0.02 &&
        (payload.state & RT_STATE_NO_SUN_GLOW_BIT) == 0u)
     {
@@ -893,6 +1122,7 @@ void main() {
         sunGlow += moonDiskColor * visibility * rim *
             (inner * tint + outer * vec3(0.56, 0.76, 1.08));
     }
+#endif
 #if WATER_SKY_SUN_OCCLUSION
     if((payload.state & RT_STATE_NO_SUN_GLOW_BIT) != 0u)
     {
@@ -916,8 +1146,12 @@ void main() {
     if(!isEnd)
     {
         const float haloPlayerAltitude = max(cam.playerPositionAndWater.y, 0.0);
-        const float haloAltitudeGate = smoothstep(ICE_HALO_MIN_ALTITUDE,
+        float haloAltitudeGate = smoothstep(ICE_HALO_MIN_ALTITUDE,
             ICE_HALO_MIN_ALTITUDE + 50.0, haloPlayerAltitude);
+#if ORION_HIGH_ALT_FIX
+        // Ice-crystal sundogs/halos only exist inside tropospheric cirrus layers; fade out before stratosphere/space.
+        haloAltitudeGate *= 1.0 - smoothstep(4500.0, 9500.0, haloPlayerAltitude);
+#endif
         if(haloAltitudeGate > 0.0)
         {
             const float haloRainGate = 1.0 - smoothstep(0.05, 0.30,
@@ -951,8 +1185,17 @@ void main() {
                 // 幻日：太阳越低越亮（高太阳时幻日升高并变淡）。
                 const float dogGate = iceGate *
                     (1.0 - smoothstep(0.10, 0.34, sunElevation));
+#if ORION_SUNDOG_BRAVAIS_V2
+                if(dogGate > 0.001)
+                {
+                    vec3 dogSunT = skyHilTransmittanceToTop(skyTransmittanceTex, rCamKm, max(horizonMu, sunDir.y));
+                    finalColor += iceSunDogBravais(rayDir, sunDir, gl_WorldRayOriginEXT) *
+                        dogSunT * (ICE_SUN_DOG_STRENGTH * 0.65 * dogGate);
+                }
+#else
                 finalColor += iceSunDog(rayDir, sunDir) *
                     vec3(1.00, 0.93, 0.85) * (ICE_SUN_DOG_STRENGTH * dogGate);
+#endif
             }
         }
 
@@ -1019,6 +1262,13 @@ void main() {
 
 
 #ifndef RMISS_SKIP_CLOUDS
+    // Put the sheet behind the low cloud dome and the primary compute composite.
+    if((payload.state & 0x7u) == RT_PURPOSE_PRIMARY_SKY ||
+       (payload.state & RT_STATE_GI_SKIP_CLOUDS_BIT) == 0u)
+    {
+        finalColor = compositeCirrus(finalColor, gl_WorldRayOriginEXT, rayDir,
+            sunDir, moonDir, atmo.sunIrradianceTOA, max(scattering.rgb,vec3(0.0)));
+    }
     // 次级光线保留 Tyndall 云行军；主光线天空像素与漫反射 GI 跳过。
     if((payload.state & 0x7u) != RT_PURPOSE_PRIMARY_SKY &&
        (payload.state & RT_STATE_GI_SKIP_CLOUDS_BIT) == 0u)

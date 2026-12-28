@@ -30,7 +30,7 @@ public final class NativeVulkan {
             float precipitation, float thunderLevel,
             float liquidRain, float snowfall,
             float weatherWind, float presetCoverage, float presetWeight,
-            float fogMultiplier, float dust,
+            float mistWeight, float overcast,
             float dimensionCode,
             float playerX,
             float playerY,
@@ -171,6 +171,8 @@ public final class NativeVulkan {
      * 的乘数）。0 = 凝固，1 = 现网观感。
      */
     public static native boolean setAuroraFlowSpeed(float value);
+    public static native void setCloudStorm(int kind, int seed, float age, float x, float y, float z, float fx, float fz);
+
     public static native void setNetherFog(int density, int palette);
     /**
      * 2026-12-06 原版视觉效果：本帧原版 {@code FogRenderer.setupFog} 的环境雾。
@@ -565,6 +567,14 @@ public final class NativeVulkan {
     /** 体积云飘移速度倍率（0 = 静止，1 = 默认，3 = 3倍）。 */
     public static native boolean setCloudDriftSpeedMul(float value);
     public static native float getCloudDriftSpeedMul();
+
+    private static native boolean setCirrusSettings(boolean enabled, float altitude, float coverageBias, float density, float scale, float stretch, float speed, float brightness);
+
+    public static boolean applyCirrusSettings(RTXSettingsConfig.CirrusSettings settings) {
+        return setCirrusSettings(settings.enabled(), settings.altitude(), settings.coverageBias(),
+                settings.density(), settings.scale(), settings.stretch(), settings.speed(), settings.brightness());
+    }
+
     public static native boolean setCloudMorphMode(int value);
     public static native int getCloudMorphMode();
     public static native boolean setDynamicSkyCloudMode(int value);
@@ -1194,6 +1204,9 @@ public final class NativeVulkan {
 
     /** 仅在设备创建时同步已请求的间接绘制特性。 */
     public static native void setOrionLodMultiDraw(boolean enabled);
+
+    /** 2026-12-28 OIDN v3 (vk_oidn)：设备创建时同步 cooperativeMatrix / pushDescriptor / 核心特性启用状态。 */
+    public static native void setOidnDeviceCapabilities(boolean coopMat, boolean pushDesc, boolean coreFeatures);
 
     /** 配置内置自研远景 LOD（不依赖 DH/Voxy）。 */
     public static native void configureOrionLod(
@@ -2315,7 +2328,7 @@ public final class NativeVulkan {
             System.err.println("[RTX CONFIG] Failed to restore cloud neural sr strength");
         }
         if(!setCloudFarBandSplitDistance(
-                RTXSettingsConfig.getCloudFarBandSplitDistance()
+                RTXSettingsConfig.activeCloudBandDistance()
         )) {
             System.err.println("[RTX CONFIG] Failed to restore cloud far band split distance");
         }
@@ -2338,6 +2351,9 @@ public final class NativeVulkan {
                 RTXSettingsConfig.getCloudAlpenglowContrast()
         )) {
             System.err.println("[RTX CONFIG] Failed to restore cloud alpenglow contrast");
+        }
+        if(!applyCirrusSettings(RTXSettingsConfig.getCirrusSettings())) {
+            System.err.println("[RTX CONFIG] Failed to restore cirrus settings");
         }
         if(!setCloudDriftSpeedMul(
                 RTXSettingsConfig.getCloudDriftSpeedMul()
@@ -2656,7 +2672,7 @@ public final class NativeVulkan {
         // 2026-11-21 持久化修复：UE 云八项参数此前只在 UI「确认」时逐项下发，
         // 重启后 native 回默认而 UI 显示存档值。补启动恢复（与 UI apply 相同的
         // 逐项模式，纯状态拷贝无 Vulkan 调用）。摘除本段即回到旧行为。
-        float[] ueCloudSaved = RTXSettingsConfig.getUeCloudAll();
+        float[] ueCloudSaved = RTXSettingsConfig.cloudShapeUpload(RTXSettingsConfig.getYunjing());
         for(int i = 0;
                 i < RTXSettingsConfig.UE_CLOUD_PARAM_COUNT && i < ueCloudSaved.length;
                 ++i) {

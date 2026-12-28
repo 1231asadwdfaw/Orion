@@ -352,38 +352,6 @@ bool tyndallIntervalFar(vec3 origin, vec3 direction, out float entry, out float 
     }
     return exitDistance > entry + 0.01;
 }
-#if 0
-// A single planar intersection and two filtered noise reads, no volume march.
-// cloudParams6 = enabled, distance above volume top, coverage, brightness.
-vec4 sampleHighCloud(vec3 origin, vec3 direction, out float distance)
-{
-    distance = 1000000.0;
-    if(cam.cloudParams6.x < 0.5 || cam.cloudParams6.z <= 0.0 ||
-       abs(cam.weatherParams.z - 1.0) >= 0.25 || abs(direction.y) < 0.005)
-        return vec4(0, 0, 0, 1);
-    float planeHeight = cam.cloudParams0.x + cam.cloudParams0.y + cam.cloudParams6.y;
-    float t = (planeHeight - origin.y) / direction.y;
-    if(t <= 0.0 || t > 120000.0) return vec4(0, 0, 0, 1);
-    vec2 p = (origin + direction * t + tyndallWind() * 0.6).xz;
-    float a = textureLod(cloudShapeNoise, vec3(p * vec2(0.000035, 0.00009), 0.29), 0.0).r;
-    float b = textureLod(cloudShapeNoise, vec3(p * 0.00014 + a * 0.1, 0.71), 0.0).r;
-    float shape = a * 0.75 + b * 0.25;
-    float threshold = mix(0.80, 0.15, cam.cloudParams6.z);
-    float opacity = smoothstep(threshold, threshold + 0.18, shape) * 0.60;
-    opacity *= 1.0 - smoothstep(70000.0, 120000.0, t);
-    if(opacity < 0.001) return vec4(0, 0, 0, 1);
-    distance = t;
-    float elevation = sin(fract(cam.historyParams.w) * 6.2831853) * SOLAR_LATITUDE_COS;
-    vec3 tint = mix(vec3(1.0, 0.66, 0.40), vec3(0.91, 0.95, 1.0),
-                    smoothstep(0.0, 0.5, elevation));
-    float daylight = mix(0.012, 1.0, smoothstep(-0.10, 0.15, elevation));
-    float fire = (1.0 - smoothstep(0.04, 0.22, elevation)) * 1.8;
-    vec3 color = (tint + vec3(1.0, 0.12, 0.015) * fire) * daylight * cam.cloudParams6.w *
-                 mix(1.0, 0.55, clamp(cam.weatherParams.x, 0.0, 1.0));
-    return vec4(color * opacity, 1.0 - opacity);
-}
-#endif
-
 #ifndef C3_CLOUD_SHADOW_GATE_ON
 #define C3_CLOUD_SHADOW_GATE_ON 1
 #endif

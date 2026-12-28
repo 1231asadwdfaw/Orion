@@ -3,6 +3,7 @@
 package com.example.client;
 
 import com.example.client.compat.dh.DhBridge;
+import com.example.client.config.RTXSettingsConfig;
 import net.fabricmc.api.ClientModInitializer;
 import net.minecraft.client.Minecraft;
 
@@ -16,6 +17,18 @@ public class ExampleModClient implements ClientModInitializer {
 		com.example.client.cull.EntityVisibilityCuller.install();
 
 		forceVanillaSmoothLightingOff();
+		installConfigFlushOnExit();
+	}
+
+	/**
+	 * 退出兜底落盘：此前只有设置界面 onClose / 界面内去抖 flush，导致未开关设置界面的脏标记
+	 * 或 1.2s 去抖窗口内直接退游戏时丢失改动。JVM shutdown hook 负责正常退出（System.exit /
+	 * 关窗口）最后兜底，日常帧循环另有 2s 周期脏检查（见 ClientWeather.advance）把丢失窗口压到 2s 内。
+	 * flush 内部有 synchronized 且仅在 settingsDirty=true 时写盘，重复调用无副作用。
+	 */
+	private static void installConfigFlushOnExit() {
+		Runtime.getRuntime().addShutdownHook(
+				new Thread(() -> RTXSettingsConfig.flush(), "orion-settings-shutdown-flush"));
 	}
 
 	/**

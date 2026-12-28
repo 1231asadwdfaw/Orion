@@ -4,11 +4,13 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_query : require
 
-// 2026-12-13: 解耦双频体积光——全 RT 分辨率逐像素直线光束步进（零空间模糊、零 froxel 像素化，
-// 紧随其后的 DLSS-RR 自动时域去噪并超分到显示分辨率，呈现干净利落的直线太阳光柱）。
-// 回退：两文件同步置 FOG_CRISP_SCREEN_SHAFTS 0。
-#ifndef FOG_CRISP_SCREEN_SHAFTS
-#define FOG_CRISP_SCREEN_SHAFTS 1
+// Sun and moon scattering are integrated once, in the froxel volume.
+#define FOG_SHARED_FAR_PARAMS 1
+#ifndef FOG_SUNSET_NATURAL_OPT
+#define FOG_SUNSET_NATURAL_OPT 1
+#endif
+#ifndef FOG_SUNSET_VALLEY_DEPTH_OPT
+#define FOG_SUNSET_VALLEY_DEPTH_OPT 1
 #endif
 
 // ===========================================================================
@@ -29,8 +31,6 @@ layout(set = 0, binding = 0) uniform CameraProperties
 layout(set = 0, binding = 5) uniform sampler2D sceneDepth;
 layout(set = 0, binding = 7) uniform sampler2D terrainHeightMap;
 layout(set = 0, binding = 11) uniform sampler2D cloudAtlas;
-layout(set = 0, binding = 14) uniform sampler2D cloudShadowMap;
-layout(set = 0, binding = 16) uniform accelerationStructureEXT fogTlas;
 layout(rgba16f, set = 0, binding = 24) uniform image2D applySceneColor;
 layout(rgba16f, set = 0, binding = 18) uniform readonly image3D fogDensityMeta;
 layout(set = 0, binding = 28) uniform sampler3D fogIntegrated;
@@ -49,13 +49,22 @@ layout(std140, set = 0, binding = 35) uniform FogNeuralWeights
 
 layout(push_constant) uniform FogFroxelPush
 {
-    vec4 params; // x = layers, y = maxDistance, z = farVisScale, w = lodStartDist
+    vec4 params;  // x = layers, y = maxDistance, z = farVisScale, w = lodStartDist
+    vec4 params2; // x = near geometry ceiling, y = this frame has a cloud shadow map
 } pc;
 
+#include "fog_lod_shadow.glsl"
+#define CLOUD_LOD_BINDING 39
+#include "cloud_lod_distance.glsl"
+#define FOG_LOD_TERRAIN 1
+#define FOG_LOD_SUN 1
+layout(set=0,binding=14) uniform sampler2D lodCloudShadow;
+#include "lod_cloud_sampling.glsl"
 #include "fog_froxel_common.glsl"
 #include "sky_hillaire_lut.glsl"
 #include "sky_sun_common.glsl"
 #include "sky_model_common.glsl"
+#include "fog_sun.glsl"
 #include "wind_common.glsl"
 #include "fog_neural_mlp_common.glsl"
 #include "rain_ground_common.glsl"
@@ -63,483 +72,206 @@ layout(push_constant) uniform FogFroxelPush
 #include "terrain_height.glsl"
 #include "rain_ground_far.glsl"
 
-// 2026-12-13: Hardware CullNoOpaque fast trace for screen god rays.
-// Eliminates 16-iter software rayQueryProceedEXT loop on glass/water/grass
-// (which exploded foglight to 21.25ms on glass/forest views) while preserving
-// opaque geometry (0x08) and solidLeavesInstance canopies (0x10, FORCE_OPAQUE).
-// Rollback: set FOG_SCREEN_SHAFT_FAST_TRACE 0.
-#ifndef FOG_SCREEN_SHAFT_FAST_TRACE
-#define FOG_SCREEN_SHAFT_FAST_TRACE 1
-#endif
-// 2026-12-14 Perf Opt: Workgroup-shared frame-uniform shaft lighting + pre-ray
-// distEnv/heightFade/cloudVis culling + span/angle adaptive shaft steps (2/4/6).
-// Rollback: -DFOG_SCREEN_SHAFT_PERF_OPT=0.
-#ifndef FOG_SCREEN_SHAFT_PERF_OPT
-#define FOG_SCREEN_SHAFT_PERF_OPT 1
+#ifndef FOG_APPLY_S150_OPT
+#define FOG_APPLY_S150_OPT 1
 #endif
 
-#if FOG_CRISP_SCREEN_SHAFTS && FOG_SCREEN_SHAFT_PERF_OPT
-shared uint  s_shaftActive;
-shared vec3  s_shaftLightDir;
-shared vec3  s_shaftFinalTint;
-shared float s_shaftBandTop;
-shared float s_shaftDay;
+#if FOG_SHARED_FAR_PARAMS
+shared vec4  s_farMlpBias0[8];
+#if FOG_APPLY_S150_OPT
+shared float s_farEffectiveDensity;
+shared float s_farBandBottom;
+shared float s_farBandTop;
+shared float s_farRain;
+shared float s_farRainBoost;
+shared float s_farDawnBoost;
+shared float s_farShapeStrength;
+shared float s_farCurlStrength;
+shared float s_farCloudCoupling;
+shared float s_farNnBlend;
+shared float s_farNnTintW;
+shared float s_farMieG;
+shared float s_farSunGlowMul;
+shared float s_farClumpPhaseG;
+shared float s_farClumpDirectMul;
+shared float s_farClumpCoupling;
+shared int   s_rainMistBank;
+shared float s_rainMistSeconds;
+shared vec2  s_rainMistWind;
+shared float s_rainMistCoeff;
+shared vec3  s_rainMistAmbient;
 #endif
-
-#if FOG_CRISP_SCREEN_SHAFTS
-float fogApplyTraceSunVis(vec3 origin, vec3 dir, float maxDist)
-{
-    if(maxDist <= 0.02)
-    {
-        return 1.0;
-    }
-    rayQueryEXT query;
-#if FOG_SCREEN_SHAFT_FAST_TRACE
-    rayQueryInitializeEXT(
-        query,
-        fogTlas,
-        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT,
-        FOG_WORLD_CULL_MASK,
-        origin,
-        0.02,
-        dir,
-        maxDist);
-    while(rayQueryProceedEXT(query)) {}
-    return (rayQueryGetIntersectionTypeEXT(query, true) !=
-        gl_RayQueryCommittedIntersectionNoneEXT) ? 0.0 : 1.0;
-#else
-    rayQueryInitializeEXT(
-        query,
-        fogTlas,
-        gl_RayFlagsTerminateOnFirstHitEXT,
-        FOG_WORLD_CULL_MASK,
-        origin,
-        0.02,
-        dir,
-        maxDist);
-
-    int guard = 0;
-    while(rayQueryProceedEXT(query) && ++guard < 16)
-    {
-        if(rayQueryGetIntersectionTypeEXT(query, false) ==
-           gl_RayQueryCandidateIntersectionTriangleEXT)
-        {
-            const uint sbtOffset =
-                rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(query, false);
-            if(sbtOffset != 2u && sbtOffset != 3u)
-            {
-                rayQueryConfirmIntersectionEXT(query);
-            }
-        }
-    }
-    if(guard >= 16)
-    {
-        return 0.0;
-    }
-    return (rayQueryGetIntersectionTypeEXT(query, true) !=
-        gl_RayQueryCommittedIntersectionNoneEXT) ? 0.0 : 1.0;
 #endif
-}
-
-float fogApplySampleCloudShaftVis(vec3 worldPos, vec3 cameraPos, vec3 lightDir)
-{
-    if(cam.cloudParams1.w < 0.5 || lightDir.y <= -0.02)
-    {
-        return 1.0;
-    }
-    const float cloudBottom = max(cam.cloudParams0.x, 1.0);
-    const float camSlant = min(max(cloudBottom - cameraPos.y, 0.0) / max(lightDir.y, 0.12), 4096.0);
-    const vec2 shadowOriginXZ = cameraPos.xz + lightDir.xz * camSlant;
-    const float slant = min(max(cloudBottom - worldPos.y, 0.0) / max(lightDir.y, 0.12), 4096.0);
-    const vec2 cloudHitXZ = worldPos.xz + lightDir.xz * slant;
-    const vec2 relXZ = (cloudHitXZ - shadowOriginXZ) / 512.0;
-    const float edgeDist = max(abs(relXZ.x), abs(relXZ.y));
-    if(edgeDist >= 1.0)
-    {
-        return 1.0;
-    }
-    const float rawTrans = clamp(textureLod(cloudShadowMap, relXZ * 0.5 + 0.5, 0.0).r, 0.0, 1.0);
-    const float edgeFade = smoothstep(0.82, 1.0, edgeDist);
-    const float lowSunRelax = smoothstep(0.02, 0.28, lightDir.y);
-    const float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
-    const bool isDynamicShaft = (cam.skyModelParams.x > 0.5) && (cam.cloudMsParams2.y > 0.01);
-    float sunTrans = 1.0;
-    if(cam.cloudParams4.y >= 0.5 || isDynamicShaft)
-    {
-        const float gapStrength = isDynamicShaft
-            ? clamp(cam.cloudMsParams2.y * 1.45, 0.25, 3.2)
-            : clamp(cam.cloudParams4.z, 0.0, 4.0);
-        const float effGapPow = mix(min(gapStrength, 1.35), gapStrength, lowSunRelax);
-        const float gapWidth = isDynamicShaft ? 0.65 : clamp(cam.cloudParams4.w, 0.0, 1.0);
-        float shaped = pow(rawTrans, max(effGapPow, 0.05));
-        shaped = smoothstep(clamp(0.45 * (1.0 - gapWidth), 0.0, 0.45) * lowSunRelax, 1.0, shaped);
-        sunTrans = mix(shaped, 1.0, edgeFade);
-    }
-    else
-    {
-        const float cloudFogCoupling = clamp(cam.cloudProfileParams.w, 0.0, 2.0);
-        if(cloudFogCoupling > 0.001)
-        {
-            sunTrans = mix(1.0, rawTrans, clamp(cloudFogCoupling * 0.65, 0.0, 1.0));
-            sunTrans = mix(sunTrans, 1.0, edgeFade);
-        }
-    }
-    return max(sunTrans, mix(0.42, 0.0, lowSunRelax) * (1.0 - rain * 0.70));
-}
-
-// Fade both lobes to zero before skipping rear rays. At low sun the
-// golden-hour gain should emphasize forward beams, not tint the entire
-// visible side of the fog. Keep the daytime and lunar profiles intact.
-vec2 screenShaftPhases(float mu, float elevation, float day)
-{
-    float lowSun = day * (1.0 - smoothstep(0.0, 0.25, elevation));
-    float g = clamp(cam.cloudParams8.x, 0.72, 0.88);
-    float forward = fogPhaseShaft(mu, g);
-#if FOG_SCREEN_SHAFT_FAST_TRACE
-    float rearFade = smoothstep(-0.45, -0.15, mu);
-#else
-    float rearFade = 1.0;
-#endif
-    float lateral = max(0.0, 1.0 - mu * mu);
-    float side = day * 0.12 * lateral * lateral;
-    float wideFade = smoothstep(-0.45, 0.75, mu);
-    float sideGain = mix(0.25, 1.0, smoothstep(0.25, 0.75, mu));
-    return vec2(forward * mix(rearFade, wideFade, lowSun),
-                side * mix(smoothstep(-0.45, 0.0, mu), sideGain * wideFade, lowSun));
-}
-
-// Favor nearby beams over a long, uniformly lit outdoor sightline.
-float shaftSideEnvelope(float distanceToEye)
-{
-    return 1.0 - smoothstep(12.0, 44.0, distanceToEye);
-}
-
-vec3 evaluateCrispScreenGodRays(
-    ivec2 pixel,
-    vec2 uv,
-    float sceneDistance,
-    float maxDistance,
-    float startDistance,
-    float fogTotalTrans)
-{
-#if FOG_SCREEN_SHAFT_PERF_OPT
-    if(s_shaftActive == 0u)
-    {
-        return vec3(0.0);
-    }
-    const vec3 lightDir = s_shaftLightDir;
-    const vec3 worldDir = fogWorldRayDirection(uv, cam.projInverse, cam.viewInverse);
-    const float cosTheta = dot(worldDir, lightDir);
-#if FOG_SCREEN_SHAFT_FAST_TRACE
-    if(cosTheta <= -0.45)
-    {
-        return vec3(0.0);
-    }
-#endif
-    const vec2 phases = screenShaftPhases(cosTheta, lightDir.y, s_shaftDay);
-    const float shaftPhase = phases.x;
-    const float sidePhase = phases.y;
-
-    const float shaftMaxRange = min(maxDistance, 112.0);
-    const float shaftStart = max(min(startDistance, 2.0), 1.5);
-    const float shaftEnd = min(sceneDistance, shaftMaxRange);
-    const float shaftSpan = shaftEnd - shaftStart;
-    if(shaftSpan <= 0.35)
-    {
-        return vec3(0.0);
-    }
-
-    const vec3 cameraPos = cam.viewInverse[3].xyz;
-    const float bandTop = s_shaftBandTop;
-    const int shaftSteps = (shaftSpan < 6.0) ? 2 : ((shaftSpan < 24.0 || cosTheta < 0.0) ? 4 : 6);
-    const float EXP_K = 2.6;
-    const float INV_EXP_DEN = 1.0 / (exp(EXP_K) - 1.0);
-    const float jitter = fogInterleavedGradientNoise(vec2(pixel), cam.frameCount);
-    const float spanInv = 1.0 / max(shaftSpan, 1.0);
-    const float invSteps = 1.0 / float(shaftSteps);
-
-    float shaftIntegral = 0.0;
-    float prevD = shaftStart;
-    for(int i = 0; i < shaftSteps; ++i)
-    {
-        const float u1 = float(i + 1) * invSteps;
-        const float nextD = mix(shaftStart, shaftEnd, (exp(EXP_K * u1) - 1.0) * INV_EXP_DEN);
-        const float ds = nextD - prevD;
-        const float dMid = prevD + ds * jitter;
-        prevD = nextD;
-
-        const float distEnv = smoothstep(2.0, 10.0, dMid) *
-            (1.0 - smoothstep(shaftMaxRange * 0.78, shaftMaxRange, dMid));
-        if(distEnv <= 1.0e-4)
-        {
-            continue;
-        }
-        const vec3 pos = cameraPos + worldDir * dMid;
-        const float aboveBand = max(pos.y - bandTop, 0.0);
-        const float heightFade = exp(-aboveBand / 64.0);
-        if(distEnv * heightFade <= 1.0e-4)
-        {
-            continue;
-        }
-        const float cloudVis = fogApplySampleCloudShaftVis(pos, cameraPos, lightDir);
-        if(cloudVis <= 1.0e-3)
-        {
-            continue;
-        }
-
-        const float sunRayMax = clamp(
-            pos.y < 280.0 ? (280.0 - max(pos.y, -64.0)) / max(lightDir.y, 0.14) : 128.0,
-            80.0,
-#if FOG_SCREEN_SHAFT_FAST_TRACE
-            192.0);
-#else
-            256.0);
-#endif
-        const float vis = fogApplyTraceSunVis(pos, lightDir, sunRayMax);
-        if(vis > 0.5)
-        {
-            const float fracT = clamp((dMid - shaftStart) * spanInv, 0.0, 1.0);
-            const float rayTrans = mix(1.0, fogTotalTrans, fracT);
-            const float litSegment = cloudVis * heightFade * distEnv * rayTrans * ds;
-            shaftIntegral += litSegment * (shaftPhase + sidePhase * shaftSideEnvelope(dMid));
-        }
-    }
-
-    if(shaftIntegral <= 0.0)
-    {
-        return vec3(0.0);
-    }
-
-    return s_shaftFinalTint * shaftIntegral;
-#else
-    const bool godRayOn = (cam.godRayParams0.x >= 0.5) && (cam.godRayParams0.w > 0.001);
-    if(!godRayOn)
-    {
-        return vec3(0.0);
-    }
-
-    const vec3 sunDir0 = sunDirection();
-    const float sunElevation = sunDir0.y;
-    const vec3 moonDir0 = moonEclipticDirectionAt(
-        moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
-    const float sunDirectAmt = skyDirectSunAmount(sunElevation);
-    const float moonDirectAmt = skyDirectMoonAmount(sunElevation);
-    const bool isSun = skyDirectIsSun(sunElevation);
-    const vec3 lightDir = normalize(isSun ? sunDir0 : moonDir0);
-    const float sunHorizonRamp = isSun
-        ? smoothstep(-0.02, 0.03, lightDir.y)
-        : smoothstep(0.0, 0.03, lightDir.y);
-    if(sunHorizonRamp <= 0.001)
-    {
-        return vec3(0.0);
-    }
-
-    const float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
-    const float godRayIntensity = clamp(cam.godRayParams0.w, 0.0, 4.0);
-    const float godRayGain = godRayIntensity * (1.0 - rain * 0.78);
-    if(godRayGain <= 0.001)
-    {
-        return vec3(0.0);
-    }
-
-    const vec3 worldDir = fogWorldRayDirection(uv, cam.projInverse, cam.viewInverse);
-    const float cosTheta = dot(worldDir, lightDir);
-#if FOG_SCREEN_SHAFT_FAST_TRACE
-    if(cosTheta <= -0.45)
-    {
-        return vec3(0.0);
-    }
-#endif
-    const vec2 phases = screenShaftPhases(cosTheta, lightDir.y, isSun ? 1.0 : 0.0);
-    const float shaftPhase = phases.x;
-    const float sidePhase = phases.y;
-
-    const float shaftMaxRange = min(maxDistance, 112.0);
-    const float shaftStart = max(min(startDistance, 2.0), 1.5);
-    const float shaftEnd = min(sceneDistance, shaftMaxRange);
-    if(shaftEnd <= shaftStart + 0.35)
-    {
-        return vec3(0.0);
-    }
-
-    SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
-    const float moonElev01 = clamp(moonDir0.y / SOLAR_LATITUDE_COS, 0.0, 1.0);
-    const float moonPhaseDim = skyModelMoonPhaseDim(cam.sssParams.z, 0.35);
-    const float directEnergy = isSun
-        ? ((atmo.sunIrradianceTOA / SKY_HIL_PI) * sunDirectAmt * mix(1.0, 0.22, rain))
-        : ((atmo.moonIrradianceTOA / SKY_HIL_PI) * moonElev01 * moonDirectAmt * moonPhaseDim);
-    if(directEnergy <= 1.0e-5)
-    {
-        return vec3(0.0);
-    }
-
-    const vec3 cameraPos = cam.viewInverse[3].xyz;
-    const float rCamKm = SKY_HIL_BOTTOM_KM + max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
-    const float goldenWeight = isSun ? (1.0 - smoothstep(0.0, 0.25, max(sunElevation, 0.0))) : 0.0;
-    const float eveningW = twilightEveningWeight();
-    const vec3 sunTHigh = skyHilTransmittanceToSun(skyTransmittanceLut, rCamKm, sunDir0.y);
-    const vec3 sunTLow  = skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + 2.2, sunDir0.y);
-    const vec3 sunT = mix(sunTHigh, sunTLow, goldenWeight * 0.30);
-    const vec3 rawDirectCol = isSun
-        ? sunT
-        : (skyHilTransmittanceToSun(skyTransmittanceLut, rCamKm, moonDir0.y) * skyModelMoonColor(-moonDir0.y));
-    const float dirLuma = dot(rawDirectCol, vec3(0.2126, 0.7152, 0.0722));
-    const vec3 fogDirectColor = isSun
-        ? mix(rawDirectCol, vec3(dirLuma) * vec3(1.12, 1.01, 0.86), goldenWeight * (1.0 - eveningW) * 0.38)
-        : rawDirectCol;
-
-    const float rawBaseDensity = max(cam.cloudParams7.y, 0.0);
-    const float effectiveDensity = rawBaseDensity / (1.0 + rawBaseDensity * 0.04);
-    const float dawnBoostSetting = clamp(cam.fogMoodParams.y, 1.0, 3.0);
-    const float twilightBand = smoothstep(-0.06, 0.04, sunElevation) * (1.0 - smoothstep(0.18, 0.40, sunElevation));
-    const float dawnFactor = mix(1.0, dawnBoostSetting,
-        clamp(max(skySunGoldenHourWeight(sunElevation), twilightBand * mix(0.85, 1.0, 1.0 - eveningW)), 0.0, 1.0));
-    const float bandTop = max(cam.cloudParams7.z, cam.cloudParams7.w);
-    const float baseCarrier = godRayIntensity * 0.00088 *
-        clamp(effectiveDensity, 0.35, 2.2) *
-        mix(1.0, min(dawnFactor, 2.2), 0.75) *
-        (1.0 - rain * 0.72) * 0.97;
-
-#if FOG_SCREEN_SHAFT_FAST_TRACE
-    const int SHAFT_STEPS = 8;
-#else
-    const int SHAFT_STEPS = 12;
-#endif
-    const float EXP_K = 2.6;
-    const float INV_EXP_DEN = 1.0 / (exp(EXP_K) - 1.0);
-    const float jitter = fogInterleavedGradientNoise(vec2(pixel), cam.frameCount);
-    const float spanInv = 1.0 / max(shaftEnd - shaftStart, 1.0);
-
-    float shaftIntegral = 0.0;
-    float prevD = shaftStart;
-    for(int i = 0; i < SHAFT_STEPS; ++i)
-    {
-        const float u1 = float(i + 1) / float(SHAFT_STEPS);
-        const float nextD = mix(shaftStart, shaftEnd, (exp(EXP_K * u1) - 1.0) * INV_EXP_DEN);
-        const float ds = nextD - prevD;
-        const float dMid = prevD + ds * jitter;
-        prevD = nextD;
-
-        const vec3 pos = cameraPos + worldDir * dMid;
-        const float sunRayMax = clamp(
-            pos.y < 280.0 ? (280.0 - max(pos.y, -64.0)) / max(lightDir.y, 0.14) : 128.0,
-            80.0,
-#if FOG_SCREEN_SHAFT_FAST_TRACE
-            192.0);
-#else
-            256.0);
-#endif
-        const float vis = fogApplyTraceSunVis(pos, lightDir, sunRayMax);
-        if(vis > 0.5)
-        {
-            const float cloudVis = fogApplySampleCloudShaftVis(pos, cameraPos, lightDir);
-            const float aboveBand = max(pos.y - bandTop, 0.0);
-            const float heightFade = exp(-aboveBand / 64.0);
-            const float distEnv = smoothstep(2.0, 10.0, dMid) *
-                (1.0 - smoothstep(shaftMaxRange * 0.78, shaftMaxRange, dMid));
-            const float fracT = clamp((dMid - shaftStart) * spanInv, 0.0, 1.0);
-            const float rayTrans = mix(1.0, fogTotalTrans, fracT);
-            const float litSegment = cloudVis * heightFade * distEnv * rayTrans * ds;
-            shaftIntegral += litSegment * (shaftPhase + sidePhase * shaftSideEnvelope(dMid));
-        }
-    }
-
-    if(shaftIntegral <= 0.0)
-    {
-        return vec3(0.0);
-    }
-
-    const bool isDynamicFog = (cam.skyModelParams.x > 0.5);
-    const float dynamicCrep = isDynamicFog ? clamp(cam.cloudMsParams2.y, 0.0, 2.0) : 0.0;
-    const float effGodRay = godRayGain * (isDynamicFog ? mix(0.65, 1.85, clamp(dynamicCrep * 0.6, 0.0, 1.0)) : 1.0);
-    const float goldenShaftBoost = mix(1.0, mix(1.45, 1.85, eveningW), goldenWeight * (1.0 - rain * 0.75));
-    const vec3 dynamicFogDirTint = isDynamicFog
-        ? mix(mix(vec3(0.98, 1.02, 1.06), vec3(1.08, 0.96, 0.84), eveningW), vec3(1.0), smoothstep(0.05, 0.42, max(sunElevation, 0.0)))
-        : vec3(1.0);
-    vec3 fogTint = cam.fogOpticsParams.yzw;
-    fogTint = (dot(fogTint, fogTint) < 0.01) ? vec3(1.0) : clamp(fogTint, vec3(0.5), vec3(1.5));
-
-    const float carrierGain = effGodRay * mix(2.65, 3.85, goldenWeight);
-    return fogDirectColor * dynamicFogDirTint * fogTint *
-        (directEnergy * sunHorizonRamp * goldenShaftBoost * carrierGain * baseCarrier * shaftIntegral);
-#endif
-}
-#endif
+// 2026-12-25 (§141): 将全屏一致的远景 LOD 雾常量与 LUT 采样提升到工作组 shared（零额外屏障），
+// 并用 s_farLodMinDist 在 cloudAtlas 采样前直接跳过全部近场像素（100% 逐位无损）。
+shared float s_farLodMinDist;
+shared vec3  s_farSunDir;
+shared vec3  s_farLightDir;
+shared vec3  s_farSunSideSky;
+shared vec3  s_farAntiSunSky;
+shared vec3  s_farBalancedDirectCol;
+shared float s_farDirectEnergy;
+shared vec3  s_farNightFloor;
+shared vec3  s_farRainMistFloor;
+shared vec3  s_farFogTint;
+shared float s_farAmbientScale;
+shared float s_farGoldenBoost;
+shared float s_farGoldenWeight;
+shared float s_farEveningW;
+shared vec2  s_farDriftOffset;
+shared float s_farWTile;
+shared vec2  s_farWindDir;
+shared float s_farWindSpd;
+shared float s_farTimeSec;
 
 void main()
 {
-#if FOG_CRISP_SCREEN_SHAFTS && FOG_SCREEN_SHAFT_PERF_OPT
+#if FOG_SHARED_FAR_PARAMS
     if(gl_LocalInvocationIndex == 0u)
     {
-        s_shaftActive = 0u;
         const bool fogOn0 = cam.cloudParams7.x >= 0.5 && cam.waterSimState.w == 0u;
-        const bool godRayOn0 = fogOn0 && (cam.godRayParams0.x >= 0.5) && (cam.godRayParams0.w > 0.001) &&
-            (abs(cam.weatherParams.z - 1.0) < 0.25);
-        if(godRayOn0)
+        const float farMaxDist0 = max(pc.params.y > 1.0 ? pc.params.y : cam.cloudParams8.w, 16.0);
+        const float farStartDist0 = clamp(cam.cloudParams9.x, 0.0, farMaxDist0);
+        const float farLodStart0 = (pc.params.w > 1.0) ? pc.params.w : max(farMaxDist0 * 0.85, 112.0);
+        const float farRain0 = clamp(cam.weatherParams.x, 0.0, 1.0);
+        const float clearFarStart0 = max(farStartDist0, farLodStart0);
+        const float rainFarStart0 = min(clearFarStart0, 88.0);
+        const float effFarStart0 = max(farStartDist0, mix(clearFarStart0, rainFarStart0, farRain0 * 0.72));
+        s_farLodMinDist = effFarStart0 * 0.85;
+        if(fogOn0 && abs(cam.weatherParams.z - 1.0) < 0.25)
         {
-            const vec3 sunDir0 = sunDirection();
-            const float sunElevation = sunDir0.y;
-            const vec3 moonDir0 = moonEclipticDirectionAt(
+            const vec3 fSunDir = sunDirection();
+            const float fSunElev = fSunDir.y;
+            initLodCloudGap(fSunDir,pc.params2.y>0.5);
+            const vec3 fMoonDir = moonEclipticDirectionAt(
                 moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
-            const float sunDirectAmt = skyDirectSunAmount(sunElevation);
-            const float moonDirectAmt = skyDirectMoonAmount(sunElevation);
-            const bool isSun = skyDirectIsSun(sunElevation);
-            const vec3 lightDir = normalize(isSun ? sunDir0 : moonDir0);
-            const float sunHorizonRamp = isSun
-                ? smoothstep(-0.02, 0.03, lightDir.y)
-                : smoothstep(0.0, 0.03, lightDir.y);
-            const float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
-            const float godRayIntensity = clamp(cam.godRayParams0.w, 0.0, 4.0);
-            const float godRayGain = godRayIntensity * (1.0 - rain * 0.78);
-            SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
-            const float moonElev01 = clamp(moonDir0.y / SOLAR_LATITUDE_COS, 0.0, 1.0);
-            const float moonPhaseDim = skyModelMoonPhaseDim(cam.sssParams.z, 0.35);
-            const float directEnergy = isSun
-                ? ((atmo.sunIrradianceTOA / SKY_HIL_PI) * sunDirectAmt * mix(1.0, 0.22, rain))
-                : ((atmo.moonIrradianceTOA / SKY_HIL_PI) * moonElev01 * moonDirectAmt * moonPhaseDim);
-            if(sunHorizonRamp > 0.001 && godRayGain > 0.001 && directEnergy > 1.0e-5)
+            const bool fIsSun = skyDirectIsSun(fSunElev);
+            const vec3 fLightDir = normalize(fIsSun ? fSunDir : fMoonDir);
+            const float fGoldenW = fIsSun ? (1.0 - smoothstep(0.0, 0.25, max(fSunElev, 0.0))) : 0.0;
+            const float fEveningW = twilightEveningWeight();
+            const float fRCamKm = SKY_HIL_BOTTOM_KM + max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
+            const vec3 fSunTHigh = skyHilTransmittanceToSun(skyTransmittanceLut, fRCamKm, fSunDir.y);
+            const vec3 fSunTLow = skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + 2.2, fSunDir.y);
+            const vec3 fSunT = mix(fSunTHigh, fSunTLow, fGoldenW * 0.30);
+            const float fSunAmt = fogDirectSunAmount(fSunElev);
+            const float fMoonDirectAmt = skyDirectMoonAmount(fSunElev);
+            const float fMoonElev01 = clamp(fMoonDir.y / SOLAR_LATITUDE_COS, 0.0, 1.0);
+            const float fMoonPhaseDim = skyModelMoonPhaseDim(cam.sssParams.z, 0.35);
+            SkyAtmoParams fAtmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+            const float fDirectEnergy = fIsSun
+                ? ((fAtmo.sunIrradianceTOA / SKY_HIL_PI) * fSunAmt * mix(1.0, 0.20, farRain0))
+                : ((fAtmo.moonIrradianceTOA / SKY_HIL_PI) * fMoonElev01 * fMoonDirectAmt * fMoonPhaseDim);
+            const vec3 fRawDirectCol = fIsSun
+                ? fSunT
+                : (skyHilTransmittanceToSun(skyTransmittanceLut, fRCamKm, fMoonDir.y) * skyModelMoonColor(-fMoonDir.y));
+            const float fRawDirLuma = dot(fRawDirectCol, vec3(0.2126, 0.7152, 0.0722));
+#if FOG_SUNSET_NATURAL_OPT
+            const vec3 fMieGoldenRef = mix(vec3(1.10, 1.01, 0.88), vec3(1.18, 0.96, 0.74), fEveningW);
+            const vec3 fBalancedDirect = fIsSun
+                ? mix(fRawDirectCol, vec3(fRawDirLuma) * fMieGoldenRef, fGoldenW * mix(0.36, 0.46, fEveningW))
+                : fRawDirectCol;
+#else
+            const vec3 fBalancedDirect = fIsSun
+                ? mix(fRawDirectCol, vec3(fRawDirLuma) * vec3(1.12, 1.01, 0.86), fGoldenW * (1.0 - fEveningW) * 0.38)
+                : fRawDirectCol;
+#endif
+            const vec3 fSunHoriz = normalize(vec3(fSunDir.x, 0.14, fSunDir.z));
+            const vec3 fAntiHoriz = normalize(vec3(-fSunDir.x, 0.14, -fSunDir.z));
+            s_farSunSideSky = max(textureLod(skyScatteringLut, skyLutDirectionToUv(fSunHoriz), 0.0).rgb, vec3(0.0));
+            s_farAntiSunSky = max(textureLod(skyScatteringLut, skyLutDirectionToUv(fAntiHoriz), 0.0).rgb, vec3(0.0));
+            s_farSunDir = fSunDir;
+            s_farLightDir = fLightDir;
+            s_farBalancedDirectCol = fBalancedDirect;
+            s_farDirectEnergy = fDirectEnergy;
+            const float fNightness = 1.0 - smoothstep(-0.14, 0.03, fSunElev);
+            s_farNightFloor = skyModelMoonColor(-0.35) * (0.022 * fNightness * fMoonPhaseDim);
+            const float fDayFactor = smoothstep(-0.12, 0.18, fSunElev);
+            s_farRainMistFloor = vec3(0.055, 0.068, 0.088) * (fDayFactor * farRain0);
+            vec3 fTint = cam.fogOpticsParams.yzw;
+            s_farFogTint = (dot(fTint, fTint) < 0.01) ? vec3(1.0) : clamp(fTint, vec3(0.5), vec3(1.5));
+            s_farAmbientScale = clamp(mix(0.82, 0.98, clamp(cam.cloudParams8.z * 0.50, 0.0, 1.0)), 0.5, 1.10);
+#if FOG_SUNSET_NATURAL_OPT
+            s_farGoldenBoost = mix(1.0, mix(1.10, 1.22, fEveningW), fGoldenW * (1.0 - farRain0 * 0.7));
+#else
+            s_farGoldenBoost = mix(1.0, mix(1.40, 1.75, fEveningW), fGoldenW * (1.0 - farRain0 * 0.7));
+#endif
+            s_farGoldenWeight = fGoldenW;
+            s_farEveningW = fEveningW;
+            s_farWindDir = windDirXZ();
+            s_farWindSpd = windStrength();
+            s_farTimeSec = max(uintBitsToFloat(cam.padding), 0.0);
+            s_farWTile = 40000.0 * mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
+            const float fDriftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
+            s_farDriftOffset = s_farWindDir * (12.0 * fDriftMul * s_farWindSpd * s_farTimeSec);
+            if(clamp(cam.fogExtrasParams.z, 0.0, 1.5) > 0.005)
             {
-                const float rCamKm = SKY_HIL_BOTTOM_KM + max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
-                const float goldenWeight = isSun ? (1.0 - smoothstep(0.0, 0.25, max(sunElevation, 0.0))) : 0.0;
-                const float eveningW = twilightEveningWeight();
-                const vec3 sunTHigh = skyHilTransmittanceToSun(skyTransmittanceLut, rCamKm, sunDir0.y);
-                const vec3 sunTLow  = skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + 2.2, sunDir0.y);
-                const vec3 sunT = mix(sunTHigh, sunTLow, goldenWeight * 0.30);
-                const vec3 rawDirectCol = isSun
-                    ? sunT
-                    : (skyHilTransmittanceToSun(skyTransmittanceLut, rCamKm, moonDir0.y) * skyModelMoonColor(-moonDir0.y));
-                const float dirLuma = dot(rawDirectCol, vec3(0.2126, 0.7152, 0.0722));
-                const vec3 fogDirectColor = isSun
-                    ? mix(rawDirectCol, vec3(dirLuma) * vec3(1.12, 1.01, 0.86), goldenWeight * (1.0 - eveningW) * 0.38)
-                    : rawDirectCol;
-                const float rawBaseDensity = max(cam.cloudParams7.y, 0.0);
-                const float effectiveDensity = rawBaseDensity / (1.0 + rawBaseDensity * 0.04);
-                const float dawnBoostSetting = clamp(cam.fogMoodParams.y, 1.0, 3.0);
-                const float twilightBand = smoothstep(-0.06, 0.04, sunElevation) * (1.0 - smoothstep(0.18, 0.40, sunElevation));
-                const float dawnFactor = mix(1.0, dawnBoostSetting,
-                    clamp(max(skySunGoldenHourWeight(sunElevation), twilightBand * mix(0.85, 1.0, 1.0 - eveningW)), 0.0, 1.0));
-                const float baseCarrier = godRayIntensity * 0.00088 *
-                    clamp(effectiveDensity, 0.35, 2.2) *
-                    mix(1.0, min(dawnFactor, 2.2), 0.75) *
-                    (1.0 - rain * 0.72) * 0.97;
-                const bool isDynamicFog = (cam.skyModelParams.x > 0.5);
-                const float dynamicCrep = isDynamicFog ? clamp(cam.cloudMsParams2.y, 0.0, 2.0) : 0.0;
-                const float effGodRay = godRayGain * (isDynamicFog ? mix(0.65, 1.85, clamp(dynamicCrep * 0.6, 0.0, 1.0)) : 1.0);
-                const float goldenShaftBoost = mix(1.0, mix(1.45, 1.85, eveningW), goldenWeight * (1.0 - rain * 0.75));
-                const vec3 dynamicFogDirTint = isDynamicFog
-                    ? mix(mix(vec3(0.98, 1.02, 1.06), vec3(1.08, 0.96, 0.84), eveningW), vec3(1.0), smoothstep(0.05, 0.42, max(sunElevation, 0.0)))
-                    : vec3(1.0);
-                vec3 fogTint = cam.fogOpticsParams.yzw;
-                fogTint = (dot(fogTint, fogTint) < 0.01) ? vec3(1.0) : clamp(fogTint, vec3(0.5), vec3(1.5));
-                const float carrierGain = effGodRay * mix(2.65, 3.85, goldenWeight);
-                s_shaftLightDir = lightDir;
-                s_shaftDay = isSun ? 1.0 : 0.0;
-                s_shaftBandTop = max(cam.cloudParams7.z, cam.cloudParams7.w);
-                s_shaftFinalTint = fogDirectColor * dynamicFogDirTint * fogTint *
-                    (directEnergy * sunHorizonRamp * goldenShaftBoost * carrierGain * baseCarrier);
-                s_shaftActive = 1u;
+                const vec4 u0 = vec4(0.0, 0.35, clamp(fLightDir.y, 0.0, 1.0), 0.0);
+                const vec4 u1 = vec4(clamp(cam.cloudParams8.x, 0.0, 0.92), 0.0, 1.0, 1.0);
+                const vec4 u2 = vec4(0.0);
+                const vec4 u3 = vec4(clamp(fSunElev, -0.8, 1.0), fEveningW, farRain0, 0.0);
+                s_farMlpBias0[0] = FOG_L0_PREBIAS_VEC4(0, u0, u1, u2, u3);
+                s_farMlpBias0[1] = FOG_L0_PREBIAS_VEC4(1, u0, u1, u2, u3);
+                s_farMlpBias0[2] = FOG_L0_PREBIAS_VEC4(2, u0, u1, u2, u3);
+                s_farMlpBias0[3] = FOG_L0_PREBIAS_VEC4(3, u0, u1, u2, u3);
+                s_farMlpBias0[4] = FOG_L0_PREBIAS_VEC4(4, u0, u1, u2, u3);
+                s_farMlpBias0[5] = FOG_L0_PREBIAS_VEC4(5, u0, u1, u2, u3);
+                s_farMlpBias0[6] = FOG_L0_PREBIAS_VEC4(6, u0, u1, u2, u3);
+                s_farMlpBias0[7] = FOG_L0_PREBIAS_VEC4(7, u0, u1, u2, u3);
             }
+#if FOG_APPLY_S150_OPT
+            const float fRawBaseDens = max(cam.cloudParams7.y, 0.0);
+            s_farEffectiveDensity = fRawBaseDens / (1.0 + fRawBaseDens * 0.04);
+            s_farBandBottom = min(cam.cloudParams7.z, cam.cloudParams7.w);
+            s_farBandTop = max(cam.cloudParams7.z, cam.cloudParams7.w);
+            s_farRain = farRain0;
+            s_farRainBoost = max(cam.cloudParams9.z, 0.0);
+            s_farDawnBoost = clamp(cam.fogMoodParams.y, 1.0, 3.0);
+            s_farShapeStrength = clamp(cam.fogMoodParams.x, 0.0, 2.0);
+            s_farCurlStrength = clamp(cam.fogOpticsParams.x, 0.0, 2.0);
+            const float fCfc = (cam.cloudParams1.w >= 0.5) ? clamp(cam.cloudProfileParams.w, 0.0, 2.0) : 0.0;
+            s_farCloudCoupling = fCfc;
+            const float fNnStr = clamp(cam.fogExtrasParams.z, 0.0, 1.5);
+            const float fNnBlend = clamp(fNnStr, 0.0, 1.0);
+            s_farNnBlend = (fNnStr > 0.005) ? fNnBlend : 0.0;
+            s_farNnTintW = fNnBlend * mix(0.32, 0.55, fEveningW);
+            s_farMieG = clamp(cam.cloudParams8.x * 0.72, 0.25, 0.65);
+#if FOG_SUNSET_VALLEY_DEPTH_OPT
+            const float fSunGlowSunsetRestrain = mix(1.0, 0.62, fGoldenW * (1.0 - farRain0 * 0.7));
+            s_farSunGlowMul = 0.34 * clamp(cam.cloudParams8.y, 0.4, 2.0) * s_farGoldenBoost * fSunGlowSunsetRestrain;
+#else
+            s_farSunGlowMul = 0.34 * clamp(cam.cloudParams8.y, 0.4, 2.0) * s_farGoldenBoost;
+#endif
+            s_farClumpPhaseG = clamp(cam.cloudParams8.x, 0.0, 0.85);
+            s_farClumpDirectMul = 0.55 * max(cam.cloudParams8.y, 0.5) * s_farGoldenBoost;
+            s_farClumpCoupling = clamp(fCfc, 0.0, 1.0) * 0.60;
+
+            s_rainMistBank = -1;
+            if(cam.surfacePrecipitation.x > 0.001 && farStartDist0 < 56.0)
+            {
+                const int rLayers0 = max(int(pc.params.x + 0.5), 2);
+                const int rBank0 = int(imageLoad(fogDensityMeta, ivec3(0, 0, rLayers0 - 1)).a) - 2;
+                if(rBank0 >= 0 && rBank0 < 2)
+                {
+                    s_rainMistBank = rBank0;
+                    s_rainMistSeconds = s_farTimeSec;
+                    s_rainMistWind = s_farWindDir * (s_farWindSpd * 0.42);
+                    const float rPrecip = clamp(cam.surfacePrecipitation.x, 0.0, 1.0);
+                    const float rBoost = clamp(1.0 + 0.45 * (cam.cloudParams9.z - 1.0), 1.0, 1.5);
+                    s_rainMistCoeff = 1.10 * rPrecip * rPrecip * rBoost;
+                    const vec3 rSky = textureLod(skyScatteringLut, skyLutDirectionToUv(vec3(0.0, 1.0, 0.0)), 0.0).rgb;
+                    vec3 rAmb = max(rSky, mix(vec3(0.008, 0.011, 0.018), vec3(0.065, 0.078, 0.098), fDayFactor));
+                    const float rStr = max(cam.cloudParams8.z, 0.0);
+                    s_rainMistAmbient = rAmb * (rStr / (1.0 + max(rStr - 1.0, 0.0) * 0.45));
+                }
+            }
+#endif
         }
+#if FOG_APPLY_S150_OPT
+        else
+        {
+            s_rainMistBank = -1;
+        }
+#endif
     }
     barrier();
 #endif
@@ -574,14 +306,29 @@ void main()
         rawDepth = texelFetch(sceneDepth, depthCoord, 0).r;
     }
 
-    const float sceneDistance = fogSceneDistanceForDepth(uv, rawDepth, cam.projInverse);
+#if FOG_APPLY_S150_OPT
+    vec2 ndc = uv * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    const vec4 pXY = cam.projInverse * vec4(ndc, 0.0, 1.0);
+    float sceneDistance = FOG_NO_GEOMETRY_DISTANCE;
+    if(rawDepth > 1.0e-5)
+    {
+        const vec4 vPosD = pXY + cam.projInverse[2] * rawDepth;
+        if(abs(vPosD.w) > 1.0e-6)
+        {
+            sceneDistance = length(vPosD.xyz / vPosD.w);
+        }
+    }
+#else
+    float sceneDistance = fogSceneDistanceForDepth(uv, rawDepth, cam.projInverse);
+#endif
+    // Reversed Z saturates for distant LOD. Use the actual hit length.
+    if(rawDepth == 2.0e-5 && depthSize == size) {
+        float lodT = cloudLodDistance(pixel,rawDepth);
+        if(lodT < 1.0e29) sceneDistance = lodT;
+    }
     const float evalDistance = min(sceneDistance, maxDistance);
-    const bool crispGodRayActive =
-        (FOG_CRISP_SCREEN_SHAFTS != 0) &&
-        (cam.godRayParams0.x >= 0.5) &&
-        (cam.godRayParams0.w > 0.001) &&
-        (abs(cam.weatherParams.z - 1.0) < 0.25);
-    if(!crispGodRayActive && evalDistance <= startDistance + 1.0e-3)
+    if(evalDistance <= startDistance + 1.0e-3)
     {
         return;
     }
@@ -611,7 +358,145 @@ void main()
         const ivec2 baseXy = ivec2(floor(fCoord));
         const vec2 fracXy = clamp(fCoord - vec2(baseXy), 0.0, 1.0);
         const vec2 invFogXy = 1.0 / vec2(max(fogSize.xy, ivec2(1)));
+        const ivec2 fogMaxXy = max(fogSize.xy - ivec2(1), ivec2(0));
 
+#if FOG_APPLY_S150_OPT
+        const ivec2 c00 = clamp(baseXy, ivec2(0), fogMaxXy);
+        const ivec2 c10 = clamp(baseXy + ivec2(1, 0), ivec2(0), fogMaxXy);
+        const ivec2 c01 = clamp(baseXy + ivec2(0, 1), ivec2(0), fogMaxXy);
+        const ivec2 c11 = clamp(baseXy + ivec2(1, 1), ivec2(0), fogMaxXy);
+
+        const vec4 m00 = imageLoad(fogDensityMeta, ivec3(c00, metaZ));
+        const vec4 m10 = imageLoad(fogDensityMeta, ivec3(c10, metaZ));
+        const vec4 m01 = imageLoad(fogDensityMeta, ivec3(c01, metaZ));
+        const vec4 m11 = imageLoad(fogDensityMeta, ivec3(c11, metaZ));
+
+        const float dv00 = fogScreenTapDepthWeightEx(lookupDistance, isFroxelSolid, maxDistance,
+            (m00.a > 0.5) ? m00.r : 0.0, (m00.a > 0.5) ? m00.g : maxDistance, (m00.a > 0.5) ? m00.b : 1.0);
+        const float dv10 = fogScreenTapDepthWeightEx(lookupDistance, isFroxelSolid, maxDistance,
+            (m10.a > 0.5) ? m10.r : 0.0, (m10.a > 0.5) ? m10.g : maxDistance, (m10.a > 0.5) ? m10.b : 1.0);
+        const float dv01 = fogScreenTapDepthWeightEx(lookupDistance, isFroxelSolid, maxDistance,
+            (m01.a > 0.5) ? m01.r : 0.0, (m01.a > 0.5) ? m01.g : maxDistance, (m01.a > 0.5) ? m01.b : 1.0);
+        const float dv11 = fogScreenTapDepthWeightEx(lookupDistance, isFroxelSolid, maxDistance,
+            (m11.a > 0.5) ? m11.r : 0.0, (m11.a > 0.5) ? m11.g : maxDistance, (m11.a > 0.5) ? m11.b : 1.0);
+
+        // 100% lossless 1-tap hardware trilinear fast-path when all 2x2 depthValid weights match
+        if(dv00 > 1.0e-4 && abs(dv00 - dv10) <= 1.0e-5 && abs(dv00 - dv01) <= 1.0e-5 && abs(dv00 - dv11) <= 1.0e-5)
+        {
+            fog = textureLod(fogIntegrated, vec3(uv, w), 0.0);
+        }
+        else
+        {
+            const float b00 = (1.0 - fracXy.x) * (1.0 - fracXy.y);
+            const float b10 = fracXy.x * (1.0 - fracXy.y);
+            const float b01 = (1.0 - fracXy.x) * fracXy.y;
+            const float b11 = fracXy.x * fracXy.y;
+            const float w00 = b00 * dv00;
+            const float w10 = b10 * dv10;
+            const float w01 = b01 * dv01;
+            const float w11 = b11 * dv11;
+            float wSum = w00 + w10 + w01 + w11;
+
+            if(wSum > 1.0e-4)
+            {
+                vec4 fogSum = vec4(0.0);
+                if(w00 > 0.0) fogSum += textureLod(fogIntegrated, vec3((vec2(c00) + 0.5) * invFogXy, w), 0.0) * w00;
+                if(w10 > 0.0) fogSum += textureLod(fogIntegrated, vec3((vec2(c10) + 0.5) * invFogXy, w), 0.0) * w10;
+                if(w01 > 0.0) fogSum += textureLod(fogIntegrated, vec3((vec2(c01) + 0.5) * invFogXy, w), 0.0) * w01;
+                if(w11 > 0.0) fogSum += textureLod(fogIntegrated, vec3((vec2(c11) + 0.5) * invFogXy, w), 0.0) * w11;
+                fog = fogSum / wSum;
+            }
+            else
+            {
+                vec4 fogSum = vec4(0.0);
+                float bestFallbackScore = -1.0e20;
+                ivec2 bestCxy = c00;
+                bool bestSkySafe = false;
+
+                for(int k = 0; k < 4; ++k)
+                {
+                    const ivec2 cxy = (k == 0) ? c00 : ((k == 1) ? c10 : ((k == 2) ? c01 : c11));
+                    const vec4 meta = (k == 0) ? m00 : ((k == 1) ? m10 : ((k == 2) ? m01 : m11));
+                    const float bW  = (k == 0) ? b00 : ((k == 1) ? b10 : ((k == 2) ? b01 : b11));
+                    const float tileMinDist = (meta.a > 0.5) ? meta.r : 0.0;
+                    const float tileMaxDist = (meta.a > 0.5) ? meta.g : maxDistance;
+                    const float tileHasSky  = (meta.a > 0.5) ? meta.b : 1.0;
+                    if(isFroxelSolid)
+                    {
+                        const float farValid = smoothstep(lookupDistance * 0.78, lookupDistance * 0.97, tileMaxDist);
+                        const float score = farValid * 1000.0 - abs(tileMinDist - lookupDistance) + bW * 0.1;
+                        if(score > bestFallbackScore)
+                        {
+                            bestFallbackScore = score;
+                            bestCxy = cxy;
+                        }
+                    }
+                    else
+                    {
+                        const bool isSkySafe = (tileHasSky > 0.5) || (tileMaxDist >= maxDistance * 0.96);
+                        const float score = (isSkySafe ? 1000.0 : 0.0) + tileMaxDist + bW * 0.1;
+                        if(score > bestFallbackScore)
+                        {
+                            bestFallbackScore = score;
+                            bestCxy = cxy;
+                            bestSkySafe = isSkySafe;
+                        }
+                    }
+                }
+
+                // 3x3 ring fallback for thin silhouette edges (railings, leaves, fences)
+                const ivec2 centerXy = clamp(ivec2(round(fCoord)), ivec2(0), fogMaxXy);
+                for(int dy = -1; dy <= 1; ++dy)
+                {
+                    for(int dx = -1; dx <= 1; ++dx)
+                    {
+                        const ivec2 cxy = clamp(centerXy + ivec2(dx, dy), ivec2(0), fogMaxXy);
+                        if(cxy.x >= baseXy.x && cxy.x <= baseXy.x + 1 && cxy.y >= baseXy.y && cxy.y <= baseXy.y + 1)
+                        {
+                            continue;
+                        }
+                        const vec4 meta = imageLoad(fogDensityMeta, ivec3(cxy, metaZ));
+                        const float tileMinDist = (meta.a > 0.5) ? meta.r : 0.0;
+                        const float tileMaxDist = (meta.a > 0.5) ? meta.g : maxDistance;
+                        const float tileHasSky  = (meta.a > 0.5) ? meta.b : 1.0;
+                        const float depthValid = fogScreenTapDepthWeightEx(
+                            lookupDistance, isFroxelSolid, maxDistance,
+                            tileMinDist, tileMaxDist, tileHasSky);
+                        const float ringW = 1.0 / (1.0 + float(dx * dx + dy * dy));
+                        if(depthValid > 0.0)
+                        {
+                            const vec4 tapFog = textureLod(fogIntegrated, vec3((vec2(cxy) + 0.5) * invFogXy, w), 0.0);
+                            fogSum += tapFog * (ringW * depthValid);
+                            wSum += ringW * depthValid;
+                        }
+                        if(!isFroxelSolid)
+                        {
+                            const bool isSkySafe = (tileHasSky > 0.5) || (tileMaxDist >= maxDistance * 0.96);
+                            const float score = (isSkySafe ? 1000.0 : 0.0) + tileMaxDist;
+                            if(score > bestFallbackScore)
+                            {
+                                bestFallbackScore = score;
+                                bestCxy = cxy;
+                                bestSkySafe = isSkySafe;
+                            }
+                        }
+                    }
+                }
+                if(wSum > 1.0e-4)
+                {
+                    fog = fogSum / wSum;
+                }
+                else if(!isFroxelSolid && !bestSkySafe)
+                {
+                    fog = vec4(0.0, 0.0, 0.0, 1.0);
+                }
+                else
+                {
+                    fog = textureLod(fogIntegrated, vec3((vec2(bestCxy) + 0.5) * invFogXy, w), 0.0);
+                }
+            }
+        }
+#else
         vec4 fogSum = vec4(0.0);
         float wSum = 0.0;
         float bestFallbackScore = -1.0e20;
@@ -625,7 +510,7 @@ void main()
                 const ivec2 cxy = clamp(
                     baseXy + ivec2(ox, oy),
                     ivec2(0),
-                    max(fogSize.xy - ivec2(1), ivec2(0)));
+                    fogMaxXy);
                 const float bW =
                     (ox == 0 ? 1.0 - fracXy.x : fracXy.x) *
                     (oy == 0 ? 1.0 - fracXy.y : fracXy.y);
@@ -668,12 +553,12 @@ void main()
         // 3x3 ring fallback for thin silhouette edges (railings, leaves, fences)
         if(wSum <= 1.0e-4)
         {
-            const ivec2 centerXy = clamp(ivec2(round(fCoord)), ivec2(0), max(fogSize.xy - ivec2(1), ivec2(0)));
+            const ivec2 centerXy = clamp(ivec2(round(fCoord)), ivec2(0), fogMaxXy);
             for(int dy = -1; dy <= 1; ++dy)
             {
                 for(int dx = -1; dx <= 1; ++dx)
                 {
-                    const ivec2 cxy = clamp(centerXy + ivec2(dx, dy), ivec2(0), max(fogSize.xy - ivec2(1), ivec2(0)));
+                    const ivec2 cxy = clamp(centerXy + ivec2(dx, dy), ivec2(0), fogMaxXy);
                     if(cxy.x >= baseXy.x && cxy.x <= baseXy.x + 1 && cxy.y >= baseXy.y && cxy.y <= baseXy.y + 1)
                     {
                         continue;
@@ -709,6 +594,7 @@ void main()
             }
         }
         fog = (wSum > 1.0e-4) ? (fogSum / wSum) : bestFog;
+#endif
     }
 
     if(!all(equal(fog, fog)))
@@ -724,11 +610,39 @@ void main()
     const float farVisScale = max(pc.params.z > 1.0 ? pc.params.z : cam.cloudParams8.w, 96.0);
     const float lodStartDist = (pc.params.w > 1.0) ? pc.params.w : max(maxDistance * 0.85, 112.0);
     const bool isOverworld = abs(cam.weatherParams.z - 1.0) < 0.25;
-
-    if(isSolidGeometry && isOverworld)
+    const bool doFarLod = isSolidGeometry && isOverworld && (sceneDistance > s_farLodMinDist);
+#if FOG_SHARED_FAR_PARAMS && FOG_APPLY_S150_OPT
+    const bool doRainMist = (s_rainMistBank >= 0);
+    const bool needWorldDir = doFarLod || doRainMist;
+    vec3 sharedWorldDir = vec3(0.0, 1.0, 0.0);
+    if(needWorldDir)
     {
-        const vec3 worldDir = fogWorldRayDirection(uv, cam.projInverse, cam.viewInverse);
+        const vec4 vPos1 = pXY + cam.projInverse[2];
+        const vec3 vTgt1 = abs(vPos1.w) > 1.0e-6 ? (vPos1.xyz / vPos1.w) : vPos1.xyz;
+        sharedWorldDir = normalize((cam.viewInverse * vec4(normalize(vTgt1), 0.0)).xyz);
+    }
+#else
+    const bool needWorldDir = doFarLod;
+    const vec3 sharedWorldDir = needWorldDir
+        ? fogWorldRayDirection(uv, cam.projInverse, cam.viewInverse)
+        : vec3(0.0, 1.0, 0.0);
+#endif
+
+    if(doFarLod)
+    {
+        const vec3 worldDir = sharedWorldDir;
         const vec3 cameraPos = cam.viewInverse[3].xyz;
+#if FOG_SHARED_FAR_PARAMS && FOG_APPLY_S150_OPT
+        const float effectiveDensity = s_farEffectiveDensity;
+        const float bandBottom = s_farBandBottom;
+        const float bandTop = s_farBandTop;
+        const float rain = s_farRain;
+        const float rainBoost = s_farRainBoost;
+        const float dawnBoost = s_farDawnBoost;
+        const float shapeStrength = s_farShapeStrength;
+        const float curlStrength = s_farCurlStrength;
+        const float cloudFogCoupling = s_farCloudCoupling;
+#else
         const float rawBaseDensity = max(cam.cloudParams7.y, 0.0);
         const float effectiveDensity = rawBaseDensity / (1.0 + rawBaseDensity * 0.04);
         const float bandBottom = min(cam.cloudParams7.z, cam.cloudParams7.w);
@@ -738,17 +652,16 @@ void main()
         const float dawnBoost = clamp(cam.fogMoodParams.y, 1.0, 3.0);
         const float shapeStrength = clamp(cam.fogMoodParams.x, 0.0, 2.0);
         const float curlStrength = clamp(cam.fogOpticsParams.x, 0.0, 2.0);
-        const vec3 sunDir0 = sunDirection();
-        const float sunElev = sunDir0.y;
-        const vec2 wDir = windDirXZ();
-        const float wSpd = windStrength();
-        const float timeSec = max(uintBitsToFloat(cam.padding), 0.0);
-
         const float cloudFogCoupling = (cam.cloudParams1.w >= 0.5)
             ? clamp(cam.cloudProfileParams.w, 0.0, 2.0) : 0.0;
-        const float wTile = 40000.0 * mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
-        const float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
-        const vec2 driftOffset = wDir * (12.0 * driftMul * wSpd * timeSec);
+#endif
+        const vec3 sunDir0 = s_farSunDir;
+        const float sunElev = sunDir0.y;
+        const vec2 wDir = s_farWindDir;
+        const float wSpd = s_farWindSpd;
+        const float timeSec = s_farTimeSec;
+        const float wTile = s_farWTile;
+        const vec2 driftOffset = s_farDriftOffset;
 
         float farCloudCov = 0.0;
         if(cloudFogCoupling > 0.001)
@@ -762,22 +675,21 @@ void main()
         float farDistTau = 0.0;
         float farClumpTau = 0.0;
         float farClumpDist = sceneDistance;
+        vec2 valleySun;
         fogEvalFarLodMedium(
             cameraPos, worldDir, sceneDistance, startDistance, lodStartDist,
             farVisScale, effectiveDensity, bandBottom, bandTop,
             rain, rainBoost, dawnBoost, sunElev, shapeStrength, curlStrength,
             farCloudCov, cloudFogCoupling, wDir, wSpd, timeSec,
-            farDistTau, farClumpTau, farClumpDist);
+            farDistTau, farClumpTau, farClumpDist, valleySun);
 
         const float totalFarTau = farDistTau + farClumpTau;
         if(totalFarTau > 1.0e-5)
         {
             farT = exp(-clamp(totalFarTau, 0.0, 12.0));
 
-            const vec3 sunHorizDir = normalize(vec3(sunDir0.x, 0.14, sunDir0.z));
-            const vec3 antiSunHorizDir = normalize(vec3(-sunDir0.x, 0.14, -sunDir0.z));
-            const vec3 sunSideSky = max(textureLod(skyScatteringLut, skyLutDirectionToUv(sunHorizDir), 0.0).rgb, vec3(0.0));
-            const vec3 antiSunSky = max(textureLod(skyScatteringLut, skyLutDirectionToUv(antiSunHorizDir), 0.0).rgb, vec3(0.0));
+            const vec3 sunSideSky = s_farSunSideSky;
+            const vec3 antiSunSky = s_farAntiSunSky;
             const float sunSideCos = clamp(dot(worldDir, sunDir0), -1.0, 1.0);
             const float sunSideBias = pow(clamp(sunSideCos * 0.5 + 0.5, 0.0, 1.0), 1.35);
 
@@ -785,29 +697,59 @@ void main()
             vec3 farSkyColor = max(textureLod(skyScatteringLut, skyLutDirectionToUv(horizonDir), 0.0).rgb, vec3(0.0));
             farSkyColor = mix(farSkyColor, mix(antiSunSky, sunSideSky, sunSideBias), 0.38);
 
-            SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
-            float rCamKm = SKY_HIL_BOTTOM_KM + max(cam.playerPositionAndWater.y, 0.0) * 0.001 + 0.001;
-            const vec3 moonDir0 = moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
-            const bool isSun = skyDirectIsSun(sunElev);
-            const vec3 lightDir = normalize(isSun ? sunDir0 : moonDir0);
-            const float goldenWeight = isSun ? (1.0 - smoothstep(0.0, 0.25, max(sunElev, 0.0))) : 0.0;
-            const float eveningW = twilightEveningWeight();
-            const vec3 sunTHigh = skyHilTransmittanceToSun(skyTransmittanceLut, rCamKm, sunDir0.y);
-            const vec3 sunTLow  = skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + 2.2, sunDir0.y);
-            const vec3 sunT = mix(sunTHigh, sunTLow, goldenWeight * 0.30);
-            const float sunAmt = skyDirectSunAmount(sunElev);
-            const float moonDirectAmt = skyDirectMoonAmount(sunElev);
-            const float moonElev01 = clamp(moonDir0.y / SOLAR_LATITUDE_COS, 0.0, 1.0);
-            const float moonPhaseDim = skyModelMoonPhaseDim(cam.sssParams.z, 0.35);
+            const vec3 lightDir = s_farLightDir;
+            const float goldenWeight = s_farGoldenWeight;
+            const float eveningW = s_farEveningW;
+            const float cosThetaFar = dot(worldDir, lightDir);
 
-            vec4 lodFogMs = vec4(0.0, 0.0, 1.0, 0.0);
             vec3 lodSunTint = vec3(1.0);
             float lodAmbWarmCool = 0.0;
+#if FOG_SHARED_FAR_PARAMS && FOG_APPLY_S150_OPT
+            if(s_farNnBlend > 0.0)
+            {
+                const float v0x = 1.0 - exp(-totalFarTau * 0.25);
+                const float v0w = clamp(cosThetaFar * 0.5 + 0.5, 0.0, 1.0);
+                const float v1y = clamp(1.0 - farCloudCov * 0.65, 0.0, 1.0);
+                const vec4 v2 = vec4(
+                    1.0 - exp(-totalFarTau * 0.15),
+                    clamp(farClumpTau / max(totalFarTau, 1.0e-4), 0.0, 1.0),
+                    clamp(worldDir.y * 0.5 + 0.5, 0.0, 1.0),
+                    1.0 - exp(-totalFarTau * 0.12));
+                evalFogMLP8FarTintPrebiased(
+                    v0x, v0w, v1y, v2, sunSideCos,
+                    s_farMlpBias0[0], s_farMlpBias0[1], s_farMlpBias0[2], s_farMlpBias0[3],
+                    s_farMlpBias0[4], s_farMlpBias0[5], s_farMlpBias0[6], s_farMlpBias0[7],
+                    lodSunTint, lodAmbWarmCool);
+                if(!all(equal(lodSunTint, lodSunTint)) || !(lodAmbWarmCool == lodAmbWarmCool))
+                {
+                    lodSunTint = vec3(1.0);
+                    lodAmbWarmCool = 0.0;
+                }
+                lodSunTint = mix(vec3(1.0), clamp(lodSunTint, vec3(0.72), vec3(1.32)), s_farNnTintW);
+                lodAmbWarmCool *= s_farNnBlend;
+            }
+#else
             const float neuralMsStrength = clamp(cam.fogExtrasParams.z, 0.0, 1.5);
             if(neuralMsStrength > 0.005)
             {
                 const float nnBlend = clamp(neuralMsStrength, 0.0, 1.0);
-                const float cosTheta = dot(worldDir, lightDir);
+                const float cosTheta = cosThetaFar;
+#if FOG_SHARED_FAR_PARAMS
+                const float v0x = 1.0 - exp(-totalFarTau * 0.25);
+                const float v0w = clamp(cosTheta * 0.5 + 0.5, 0.0, 1.0);
+                const float v1y = clamp(1.0 - farCloudCov * 0.65, 0.0, 1.0);
+                const vec4 v2 = vec4(
+                    1.0 - exp(-totalFarTau * 0.15),
+                    clamp(farClumpTau / max(totalFarTau, 1.0e-4), 0.0, 1.0),
+                    clamp(worldDir.y * 0.5 + 0.5, 0.0, 1.0),
+                    1.0 - exp(-totalFarTau * 0.12));
+                evalFogMLP8FarTintPrebiased(
+                    v0x, v0w, v1y, v2, sunSideCos,
+                    s_farMlpBias0[0], s_farMlpBias0[1], s_farMlpBias0[2], s_farMlpBias0[3],
+                    s_farMlpBias0[4], s_farMlpBias0[5], s_farMlpBias0[6], s_farMlpBias0[7],
+                    lodSunTint, lodAmbWarmCool);
+#else
+                vec4 lodFogMs = vec4(0.0, 0.0, 1.0, 0.0);
                 const vec4 in0 = vec4(
                     1.0 - exp(-totalFarTau * 0.25),
                     0.35,
@@ -829,6 +771,7 @@ void main()
                     rain,
                     sunSideCos);
                 evalFogMLP8(in0, in1, in2, in3, lodFogMs, lodSunTint, lodAmbWarmCool);
+#endif
                 if(!all(equal(lodSunTint, lodSunTint)) || !(lodAmbWarmCool == lodAmbWarmCool))
                 {
                     lodSunTint = vec3(1.0);
@@ -837,7 +780,26 @@ void main()
                 lodSunTint = mix(vec3(1.0), clamp(lodSunTint, vec3(0.72), vec3(1.32)), nnBlend * mix(0.32, 0.55, eveningW));
                 lodAmbWarmCool *= nnBlend;
             }
+#endif
 
+#if FOG_SUNSET_NATURAL_OPT
+            const vec3 ambWarmTint = mix(vec3(1.04, 1.00, 0.95), vec3(1.06, 0.98, 0.90), eveningW);
+            const vec3 ambCoolTint = mix(vec3(0.88, 0.93, 1.08), vec3(0.82, 0.84, 1.12), eveningW);
+            const vec3 ambChroma = (lodAmbWarmCool >= 0.0)
+                ? mix(vec3(1.0), ambWarmTint, clamp(lodAmbWarmCool, 0.0, 1.0))
+                : mix(vec3(1.0), ambCoolTint, clamp(-lodAmbWarmCool, 0.0, 1.0));
+            farSkyColor *= ambChroma;
+
+            const float ambLuma = dot(farSkyColor, vec3(0.2126, 0.7152, 0.0722));
+            // Gentle Mie water-vapor desaturation on distant horizon haze during sunset
+            farSkyColor = mix(farSkyColor, vec3(ambLuma), goldenWeight * (1.0 - rain * 0.5) * 0.24);
+#if FOG_SUNSET_VALLEY_DEPTH_OPT
+            // Prevent unoccluded sun-side far-LOD haze from washing out midground valley/mountain depth
+            const float farValleyRestrain = goldenWeight * sunSideBias * (1.0 - rain * 0.65);
+            const float farLowValley = 1.0 - smoothstep(-0.02, 0.06, worldDir.y);
+            farSkyColor *= mix(vec3(1.0), mix(vec3(0.84, 0.87, 0.94), vec3(0.76, 0.82, 0.94), farLowValley), farValleyRestrain * 0.65);
+#endif
+#else
             const vec3 ambWarmTint = mix(vec3(1.06, 1.01, 0.94), vec3(1.16, 0.94, 0.78), eveningW);
             const vec3 ambCoolTint = mix(vec3(0.88, 0.93, 1.08), vec3(0.82, 0.84, 1.12), eveningW);
             const vec3 ambChroma = (lodAmbWarmCool >= 0.0)
@@ -846,34 +808,38 @@ void main()
             farSkyColor *= ambChroma;
 
             const float ambLuma = dot(farSkyColor, vec3(0.2126, 0.7152, 0.0722));
+#endif
             farSkyColor = mix(farSkyColor, vec3(ambLuma) * vec3(0.86, 0.90, 0.95), rain * 0.55);
             const float farOvercast = farCloudCov * clamp(cloudFogCoupling, 0.0, 1.2);
             farSkyColor = mix(farSkyColor, vec3(ambLuma) * vec3(0.84, 0.89, 0.96), farOvercast * 0.15);
             farSkyColor *= (1.0 - farOvercast * 0.12);
 
-            const float directEnergy = isSun
-                ? ((atmo.sunIrradianceTOA / SKY_HIL_PI) * sunAmt * mix(1.0, 0.20, rain))
-                : ((atmo.moonIrradianceTOA / SKY_HIL_PI) * moonElev01 * moonDirectAmt * moonPhaseDim);
-            const vec3 rawDirectCol = isSun ? sunT : (skyHilTransmittanceToSun(skyTransmittanceLut, rCamKm, moonDir0.y) * skyModelMoonColor(-moonDir0.y));
-            const float rawDirLuma = dot(rawDirectCol, vec3(0.2126, 0.7152, 0.0722));
-            const vec3 balancedDirectCol = isSun
-                ? mix(rawDirectCol, vec3(rawDirLuma) * vec3(1.12, 1.01, 0.86), goldenWeight * (1.0 - eveningW) * 0.38)
-                : rawDirectCol;
-            const vec3 directCol = balancedDirectCol * lodSunTint;
-            const float farMie = fogPhaseHG(dot(worldDir, lightDir), clamp(cam.cloudParams8.x * 0.72, 0.25, 0.65));
-            const float farGoldenBoost = mix(1.0, mix(1.40, 1.75, eveningW), goldenWeight * (1.0 - rain * 0.7));
+            // Live UI strength controls contrast, with no additive glow
+            // in unoccluded air. Preserve cloud attenuation and sky fill.
+            float shaftWeight = clamp(cam.godRayParams0.w,0.0,1.0)*smoothstep(0.0,0.04,sunElev);
+            valleySun = mix(vec2(1.0),valleySun,shaftWeight);
+            // Replace the coarse overhead estimate only for direct sunlight.
+            // Keep sky ambient, weather, optical depth and RR guides intact.
+            float legacyCloudWeight=1.0-shaftWeight*s_lodCloudGap.x*
+                smoothstep(130.0,240.0,sceneDistance);
+            const float directEnergy = s_farDirectEnergy;
+            const vec3 directCol = s_farBalancedDirectCol * lodSunTint;
+#if FOG_SHARED_FAR_PARAMS && FOG_APPLY_S150_OPT
+            const float farMie = fogPhaseHG(cosThetaFar, s_farMieG);
+            const vec3 farSunGlow = directCol * directEnergy * (farMie * s_farSunGlowMul) *
+                (1.0 - legacyCloudWeight * farOvercast * 0.50);
+#else
+            const float farMie = fogPhaseHG(cosThetaFar, clamp(cam.cloudParams8.x * 0.72, 0.25, 0.65));
+            const float farGoldenBoost = s_farGoldenBoost;
             const vec3 farSunGlow = directCol * directEnergy * (farMie * 0.34 * clamp(cam.cloudParams8.y, 0.4, 2.0) * farGoldenBoost) *
-                (1.0 - farOvercast * 0.50);
+                (1.0 - legacyCloudWeight * farOvercast * 0.50);
+#endif
 
-            const float nightness = 1.0 - smoothstep(-0.14, 0.03, sunElev);
-            const vec3 nightFloor = skyModelMoonColor(-0.35) * (0.022 * nightness * moonPhaseDim);
-            const float dayFactor = smoothstep(-0.12, 0.18, sunElev);
-            const vec3 rainMistFloor = vec3(0.055, 0.068, 0.088) * (dayFactor * rain);
-
-            vec3 fogTint = cam.fogOpticsParams.yzw;
-            fogTint = (dot(fogTint, fogTint) < 0.01) ? vec3(1.0) : clamp(fogTint, vec3(0.5), vec3(1.5));
-            const float ambientScale = clamp(mix(0.82, 0.98, clamp(cam.cloudParams8.z * 0.50, 0.0, 1.0)), 0.5, 1.10);
-            const vec3 farDistColor = (max(farSkyColor * ambientScale, rainMistFloor) + farSunGlow + nightFloor) * fogTint;
+            const vec3 nightFloor = s_farNightFloor;
+            const vec3 rainMistFloor = s_farRainMistFloor;
+            const vec3 fogTint = s_farFogTint;
+            const float ambientScale = s_farAmbientScale;
+            const vec3 farDistColor = (max(farSkyColor * ambientScale, rainMistFloor) + farSunGlow*valleySun.x + nightFloor) * fogTint;
 
             vec3 farClumpColor = farDistColor;
             if(farClumpTau > 1.0e-4)
@@ -881,32 +847,44 @@ void main()
                 float clumpCloudCov = farCloudCov;
                 if(cloudFogCoupling > 0.001)
                 {
-                    const vec2 cXZ = cameraPos.xz + worldDir.xz * min(farClumpDist, 2400.0);
+                    const vec2 cXZ = cameraPos.xz + worldDir.xz * min(farClumpDist, FOG_LOD_END);
                     const vec2 cUv = (cXZ - cam.cloudParams3.xy - driftOffset) / wTile + 0.5;
                     clumpCloudCov = clamp(textureLod(cloudAtlas, cUv, 0.0).r, 0.0, 1.0);
                 }
-                const float clumpLit = (1.0 - clumpCloudCov * clamp(cloudFogCoupling, 0.0, 1.0) * 0.60) *
+#if FOG_SHARED_FAR_PARAMS && FOG_APPLY_S150_OPT
+                const float clumpLit = (1.0 - legacyCloudWeight * clumpCloudCov * s_farClumpCoupling) * (1.0 - rain * 0.65);
+                const float clumpPhase = fogPhaseHaze(cosThetaFar, s_farClumpPhaseG);
+                const vec3 clumpDirect = directCol * directEnergy * clumpLit * (clumpPhase * s_farClumpDirectMul);
+#else
+                const float clumpLit = (1.0 - legacyCloudWeight * clumpCloudCov * clamp(cloudFogCoupling, 0.0, 1.0) * 0.60) *
                     (1.0 - rain * 0.65);
-                const float clumpPhase = fogPhaseHaze(dot(worldDir, lightDir), clamp(cam.cloudParams8.x, 0.0, 0.85));
+                const float clumpPhase = fogPhaseHaze(cosThetaFar, clamp(cam.cloudParams8.x, 0.0, 0.85));
                 const vec3 clumpDirect = directCol * directEnergy * clumpLit *
-                    (clumpPhase * 0.55 * max(cam.cloudParams8.y, 0.5) * farGoldenBoost);
+                    (clumpPhase * 0.55 * max(cam.cloudParams8.y, 0.5) * s_farGoldenBoost);
+#endif
                 const vec3 clumpAmb = max(farSkyColor * (ambientScale * 1.05), rainMistFloor * 1.15) *
                     (1.0 - clumpCloudCov * 0.14) + nightFloor;
-                farClumpColor = (clumpAmb + clumpDirect) * fogTint;
+                farClumpColor = (clumpAmb + clumpDirect*valleySun.y) * fogTint;
             }
 
             farColor = mix(farDistColor, farClumpColor, clamp(farClumpTau / totalFarTau, 0.0, 1.0));
         }
     }
 
-#if FOG_CRISP_SCREEN_SHAFTS
-    if(isOverworld)
+#if FOG_SHARED_FAR_PARAMS && FOG_APPLY_S150_OPT
+    if(doRainMist)
     {
-        fog.rgb += evaluateCrispScreenGodRays(
-            pixel, uv, sceneDistance, maxDistance, startDistance, fog.a);
+        const vec3 eye = cam.viewInverse[3].xyz;
+        const float tau = rainGroundTau(s_rainMistBank, eye, sharedWorldDir, startDistance, evalDistance, s_rainMistSeconds, s_rainMistWind)
+                        + rainFarTau(eye, sharedWorldDir, startDistance, evalDistance, s_rainMistSeconds, s_rainMistWind);
+        if(tau > 0.00001)
+        {
+            const float trans = exp(-tau * s_rainMistCoeff);
+            fog.rgb = mix(s_rainMistAmbient, fog.rgb, trans);
+            fog.a *= trans;
+        }
     }
-#endif
-
+#else
     if(isOverworld && cam.surfacePrecipitation.x>0.001 && startDistance<56.0) {
         int bank = int(imageLoad(fogDensityMeta,ivec3(0,0,layers-1)).a)-2;
         if(bank>=0 && bank<2) {
@@ -931,6 +909,7 @@ void main()
             }
         }
     }
+#endif
 
     if(farT >= 0.9999 && fog.a >= 0.9999 && dot(fog.rgb, vec3(1.0)) <= 1.0e-5)
     {

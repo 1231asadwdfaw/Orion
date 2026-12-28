@@ -196,8 +196,6 @@ public final class ParticleRtCapture {
      * 走空（它自身在无雨时直接 return，weatherQuadCount 已在调用点清零 ⇒ 粒子层
      * 随之清空）。
      */
-    private static int lastWeatherTypes;
-
     private static boolean shouldRebuildWeather() {
         Minecraft minecraft = Minecraft.getInstance();
         boolean raining = minecraft.level != null
@@ -210,12 +208,8 @@ public final class ParticleRtCapture {
             return true;
         }
         long now = System.nanoTime();
-        var sample = ClientWeather.current();
-        int types = (sample.world() > 0.01f ? 1 : 0) | (sample.rain() > 0.01f ? 2 : 0)
-                | (sample.snow() > 0.01f ? 4 : 0);
-        boolean firstFrameOfThisRain = !weatherRainWasActive || types != lastWeatherTypes;
+        boolean firstFrameOfThisRain = !weatherRainWasActive;
         if (firstFrameOfThisRain) nextEaveScan = 0;
-        lastWeatherTypes = types;
         weatherRainWasActive = true;
         if (firstFrameOfThisRain
                 || now - weatherRainLastBuildNanos >= WEATHER_RAIN_REBUILD_INTERVAL_NANOS) {

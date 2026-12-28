@@ -779,4 +779,7 @@ void main()
     float alpha = (isNewBrick || dot(E_old, vec3(1.0)) < 1.0e-5) ? 0.42 : 0.10;
     vec3 E_accum = mix(E_old, E_sample, alpha);
     g_radCache[slot] = packRgb9e5(E_accum);
+    // Sparse face timestamps in the tail of binding 10. Zero means never written.
+    if ((brickId & 15u) == 0u)
+        g_radCache[24000000u + (brickId >> 4u)*48u + subIdx*6u + faceIdx] = pc.frameSeed + 1u;
 }

@@ -67,8 +67,10 @@ public final class OrionLodManager {
     private static final int MAX_LIVE_CHUNKS = 256;
     private static final int MAX_MCA_CHUNKS = 1024;
 
-    private static final int[] XZ_STEP = { 1, 2, 4, 8, 16 };
-    private static final int[] Y_STEP = { 1, 1, 1, 1, 1 };
+    private static final int[] XZ_STEP = { 1, 2, 4, 8, 16, 32, 64 };
+    private static final int[] Y_STEP = { 1, 1, 1, 1, 1, 1, 1 };
+    // Match the parent centre thresholds in FarVoxelRt.cpp.
+    private static final int L5_START = 4864, L6_START = 9216;
     private static final boolean BRICK_RT_ENABLED = true;
     // Phase 2.5 纯 Brick RT 模式：跳过旧光栅 Quad 贪心构网与磁盘 Quad 缓存，提速 ~2x
     private static final boolean BRICK_RT_PURE_MODE = BRICK_RT_ENABLED;
@@ -248,6 +250,7 @@ public final class OrionLodManager {
     }
 
     private static void resetPlannerState() {
+        OrionLodVertical.report(true);
         GEN_EPOCH.incrementAndGet();
         lastPlanChunkX = Integer.MIN_VALUE;
         lastPlanChunkZ = Integer.MIN_VALUE;
@@ -300,8 +303,10 @@ public final class OrionLodManager {
         final int dimKind = resolveDimKind(level);
         final int seaLevel = level.getSeaLevel();
         final int minY = level.getMinY();
-        final int maxY = level.getMaxY();
-        final String worldKey = buildWorldCacheKey(mc, level);
+        final int maxY = minY + level.getHeight(); // exclusive, including custom dimensions
+        final String heightKey = dimKind == 0 && (minY != -64 || maxY != 320)
+                ? "height_v1_" + minY + "_" + maxY : "";
+        final String worldKey = buildWorldCacheKey(mc, level) + heightKey;
 
         if (enabled != lastEnabled || maxDistChunks != lastMaxDistChunks
                 || quality != lastQuality || neuralMode != lastNeuralMode
@@ -324,7 +329,11 @@ public final class OrionLodManager {
             lastPlanChunkZ = Integer.MIN_VALUE;
             planIncomplete = false;
 
-            final String cacheDir = resolveCacheDirectory(mc, level, worldKey);
+            final String rootDir = resolveCacheDirectory(mc, level, worldKey);
+            final String cacheDir = heightKey.isEmpty() || rootDir.isEmpty() || mc.getSingleplayerServer() == null
+                    ? rootDir : Path.of(rootDir).resolve(heightKey).toString();
+            System.out.println("[LOD-HEIGHT] range=[" + minY + "," + maxY + ") sections="
+                    + level.getHeight() / 16 + " cache=" + cacheDir);
             NativeVulkan.configureOrionLod(enabled, maxDistChunks, seaLevel, minY, maxY, dimKind, cacheDir);
             NativeVulkan.setOrionLodQuality(quality);
             NativeVulkan.setOrionLodNeuralMode(neuralMode);
@@ -374,6 +383,7 @@ public final class OrionLodManager {
         NativeVulkan.updateOrionLodCamera(cameraPos.x, cameraPos.y, cameraPos.z, vanillaRd);
 
         frameCounter++;
+        if (frameCounter % 300L == 0) OrionLodVertical.report(false);
         if ((frameCounter % 10L) == 0L) {
             final long[] evicted = NativeVulkan.drainEvictedOrionLodKeys();
             if (evicted != null && evicted.length > 0) {
@@ -395,7 +405,7 @@ public final class OrionLodManager {
         ensureSingleplayerGenContext(mc, level, dimKind, seaLevel, minY, level.getHeight());
 
         final GenContext gctx = currentGenContext;
-        if (gctx != null && gctx.isFlat && calibratedFlatTopY <= -32000 && flatWaitTicks < 12) {
+        if (gctx != null && gctx.isFlat && gctx.heightAccessor.getHeight() <= 1024 && calibratedFlatTopY <= -32000 && flatWaitTicks < 12) {
             flatWaitTicks++;
         } else {
             scheduleColumnsIfNeeded(level, cameraPos, maxDistChunks, vanillaRd, quality);
@@ -471,7 +481,7 @@ public final class OrionLodManager {
 
     private static void sampleFlatCalibrationAndSeedProbe(LevelChunk lc, OrionVoxelLodMesher.Chunk3DData data) {
         final GenContext flatCtx = currentGenContext;
-        if (flatCtx != null && flatCtx.isFlat && flatYSamples < 4096) {
+        if (flatCtx != null && flatCtx.isFlat && flatCtx.heightAccessor.getHeight() <= 1024 && flatYSamples < 4096) {
             final int[] sx = { 2, 13, 2, 13, 8 };
             final int[] sz = { 2, 2, 13, 13, 8 };
             for (int p = 0; p < 5; p++) {
@@ -613,13 +623,13 @@ public final class OrionLodManager {
 
         final double maxBlocks = maxDistChunks * 16.0;
         final double vanillaBlocks = Math.max(4, vanillaRd) * 16.0;
-        final double innerSkipBlocks = Math.max(0.0, vanillaBlocks - 96.0);
+        // A horizontal radius cannot prove vertical coverage below a flying camera.
 
         final boolean prune = GEN_SCHEDULED_KEYS.size() > 16384;
         if (prune) {
             GEN_SCHEDULED_KEYS.removeIf(k -> {
                 final int kLod = unpackColLod(k);
-                final int kColBlocks = 32 * XZ_STEP[Math.min(4, kLod)];
+                final int kColBlocks = 32 * XZ_STEP[kLod];
                 final double kRingMax = ringMaxForLod(kLod, maxBlocks, quality, vanillaBlocks);
                 final double kCx = (unpackColX(k) + 0.5) * kColBlocks;
                 final double kCz = (unpackColZ(k) + 0.5) * kColBlocks;
@@ -641,8 +651,9 @@ public final class OrionLodManager {
         // 远景通道 (L2 -> L3 -> L4 目标环带，近距优先) 与近中景通道 (L0/L1 分级优先：内圈 L1 封边 -> L0 1m 真方块 -> 外圈 L1)
         final double innerL1Radius = vanillaBlocks + 192.0;
         final double innerL1RadiusSq = innerL1Radius * innerL1Radius;
-        final int[] lodOrder = { 2, 3, 4, 0, 1 };
+        final int[] lodOrder = { 2, 3, 4, 5, 6, 0, 1 };
         for (int lod : lodOrder) {
+            if ((lod == 5 && maxBlocks <= 4096) || (lod == 6 && maxBlocks <= 8192)) continue;
             final PriorityBlockingQueue<ColTask> dstQueue = (lod <= 1) ? NEAR_QUEUE : FAR_QUEUE;
             // 仅渲染线程入队，工作线程只会取走或清空任务。可用槽位因此是保守下界，
             // 用尽时再加锁读取队列长度，避免对每个候选列调用 PriorityBlockingQueue.size()。
@@ -657,15 +668,13 @@ public final class OrionLodManager {
             if (ringMin > maxBlocks + colBlocks) {
                 continue;
             }
-            if (lod == 0 && ringMax < innerSkipBlocks) {
-                continue;
-            }
+
             final int camColX = Math.floorDiv((int) Math.floor(cam.x), colBlocks);
             final int camColZ = Math.floorDiv((int) Math.floor(cam.z), colBlocks);
             final int colR = Math.max(1, (int) Math.ceil((ringMax + colBlocks) / colBlocks));
             final double coveredOuter = ringMax + colBlocks - travel;
             final double coveredOuterSq = coveredOuter > 0.0 ? coveredOuter * coveredOuter : -1.0;
-            final double coveredInner = (lod <= 1 ? innerSkipBlocks : ringMin) + travel;
+            final double coveredInner = (lod <= 1 ? 0.0 : ringMin) + travel;
             final double coveredInnerSq = coveredInner * coveredInner;
 
             scanColumns:
@@ -681,9 +690,7 @@ public final class OrionLodManager {
                     final double farDx = Math.max(Math.abs(minX - cam.x), Math.abs(maxX - cam.x));
                     final double farDz = Math.max(Math.abs(minZ - cam.z), Math.abs(maxZ - cam.z));
                     final double farDistSq = farDx * farDx + farDz * farDz;
-                    if (lod <= 1 && innerSkipBlocks > 0.0 && farDistSq < innerSkipBlocks * innerSkipBlocks) {
-                        continue;
-                    }
+
                     if (lod >= 2 && ringMin > 0.0 && farDistSq < ringMin * ringMin) {
                         continue;
                     }
@@ -750,6 +757,8 @@ public final class OrionLodManager {
     }
 
     private static double ringMinForLod(int lod, int quality, double vanillaBlocks) {
+        if (lod == 6) return L6_START;
+        if (lod == 5) return L5_START;
         if (lod <= 1) {
             return 0.0;
         }
@@ -759,7 +768,11 @@ public final class OrionLodManager {
     }
 
     private static double ringMaxForLod(int lod, double maxBlocks, int quality, double vanillaBlocks) {
-        if (lod >= 4) {
+        // A child centre is at most 0.708 child widths from its parent centre.
+        // The scheduler adds one child width beyond each split for handover.
+        if (lod == 4) return Math.min(maxBlocks, L5_START);
+        if (lod == 5) return Math.min(maxBlocks, L6_START);
+        if (lod == 6) {
             return maxBlocks;
         }
         final double dhBoundary = ringBoundaryForLod(lod, quality, vanillaBlocks);
@@ -902,6 +915,7 @@ public final class OrionLodManager {
                         ? (bricks != null && !bricks.isEmpty())
                         : (mesh != null);
 
+                OrionLodVertical vertical = null;
                 if (!fromCache) {
                     final int xzStep = XZ_STEP[task.lod];
                     final int yStep = Y_STEP[task.lod];
@@ -993,6 +1007,27 @@ public final class OrionLodManager {
                             }
                         }
 
+                        mesherScratch.foundationHalo = null;
+                        if (ctx.isFlat && ctx.heightAccessor.getHeight() > 1024) {
+                            // A flat generator can back a hand-built mountain city.
+                            // Cull only buried rock, preserving cliffs across column seams.
+                            int stride = chunksPerSide + 2;
+                            int floor = ctx.heightAccessor.getMinY();
+                            int[] halo = new int[stride * stride];
+                            for (int z = -1; z <= chunksPerSide; z++) {
+                                for (int x = -1; x <= chunksPerSide; x++) {
+                                    boolean outX = x < 0 || x >= chunksPerSide;
+                                    boolean outZ = z < 0 || z >= chunksPerSide;
+                                    if (outX && outZ) continue;
+                                    var src = outX || outZ
+                                            ? getOrDecode3DChunkDirect(ctx.directMcaReader,
+                                                    baseCx + x, baseCz + z, ctx.dimKind, effFlatRgb)
+                                            : chunks[z * chunksPerSide + x];
+                                    halo[(z + 1) * stride + x + 1] = src == null ? floor : src.foundationTop(floor);
+                                }
+                            }
+                            mesherScratch.foundationHalo = halo;
+                        }
                         mesh = OrionVoxelLodMesher.mesh3DColumnQuads(
                                 ctx.dimKind, ctx.seaLevel, xzStep, yStep, chunks, chunksPerSide,
                                 ctx.isFlat, effFlatTopY, effFlatRgb, ctx.flatMatId,
@@ -1005,15 +1040,19 @@ public final class OrionLodManager {
                             bricks = mesherScratch.brickCollector.finish();
                         }
                     } else {
-                        // L2/L3/L4 (cellStride=1 -> 32x32，对应 DH 4/8/16m 分辨率)：高精度平滑远山网格
+                        // L2–L6 (cellStride=1 -> 32x32，4/8/16/32/64m)：高精度平滑远山网格
                         final int cellStride = 1;
+                        // Shared references only for this build. Never retain decoded regions in the brick cache.
+                        var sources = new OrionMcaChunkDecoder.DecodedChunk[1024];
+                        int[] night = new int[1024];
+                        vertical = new OrionLodVertical(ctx.heightAccessor.getMinY());
                         mesh = buildSurfaceColumnMesh(
                                 ctx, task.lod, task.colX, task.colZ, effFlatTopY, cellStride,
-                                colScratch, colBuf, topY, tileId, rgb, matId, wd, sideTile, sideRgb,
-                                BRICK_RT_PURE_MODE, isCancelled);
+                                colScratch, colBuf, topY, tileId, rgb, matId, wd, sideTile, sideRgb, sources, night,
+                                vertical, BRICK_RT_PURE_MODE, isCancelled);
                         if (BRICK_RT_ENABLED && mesh != null && !isCancelled.getAsBoolean()) {
                             bricks = surfaceBrickCollector.buildFromSurfaceGrid(
-                                    xzStep, topY, tileId, rgb, matId, wd, sideTile, sideRgb);
+                                    xzStep, topY, tileId, rgb, matId, wd, sideTile, sideRgb, sources, night, vertical);
                         }
                     }
 
@@ -1039,6 +1078,7 @@ public final class OrionLodManager {
                                 mesh.quadBytes());
                     }
                     if (hasBricks) {
+                        if (task.lod >= 2) OrionLodVertical.record(task.lod, vertical);
                         NativeVulkan.submitOrionLodColumnBricks(
                                 task.lod, task.colX, task.colZ,
                                 bricks.metaBytes(), bricks.maskBytes(), bricks.voxelMats());
@@ -1077,7 +1117,8 @@ public final class OrionLodManager {
             GenContext ctx, int lod, int colX, int colZ, int effFlatTopY, int cellStride,
             byte[] colScratch, ByteBuffer colBuf,
             int[] topY, int[] tileId, int[] rgb, byte[] matId, byte[] wdArr,
-            int[] sideTile, int[] sideRgb, boolean skipQuads, BooleanSupplier isCancelled) throws InterruptedException {
+            int[] sideTile, int[] sideRgb, OrionMcaChunkDecoder.DecodedChunk[] sources, int[] night,
+            OrionLodVertical vertical, boolean skipQuads, BooleanSupplier isCancelled) throws InterruptedException {
         final int xzStep = XZ_STEP[lod];
         final int yStep = Y_STEP[lod];
         final int gridDim = 32 / cellStride;
@@ -1094,7 +1135,7 @@ public final class OrionLodManager {
         final int waterTile = OrionLodBlockAtlas.resolve("minecraft:water").tileForFace(0);
         final int stoneTile = OrionLodBlockAtlas.resolve("minecraft:stone").tileForFace(0);
 
-        final Map<Long, OrionMcaChunkDecoder.DecodedChunk> mcaCache = new HashMap<>(64);
+        final Map<Long, OrionMcaChunkDecoder.DecodedChunk> mcaCache = sampleStep < 16 ? new HashMap<>(64) : null;
         final int procStride = (lod >= 4) ? 8 : ((lod == 3) ? 4 : 2);
         final int cDim = (gridDim / procStride) + 1;
         int[] coarseY = null;
@@ -1135,6 +1176,24 @@ public final class OrionLodManager {
                         continue;
                     }
                     topY[idx] = hitWy + 1;
+                    vertical.sources[idx] = (x, z, span, y) -> {
+                        for (int dz = z; dz < z + span; dz++) {
+                            for (int dx = x; dx < x + span; dx++) {
+                                var v = live.getVisual(dx, y, dz);
+                                int kind = v.materialByte();
+                                if (kind == OrionLodBlockAtlas.MAT_AIR) continue;
+                                int cls = switch (kind) {
+                                    case OrionLodBlockAtlas.MAT_WATER -> 1;
+                                    case OrionLodBlockAtlas.MAT_LEAVES -> 2;
+                                    case OrionLodBlockAtlas.MAT_EMISSIVE, OrionLodBlockAtlas.MAT_LAVA -> 4;
+                                    default -> v.transparentPass() ? 3 : 0;
+                                };
+                                return OrionLodBrickBuilder.packVoxelMat(2047, cls == 1 ? live.waterRgb : v.fallbackRgb(),
+                                        cls, cls == 1 ? 1 : cls == 4 ? 15 : 0, cls == 4 ? 15 : 9);
+                            }
+                        }
+                        return 0;
+                    };
                     final int mat = hitVis.materialByte();
                     final int tTop = hitVis.topTile();
                     final int tint = hitVis.tintMode();
@@ -1184,7 +1243,10 @@ public final class OrionLodManager {
                 }
 
                 OrionMcaChunkDecoder.DecodedChunk dec;
-                if (mcaCache.containsKey(cKey)) {
+                // At L4+ each cell addresses a distinct chunk, including missing chunks.
+                if (mcaCache == null) {
+                    dec = OrionMcaChunkDecoder.readChunkDirect(ctx.directMcaReader, cx, cz, ctx.dimKind);
+                } else if (mcaCache.containsKey(cKey)) {
                     dec = mcaCache.get(cKey);
                 } else {
                     dec = OrionMcaChunkDecoder.readChunkDirect(ctx.directMcaReader, cx, cz, ctx.dimKind);
@@ -1194,7 +1256,24 @@ public final class OrionLodManager {
                 if (dec != null) {
                     final int lx0 = (baseX + gx * sampleStep) & 15;
                     final int lz0 = (baseZ + gz * sampleStep) & 15;
+                    sources[idx] = dec;
+                    vertical.sources[idx] = dec;
                     OrionMcaChunkDecoder.sampleFootprint(dec, lx0, lz0, sampleStep, ctx.seaLevel, colBuf, 0);
+                    night[idx] = dec.nightFootprint(lx0, lz0, sampleStep);
+                    // One additional disk-only probe per 2x2 outer cells at most.
+                    // Keep the primary height/material and never request world generation.
+                    if (lod >= 5 && ((gx ^ (gz >> 1)) & 1) == 0 && (gz & 1) == 0) {
+                        int half = sampleStep >> 5;
+                        int ox = ((gz & 2) == 0) ? -half : half - 1;
+                        int oz = ox == 0 ? -1 : ((gx & 2) == 0 ? -half : half - 1);
+                        var other = OrionMcaChunkDecoder.readChunkDirect(ctx.directMcaReader, cx + ox, cz + oz, ctx.dimKind);
+                        if (other != null) {
+                            int extra = other.nightFootprint(0, 0, 16);
+                            int primary = night[idx];
+                            int family = ((extra & 255) > (primary & 255) ? extra : primary) & 0x700;
+                            night[idx] = family | (((extra & 255) + (primary & 255) + 1) >> 1);
+                        }
+                    }
                 } else if (ctx.isFlat) {
                     final int flatRgb = calibratedGrassTintRgb;
                     OrionLodColorPalette.writeColumn(

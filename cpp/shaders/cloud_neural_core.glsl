@@ -14,13 +14,27 @@ const float NC_PLANET_RADIUS = 6360000.0;
 const float NC_WEATHER_TILE = 40000.0;
 const float NC_BASE_TILE = 7200.0;
 const float NC_DETAIL_TILE = 1350.0;
+// 2026-12-27 Far-Cloud Quality Opt #4 (0.00ms): Expand Cascade 0 footprint
+// from +/-8.64km (180m) to +/-12.0km (250m) with matched 1:2 residual grid
+// (500m), keeping 96x48x96 voxel count & dispatch cost 100% unchanged.
+#ifndef CLOUD_FAR_CLIPMAP_V0_OPT
+#define CLOUD_FAR_CLIPMAP_V0_OPT 1
+#endif
 const int NC_CLIP_XZ = 96;
 const int NC_CLIP_Y  = 24;
+#if CLOUD_FAR_CLIPMAP_V0_OPT
+const float NC_CLIP_V0 = 250.0; // Cascade 0: 96*250 = 24000 m (+/- 12.0 km)
+#else
 const float NC_CLIP_V0 = 180.0; // Cascade 0: 96*180 = 17280 m (+/- 8.64 km)
+#endif
 const float NC_CLIP_V1 = 640.0; // Cascade 1: 96*640 = 61440 m (+/- 30.72 km)
 const int NC_RES_XZ = 48;
 const int NC_RES_Y  = 12;
+#if CLOUD_FAR_CLIPMAP_V0_OPT
+const float NC_RES_V0 = 500.0;  // 48*500 = 24000 m (matched 1:2 to NC_CLIP_V0)
+#else
 const float NC_RES_V0 = 360.0;  // 48*360 = 17280 m
+#endif
 const float NC_RES_V1 = 1280.0; // 48*1280 = 61440 m
 const float NC_WIND_BASE_SPEED = 12.0;
 
@@ -90,6 +104,7 @@ struct NcCloudParams
     vec2 densityWindDir;
     vec2 densityWindOffset;
     float densityViewDistance;
+    float rayFootprint; // metres per metre at the current march resolution
 #endif
 };
 
@@ -126,6 +141,12 @@ float ncResolveSigmaT(NcCloudParams p, vec2 pXZ)
     }
     float densityValue = mix(p.densityRandMin, 5.0, ncCloudDensityRand01(pXZ));
     return p.sigmaUnit * densityValue;
+}
+
+// CameraUBO.ueCloudA/B are inactive on the v5 path unless tagged by V16.
+bool yjEnabled() {
+    return cam.skyModelParams.x > .5 && cam.ueCloudB.w <= -300.0 &&
+           cam.ueCloudA.x >= 1.0 && cam.ueCloudA.x <= 6.0;
 }
 
 NcCloudParams ncLoadCloudParams()
@@ -166,6 +187,7 @@ NcCloudParams ncLoadCloudParams()
     p.driftSpeedMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
     p.convectionSpeed = clamp(cam.cloudDetailParams.y, 0.0, 3.0);
     p.morphMode = clamp(int(floor(cam.cloudAmbientParams.x + 0.5)), 0, 5);
+    if(p.morphMode == 3) p.morphMode = 0;
     p.anvilStrength = clamp(cam.cloudAmbientParams.y, 0.0, 2.0);
     p.waveDeckStrength = clamp(cam.cloudAmbientParams.z, 0.0, 2.0);
     p.sh1Strength = clamp(cam.cloudAmbientParams.w, 0.0, 2.0);
@@ -325,15 +347,14 @@ void ncSunBasis(vec3 lDir, out vec3 eL, out vec3 eU, out vec3 eS)
 }
 
 // Seamless mesoscale sky partitioning across [0,1)^2 periodic weather tile:
-// returns normalized regime weights (wCum, wCbAnvil, wStratWave, wAltoLenticular).
-// Mode 0 = clean natural cumulus; Mode 5 = sunset framed cumulus + upper alto.
-vec4 ncEvalSkyRegimeWeights(vec2 mapUv, int morphMode)
+// returns normalized regime weights (wCum, wCbAnvil, wStratWave).
+// Mode 0 = clean natural cumulus; Mode 5 = sunset framed cumulus.
+vec3 ncEvalSkyRegimeWeights(vec2 mapUv, int morphMode)
 {
-    if(morphMode == 0) return vec4(1.0, 0.0, 0.0, 0.0);
-    if(morphMode == 1) return vec4(0.0, 1.0, 0.0, 0.0);
-    if(morphMode == 2) return vec4(0.0, 0.0, 1.0, 0.0);
-    if(morphMode == 3) return vec4(0.0, 0.0, 0.0, 1.0);
-    if(morphMode == 5) return vec4(0.75, 0.0, 0.10, 0.15);
+    if(morphMode == 0) return vec3(1.0, 0.0, 0.0);
+    if(morphMode == 1) return vec3(0.0, 1.0, 0.0);
+    if(morphMode == 2) return vec3(0.0, 0.0, 1.0);
+    if(morphMode == 5) return vec3(0.90, 0.0, 0.10);
 
     vec2 a = mapUv * 6.2831853;
     vec2 w = a + vec2(
@@ -344,10 +365,13 @@ vec4 ncEvalSkyRegimeWeights(vec2 mapUv, int morphMode)
     float sCum  = smoothstep(-0.15, 0.45, -rx) * smoothstep(-0.15, 0.45, -ry);
     float sCb   = smoothstep(-0.05, 0.50,  rx) * smoothstep(-0.05, 0.50,  ry);
     float sWave = smoothstep(-0.10, 0.48, -rx) * smoothstep(-0.10, 0.48,  ry);
-    float sAlto = smoothstep(-0.10, 0.48,  rx) * smoothstep(-0.10, 0.48, -ry);
-    vec4 w4 = vec4(sCum, sCb, sWave, sAlto) + vec4(0.06, 0.0, 0.0, 0.0);
-    return w4 / max(w4.x + w4.y + w4.z + w4.w, 1.0e-4);
+    float sNeutral = smoothstep(-0.10, 0.48,  rx) * smoothstep(-0.10, 0.48, -ry);
+    // Keep wave and anvil weights stable in mixed skies.
+    vec3 weights = vec3(sCum + sNeutral + 0.06, sCb, sWave);
+    return weights / max(dot(weights, vec3(1.0)), 1.0e-4);
 }
+
+#include "cloud_yunjing.glsl"
 
 // Advisor P0-2 + v10 multi-morphology photorealistic cloud density (zero-domain-gap parity with train_v10.cpp)
 float ncSampleDensity(
@@ -365,6 +389,14 @@ float ncSampleDensity(
 #endif
     )
 {
+    if(yjEnabled()) {
+        float skipYj;
+        float rho = yjDensity(posAlt,camAlt,detailMip,simpleMode,p,cloudMapTex,baseTex,detailTex,outH01,skipYj);
+#ifdef NC_MARCH_WEATHER_REUSE
+        weatherSkip = skipYj;
+#endif
+        return rho;
+    }
     if(dynamicCloudModeActive())
     {
 #ifdef NC_MARCH_WEATHER_REUSE
@@ -420,7 +452,7 @@ float ncSampleDensity(
     float effTopMod = clamp(topMod * domeRadial, 0.30, 1.18);
     float ct = cmap.g;
     float hMeters = outH01 * p.thickness;
-    vec4 reg = ncEvalSkyRegimeWeights(mapUv, p.morphMode);
+    vec3 reg = ncEvalSkyRegimeWeights(mapUv, p.morphMode);
     float anvilGate0 = smoothstep(0.48, 0.85, ct);
 
     // Anvil downwind flare (Mode 0 classic: thick-cloud tops only; Mode 1/4: Cumulonimbus regime reg.y)
@@ -458,31 +490,6 @@ float ncSampleDensity(
         hg = mix(hg, hg * mix(0.28, 1.28, rollWave), clamp(waveW * 0.72, 0.0, 0.85) * rollEnv);
     }
 
-    // Altocumulus / Lenticular upper deck (Mode 3/4: reg.w; Mode 0: airy wind-stretched high veil)
-    float altoW = (p.morphMode == 0)
-        ? (min(p.waveDeckStrength, 2.0) * 0.25)
-        : (min(p.waveDeckStrength, 2.0) * reg.w);
-    float altoShape = 0.0;
-    if(p.morphMode == 0)
-    {
-        if(altoW > 0.05 && outH01 > 0.64 && outH01 < 0.94)
-        {
-            float hVeil = ncRemap01(outH01, 0.64, 0.94);
-            float veilEnv = pow(max(sin(clamp(hVeil, 0.0, 1.0) * NC_PI), 0.0), 1.60);
-            float streak = ncRemap01(mix(b.a, b.r, 0.32), 0.38, 0.86);
-            float fringeBand = smoothstep(0.10, 0.45, effCov) * (1.0 - smoothstep(0.58, 0.90, effCov) * 0.65);
-            altoShape = streak * veilEnv * fringeBand * 0.34 * min(p.waveDeckStrength, 1.5);
-        }
-    }
-    else if(altoW > 0.05 && outH01 > 0.56 && outH01 < 0.94)
-    {
-        float hAlto = ncRemap01(outH01, 0.58, 0.92);
-        float lensEnv = pow(max(sin(clamp(hAlto, 0.0, 1.0) * NC_PI), 0.0), 1.45);
-        float rib = 0.5 + 0.5 * sin((crossCoord / (950.0 * p.weatherScale) + b.r * 0.85) * 6.2831853);
-        float lensCore = ncRemap01(mix(b.r, b.a, 0.55), 0.28, 0.84);
-        altoShape = lensCore * lensEnv * mix(0.45, 1.15, rib) * smoothstep(0.18, 0.65, cov) * min(altoW, 1.25);
-    }
-
     float midCrown = smoothstep(0.14, 0.48, outH01);
     float upperWisp = smoothstep(0.62, 0.95, outH01);
     float baseSpread = mix(1.14, 0.94, smoothstep(0.04, 0.52, outH01));
@@ -511,17 +518,6 @@ float ncSampleDensity(
         shaped = ncRemap01(baseShape, 1.0 - covAtH * 0.90, 1.0);
     }
 
-    if(reg.w > 0.35)
-    {
-        float lowDeckScale = (p.morphMode == 3)
-            ? 0.28
-            : mix(1.0, 0.72, smoothstep(0.45, 0.90, reg.w));
-        shaped = max(shaped * lowDeckScale, altoShape);
-    }
-    else if(altoShape > 0.01)
-    {
-        shaped = max(shaped, altoShape * 0.88);
-    }
     if(shaped <= 0.005)
     {
         return 0.0;
@@ -546,10 +542,6 @@ float ncSampleDensity(
         float hfPow = mix(1.0, 0.64, clamp((billowGain - 0.25) / 1.75, 0.0, 1.0));
         float hfRounded = mix(hf, pow(max(hf, 1.0e-4), hfPow), midCrown * 0.60);
         float erodeMask = smoothstep(0.02, 0.16, outH01) * (1.0 - shaped * mix(0.64, 0.44, clamp(p.wispyStrength * 0.5, 0.0, 1.0)));
-        if(outH01 > 0.56 && (p.morphMode == 3 || (p.morphMode == 4 && reg.w > 0.25)))
-        {
-            erodeMask *= mix(1.0, 0.35, smoothstep(0.25, 0.75, reg.w));
-        }
         density = ncRemap01(shaped, (1.0 - hfRounded) * ((0.30 + 0.14 * p.wispyStrength) * p.erosionStrength * erodeMask), 1.0);
     }
 
@@ -764,13 +756,13 @@ void ncComputeV11MiePhases(
 }
 
 // v15 Physical conditioning (matches train_v15.cpp 1:1, includes altitude ice-glaciation)
-void ncComputePhysicalConditioning(float h01, NcCloudParams p, vec4 reg, out float outAlbedo, out float outIceFrac)
+void ncComputePhysicalConditioning(float h01, NcCloudParams p, vec3 reg, out float outAlbedo, out float outIceFrac)
 {
     float clearStormAtten = clamp(p.stormDarkness, 0.0, 2.0) * 0.14;
     float weatherStormAtten = clamp(p.stormBuild * (0.55 + 0.35 * p.stormDarkness), 0.0, 1.0) * 0.72;
     float stormAmt = clamp(clearStormAtten + weatherStormAtten, 0.0, 1.0);
     outAlbedo = clamp(mix(0.9985, 0.85, (1.0 - smoothstep(0.06, 0.76, h01)) * stormAmt), 0.84, 0.9985);
-    float baseIce = smoothstep(0.54, 0.92, h01) * (0.30 + 0.65 * clamp(p.anvilStrength * 0.5 + reg.y * 0.6, 0.0, 1.0)) + reg.w * 0.45;
+    float baseIce = smoothstep(0.54, 0.92, h01) * (0.30 + 0.65 * clamp(p.anvilStrength * 0.5 + reg.y * 0.6, 0.0, 1.0));
     float altKm = (p.bottomHeight + h01 * p.thickness) * 0.001;
     float altIce = smoothstep(5.8, 8.5, altKm) * 0.85;
     outIceFrac = clamp(max(baseIce, altIce), 0.0, 1.0);

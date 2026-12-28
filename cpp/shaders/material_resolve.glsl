@@ -1396,8 +1396,30 @@ float pbrWorldPerPixel =
     max(hitT, 1.0e-3)
     / (pbrProjScale * pbrNoV);
 
-float pbrMaxLod =
+#ifndef ORION_PBR_BC7_SAFE_MAX_LOD
+// 2026-12-25: A BC7 compression block is 4x4 texels. Sampling a PBR atlas mip
+// where a sprite shrinks to 2x2 (e.g. mip 3 of a 16x16 sprite) shares one 4x4
+// BC7 block across 4 unrelated sprites, bypassing Textures.cpp's uniform-block
+// G=238->247 headroom and quantizing lapis_block G=238 down to 237 (Silver!)
+// or <230 (white dielectric mirror) at grazing angles. Cap BC7 PBR atlas LOD
+// to whole 4x4 BC7 blocks and fetch discrete LabPBR G/B codes from mip 0.
+#define ORION_PBR_BC7_SAFE_MAX_LOD 1
+#endif
+
+float albedoMaxLod =
     max(0.0, min(4.0, log2(pbrSpriteTexels) - 1.0));
+
+#if ORION_PBR_BC7_SAFE_MAX_LOD
+vec2 pbrAtlasSizeForLod = vec2(textureSize(specularAtlas, 0));
+float pbrAtlasMinTexels = max(
+    min(spriteSpan.x * pbrAtlasSizeForLod.x, spriteSpan.y * pbrAtlasSizeForLod.y),
+    1.0
+);
+float pbrMaxLod =
+    max(0.0, min(4.0, floor(log2(pbrAtlasMinTexels)) - 2.0));
+#else
+float pbrMaxLod = albedoMaxLod;
+#endif
 
 float pbrLod =
     clamp(
@@ -1521,9 +1543,9 @@ float secondaryRayConeLod = 0.0;
 
 pbrLod = min(pbrLod + matTexFarMipBias, pbrMaxLod);
 
-// albedo 原本恒 lod 0（精确纹素），只吃远场坡道、漫反射 GI Mip 偏置与次级 Ray Cone LOD；同样夹在 pbrMaxLod。
+// albedo 原本恒 lod 0（精确纹素），只吃远场坡道、漫反射 GI Mip 偏置与次级 Ray Cone LOD；同样夹在 albedoMaxLod。
 const float giAlbedoMipBias = isDiffuseGiRay ? effectiveSecondaryMipBias : 0.0;
-const float matTexAlbedoLod = min(max(max(matTexFarMipBias, giAlbedoMipBias), secondaryRayConeLod), pbrMaxLod);
+const float matTexAlbedoLod = min(max(max(matTexFarMipBias, giAlbedoMipBias), secondaryRayConeLod), albedoMaxLod);
 
 // 2026-11-26 (Batch V, Bug 1a): mip-aware safe UV inset for textureLod sampling on high-res packs (e.g. rt1).
 // Mip 0 half-texel inset (safeMin/safeMax) still serves POM traversal and mip-0 emissive texelFetch.
@@ -1907,6 +1929,25 @@ if (hasNormalData)
                 1.0
             );
 
+#ifndef ORION_GRAZING_NORMAL_PRESERVE
+// 2026-12-25: Only attenuate LabPBR normal maps at true extreme grazing angles
+// (<~17 deg) instead of decaying linearly from 90 deg, preserving 1-texel block
+// bevels and mortar relief at low viewpoints while clamping back-facing bevels
+// smoothly toward geoNormal rather than flipping upside-down.
+#define ORION_GRAZING_NORMAL_PRESERVE 1
+#endif
+#if ORION_GRAZING_NORMAL_PRESERVE
+        float grazingNormalStrength =
+            mix(
+                0.35,
+                1.0,
+                smoothstep(
+                    0.04,
+                    0.30,
+                    viewFacing
+                )
+            );
+#else
         float grazingNormalStrength =
             mix(
                 0.125,
@@ -1917,6 +1958,7 @@ if (hasNormalData)
                     viewFacing
                 )
             );
+#endif
 
         normalXY *=
             grazingNormalStrength;
@@ -1986,6 +2028,19 @@ if (hasNormalData)
         if(dot(tbn * rolled,rayDirection) < -0.02) tangentNormal = rolled;
     }
     worldNormal = normalize(tbn * tangentNormal);
+#if ORION_GRAZING_NORMAL_PRESERVE
+    if(isPOMEligibleMaterial)
+    {
+        const vec3 faceGeoN = (dot(geoNormal, rayDirection) > 0.0) ? -geoNormal : geoNormal;
+        const float nDotV = dot(worldNormal, -rayDirection);
+        if(nDotV < 0.03)
+        {
+            const float gDotV = max(dot(faceGeoN, -rayDirection), 0.03);
+            const float tBend = clamp((0.03 - nDotV) / max(gDotV - nDotV, 1.0e-4), 0.0, 1.0);
+            worldNormal = normalize(mix(worldNormal, faceGeoN, tBend));
+        }
+    }
+#endif
 }
 
 
@@ -2177,7 +2232,43 @@ if(cam.perfAblationStage.x != 24u &&
 
 
 // G : preserve exact LabPBR F0 / metal encoding.
-// Decoded in RayGen.
+// B : 0..64 = porosity, 65..255 = subsurface scattering.
+// Both channels are discrete categorical codes (e.g. 229/230 metal cliff and
+// 237/238 silver vs generic-metal cliff) that must never be interpolated across
+// mip levels or BC7 blocks. Read them from mip 0 whenever pbrLod > 0.
+#if ORION_PBR_BC7_SAFE_MAX_LOD
+vec2 specCodeGB = specularSample.gb;
+if(!isWaterMaterial && cam.perfAblationStage.x != 20u && pbrLod > 0.0)
+{
+    const ivec2 specSize0 = textureSize(specularAtlas, 0);
+    const vec2 specUv0 = clamp(pbrTexCoord, safeMin, safeMax);
+    const ivec2 specPx0 = ivec2(
+        clamp(
+            floor(specUv0 * vec2(specSize0)),
+            vec2(0.0),
+            vec2(specSize0) - vec2(1.0)
+        )
+    );
+    specCodeGB = texelFetch(specularAtlas, specPx0, 0).gb;
+}
+float f0Metal =
+    clamp(
+        specCodeGB.x,
+        0.0,
+        1.0
+    );
+
+int materialCode =
+    int(
+        round(
+            clamp(
+                specCodeGB.y,
+                0.0,
+                1.0
+            ) * 255.0
+        )
+    );
+#else
 float f0Metal =
     clamp(
         specularSample.g,
@@ -2198,6 +2289,7 @@ int materialCode =
             ) * 255.0
         )
     );
+#endif
 
 
 float porosity = 0.0;

@@ -511,6 +511,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_cleanup(JNIEnv*,jcla
 destroySharcUpdatePipeline();
         if(g_sbtMemory)vkFreeMemory(g_device,g_sbtMemory,nullptr);
         destroyNRDResources();
+        destroyOidn3Resources();
         if(g_rayTracingPipeline)vkDestroyPipeline(g_device,g_rayTracingPipeline,nullptr);
         if(g_rayTracingPipelineLayout)vkDestroyPipelineLayout(g_device,g_rayTracingPipelineLayout,nullptr);
         if(g_rayTracingDescriptorSetLayout)vkDestroyDescriptorSetLayout(g_device,g_rayTracingDescriptorSetLayout,nullptr);

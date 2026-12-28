@@ -1,6 +1,8 @@
 #version 460
 // Copyright (c) 2026 yani-neko7 (Orion contributors)
 // SPDX-License-Identifier: Apache-2.0
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_GOOGLE_include_directive : require
 
 // Self-trained neural cloud + DLSS-RR Dual-Band Cloud Composite (2026-12-02)
@@ -24,12 +26,42 @@ layout(push_constant) uniform CloudCompositePush
     float whiteScale;
     float neuralSrStrength;
     float srHistoryValid;
+    float lodCloudValid;
 } pc;
 
 layout(set = 0, binding = 3) uniform CameraProperties
 {
     #include "camera_ubo.glsl"
+    uvec4 lodFactorAddress;
+    #include "cloud_storm_ubo.glsl"
 } cam;
+#include "cloud_storm.glsl"
+#include "cloud_lod_audit.glsl"
+#define CLOUD_LOD_SCREEN 1
+#define CLOUD_LOD_BINDING 20
+#include "cloud_lod_distance.glsl"
+layout(set=0,binding=21) uniform sampler2D lodCloudShadow;
+#include "lod_cloud_sampling.glsl"
+#include "fog_lod_shadow.glsl"
+#include "fog_lod_terrain.glsl"
+
+// Terrain probes start at y=352. Allow the outer grid's penumbra above it.
+// Interpolate both grids only in the same transition band as the far fog.
+float shaftMountainVisibility(vec3 dir, float t)
+{
+    vec3 eye=cam.viewInverse[3].xyz;
+    float y=eye.y+dir.y*t;
+    if(y>=361.0 || t>=4096.0 || fogLod.depth[65536]<0.5) return 1.0;
+    float blend=smoothstep(1856.0,2304.0,t);
+    vec4 land=vec4(0.0);
+    if(blend<1.0)
+        land=fogTerrainAt(fract(eye.xz/32.0)+79.484375+dir.xz*(t/32.0),0);
+    if(blend>0.0)
+        land=mix(land,fogTerrainAt(fract(eye.xz/64.0)+79.4921875+dir.xz*(t/64.0),1),blend);
+    if(land.w<=0.0) return 1.0;
+    land.xw/=max(land.z,0.001);
+    return 1.0-fogMountainShadow(land.w,y-land.x,smoothstep(0.0,1.0,land.z),blend);
+}
 
 layout(set = 0, binding = 4) readonly buffer AeState
 {
@@ -59,6 +91,8 @@ layout(set = 0, binding = 13) uniform sampler2D cloudSrHistory;
 layout(rgba16f, set = 0, binding = 14) uniform writeonly image2D cloudSrCurrent;
 layout(set = 0, binding = 15) uniform sampler2D cloudHistoryDepth;
 layout(set = 0, binding = 17) uniform sampler2D dynamic2dPackTex;
+layout(set = 0, binding = 18) uniform sampler2D earthSurfaceTex;
+layout(set = 0, binding = 19) uniform sampler2D earthCloudTex;
 
 #include "sky_hillaire_lut.glsl"
 #include "sky_model_common.glsl"
@@ -66,8 +100,75 @@ layout(set = 0, binding = 17) uniform sampler2D dynamic2dPackTex;
 #include "wind_common.glsl"
 #include "cloud_sr_mlp_common.glsl"
 
-float farBandSceneDistance(vec2 ndc, float depthValue)
+// 2026-12-26 (§150): 100% lossless cloud composite fast-path:
+// - farPass visibility early-out + workgroup s_wgActive skip before worldDir/cloudDepth/shared setup
+// - Single projInverse pXY shared across 2x2 farBandVisibility + worldDir + sDist; 5->4 depth taps
+// - sampleCloudBandDistance deduplicated 3x -> 1x per pixel; 9->5 cloudInput taps in 3x3 NCSR
+// - Zero-log exact softmax + workgroup-shared frame-uniforms for NCSR, crepuscular, inside-fog & sun disc
+// Rollback: -DCLOUD_COMP_S150_OPT=0.
+#ifndef CLOUD_COMP_S150_OPT
+#define CLOUD_COMP_S150_OPT 1
+#endif
+
+#if CLOUD_COMP_S150_OPT
+shared uint  s_wgActive;
+shared uint  s_overworldDim;
+shared uint  s_cloudsEnabled;
+shared uint  s_isDynamic;
+shared vec3  s_sunDir;
+shared vec2  s_windDir;
+shared vec2  s_wUV;
+shared vec2  s_wShift;
+shared vec3  s_camAlt;
+shared float s_botH;
+shared float s_thk;
+shared float s_invThk;
+shared float s_shear260;
+shared float s_convectY;
+shared float s_invDTile;
+shared float s_invScale;
+shared float s_motionT;
+shared uint  s_crepActive;
+shared vec3  s_crepShaftSun;
+shared float s_crepBaseCoeff;
+shared float s_crepCloudMidAlt;
+shared float s_crepInvSinS;
+shared float s_crepInvWTile;
+shared vec2  s_crepWindTotal;
+shared float s_crepDynBaseD;
+shared float s_crepDynVarMul;
+shared float s_crepInvDynScale;
+shared float s_crepDynFormZ;
+shared uint  s_insideFogActive;
+shared float s_insideFogAlphaBase;
+shared vec3  s_insideFogLightDir;
+shared vec3  s_insideFogSkyZ;
+shared vec3  s_insideFogSkyL;
+shared float s_insideFogDayScale;
+shared vec3  s_insideFogNightAdd;
+shared float s_insideFogFwdScale;
+#endif
+
+float farBandSceneDistanceFast(vec4 pXY, float depthValue, ivec2 depthPx)
 {
+    float lodT = cloudLodDistance(depthPx, depthValue);
+    if (lodT < 1.0e30) return lodT;
+    if(depthValue <= 1.0e-5)
+    {
+        return 1.0e30;
+    }
+    const vec4 p = pXY + cam.projInverse[2] * depthValue;
+    if(abs(p.w) <= 1.0e-6)
+    {
+        return 1.0e30;
+    }
+    return length(p.xyz / p.w);
+}
+
+float farBandSceneDistance(vec2 ndc, float depthValue, ivec2 depthPx)
+{
+    float lodT = cloudLodDistance(depthPx, depthValue);
+    if (lodT < 1.0e30) return lodT;
     if(depthValue <= 1.0e-5)
     {
         return 1.0e30;
@@ -83,7 +184,7 @@ float farBandSceneDistance(vec2 ndc, float depthValue)
 // Jitter-compensated discrete 2x2 depth-to-visibility interpolation:
 // Converts each discrete render-res Reversed-Z texel to linear distance BEFORE interpolating,
 // completely eliminating foreground tree/ridge haloing under DLSS-RR Performance / Ultra Performance.
-float farBandVisibility(vec2 uv, float splitLo, float splitHi)
+float farBandVisibility(vec2 uv, vec4 pXY, float splitLo, float splitHi)
 {
     ivec2 depthSize = textureSize(sceneDepth, 0);
     if(depthSize.x <= 0 || depthSize.y <= 0)
@@ -91,22 +192,52 @@ float farBandVisibility(vec2 uv, float splitLo, float splitHi)
         return 1.0;
     }
 
-    vec2 exactNdc = uv * 2.0 - 1.0;
-    exactNdc.y = -exactNdc.y;
-
     vec2 jitterPx = cam.cloudLightParams.xy;
     vec2 depthPos = uv * vec2(depthSize) - jitterPx;
     vec2 basePos = depthPos - 0.5;
-    ivec2 p00 = clamp(ivec2(floor(basePos)), ivec2(0), depthSize - ivec2(1));
-    ivec2 p10 = clamp(p00 + ivec2(1, 0), ivec2(0), depthSize - ivec2(1));
-    ivec2 p01 = clamp(p00 + ivec2(0, 1), ivec2(0), depthSize - ivec2(1));
-    ivec2 p11 = clamp(p00 + ivec2(1, 1), ivec2(0), depthSize - ivec2(1));
+    ivec2 depthMax = depthSize - ivec2(1);
+    ivec2 p00 = clamp(ivec2(floor(basePos)), ivec2(0), depthMax);
+    ivec2 p10 = clamp(p00 + ivec2(1, 0), ivec2(0), depthMax);
+    ivec2 p01 = clamp(p00 + ivec2(0, 1), ivec2(0), depthMax);
+    ivec2 p11 = clamp(p00 + ivec2(1, 1), ivec2(0), depthMax);
     vec2 f = clamp(basePos - floor(basePos), 0.0, 1.0);
 
-    float d00 = farBandSceneDistance(exactNdc, texelFetch(sceneDepth, p00, 0).r);
-    float d10 = farBandSceneDistance(exactNdc, texelFetch(sceneDepth, p10, 0).r);
-    float d01 = farBandSceneDistance(exactNdc, texelFetch(sceneDepth, p01, 0).r);
-    float d11 = farBandSceneDistance(exactNdc, texelFetch(sceneDepth, p11, 0).r);
+#if CLOUD_COMP_S150_OPT
+    float r00 = texelFetch(sceneDepth, p00, 0).r;
+    float r10 = texelFetch(sceneDepth, p10, 0).r;
+    float r01 = texelFetch(sceneDepth, p01, 0).r;
+    float r11 = texelFetch(sceneDepth, p11, 0).r;
+    if(max(max(r00, r10), max(r01, r11)) <= 1.0e-5)
+    {
+        return 1.0;
+    }
+
+    float d00 = farBandSceneDistanceFast(pXY, r00, p00);
+    float d10 = farBandSceneDistanceFast(pXY, r10, p10);
+    float d01 = farBandSceneDistanceFast(pXY, r01, p01);
+    float d11 = farBandSceneDistanceFast(pXY, r11, p11);
+
+    float v00 = smoothstep(splitLo, splitHi, d00);
+    float v10 = smoothstep(splitLo, splitHi, d10);
+    float v01 = smoothstep(splitLo, splitHi, d01);
+    float v11 = smoothstep(splitLo, splitHi, d11);
+
+    float visBilinear = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+
+    // Conservative nearest-texel blocker guard (pNearest is guaranteed in {p00, p10, p01, p11})
+    ivec2 pNearest = clamp(ivec2(round(basePos)), ivec2(0), depthMax);
+    float visNearest = (pNearest.x == p00.x)
+        ? ((pNearest.y == p00.y) ? v00 : v01)
+        : ((pNearest.y == p00.y) ? v10 : v11);
+    return min(visBilinear, mix(visNearest, 1.0, 0.20));
+#else
+    vec2 exactNdc = uv * 2.0 - 1.0;
+    exactNdc.y = -exactNdc.y;
+
+    float d00 = farBandSceneDistance(exactNdc, texelFetch(sceneDepth, p00, 0).r, p00);
+    float d10 = farBandSceneDistance(exactNdc, texelFetch(sceneDepth, p10, 0).r, p10);
+    float d01 = farBandSceneDistance(exactNdc, texelFetch(sceneDepth, p01, 0).r, p01);
+    float d11 = farBandSceneDistance(exactNdc, texelFetch(sceneDepth, p11, 0).r, p11);
 
     float v00 = smoothstep(splitLo, splitHi, d00);
     float v10 = smoothstep(splitLo, splitHi, d10);
@@ -116,10 +247,11 @@ float farBandVisibility(vec2 uv, float splitLo, float splitHi)
     float visBilinear = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
 
     // Conservative nearest-texel blocker guard prevents 1px solid foreground bleed
-    ivec2 pNearest = clamp(ivec2(round(basePos)), ivec2(0), depthSize - ivec2(1));
-    float dNearest = farBandSceneDistance(exactNdc, texelFetch(sceneDepth, pNearest, 0).r);
+    ivec2 pNearest = clamp(ivec2(round(basePos)), ivec2(0), depthMax);
+    float dNearest = farBandSceneDistance(exactNdc, texelFetch(sceneDepth, pNearest, 0).r, pNearest);
     float visNearest = smoothstep(splitLo, splitHi, dNearest);
     return min(visBilinear, mix(visNearest, 1.0, 0.20));
+#endif
 }
 
 // Discrete 2x2 valid-only cloud depth fetch: skips sky sentinel (1e6) texels so
@@ -172,7 +304,57 @@ float srLogHdrY(vec3 c)
 #ifndef CLOUD_COMP_R2_OPT
 #define CLOUD_COMP_R2_OPT 1
 #endif
-vec4 reconstructCloud(vec2 uv, vec3 worldDirection, bool oneToOne, bool downsampling, int outWidth, float srStrength)
+// Use only taps whose integrated cloud lies in front of this LOD ray.
+// A rejected tap is transparent air, not black radiance with zero transmission.
+vec4 reconstructOverLod(vec2 uv, float limit, bool probe, out float first)
+{
+    ivec2 sz = textureSize(cloudInput,0);
+    vec2 q = uv * vec2(sz) - 0.5;
+    ivec2 base = ivec2(floor(q));
+    vec2 f = fract(q);
+    first = 1.0e6;
+    vec4 result = vec4(0,0,0,1);
+    uint blocked = 0u, front = 0u, unknown = 0u;
+    for (int y=0; y<=1; ++y)
+    for (int x=0; x<=1; ++x) {
+        float w = (x==0 ? 1.0-f.x : f.x) * (y==0 ? 1.0-f.y : f.y);
+        if (w <= 0.00001) continue;
+        ivec2 sp = clamp(base + ivec2(x,y),ivec2(0),sz-1);
+        vec4 light = texelFetch(cloudInput,sp,0);
+        vec2 d = texelFetch(cloudDepthImage,sp,0).rg;
+        if (cloudBehindLod(d,limit)) {
+            if (light.a < 0.9995) {
+                if (d.x > 0.0 && d.x < 1.0e6) ++blocked;
+                else ++unknown;
+            }
+            continue;
+        }
+        if (light.a < 0.9995) ++front;
+        first = min(first,d.x);
+        result += (light - vec4(0,0,0,1)) * w;
+    }
+    if (probe) {
+        auditCloudAdd(0u,1u);
+        if (blocked>0u) auditCloudAdd(1u,blocked);
+        if (front>0u) auditCloudAdd(2u,front);
+        if (blocked>0u && front==0u) auditCloudAdd(3u,1u);
+        if (unknown>0u) auditCloudAdd(18u,unknown);
+    }
+    return result;
+}
+
+// Conservative screen-space hole candidate: sky enclosed on four sides by
+// LOD of similar depth. Actual windows/arches can also meet this test.
+bool enclosedSky(ivec2 p, int r)
+{
+    ivec2 dx=ivec2(r,0), dy=ivec2(0,r);
+    float a=lodScreenBlocker(p-dx), b=lodScreenBlocker(p+dx);
+    float c=lodScreenBlocker(p-dy), d=lodScreenBlocker(p+dy);
+    float lo=min(min(a,b),min(c,d)), hi=max(max(a,b),max(c,d));
+    return hi < 1.0e29 && hi-lo <= max(8.0,0.15*lo);
+}
+
+vec4 reconstructCloud(vec2 uv, vec3 worldDirection, bool oneToOne, bool downsampling, int outWidth, float srStrength, inout float cachedCloudDist)
 {
 #if CLOUD_COMP_R2_OPT
     if(oneToOne || downsampling)
@@ -258,6 +440,30 @@ vec4 reconstructCloud(vec2 uv, vec3 worldDirection, bool oneToOne, bool downsamp
     ivec2 pE = clamp(pC + ivec2( 1,  0), ivec2(0), iMax);
     ivec2 pN = clamp(pC + ivec2( 0, -1), ivec2(0), iMax);
     ivec2 pS = clamp(pC + ivec2( 0,  1), ivec2(0), iMax);
+
+#if CLOUD_COMP_S150_OPT
+    // Reuse t00, t10, t01, t11 (guaranteed 2x2 sub-block of 3x3) -> 5 uniform-flow fetches instead of 9
+    bool rx = (p00.x == pC.x);
+    bool ry = (p00.y == pC.y);
+    int xMiss = rx ? pW.x : pE.x;
+    int yMiss = ry ? pN.y : pS.y;
+    vec4 mCorner = texelFetch(cloudInput, ivec2(xMiss, yMiss), 0);
+    vec4 mRow0   = texelFetch(cloudInput, ivec2(p00.x, yMiss), 0);
+    vec4 mRow1   = texelFetch(cloudInput, ivec2(p10.x, yMiss), 0);
+    vec4 mCol0   = texelFetch(cloudInput, ivec2(xMiss, p00.y), 0);
+    vec4 mCol1   = texelFetch(cloudInput, ivec2(xMiss, p01.y), 0);
+    vec4 cNW, cN, cNE, cW, cC, cE, cSW, cS, cSE;
+    if(rx)
+    {
+        if(ry) { cNW=mCorner; cN=mRow0; cNE=mRow1; cW=mCol0; cC=t00; cE=t10; cSW=mCol1; cS=t01; cSE=t11; }
+        else   { cNW=mCol0;   cN=t00;   cNE=t10;   cW=mCol1; cC=t01; cE=t11; cSW=mCorner; cS=mRow0; cSE=mRow1; }
+    }
+    else
+    {
+        if(ry) { cNW=mRow0; cN=mRow1; cNE=mCorner; cW=t00; cC=t10; cE=mCol0; cSW=t01; cS=t11; cSE=mCol1; }
+        else   { cNW=t00;   cN=t10;   cNE=mCol0;   cW=t01; cC=t11; cE=mCol1; cSW=mRow0; cS=mRow1; cSE=mCorner; }
+    }
+#else
     ivec2 pNW = clamp(pC + ivec2(-1, -1), ivec2(0), iMax);
     ivec2 pNE = clamp(pC + ivec2( 1, -1), ivec2(0), iMax);
     ivec2 pSW = clamp(pC + ivec2(-1,  1), ivec2(0), iMax);
@@ -272,6 +478,7 @@ vec4 reconstructCloud(vec2 uv, vec3 worldDirection, bool oneToOne, bool downsamp
     vec4 cNE = texelFetch(cloudInput, pNE, 0);
     vec4 cSW = texelFetch(cloudInput, pSW, 0);
     vec4 cSE = texelFetch(cloudInput, pSE, 0);
+#endif
 
     vec4 min3 = min(min(min(cNW, cN), min(cNE, cW)), min(min(cC, cE), min(min(cSW, cS), cSE)));
     vec4 max3 = max(max(max(cNW, cN), max(cNE, cW)), max(max(cC, cE), max(max(cSW, cS), cSE)));
@@ -298,13 +505,29 @@ vec4 reconstructCloud(vec2 uv, vec3 worldDirection, bool oneToOne, bool downsamp
 
     float maxGrad = max(max(abs(cW.a - cE.a), abs(cN.a - cS.a)), max(abs(dlyW - dlyE), abs(dlyN - dlyS)));
     float edgeStr = clamp(maxGrad * 2.5, 0.0, 2.0);
+#if CLOUD_COMP_S150_OPT
+    float invScale = s_invScale;
+    if(cachedCloudDist < 0.0)
+    {
+        cachedCloudDist = sampleCloudBandDistance(uv);
+    }
+    float cloudDist = cachedCloudDist;
+#else
     float invScale = clamp(texSize.x / float(max(outWidth, 1)), 0.25, 1.0);
+    float cloudDist = sampleCloudBandDistance(uv);
+#endif
 
     // 1-tap 3D cloudWorley micro-detail at the cloud surface hit point
     float worleyDet = 0.0;
-    float cloudDist = sampleCloudBandDistance(uv);
     if(cloudDist < 9.0e5)
     {
+#if CLOUD_COMP_S150_OPT
+        vec3 posAlt = s_camAlt + worldDirection * cloudDist;
+        float h01 = clamp((posAlt.y - s_botH) * s_invThk, 0.0, 1.0);
+        vec2 pXZ = posAlt.xz - s_wUV - s_windDir * (h01 * s_shear260);
+        worleyDet = textureLod(cloudWorley, vec3(pXZ.x, h01 * s_thk - s_convectY, pXZ.y) * s_invDTile,
+            clamp(log2(max(cloudDist * 0.0012, 1.0)), 0.0, 3.0)).r - 0.5;
+#else
         float timeSec = max(uintBitsToFloat(cam.padding), 0.0);
         vec3 camAlt = cam.viewInverse[3].xyz - vec3(cam.cloudParams3.x, 0.0, cam.cloudParams3.y);
         vec3 posAlt = camAlt + worldDirection * cloudDist;
@@ -321,10 +544,15 @@ vec4 reconstructCloud(vec2 uv, vec3 worldDirection, bool oneToOne, bool downsamp
         float dTile = 520.0 / (noiseScale * detailScale);
         worleyDet = textureLod(cloudWorley, vec3(pXZ.x, h01 * thk - convectY, pXZ.y) / dTile,
             clamp(log2(max(cloudDist * 0.0012, 1.0)), 0.0, 3.0)).r - 0.5;
+#endif
     }
 
     vec2 sub = clamp(samplePos - (vec2(pC) + 0.5), vec2(-0.5), vec2(0.5));
+#if CLOUD_COMP_S150_OPT
+    float sunCos = dot(worldDirection, s_sunDir);
+#else
     float sunCos = dot(worldDirection, sunDirection());
+#endif
 
     // Spatiotemporal history reprojection with wind compensation + depth validation
     vec4 histCloud = vec4(0.0, 0.0, 0.0, 1.0);
@@ -336,11 +564,15 @@ vec4 reconstructCloud(vec2 uv, vec3 worldDirection, bool oneToOne, bool downsamp
     {
         vec3 cameraPos = cam.viewInverse[3].xyz;
         vec3 hitPoint = cameraPos + worldDirection * cloudDist;
+#if CLOUD_COMP_S150_OPT
+        vec3 histPoint = hitPoint - vec3(s_wShift.x, 0.0, s_wShift.y);
+#else
         bool overworldDim = abs(cam.weatherParams.z - 1.0) < 0.25;
         float rawDt = (cam.cloudTemporalParams.y > 1.0e-6) ? clamp(cam.cloudTemporalParams.y, 0.0, 0.10) : 0.0167;
         float cloudDt = overworldDim ? rawDt : 0.0;
         vec2 wShift = windDirXZ() * (12.0 * clamp(cam.cloudShape2Params.w, 0.0, 3.0) * windStrength() * cloudDt);
         vec3 histPoint = hitPoint - vec3(wShift.x, 0.0, wShift.y);
+#endif
         vec4 prevClip = cam.prevViewProj * vec4(histPoint, 1.0);
         if(prevClip.w > 1.0e-4)
         {
@@ -361,17 +593,27 @@ vec4 reconstructCloud(vec2 uv, vec3 worldDirection, bool oneToOne, bool downsamp
                     histCloud.a = clamp(histCloud.a, 0.0, 1.0);
                     histValidF = 1.0;
                     histDepthDiffNorm = clamp(abs(prevDist - expectedDist) / tol, 0.0, 1.5);
+#if CLOUD_COMP_S150_OPT
+                    motionT = s_motionT;
+#else
                     float cosRot = clamp(dot(normalize(cam.viewInverse[2].xyz), normalize(cam.prevViewInverse[2].xyz)), -1.0, 1.0);
                     float snapTurn = smoothstep(0.992, 0.96, cosRot);
                     motionT = clamp(max(cam.playerVelocityAndSpeed.w / 14.0, snapTurn * 0.65), 0.0, 1.0);
+#endif
                     outOfBox = max(0.0, max(min3.a - histCloud.a, histCloud.a - max3.a));
                 }
             }
         }
     }
 
+#if CLOUD_COMP_S150_OPT
+    float histLogY = (histValidF > 0.5) ? srLogHdrY(histCloud.rgb) : 0.0;
+    float histLogDiff = (histValidF > 0.5) ? clamp((histLogY - yC) * 0.5, -1.0, 1.0) : 0.0;
+    float histAlphaDiff = (histValidF > 0.5) ? (histCloud.a - cC.a) : 0.0;
+#else
     float histLogDiff = (histValidF > 0.5) ? clamp((srLogHdrY(histCloud.rgb) - yC) * 0.5, -1.0, 1.0) : 0.0;
     float histAlphaDiff = (histValidF > 0.5) ? (histCloud.a - cC.a) : 0.0;
+#endif
 
     vec4 in0 = vec4(sub.x * 2.0, sub.y * 2.0, cC.a, dVar);
     vec4 in1 = vec4(cW.a - cC.a, cE.a - cC.a, cN.a - cC.a, cS.a - cC.a);
@@ -380,18 +622,30 @@ vec4 reconstructCloud(vec2 uv, vec3 worldDirection, bool oneToOne, bool downsamp
     vec4 in4 = vec4(dlyNW, dlyNE, dlySW, dlySE);
     vec4 in5 = vec4(worleyDet * 2.0, edgeStr, invScale, sunCos);
     vec4 in6 = vec4(histValidF, histLogDiff, histAlphaDiff, histDepthDiffNorm);
+#if CLOUD_COMP_S150_OPT
+    vec4 in7 = vec4(motionT, clamp(outOfBox * 4.0, 0.0, 2.0), histCloud.a, (histValidF > 0.5) ? clamp(histLogY * 0.25, 0.0, 2.0) : 0.0);
+#else
     vec4 in7 = vec4(motionT, clamp(outOfBox * 4.0, 0.0, 2.0), histCloud.a, (histValidF > 0.5) ? clamp(srLogHdrY(histCloud.rgb) * 0.25, 0.0, 2.0) : 0.0);
+#endif
 
     vec4 o0, o1;
     vec2 o2;
     evalCloudStSrMLP10(in0, in1, in2, in3, in4, in5, in6, in7, o0, o1, o2);
 
+#if CLOUD_COMP_S150_OPT
+    vec2 fb = clamp(f, vec2(0.0), vec2(1.0));
+    vec4 bilW = vec4((1.0 - fb.x) * (1.0 - fb.y), fb.x * (1.0 - fb.y), (1.0 - fb.x) * fb.y, fb.x * fb.y);
+    // Exact zero-log softmax: exp(log(bilW) + o0) == bilW * exp(o0); bounded in [1.8e-6, 54.6]
+    vec4 w4 = max(bilW, vec4(1.0e-4)) * exp(clamp(o0, vec4(-4.0), vec4(4.0)));
+    w4 /= max(w4.x + w4.y + w4.z + w4.w, 1.0e-6);
+#else
     vec2 fb = clamp(samplePos - 0.5 - floor(samplePos - 0.5), vec2(0.0), vec2(1.0));
     vec4 bilW = vec4((1.0 - fb.x) * (1.0 - fb.y), fb.x * (1.0 - fb.y), (1.0 - fb.x) * fb.y, fb.x * fb.y);
     vec4 logits = log(max(bilW, vec4(1.0e-4))) + clamp(o0, vec4(-4.0), vec4(4.0));
     float maxL = max(max(logits.x, logits.y), max(logits.z, logits.w));
     vec4 w4 = exp(logits - maxL);
     w4 /= max(w4.x + w4.y + w4.z + w4.w, 1.0e-6);
+#endif
 
     vec4 dirCloud = t00 * w4.x + t10 * w4.y + t01 * w4.z + t11 * w4.w;
     float wCubic = 1.0 / (1.0 + exp(-clamp(o1.x, -18.0, 18.0)));
@@ -406,6 +660,20 @@ vec4 reconstructCloud(vec2 uv, vec3 worldDirection, bool oneToOne, bool downsamp
     srSpatial.rgb = clamp(baseCloud.rgb * exp2(dLogLuma), min3.rgb * 0.85, max3.rgb * 1.15);
     srSpatial.a = clamp(baseCloud.a + dAlpha, min3.a, max3.a);
 
+#if CLOUD_COMP_S150_OPT
+    vec4 srOut = srSpatial;
+    if(histValidF > 0.5)
+    {
+        float slack = (1.0 / (1.0 + exp(-clamp(o2.y, -18.0, 18.0)))) * 0.20;
+        vec3 spanRgb = max3.rgb - min3.rgb;
+        float spanA = max3.a - min3.a;
+        vec4 clampedHist;
+        clampedHist.rgb = clamp(histCloud.rgb, max(vec3(0.0), min3.rgb * 0.90 - spanRgb * slack), max3.rgb * 1.10 + spanRgb * slack);
+        clampedHist.a = clamp(histCloud.a, max(0.0, min3.a - spanA * slack), min(1.0, max3.a + spanA * slack));
+        float wTemp = (1.0 / (1.0 + exp(-clamp(o2.x, -18.0, 18.0)))) * clamp(srStrength, 0.0, 1.0);
+        srOut = mix(srSpatial, clampedHist, wTemp);
+    }
+#else
     float slack = (1.0 / (1.0 + exp(-clamp(o2.y, -18.0, 18.0)))) * 0.20;
     vec3 spanRgb = max3.rgb - min3.rgb;
     float spanA = max3.a - min3.a;
@@ -414,6 +682,7 @@ vec4 reconstructCloud(vec2 uv, vec3 worldDirection, bool oneToOne, bool downsamp
     clampedHist.a = clamp(histCloud.a, max(0.0, min3.a - spanA * slack), min(1.0, max3.a + spanA * slack));
     float wTemp = (1.0 / (1.0 + exp(-clamp(o2.x, -18.0, 18.0)))) * histValidF * clamp(srStrength, 0.0, 1.0);
     vec4 srOut = mix(srSpatial, clampedHist, wTemp);
+#endif
 
     vec4 result = mix(cubicClamped, srOut, clamp(srStrength, 0.0, 1.0));
     result.rgb = max(result.rgb, vec3(0.0));
@@ -421,8 +690,130 @@ vec4 reconstructCloud(vec2 uv, vec3 worldDirection, bool oneToOne, bool downsamp
     return result;
 }
 
-vec3 evalCompositeCrepuscular(ivec2 pixel, vec2 uv, vec2 ndc, vec3 worldDirection, float vis, float sDist)
+vec3 evalCompositeCrepuscular(ivec2 pixel, vec2 uv, vec2 ndc, vec3 worldDirection, float vis, float sDist, inout float cachedCloudDist)
 {
+#if CLOUD_COMP_S150_OPT
+    if(s_crepActive == 0u)
+    {
+        return vec3(0.0);
+    }
+    vec3 sunD = s_sunDir;
+    float cosTh = dot(worldDirection, sunD);
+    float angFade = smoothstep(-0.05, 0.55, cosTh);
+    if(angFade <= 1.0e-4)
+    {
+        return vec3(0.0);
+    }
+    if(cachedCloudDist < 0.0)
+    {
+        cachedCloudDist = sampleCloudBandDistance(uv);
+    }
+    float cDist = cachedCloudDist;
+    float airEnd = min(sDist, 7000.0);
+    if(cDist > 300.0 && cDist < 9.0e5) airEnd = min(airEnd, cDist);
+    float distFade = smoothstep(80.0, 480.0, airEnd);
+    if(distFade <= 1.0e-4)
+    {
+        return vec3(0.0);
+    }
+
+    const float g0 = 0.72, g1 = 0.22;
+    float d0 = max(1.0 + g0 * g0 - 2.0 * g0 * cosTh, 1.0e-4);
+    float d1 = max(1.0 + g1 * g1 - 2.0 * g1 * cosTh, 1.0e-4);
+    float ph0 = (0.07957747155 * (1.0 - g0 * g0)) / (d0 * sqrt(d0));
+    float ph1 = (0.07957747155 * (1.0 - g1 * g1)) / (d1 * sqrt(d1));
+    float shaftPhase = 0.75 * ph0 + 0.25 * ph1;
+    float jit = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))) + 0.61803398875 * float(cam.frameCount & 31u));
+
+    const bool isDynamic = (s_isDynamic != 0u);
+    const float cloudMidAlt = s_crepCloudMidAlt;
+    const float invSinS = s_crepInvSinS;
+    const vec3 camAltC = s_camAlt;
+    const vec2 windTotal = s_crepWindTotal;
+    const float invWTile = s_crepInvWTile;
+    const float dynamicBaseD = s_crepDynBaseD;
+    const float dynamicVarMul = s_crepDynVarMul;
+    const float invDynScale = s_crepInvDynScale;
+    const float dynamicFormZ = s_crepDynFormZ;
+    const float shaftCoeff = s_crepBaseCoeff * vis * angFade * distFade;
+    // One sub-cloud integral across sky and geometry. Fixed intervals keep
+    // foreground samples stationary when the last visible interval changes.
+    if(s_lodCloudGap.x>0.0)
+    {
+        float eyeY=cam.viewInverse[3].y;
+        float base=max(cam.cloudParams0.x,96.0);
+        if(eyeY>=base) return vec3(0.0);
+        float endT=min(4096.0,airEnd);
+        if(worldDirection.y>0.0) endT=min(endT,(base-eyeY)/worldDirection.y);
+        const float span=float(LOD_CLOUD_SIZE)*LOD_CLOUD_PITCH;
+        vec2 delta=(worldDirection.xz-worldDirection.y*s_lodSunSlope)/span;
+        vec2 origin=s_lodPlaneOrigin/span;
+        // Compare with surrounding columns, rotating the reference in world
+        // space. Uniform clear or overcast skies add no luminance.
+        vec2 offset=vec2(512.0,256.0)/span;
+        float contrast=0.0;
+        for(int i=0;i<8;++i)
+        {
+            float start=80.0+502.0*float(i);
+            float dt=min(502.0,endT-start);
+            if(dt<=0.0) break;
+            float t=start+0.5*dt;
+            float y=eyeY+t*worldDirection.y;
+            vec2 q=origin+delta*t;
+            float edge=max(abs(q.x),abs(q.y));
+            if(edge<0.44)
+            {
+                float shade=lodCloudBlock(q);
+                float nearby=lodCloudBlock(q+offset);
+                float weight=exp(-max(y-64.0,0.0)/1450.0)
+                           * smoothstep(0.0,96.0,base-y)
+                           * (1.0-smoothstep(0.38,0.44,edge));
+                // Only attenuate positive light. Removing negative contrast
+                // behind a ridge could otherwise brighten the entire ray.
+                float gap=nearby-shade;
+                if(gap>0.0) gap*=shaftMountainVisibility(worldDirection,t);
+                contrast+=gap*dt*weight;
+            }
+            offset=vec2(-offset.y,offset.x);
+        }
+        return s_crepShaftSun*(max(contrast,0.0)*shaftPhase*shaftCoeff*
+            clamp(cam.godRayParams0.w,0.0,1.0));
+    }
+    const float airSpan = airEnd - 80.0;
+
+    const int shaftSteps = isDynamic ? 8 : 6;
+    const float invSteps = isDynamic ? (1.0 / 8.0) : (1.0 / 6.0);
+    float shaftAccum = 0.0;
+    for(int si = 0; si < shaftSteps; ++si)
+    {
+        float s0 = float(si) * invSteps;
+        float s1 = float(si + 1) * invSteps;
+        float segDt = airSpan * (s1 * s1 - s0 * s0);
+        float sm = s0 + invSteps * jit;
+        float tAir = 80.0 + airSpan * (sm * sm);
+        vec3 airPos = camAltC + worldDirection * tAir;
+        float upToCloud = max(cloudMidAlt - airPos.y, 0.0) * invSinS;
+        vec2 projXZ = airPos.xz + sunD.xz * min(upToCloud, 18000.0) - windTotal;
+        vec2 cmapS = textureLod(cloudAtlas, projXZ * invWTile + 0.5, 0.0).rg;
+        float shaftOpen;
+        if(isDynamic)
+        {
+            float dynamicFinalD = clamp(dynamicBaseD + (cmapS.r - 0.5) * dynamicVarMul, 0.10, 3.40);
+            float formR = textureLod(baseTex, vec3(projXZ * invDynScale, dynamicFormZ), 1.5).r;
+            float dtBase = max(1.0 - dynamicFinalD * (1.0 / 6.5), 0.0);
+            float densThresh = dtBase * dtBase * dtBase - 0.25;
+            float macroOcc = clamp(formR - densThresh, 0.0, 1.0) / max(1.0 - densThresh, 0.05);
+            shaftOpen = exp(-smoothstep(0.10, 0.75, macroOcc) * 5.5);
+        }
+        else
+        {
+            shaftOpen = exp(-cmapS.r * 4.2 * (0.60 + 0.55 * cmapS.g));
+        }
+        float heightHaze = exp(-max(airPos.y - 64.0, 0.0) * (1.0 / 1450.0));
+        shaftAccum += shaftOpen * heightHaze * segDt * shaftMountainVisibility(worldDirection,tAir);
+    }
+    return s_crepShaftSun * (shaftAccum * shaftPhase * shaftCoeff);
+#else
     float crepStr = clamp(cam.cloudMsParams2.y, 0.0, 2.0);
     if(crepStr <= 0.01)
     {
@@ -515,14 +906,30 @@ vec3 evalCompositeCrepuscular(ivec2 pixel, vec2 uv, vec2 ndc, vec3 worldDirectio
             shaftOpen = exp(-cmapS.r * 4.2 * (0.60 + 0.55 * cmapS.g));
         }
         float heightHaze = exp(-max(airPos.y - 64.0, 0.0) / 1450.0);
-        shaftAccum += shaftOpen * heightHaze * segDt;
+        shaftAccum += shaftOpen * heightHaze * segDt * shaftMountainVisibility(worldDirection,tAir);
     }
     return shaftSun * (shaftAccum * shaftPhase * shaftCoeff);
+#endif
 }
 
 // Dynamic Cloud_Fog_PostProcess: soft volumetric envelope when flying inside the cloud layer
 void applyDynamicInsideCloudFog(inout vec3 sceneRgb, vec3 worldDirection, float sceneDist, float blendWeight)
 {
+#if CLOUD_COMP_S150_OPT
+    if(s_insideFogActive == 0u || blendWeight <= 1.0e-4)
+    {
+        return;
+    }
+    float fogDist = sqrt(clamp(min(sceneDist, 480.0) * (1.0 / 480.0), 0.0, 1.0));
+    float fogAlpha = clamp(fogDist * s_insideFogAlphaBase * blendWeight, 0.0, 0.90);
+    float fwdBase = clamp(dot(worldDirection, s_insideFogLightDir) * 0.5 + 0.5, 0.0, 1.0);
+    float fwd2 = fwdBase * fwdBase;
+    float fwd = fwd2 * fwd2 * fwdBase;
+    vec3 skyR = max(textureLod(skyScatteringLut, skyLutDirectionToUv(worldDirection), 0.0).rgb, vec3(0.0));
+    vec3 fogBase = mix(s_insideFogSkyZ, skyR, 0.55) * s_insideFogDayScale + s_insideFogNightAdd;
+    vec3 fogColor = fogBase + s_insideFogSkyL * (fwd * s_insideFogFwdScale);
+    sceneRgb = mix(sceneRgb, fogColor, fogAlpha);
+#else
     if(cam.skyModelParams.x <= 0.5 || abs(cam.weatherParams.z - 1.0) >= 0.25 || cam.cloudParams1.w < 0.5 || blendWeight <= 1.0e-4)
     {
         return;
@@ -572,6 +979,332 @@ void applyDynamicInsideCloudFog(inout vec3 sceneRgb, vec3 worldDirection, float 
     vec3 fogBase = mix(skyZ, skyR, 0.55) * mix(0.65, 1.15, dayW) + vec3(0.008, 0.011, 0.018) * (1.0 - dayW);
     vec3 fogColor = fogBase + skyL * (fwd * mix(0.22, 0.55, dayW));
     sceneRgb = mix(sceneRgb, fogColor, fogAlpha);
+#endif
+}
+
+#ifndef ORION_HIGH_ALT_CLOUD_DECK
+#define ORION_HIGH_ALT_CLOUD_DECK 1
+#endif
+
+// Fast integer-hashed 2D value noise (zero trigonometric precision drift at planetary km scale)
+float highAltNoise2(vec2 p)
+{
+    uvec2 i = uvec2(ivec2(floor(p)));
+    uvec4 h = (i.x + uvec4(0u, 1u, 0u, 1u)) * 0x9e3779b9u
+            + (i.y + uvec4(0u, 0u, 1u, 1u)) * 0x85ebca6bu;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    vec4 v = vec4(h) * (1.0 / 4294967296.0);
+    return mix(mix(v.x, v.y, f.x), mix(v.z, v.w, f.x), f.y);
+}
+
+float highAltFbm2(vec2 p, int octaves, float fineFade)
+{
+    float val = 0.0;
+    float amp = 0.5;
+    float norm = 0.0;
+    for(int i = 0; i < octaves; ++i)
+    {
+        float w = (i >= 2) ? mix(0.25, 1.0, fineFade) : 1.0;
+        float n = mix(0.5, highAltNoise2(p), w);
+        val += amp * n;
+        norm += amp;
+        p = vec2(p.x * 1.64 - p.y * 1.23 + 13.7, p.x * 1.23 + p.y * 1.64 + 7.3);
+        amp *= 0.5;
+    }
+    return val / max(norm, 1.0e-4);
+}
+
+// Cauliflower cumulus billow FBM: squared inverted-ridge domes (1 - |2n - 1|)^2
+float highAltBillow2(vec2 p, int octaves, float fineFade)
+{
+    float val = 0.0;
+    float amp = 0.5;
+    float norm = 0.0;
+    for(int i = 0; i < octaves; ++i)
+    {
+        float w = (i >= 2) ? fineFade : 1.0;
+        float n = highAltNoise2(p);
+        float b = 1.0 - abs(2.0 * n - 1.0);
+        b = mix(0.38, b * b, w);
+        val += amp * b;
+        norm += amp;
+        p = vec2(p.x * 1.72 - p.y * 1.18 + 19.1, p.x * 1.18 + p.y * 1.72 + 11.4);
+        amp *= 0.52;
+    }
+    return val / max(norm, 1.0e-4);
+}
+
+// Fast 2-tap software anisotropic sample along grazing ray axis (razor-sharp horizon, zero shimmer)
+vec4 highAltSampleAniso(sampler2D tex, vec2 uv, vec2 anisoOff, float lod)
+{
+    vec2 u0 = vec2(fract(uv.x - anisoOff.x), clamp(uv.y - anisoOff.y, 0.002, 0.998));
+    vec2 u1 = vec2(fract(uv.x + anisoOff.x), clamp(uv.y + anisoOff.y, 0.002, 0.998));
+    return 0.5 * (textureLod(tex, u0, lod) + textureLod(tex, u1, lod));
+}
+
+// High-altitude 8K NASA Blue Marble + Black Marble + Smooth Bump-Offset NASA MODIS Clouds (2026-12-27).
+// Zero cost below Y = 2200; cleanly replaces distant sub-pixel terrain & fades out local 3D clouds
+// above Y = 6..14 km so the curved Earth & 8K satellite cloud sea render razor-sharp with zero slicing.
+void applyHighAltSimulatedCloudDeck(
+    inout vec3 sceneRgb,
+    vec3 worldDirection,
+    float sceneDist,
+    float blendMask)
+{
+#if ORION_HIGH_ALT_CLOUD_DECK
+    const float camAltKm = max(cam.playerPositionAndWater.y, 0.0) * 0.001;
+    if(camAltKm <= 2.2 || blendMask <= 1.0e-4)
+    {
+        return;
+    }
+    const float altFade = smoothstep(2.2, 7.5, camAltKm);
+    const bool isSkyMiss = (sceneDist > 1.0e20);
+    // Below 10 km: never touch real Minecraft terrain. Above 10..20 km: smoothly replace tiny distant terrain patch.
+    const float highAltTerrainOverride = smoothstep(10.0, 20.0, camAltKm) * smoothstep(6000.0, 14000.0, sceneDist);
+    const float distFade = isSkyMiss ? 1.0 : highAltTerrainOverride;
+    const float deckWeight = altFade * distFade * blendMask;
+    if(deckWeight <= 1.0e-4)
+    {
+        return;
+    }
+
+    const float cloudMidKm = clamp((cam.cloudParams0.x + cam.cloudParams0.y * 0.55) * 0.001, 2.0, 5.0);
+    const float rCamKm = SKY_HIL_BOTTOM_KM + camAltKm;
+    const float rCloudKm = SKY_HIL_BOTTOM_KM + cloudMidKm;
+    const vec3 originKm = vec3(0.0, rCamKm, 0.0);
+
+    float tCloud0;
+    float tCloud1;
+    if(!skyHilRaySphere(originKm, worldDirection, rCloudKm, tCloud0, tCloud1) || tCloud0 <= 0.0)
+    {
+        return;
+    }
+
+    const vec3 hitPosKm = originKm + worldDirection * tCloud0;
+    const vec3 hitNormal = normalize(hitPosKm);
+    const float muUpCloud = clamp(dot(hitNormal, -worldDirection), 0.0, 1.0);
+    const float limbFade = smoothstep(0.004, 0.045, muUpCloud);
+    const float finalWeight = deckWeight * limbFade;
+    if(finalWeight <= 1.0e-4)
+    {
+        return;
+    }
+
+    // Exact Hillaire downward atmospheric transmittance T(camera -> cloud shell)
+    const float muUpCam = clamp(-worldDirection.y, 0.0, 1.0);
+    const vec3 tCamToTop = (rCamKm >= SKY_HIL_TOP_KM - 0.01)
+        ? vec3(1.0)
+        : skyHilTransmittanceToTop(skyTransmittanceLut, rCamKm, muUpCam);
+    const vec3 invTCam = 1.0 / max(tCamToTop, vec3(1.0e-4));
+    const vec3 tViewCloud = clamp(
+        skyHilTransmittanceToTop(skyTransmittanceLut, rCloudKm, muUpCloud) * invTCam,
+        vec3(0.0), vec3(1.0));
+    // Neutralize excessive red/blue chromatic split in grazing daytime limb transmittance (no salmon-pink horizon clouds)
+    const float tViewLuma = dot(tViewCloud, vec3(0.2126, 0.7152, 0.0722));
+    const vec3 tViewDisplay = mix(tViewCloud, vec3(tViewLuma), smoothstep(0.34, 0.02, muUpCloud) * 0.84);
+
+    SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+    const vec3 sunDir = sunDirection();
+    const vec3 moonDir = moonEclipticDirectionAt(
+        moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
+    const float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
+    const float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
+    const vec3 weatherScale = mix(vec3(1.0), vec3(0.55), rain) * mix(vec3(1.0), vec3(0.78, 0.82, 0.88), thunder);
+    const float moonFloor = cam.moonParams.z > 0.5 ? clamp(cam.moonParams.x, 0.0, 1.0) : 0.35;
+    const float moonIllum = skyModelMoonPhaseDim(cam.sssParams.z, moonFloor);
+    const float moonStrength = cam.cloudMoonParams.x >= 0.0 ? clamp(cam.cloudMoonParams.x, 0.0, 3.0) : 1.0;
+    const float moonEffIrr = atmo.moonIrradianceTOA * moonIllum * moonStrength;
+
+    // Subtract featureless uniform Lambertian ground bounce baked by sky_atmosphere.comp
+    float tG0;
+    float tG1;
+    vec3 bareGround = vec3(0.0);
+    vec3 gNorm = hitNormal;
+    if(skyHilRaySphere(originKm, worldDirection, SKY_HIL_BOTTOM_KM, tG0, tG1) && tG0 > 0.0)
+    {
+        gNorm = normalize(originKm + worldDirection * tG0);
+        const float muUpG = clamp(dot(gNorm, -worldDirection), 0.0, 1.0);
+        const vec3 tViewG = clamp(
+            skyHilTransmittanceToTop(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + 1.0e-3, muUpG) * invTCam,
+            vec3(0.0), vec3(1.0));
+        const float muSunG = clamp(dot(gNorm, sunDir), 0.0, 1.0);
+        const vec3 sunTG = skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + 1.0e-3, muSunG);
+        bareGround += tViewG * (atmo.groundAlbedo / SKY_HIL_PI) * atmo.sunIrradianceTOA * sunTG * muSunG;
+        if(moonDir.y > -0.15)
+        {
+            const float muMoonG = clamp(dot(gNorm, moonDir), 0.0, 1.0);
+            const vec3 moonTG = skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + 1.0e-3, muMoonG);
+            bareGround += tViewG * (atmo.groundAlbedo / SKY_HIL_PI) * moonEffIrr * moonTG * muMoonG * vec3(0.84, 0.90, 1.02);
+        }
+    }
+
+    // Check that 8K NASA textures are actually loaded
+    const ivec2 surfTexSize = textureSize(earthSurfaceTex, 0);
+    const bool hasNasa8k = (surfTexSize.x >= 2048);
+    if(!hasNasa8k)
+    {
+        return;
+    }
+
+    // Conformal spherical km coords anchored to world XZ
+    const vec2 sphereKm = hitNormal.xz / max(0.5 + 0.5 * hitNormal.y, 0.25) * rCloudKm;
+    const vec2 gSphereKm = gNorm.xz / max(0.5 + 0.5 * gNorm.y, 0.25) * SKY_HIL_BOTTOM_KM;
+    const vec2 anchorKm = (cam.playerPositionAndWater.xz - cam.cloudParams3.xy) * 0.001;
+    const float timeSec = max(uintBitsToFloat(cam.padding), 0.0);
+    const float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
+    const vec2 wDir = windDirXZ();
+    const vec2 windKm = wDir * (0.014 * driftMul * windStrength() * timeSec);
+    const float fineFade = 1.0 - smoothstep(110.0, 380.0, tCloud0);
+
+    // Sharpness-first orbital projection: 5600 km per 8192 px (~0.68 km/texel -> 7.2x sharper than 1:1 globe)
+    // Centered over East Asia / China Coast / Korea / Japan / Western Pacific cyclone corridor.
+    const float EARTH_LON_KM = 5600.0;
+    const float EARTH_LAT_KM = 2800.0;
+    const vec2 EARTH_UV_ORIGIN = vec2(0.836, 0.328);
+
+    // Crisp single-pass mip LOD (eliminates 4-slice pancake ghosting & 2-tap double-stamp artifacts!)
+    const ivec2 outSize = imageSize(sceneOutputFar);
+    const float pxAngle = 2.0 * abs(cam.projInverse[1][1]) / max(float(outSize.y), 1.0);
+    const float texW = float(max(surfTexSize.x, 1));
+    const float duMinor = (pxAngle * tCloud0) / EARTH_LON_KM;
+    const float texLod = clamp(log2(max(duMinor * texW, 1.0)) - 0.35, 0.0, 5.5);
+    const vec2 rayHoriz = (dot(worldDirection.xz, worldDirection.xz) > 1.0e-6)
+        ? normalize(worldDirection.xz) : vec2(1.0, 0.0);
+
+    const float muSunHit = dot(hitNormal, sunDir);
+    const vec3 sunTHit = skyHilTransmittanceToSun(skyTransmittanceLut, rCloudKm, muSunHit);
+    const float sunCosLit = max(muSunHit, 0.0);
+
+    const float daySide = smoothstep(-0.08, 0.24, muSunHit);
+    const vec3 skyAmb = vec3(0.055, 0.100, 0.205) * (daySide * atmo.sunIrradianceTOA * 0.22) * weatherScale;
+    const float termW = smoothstep(-0.08, 0.04, muSunHit) * (1.0 - smoothstep(0.04, 0.20, muSunHit));
+    const vec3 termGlow = vec3(0.40, 0.135, 0.045) * (termW * atmo.sunIrradianceTOA * 0.36) * weatherScale;
+
+    vec3 moonDirect = vec3(0.0);
+    if(moonDir.y > -0.25)
+    {
+        const float muMoonHit = dot(hitNormal, moonDir);
+        const vec3 moonTHit = skyHilTransmittanceToSun(skyTransmittanceLut, rCloudKm, muMoonHit);
+        moonDirect = moonEffIrr * moonTHit * max(muMoonHit, 0.0) * vec3(0.76, 0.86, 1.05);
+    }
+
+    // --- 1) 8K NASA Blue Marble Surface (RGB) + Black Marble Night Lights (A) ---
+    const vec2 gKm = gSphereKm + anchorKm;
+    const vec2 gUv = vec2(fract(EARTH_UV_ORIGIN.x + gKm.x / EARTH_LON_KM),
+                          clamp(EARTH_UV_ORIGIN.y + gKm.y / EARTH_LAT_KM, 0.04, 0.96));
+    const vec4 surfSample = textureLod(earthSurfaceTex, gUv, texLod);
+    const vec3 rawDaySrgb = surfSample.rgb;
+    const float rawNightCity = surfSample.a;
+
+    // Decode NASA Blue Marble with rich continental land clarity & deep sapphire ocean
+    vec3 planetAlb = pow(max(rawDaySrgb, vec3(0.0)), vec3(1.85));
+    const float isOcean = smoothstep(0.015, 0.085, rawDaySrgb.b - max(rawDaySrgb.r, rawDaySrgb.g * 0.92));
+
+    // Subtle satellite micro-grain on land (crisp even when zoomed straight down at Y=5..15 km)
+    if(fineFade > 0.01 && isOcean < 0.95)
+    {
+        const float gMicro1 = highAltNoise2(gKm * (1.0 / 2.2) + vec2(3.1, 7.7));
+        const float gMicro2 = highAltNoise2(gKm * (1.0 / 0.75) + vec2(-5.4, 2.3));
+        const float landGrain = (gMicro1 * 0.62 + gMicro2 * 0.38 - 0.5) * 0.22 * fineFade * (1.0 - isOcean);
+        planetAlb *= (1.0 + landGrain);
+    }
+    planetAlb = mix(planetAlb * 1.65, planetAlb * vec3(0.58, 0.76, 1.08), isOcean);
+
+    // --- 2) Smooth Single-Pass Bump-Offset 8K NASA MODIS Clouds (ZERO pancake slicing!) ---
+    const vec2 cBaseKm = sphereKm + anchorKm - windKm;
+    const vec2 cUv0 = vec2(fract(EARTH_UV_ORIGIN.x + cBaseKm.x / EARTH_LON_KM),
+                           clamp(EARTH_UV_ORIGIN.y + cBaseKm.y / EARTH_LAT_KM, 0.04, 0.96));
+    const float c0 = textureLod(earthCloudTex, cUv0, texLod).r;
+    // Gentle smooth height protrusion (<= 1.2 km, fades cleanly near horizon -> zero slicing ever!)
+    const float bumpScaleKm = (1.10 / max(muUpCloud, 0.45)) * smoothstep(0.08, 0.36, muUpCloud);
+    const vec2 cDisplacedKm = cBaseKm - rayHoriz * (c0 * bumpScaleKm);
+    const vec2 cUv1 = vec2(fract(EARTH_UV_ORIGIN.x + cDisplacedKm.x / EARTH_LON_KM),
+                           clamp(EARTH_UV_ORIGIN.y + cDisplacedKm.y / EARTH_LAT_KM, 0.04, 0.96));
+    const float c1 = textureLod(earthCloudTex, cUv1, texLod).r;
+    const float cRaw = mix(c0, c1, 0.62);
+
+    // Subtle live weather bias while preserving authentic NASA cloud gaps & delicate wispy edges
+    const float userCov = clamp(cam.cloudParams0.z, 0.12, 0.98);
+    const float covBias = mix(-0.08, 0.12, clamp(mix(userCov, 0.94, clamp(rain * 0.75 + thunder * 0.55, 0.0, 1.0)), 0.0, 1.0));
+    const float cAdj = clamp(cRaw + covBias * (1.0 - cRaw * 0.65), 0.0, 1.0);
+
+    // Crisp sub-texel cumulus micro-detail on transitional edges (zero blurriness at Y=5..15 km)
+    const float distMipMicro = clamp(log2(max(tCloud0 * 0.04, 1.0)), 0.0, 3.5);
+    const float microCell = mix(0.5, textureLod(cloudWorley, vec3(cDisplacedKm * (1.0 / 3.6), 0.37), distMipMicro).r, fineFade);
+    const float edgeBand = smoothstep(0.04, 0.32, cAdj) * (1.0 - smoothstep(0.55, 0.90, cAdj));
+    const float cDetail = clamp(cAdj + (microCell - 0.5) * (0.20 * edgeBand * fineFade), 0.0, 1.0);
+    const float cloudAlpha = clamp(pow(cDetail, 0.92) * 1.06, 0.0, 0.98);
+
+    // --- 3) 2-Step Directional Sun Relief & Displaced Ground Cloud Shadows ---
+    const vec2 sunXZ = sunDir.xz;
+    const float sunXZLen = length(sunXZ);
+    const vec2 sunTan = (sunXZLen > 1.0e-4) ? (sunXZ / max(sunXZLen, 0.15) * min(sunXZLen, 1.0)) : vec2(0.0);
+
+    const vec2 cSunNearKm = cDisplacedKm + sunTan * 1.8;
+    const vec2 cSunNearUv = vec2(fract(EARTH_UV_ORIGIN.x + cSunNearKm.x / EARTH_LON_KM),
+                                 clamp(EARTH_UV_ORIGIN.y + cSunNearKm.y / EARTH_LAT_KM, 0.04, 0.96));
+    const float cSunNear = textureLod(earthCloudTex, cSunNearUv, min(texLod + 0.35, 5.5)).r;
+
+    const vec2 cSunMidKm = cDisplacedKm + sunTan * 4.5;
+    const vec2 cSunMidUv = vec2(fract(EARTH_UV_ORIGIN.x + cSunMidKm.x / EARTH_LON_KM),
+                                clamp(EARTH_UV_ORIGIN.y + cSunMidKm.y / EARTH_LAT_KM, 0.04, 0.96));
+    const float cSunMid = textureLod(earthCloudTex, cSunMidUv, min(texLod + 0.65, 5.5)).r;
+
+    // Physically displaced dark cloud shadow projected onto NASA ocean & continents below
+    const float shDistKm = clamp(cloudMidKm / max(muSunHit, 0.16), 1.8, 22.0);
+    const vec2 gShKm = gSphereKm + anchorKm - windKm + sunTan * shDistKm;
+    const vec2 gShUv = vec2(fract(EARTH_UV_ORIGIN.x + gShKm.x / EARTH_LON_KM),
+                            clamp(EARTH_UV_ORIGIN.y + gShKm.y / EARTH_LAT_KM, 0.04, 0.96));
+    const float cGroundSh = textureLod(earthCloudTex, gShUv, min(texLod + 0.65, 5.5)).r;
+
+    const float slopeLit = clamp(0.88 - (cSunNear - cRaw) * 1.85, 0.36, 1.24);
+    const float selfShadow = clamp(1.0 - max(cSunMid - cRaw - 0.02, 0.0) * 1.55, 0.42, 1.0);
+    const float groundCloudShadow = clamp(1.0 - smoothstep(0.10, 0.65, cGroundSh) * 0.74, 0.22, 1.0);
+
+    // --- 4) Curved-Earth Solar, Terminator, Lunar & NASA Black Marble City Lighting ---
+    const vec3 sunDirectCloud = atmo.sunIrradianceTOA * sunTHit * (0.22 + 0.78 * sunCosLit) * weatherScale * 1.08;
+    const vec3 sunDirectGnd = atmo.sunIrradianceTOA * sunTHit * sunCosLit * groundCloudShadow * weatherScale;
+
+    // Ultra-subtle tight ocean shimmer (zero white blotch)
+    const vec3 halfSun = normalize(sunDir - worldDirection);
+    const float oceanGlint = isOcean * pow(max(dot(hitNormal, halfSun), 0.0), 260.0) *
+                             0.022 * groundCloudShadow * smoothstep(0.03, 0.16, muSunHit);
+
+    // NASA Black Marble city lights on night side (pinpoint through breaks + soft scatter through thin clouds)
+    const float nightSide = 1.0 - smoothstep(-0.07, 0.03, muSunHit);
+    vec3 cityLights = vec3(0.0);
+    if(nightSide > 0.004 && rawNightCity > 0.03)
+    {
+        const float cityLin = pow(rawNightCity, 1.55);
+        const vec3 cityCol = mix(vec3(1.0, 0.62, 0.22), vec3(1.0, 0.86, 0.58), smoothstep(0.35, 0.90, rawNightCity));
+        const float directThrough = (1.0 - cloudAlpha * 0.92);
+        const float cloudDiffused = cloudAlpha * (1.0 - cloudAlpha) * 0.35;
+        cityLights = cityCol * (cityLin * nightSide * (directThrough + cloudDiffused) * 0.18);
+    }
+
+    const vec3 cloudAlb = mix(vec3(0.94, 0.96, 0.99), vec3(0.68, 0.72, 0.78), rain * 0.45);
+    const vec3 flankTint = vec3(0.84 + 0.16 * selfShadow, 0.89 + 0.11 * selfShadow, 1.0);
+    const vec3 cloudRad = (cloudAlb / SKY_HIL_PI) * flankTint *
+                          (sunDirectCloud * (slopeLit * selfShadow) + skyAmb + termGlow + moonDirect * 1.55);
+    const vec3 groundRad = (planetAlb / SKY_HIL_PI) * (sunDirectGnd + skyAmb * 0.42 + moonDirect * 0.65)
+                         + atmo.sunIrradianceTOA * sunTHit * weatherScale * oceanGlint;
+
+    const vec3 orbitalRad = mix(groundRad, cloudRad, cloudAlpha) + cityLights;
+
+    // Use clean skyScatteringLut as atmospheric base when overriding distant terrain blocks at Y>10..20 km
+    vec3 baseSky = isSkyMiss
+        ? sceneRgb
+        : max(textureLod(skyScatteringLut, skyLutDirectionToUv(worldDirection), 0.0).rgb, vec3(0.0));
+    vec3 atmoInscatter = max(baseSky - min(bareGround, baseSky * 0.90), vec3(0.0));
+    // Gently reduce excessive downward Rayleigh milkiness straight below while keeping full bright blue limb
+    const float nadirClarity = mix(1.0, 0.64, smoothstep(0.14, 0.68, muUpCloud) * daySide);
+    const vec3 orbitalFinal = atmoInscatter * nadirClarity + tViewDisplay * orbitalRad;
+    sceneRgb = mix(sceneRgb, orbitalFinal, finalWeight);
+#endif
 }
 
 vec3 attenuateOccludedSunDisc(vec3 sceneRgb, vec3 worldDirection, float cloudTrans)
@@ -580,7 +1313,11 @@ vec3 attenuateOccludedSunDisc(vec3 sceneRgb, vec3 worldDirection, float cloudTra
     {
         return sceneRgb;
     }
+#if CLOUD_COMP_S150_OPT
+    vec3 sunD = s_sunDir;
+#else
     vec3 sunD = sunDirection();
+#endif
     if(sunD.y < -0.05)
     {
         return sceneRgb;
@@ -598,23 +1335,246 @@ vec3 attenuateOccludedSunDisc(vec3 sceneRgb, vec3 worldDirection, float cloudTra
     return sceneRgb - sunExcess * (discMask * (1.0 - ballisticKeep));
 }
 
+#include "cloud_storm_composite.glsl"
+
 void main()
 {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     bool farPass = pc.mode >= 0.5;
     ivec2 size = farPass ? imageSize(sceneOutputFar) : imageSize(sceneOutputNear);
-    if(any(greaterThanEqual(pixel, size)))
+    bool inBounds = all(lessThan(pixel, size));
+    float pixelAngle14=2.*abs(cam.projInverse[1][1])/float(max(1,size.y));
+
+#if CLOUD_COMP_S150_OPT
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        s_wgActive = 0u;
+    }
+    barrier();
+
+    vec2 uv = vec2(0.0);
+    vec2 ndc = vec2(0.0);
+    vec4 pXY = vec4(0.0);
+    vec3 worldDirection = vec3(0.0, 1.0, 0.0);
+    float cachedCloudDist = -1.0;
+    float bandFar = 1.0;
+    float vis = 1.0;
+    bool laneActive = false;
+
+    if(inBounds)
+    {
+        uv = (vec2(pixel) + 0.5) / vec2(size);
+        ndc = uv * 2.0 - 1.0;
+        ndc.y = -ndc.y;
+
+        if(pc.splitDistance > 0.0)
+        {
+            const float splitLo = pc.splitDistance * 0.75;
+            const float splitHi = pc.splitDistance * 1.15;
+            if(farPass)
+            {
+                pXY = cam.projInverse * vec4(ndc, 0.0, 1.0);
+                vis = farBandVisibility(uv, pXY, splitLo, splitHi);
+                if(vis < 1.0e-4)
+                {
+                    imageStore(cloudSrCurrent, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+                stormTerrain14(pixel,uv,ndc,pixelAngle14);
+                }
+                else
+                {
+                    laneActive = true;
+                }
+            }
+            else
+            {
+                cachedCloudDist = sampleCloudBandDistance(uv);
+                if(cachedCloudDist < 9.0e5)
+                {
+                    pXY = cam.projInverse * vec4(ndc, 0.0, 1.0);
+                    vec4 viewPosition = pXY + cam.projInverse[2];
+                    vec3 viewTarget = abs(viewPosition.w) > 1.0e-6
+                        ? viewPosition.xyz / viewPosition.w : viewPosition.xyz;
+                    worldDirection = normalize((cam.viewInverse * vec4(normalize(viewTarget), 0.0)).xyz);
+                    float cloudHorizDist = cachedCloudDist * length(worldDirection.xz);
+                    bandFar = smoothstep(splitLo, splitHi, cloudHorizDist);
+                    float nearWeight = 1.0 - bandFar;
+                    if(nearWeight >= 1.0e-4)
+                    {
+                        vis = nearWeight;
+                        laneActive = true;
+                    }
+                }
+            }
+        }
+        else
+        {
+            pXY = cam.projInverse * vec4(ndc, 0.0, 1.0);
+            laneActive = true;
+        }
+    }
+
+    if(laneActive)
+    {
+        atomicOr(s_wgActive, 1u);
+    }
+    barrier();
+    if(s_wgActive == 0u)
+    {
+        return;
+    }
+
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        bool overworld0 = abs(cam.weatherParams.z - 1.0) < 0.25;
+        bool cloudsOn0 = (cam.cloudParams1.w >= 0.5);
+        bool isDyn0 = (cam.skyModelParams.x > 0.5);
+        s_overworldDim = overworld0 ? 1u : 0u;
+        s_cloudsEnabled = cloudsOn0 ? 1u : 0u;
+        s_isDynamic = isDyn0 ? 1u : 0u;
+
+        vec3 sunD0 = sunDirection();
+        s_sunDir = sunD0;
+        vec2 wDir0 = windDirXZ();
+        s_windDir = wDir0;
+        float wStr0 = windStrength();
+        float driftMul0 = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
+        float tSec0 = max(uintBitsToFloat(cam.padding), 0.0);
+        vec2 wUV0 = wDir0 * (12.0 * driftMul0 * wStr0 * tSec0);
+        s_wUV = wUV0;
+        float rawDt0 = (cam.cloudTemporalParams.y > 1.0e-6) ? clamp(cam.cloudTemporalParams.y, 0.0, 0.10) : 0.0167;
+        float cloudDt0 = overworld0 ? rawDt0 : 0.0;
+        s_wShift = wDir0 * (12.0 * driftMul0 * wStr0 * cloudDt0);
+        s_camAlt = cam.viewInverse[3].xyz - vec3(cam.cloudParams3.x, 0.0, cam.cloudParams3.y);
+
+        float botH0 = max(cam.cloudParams0.x, 96.0);
+        float thk0 = max(cam.cloudParams0.y, 256.0);
+        float shear0 = clamp(cam.cloudShapeParams.y >= 0.0 ? cam.cloudShapeParams.y : 1.0, 0.0, 3.0);
+        s_botH = botH0;
+        s_thk = thk0;
+        s_invThk = 1.0 / thk0;
+        s_shear260 = 260.0 * shear0;
+        s_convectY = tSec0 * (2.5 * clamp(cam.cloudDetailParams.y, 0.0, 3.0));
+        float noiseScale0 = clamp(cam.cloudParams3.z / 0.55, 0.45, 2.5);
+        float detailScale0 = clamp(cam.cloudShape2Params.x > 0.05 ? cam.cloudShape2Params.x : 1.0, 0.40, 2.50);
+        s_invDTile = (noiseScale0 * detailScale0) / 520.0;
+        vec2 cloudTexSize0 = vec2(textureSize(cloudInput, 0));
+        s_invScale = clamp(cloudTexSize0.x / float(max(size.x, 1)), 0.25, 1.0);
+        float cosRot0 = clamp(dot(normalize(cam.viewInverse[2].xyz), normalize(cam.prevViewInverse[2].xyz)), -1.0, 1.0);
+        float snapTurn0 = smoothstep(0.992, 0.96, cosRot0);
+        s_motionT = clamp(max(cam.playerVelocityAndSpeed.w / 14.0, snapTurn0 * 0.65), 0.0, 1.0);
+
+        initLodCloudGap(sunD0,pc.lodCloudValid>0.5);
+        s_crepActive = 0u;
+        float crepStr0 = clamp(cam.cloudMsParams2.y, 0.0, 2.0);
+        float sunEl0 = sunD0.y;
+        float sunFade0 = smoothstep(0.015, 0.10, sunEl0);
+        if(overworld0 && cloudsOn0 && crepStr0 > 0.01 && skyDirectIsSun(sunEl0) && sunFade0 > 1.0e-4)
+        {
+            float rain0 = clamp(cam.weatherParams.x, 0.0, 1.0);
+            float thunder0 = clamp(cam.weatherParams.y, 0.0, 1.0);
+            float weatherCoupling0 = clamp(cam.cloudSkyHueParams.w, 0.0, 2.0);
+            float stormBuild0 = clamp((rain0 * 0.85 + thunder0 * 0.70) * weatherCoupling0, 0.0, 1.35);
+            float dynamicCov0 = clamp(mix(cam.cloudParams0.z, 0.94, clamp(stormBuild0 * 0.85, 0.0, 1.0)), 0.05, 0.96);
+            float dynamicMod0 = isDyn0 ? (1.45 * smoothstep(0.08, 0.30, dynamicCov0) * (1.0 - rain0 * 0.60)) : 1.0;
+            if(dynamicMod0 > 1.0e-4)
+            {
+                s_crepActive = 1u;
+                float wScale0 = mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
+                s_crepInvWTile = 1.0 / (40000.0 * wScale0);
+                s_crepCloudMidAlt = botH0 + 0.30 * thk0;
+                s_crepInvSinS = 1.0 / max(sunEl0, 0.14);
+                s_crepWindTotal = wUV0 + wDir0 * (78.0 * shear0);
+                float dynamicBreakup0 = clamp(cam.cloudTemporalParams.w, 0.0, 1.5);
+                s_crepDynBaseD = mix(0.22, 2.85, dynamicCov0);
+                s_crepDynVarMul = 1.85 * (0.65 + 0.35 * dynamicBreakup0);
+                s_crepInvDynScale = max(clamp(cam.cloudParams3.z / 0.55, 0.22, 2.5), 0.22) / 7600.0;
+                s_crepDynFormZ = fract(0.35 + tSec0 * 0.0018 * clamp(cam.cloudDetailParams.y, 0.0, 3.0) - 0.30 * (0.14 * shear0));
+                SkyAtmoParams atmoC0 = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+                vec3 sunTC0 = skyHilTransmittanceToSun(skyTransmittanceLut, SKY_HIL_BOTTOM_KM + 0.5, sunEl0);
+                s_crepShaftSun = sunTC0 * (atmoC0.sunIrradianceTOA * skyDirectSunAmount(sunEl0) * clamp(cam.cloudParams5.z, 0.0, 3.0));
+                s_crepBaseCoeff = 0.000032 * crepStr0 * dynamicMod0 * sunFade0;
+            }
+        }
+
+        s_insideFogActive = 0u;
+        if(isDyn0 && overworld0 && cloudsOn0)
+        {
+            float inBotH = max(cam.cloudParams0.x, 48.0);
+            float inThickH = max(cam.cloudParams0.y, 128.0);
+            float inHNorm = (cam.playerPositionAndWater.y - inBotH) / inThickH;
+            if(inHNorm > -0.08 && inHNorm < 1.08)
+            {
+                float layerEnv0 = smoothstep(-0.08, 0.12, inHNorm) * smoothstep(1.08, 0.88, inHNorm);
+                float inTime = cam.historyParams.z;
+                float inCov = clamp(cam.cloudParams0.z, 0.05, 0.96);
+                float inNoiseScale = max(cam.cloudParams1.x, 0.22);
+                float inWeatherScale = max(cam.cloudParams1.z, 0.25);
+                vec2 inWOff = wDir0 * (12.0 * driftMul0 * wStr0 * inTime);
+                vec2 inPXZ = cam.playerPositionAndWater.xz - inWOff;
+                vec4 inCmap = textureLod(cloudAtlas, inPXZ / (6144.0 * inWeatherScale) + 0.5, 0.0);
+                float inFinalD = clamp(mix(0.22, 2.85, inCov) + (inCmap.r - 0.5) * 1.85, 0.10, 3.40);
+                float inFormZ = fract(0.35 + inTime * 0.0018 - clamp(inHNorm, 0.0, 1.0) * 0.14);
+                float inFormR = textureLod(baseTex, vec3(inPXZ * (inNoiseScale / 7600.0), inFormZ), 1.0).r;
+                float inTB = max(1.0 - inFinalD * (1.0 / 6.5), 0.0);
+                float inThresh = inTB * inTB * inTB - 0.25;
+                float inMacro = clamp(inFormR - inThresh, 0.0, 1.0) / max(1.0 - inThresh, 0.05);
+                float inHBell = sin(clamp(inHNorm, 0.0, 1.0) * 3.14159265);
+                float inLocalD = clamp(inMacro * inHBell * 1.35, 0.0, 1.0);
+                if(inLocalD > 0.02)
+                {
+                    s_insideFogActive = 1u;
+                    s_insideFogAlphaBase = inLocalD * layerEnv0 * 0.88;
+                    vec3 inLightDir = (sunD0.y > -0.02) ? sunD0 : moonEclipticDirectionAt(moonDecalPhase01(cam.historyParams.w, cam.sssParams.z));
+                    s_insideFogLightDir = inLightDir;
+                    s_insideFogSkyZ = max(textureLod(skyScatteringLut, skyLutDirectionToUv(vec3(0.0, 1.0, 0.0)), 0.0).rgb, vec3(0.0));
+                    s_insideFogSkyL = max(textureLod(skyScatteringLut, skyLutDirectionToUv(inLightDir), 0.0).rgb, vec3(0.0));
+                    float inDayW = smoothstep(-0.04, 0.15, sunD0.y);
+                    s_insideFogDayScale = mix(0.65, 1.15, inDayW);
+                    s_insideFogNightAdd = vec3(0.008, 0.011, 0.018) * (1.0 - inDayW);
+                    s_insideFogFwdScale = mix(0.22, 0.55, inDayW);
+                }
+            }
+        }
+    }
+    barrier();
+
+    if(!laneActive)
+    {
+        return;
+    }
+
+    if(farPass || pc.splitDistance <= 0.0)
+    {
+        vec4 viewPosition = pXY + cam.projInverse[2];
+        vec3 viewTarget = abs(viewPosition.w) > 1.0e-6
+            ? viewPosition.xyz / viewPosition.w : viewPosition.xyz;
+        worldDirection = normalize((cam.viewInverse * vec4(normalize(viewTarget), 0.0)).xyz);
+        if(farPass && pc.splitDistance > 0.0)
+        {
+            const float splitLo = pc.splitDistance * 0.75;
+            const float splitHi = pc.splitDistance * 1.15;
+            cachedCloudDist = sampleCloudBandDistance(uv);
+            float cloudHorizDist = (cachedCloudDist < 9.0e5)
+                ? (cachedCloudDist * length(worldDirection.xz))
+                : 1.0e6;
+            bandFar = smoothstep(splitLo, splitHi, cloudHorizDist);
+        }
+    }
+#else
+    if(!inBounds)
     {
         return;
     }
     vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
     vec2 ndc = uv * 2.0 - 1.0;
     ndc.y = -ndc.y;
+    vec4 pXY = cam.projInverse * vec4(ndc, 0.0, 1.0);
     vec4 viewPosition = cam.projInverse * vec4(ndc, 1.0, 1.0);
     vec3 viewTarget = abs(viewPosition.w) > 1.0e-6
         ? viewPosition.xyz / viewPosition.w : viewPosition.xyz;
     vec3 worldDirection = normalize((cam.viewInverse * vec4(normalize(viewTarget), 0.0)).xyz);
 
+    float cachedCloudDist = -1.0;
     float bandFar = 1.0;
     float vis = 1.0;
     if(pc.splitDistance > 0.0)
@@ -622,6 +1582,7 @@ void main()
         const float splitLo = pc.splitDistance * 0.75;
         const float splitHi = pc.splitDistance * 1.15;
         const float cloudDistance = sampleCloudBandDistance(uv);
+        cachedCloudDist = cloudDistance;
         const float cloudHorizDist = (cloudDistance < 9.0e5)
             ? (cloudDistance * length(worldDirection.xz))
             : 1.0e6;
@@ -629,10 +1590,11 @@ void main()
 
         if(farPass)
         {
-            vis = farBandVisibility(uv, splitLo, splitHi);
+            vis = farBandVisibility(uv, pXY, splitLo, splitHi);
             if(vis < 1.0e-4)
             {
                 imageStore(cloudSrCurrent, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+                stormTerrain14(pixel,uv,ndc,pixelAngle14);
                 return;
             }
         }
@@ -646,17 +1608,79 @@ void main()
             vis = nearWeight;
         }
     }
+#endif
 
     vec4 scene = farPass ? imageLoad(sceneOutputFar, pixel) : imageLoad(sceneOutputNear, pixel);
     ivec2 cloudSize = textureSize(cloudInput, 0);
-    vec4 cloud = reconstructCloud(uv, worldDirection, cloudSize == size, cloudSize.x > size.x, size.x, pc.neuralSrStrength);
+    ivec2 blockerPx = lodScreenPixel(uv);
+    float rawBlocker = texelFetch(sceneDepth,blockerPx,0).r;
+    float lodLimit = cloudLodDistance(blockerPx,rawBlocker);
+    bool sampleProbe = auditCloudLod(pixel) && int(cam.dhFarFieldLight.x+0.5)==16;
+    if (sampleProbe && !farPass && rawBlocker <= 1.0e-5 &&
+        all(greaterThanEqual(blockerPx,ivec2(12))) &&
+        all(lessThan(blockerPx+12,textureSize(sceneDepth,0)))) {
+        auditCloudAdd(4u,1u);
+        if (enclosedSky(blockerPx,1)) auditCloudAdd(5u,1u);
+        else if (enclosedSky(blockerPx,4)) auditCloudAdd(6u,1u);
+        else if (enclosedSky(blockerPx,12)) auditCloudAdd(7u,1u);
+    }
+    vec4 cloud;
+    if (lodLimit < 1.0e29) {
+        cloud = reconstructOverLod(uv,lodLimit,sampleProbe,cachedCloudDist);
+        if (pc.splitDistance > 0.0) {
+            bandFar = smoothstep(pc.splitDistance*0.75,pc.splitDistance*1.15,
+                                 cachedCloudDist*length(worldDirection.xz));
+            if (!farPass) vis = 1.0-bandFar;
+        }
+    } else {
+        cloud = reconstructCloud(uv, worldDirection, cloudSize == size, cloudSize.x > size.x, size.x, pc.neuralSrStrength, cachedCloudDist);
+    }
     cloud.rgb = mix(cloud.rgb, vec3(0.0), bvec3(isnan(cloud.rgb.x), isnan(cloud.rgb.y), isnan(cloud.rgb.z)));
     cloud.rgb = min(max(cloud.rgb, vec3(0.0)), vec3(64.0));
     cloud.a = clamp(cloud.a, 0.0, 1.0);
+#if ORION_HIGH_ALT_CLOUD_DECK
+    // Smoothly hand off from local 3D volumetric clouds to the unified 8K NASA orbital cloud sea above 6..14 km
+    // (eliminates distant grey 3D cloud lumps floating awkwardly over the NASA deck at Y=20..50 km).
+    if(cam.playerPositionAndWater.y > 6000.0 && abs(cam.weatherParams.z - 1.0) < 0.25 && cam.cloudParams1.w >= 0.5)
+    {
+        float localCloudKeep = 1.0 - smoothstep(6000.0, 14000.0, cam.playerPositionAndWater.y);
+        cloud.rgb *= localCloudKeep;
+        cloud.a = mix(1.0, cloud.a, localCloudKeep);
+    }
+#endif
 
     if(farPass)
     {
         imageStore(cloudSrCurrent, pixel, cloud);
+#if CLOUD_COMP_S150_OPT
+        const bool overworldDimension = (s_overworldDim != 0u);
+        const bool cloudsEnabled = (s_cloudsEnabled != 0u);
+        const bool needSDist = overworldDimension && cloudsEnabled &&
+            (s_crepActive != 0u || s_insideFogActive != 0u || cam.playerPositionAndWater.y > 2200.0);
+        float sDist = 1.0e30;
+        if(needSDist)
+        {
+            ivec2 dSize = textureSize(sceneDepth, 0);
+            ivec2 dPx = clamp(ivec2(uv * vec2(dSize)), ivec2(0), max(dSize - ivec2(1), ivec2(0)));
+            sDist = farBandSceneDistanceFast(pXY, texelFetch(sceneDepth, dPx, 0).r, dPx);
+        }
+#else
+        const bool overworldDimension = abs(cam.weatherParams.z - 1.0) < 0.25;
+        const bool cloudsEnabled = (cam.cloudParams1.w >= 0.5);
+        float sDist = 1.0e30;
+        if(overworldDimension && cloudsEnabled)
+        {
+            ivec2 dSize = textureSize(sceneDepth, 0);
+            ivec2 dPx = clamp(ivec2(uv * vec2(dSize)), ivec2(0), max(dSize - ivec2(1), ivec2(0)));
+            sDist = farBandSceneDistance(ndc, texelFetch(sceneDepth, dPx, 0).r, dPx);
+        }
+#endif
+        if(overworldDimension && cloudsEnabled && cam.playerPositionAndWater.y > 2200.0)
+        {
+            float nearW0 = 1.0 - bandFar;
+            float tNear0 = 1.0 - nearW0 * (1.0 - cloud.a);
+            applyHighAltSimulatedCloudDeck(scene.rgb, worldDirection, sDist, vis * tNear0);
+        }
         if(bandFar >= 1.0e-4)
         {
             float nearW = 1.0 - bandFar;
@@ -669,36 +1693,53 @@ void main()
         }
 
         // Halo-free kilometer-scale sub-cloud crepuscular rays (composited post-resolve so clear sky has zero edgeBorrow halo)
-        const bool overworldDimension = abs(cam.weatherParams.z - 1.0) < 0.25;
-        if(overworldDimension && (cam.cloudParams1.w >= 0.5))
+        if(overworldDimension && cloudsEnabled)
         {
-            ivec2 dSize = textureSize(sceneDepth, 0);
-            ivec2 dPx = clamp(ivec2(uv * vec2(dSize)), ivec2(0), max(dSize - ivec2(1), ivec2(0)));
-            float sDist = farBandSceneDistance(ndc, texelFetch(sceneDepth, dPx, 0).r);
-            scene.rgb += evalCompositeCrepuscular(pixel, uv, ndc, worldDirection, vis, sDist);
+            scene.rgb += evalCompositeCrepuscular(pixel, uv, ndc, worldDirection, vis, sDist, cachedCloudDist);
             applyDynamicInsideCloudFog(scene.rgb, worldDirection, sDist, vis);
         }
 
+        if(stormActive14())scene.rgb=stormComposite14(scene.rgb,uv,ndc,worldDirection,pixelAngle14);
         imageStore(sceneOutputFar, pixel, scene);
     }
     else
     {
         if(pc.splitDistance <= 0.0)
         {
+#if CLOUD_COMP_S150_OPT
+            const bool overworldDimension = (s_overworldDim != 0u);
+            const bool cloudsEnabled = (s_cloudsEnabled != 0u);
+            const bool needSDistNear = overworldDimension && cloudsEnabled &&
+                (s_crepActive != 0u || s_insideFogActive != 0u || cam.playerPositionAndWater.y > 2200.0);
+            float sDistNear = 1.0e30;
+            if(needSDistNear)
+            {
+                ivec2 dSize = textureSize(sceneDepth, 0);
+                ivec2 dPx = clamp(pixel, ivec2(0), max(dSize - ivec2(1), ivec2(0)));
+                sDistNear = farBandSceneDistanceFast(pXY, texelFetch(sceneDepth, dPx, 0).r, dPx);
+            }
+#else
             const bool overworldDimension = abs(cam.weatherParams.z - 1.0) < 0.25;
+            const bool cloudsEnabled = (cam.cloudParams1.w >= 0.5);
             ivec2 dSize = textureSize(sceneDepth, 0);
             ivec2 dPx = clamp(pixel, ivec2(0), max(dSize - ivec2(1), ivec2(0)));
             float rawDepth = texelFetch(sceneDepth, dPx, 0).r;
-            float sDistNear = farBandSceneDistance(ndc, rawDepth);
+            float sDistNear = farBandSceneDistance(ndc, rawDepth, dPx);
+#endif
+
+            if(overworldDimension && cloudsEnabled && cam.playerPositionAndWater.y > 2200.0)
+            {
+                applyHighAltSimulatedCloudDeck(scene.rgb, worldDirection, sDistNear, 1.0);
+            }
 
             float tNear = 1.0 - vis * (1.0 - cloud.a);
             vec3 cNear = cloud.rgb * vis;
             vec3 sceneOcc = attenuateOccludedSunDisc(scene.rgb, worldDirection, tNear);
             scene.rgb = sceneOcc * tNear + cNear;
 
-            if(overworldDimension && (cam.cloudParams1.w >= 0.5))
+            if(overworldDimension && cloudsEnabled)
             {
-                scene.rgb += evalCompositeCrepuscular(pixel, uv, ndc, worldDirection, 1.0, sDistNear);
+                scene.rgb += evalCompositeCrepuscular(pixel, uv, ndc, worldDirection, 1.0, sDistNear, cachedCloudDist);
                 applyDynamicInsideCloudFog(scene.rgb, worldDirection, sDistNear, vis);
             }
         }
@@ -708,14 +1749,25 @@ void main()
             vec3 cNear = cloud.rgb * vis;
             vec3 sceneOcc = attenuateOccludedSunDisc(scene.rgb, worldDirection, tNear);
             scene.rgb = sceneOcc * tNear + cNear;
+#if CLOUD_COMP_S150_OPT
+            if(s_insideFogActive != 0u)
+            {
+                ivec2 dSizeN = textureSize(sceneDepth, 0);
+                ivec2 dPxN = clamp(pixel, ivec2(0), max(dSizeN - ivec2(1), ivec2(0)));
+                float sDistNear = farBandSceneDistanceFast(pXY, texelFetch(sceneDepth, dPxN, 0).r, dPxN);
+                applyDynamicInsideCloudFog(scene.rgb, worldDirection, sDistNear, vis);
+            }
+#else
             if(abs(cam.weatherParams.z - 1.0) < 0.25 && (cam.cloudParams1.w >= 0.5))
             {
                 ivec2 dSizeN = textureSize(sceneDepth, 0);
                 ivec2 dPxN = clamp(pixel, ivec2(0), max(dSizeN - ivec2(1), ivec2(0)));
-                float sDistNear = farBandSceneDistance(ndc, texelFetch(sceneDepth, dPxN, 0).r);
+                float sDistNear = farBandSceneDistance(ndc, texelFetch(sceneDepth, dPxN, 0).r, dPxN);
                 applyDynamicInsideCloudFog(scene.rgb, worldDirection, sDistNear, vis);
             }
+#endif
         }
+        if(pc.splitDistance<=0. && stormActive14())scene.rgb=stormComposite14(scene.rgb,uv,ndc,worldDirection,pixelAngle14);
         imageStore(sceneOutputNear, pixel, scene);
     }
 }

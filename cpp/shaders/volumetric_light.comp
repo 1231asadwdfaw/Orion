@@ -12,9 +12,6 @@ layout(set = 0, binding = 0) uniform CameraProperties
     #include "camera_ubo.glsl"
 } cam;
 
-#define WATER_WAVE_FIELD_NO_DESCRIPTORS
-#include "water_wave_field.glsl"
-
 #include "fog_density_common.glsl"
 
 #define VL_AIR_GODRAYS 0
@@ -173,14 +170,31 @@ float waterScatteringAmount()
 
 // 波闪：主导波带的坡度沿光线方位角投影。波峰聚光、波谷散光。
 //
-// 2026-10-15：接入 water_wave_field.glsl 的坡度场。2026-10-17 可见水面换
-// FFT 后，本无描述符消费者走解析细波层
-//   （waterSundialWaveSlopeCapped）。旧档（Seascape / psrdnoise）随旧后端退役。
-//   同源的含义 = 同一函数入口 + 同一只时钟
-//   （`uintBitsToFloat(cam.padding) * 浪速`，与 rchit/rgen 的 waveTime 同式）+
-//   同一套振幅/波速滑杆；波面本身是 FFT，光柱用解析回退层，故不会错拍但不完全同场。
-//   封顶 2 层（octaveCap=2）：波闪只是一条低频能量项，细于 ~4 格的层经方位角投影后
-//   几乎被抹平（与 rchit 的 CLASSIFY 降本同理由），同时把每次求值成本压到 2 根波列。
+// Four independent travelling packets for underwater lighting only.
+// Each lane carries a different heading. Crosswise phase modulation breaks
+// up straight bands, while the envelope limits the extent of bright streaks.
+// The coefficients fit projected slope variance at wavelength 3, amplitude 0.5.
+vec2 underwaterShimmerSlope(vec2 worldXZ, float amplitude)
+{
+    float scale = 3.0 / clamp(cam.waterWaveShapeParams.x, 1.0, 8.0);
+    vec2 p = worldXZ * scale;
+    float t = uintBitsToFloat(cam.padding) * clamp(cam.waterFftParams.w, 0.0, 4.0);
+    vec4 along = p.x * vec4(0.95, -0.14, 1.82, 0.72)
+               + p.y * vec4(1.07, 1.65, 0.11, -1.73);
+    vec4 across = p.x * vec4(0.75, 0.81, 0.25, 0.58)
+                + p.y * vec4(-0.43, 0.16, -0.76, 0.62);
+    vec4 phase = along + t * vec4(1.7, 2.6, -3.2, 4.1)
+               + 2.3 * sin(across + t * vec4(2.1, -2.6, 2.3, -3.1))
+               + 1.4 * sin(2.3 * along - 2.7 * across + t * vec4(-1.8, 2.1, 1.6, -2.4));
+    vec4 wave = sin(phase);
+    float sharp = clamp(cam.waterFftParams.z / 2.65, 0.0, 1.5);
+    vec4 packet = wave * mix(vec4(1.10), 0.35 + wave * wave, sharp)
+                * (0.85 + 0.45 * cos(1.7 * across + 0.23 * along));
+    return (2.0 * amplitude * scale) *
+        vec2(dot(packet, vec4(0.030, -0.003, 0.016, 0.007)),
+             dot(packet, vec4(0.032,  0.027, 0.001, -0.016)));
+}
+
 float waterGodRayShimmer(vec2 worldXZ, vec3 lightDirection)
 {
     vec2 lightAzimuth = normalize(lightDirection.xz + vec2(1.0e-5, 0.0));
@@ -189,10 +203,7 @@ float waterGodRayShimmer(vec2 worldXZ, vec3 lightDirection)
     {
         return 1.0;
     }
-    float shimmerCameraDistance = 0.0;
-    float slope = dot(
-        waterNaturalWaveGradientCapped(worldXZ, shimmerCameraDistance, 2, 1.0, 0.0),
-        lightAzimuth);
+    float slope = dot(underwaterShimmerSlope(worldXZ, amplitude), lightAzimuth);
 #if WATER_UNDERWATER_GODRAYS_FIX
     float rawShimmer = 1.0 + 11.0 * slope;
     float shimmer = clamp(rawShimmer, 0.18, 2.35);

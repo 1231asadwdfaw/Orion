@@ -17,6 +17,42 @@ const float VL_UPSAMPLE_DEPTH_SHARPNESS_NEAR = 1.0;
 const float VL_UPSAMPLE_DEPTH_SHARPNESS_FAR = 6.0;
 const float VL_NO_GEOMETRY_DISTANCE = 1.0e30;
 
+// 2026-12-26 (§153): 100% lossless god_ray_composite fast-path:
+//   1) Neutral-pixel early-out on above-water 5-tap path: read godRayInput taps first;
+//      if all 5 taps are neutral (rgb <= 1e-6, a in [0.9999, 1.0001], ~80%+ outdoor/sky
+//      city pixels), return immediately with 0 sceneDepth fetches, 0 projInverse mat4 muls,
+//      and 0 sceneOutput RMW;
+//   2) Hoist invariant inputSize / texel / upsampling / isUnderwater to workgroup shared
+//      and reuse projInverse columns on active pixels (0 local arrays).
+// Rollback: set GODRAY_COMP_S153_OPT 0.
+#ifndef GODRAY_COMP_S153_OPT
+#define GODRAY_COMP_S153_OPT 1
+#endif
+
+#if GODRAY_COMP_S153_OPT
+shared vec2 s_grInputSize;
+shared vec2 s_grTexel;
+shared bool s_grUpsampling;
+shared bool s_grUnderwater;
+
+float sceneDistanceFast(vec2 ndc, float depthValue)
+{
+    if(depthValue <= 1.0e-5)
+    {
+        return VL_NO_GEOMETRY_DISTANCE;
+    }
+    vec4 sv = cam.projInverse[0] * ndc.x +
+              cam.projInverse[1] * ndc.y +
+              cam.projInverse[2] * depthValue +
+              cam.projInverse[3];
+    if(abs(sv.w) <= 1.0e-6)
+    {
+        return VL_NO_GEOMETRY_DISTANCE;
+    }
+    return length(sv.xyz) / abs(sv.w);
+}
+#endif
+
 float sceneDistanceForDepth(vec2 ndc, float depthValue)
 {
     if(depthValue <= 1.0e-5)
@@ -82,6 +118,82 @@ void main()
 {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(sceneOutput);
+#if GODRAY_COMP_S153_OPT
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        vec2 inSz = vec2(textureSize(godRayInput, 0));
+        s_grInputSize = inSz;
+        s_grTexel = 1.0 / max(inSz, vec2(1.0));
+        s_grUpsampling = (inSz.x > float(size.x)) || (inSz.y > float(size.y));
+        s_grUnderwater = (cam.waterSimState.w != 0u);
+    }
+    barrier();
+    if(any(greaterThanEqual(pixel, size)))
+    {
+        return;
+    }
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    vec4 godRay;
+    if(!s_grUpsampling && !s_grUnderwater)
+    {
+        vec2 texel = s_grTexel;
+        vec2 center = floor(uv * s_grInputSize);
+        vec2 uv0 = (center + 0.5) * texel;
+        vec2 uvL = uv0 - vec2(texel.x, 0.0);
+        vec2 uvR = uv0 + vec2(texel.x, 0.0);
+        vec2 uvD = uv0 - vec2(0.0, texel.y);
+        vec2 uvU = uv0 + vec2(0.0, texel.y);
+
+        vec4 v0 = textureLod(godRayInput, uv0, 0.0);
+        vec4 vL = textureLod(godRayInput, uvL, 0.0);
+        vec4 vR = textureLod(godRayInput, uvR, 0.0);
+        vec4 vD = textureLod(godRayInput, uvD, 0.0);
+        vec4 vU = textureLod(godRayInput, uvU, 0.0);
+
+        vec3 rgbMax = max(max(max(v0.rgb, vL.rgb), max(vR.rgb, vD.rgb)), vU.rgb);
+        vec3 rgbMin = min(min(min(v0.rgb, vL.rgb), min(vR.rgb, vD.rgb)), vU.rgb);
+        float aMin = min(min(min(v0.a, vL.a), min(vR.a, vD.a)), vU.a);
+        float aMax = max(max(max(v0.a, vL.a), max(vR.a, vD.a)), vU.a);
+        if(max(rgbMax.r, max(rgbMax.g, rgbMax.b)) <= 1.0e-6 &&
+           min(rgbMin.r, min(rgbMin.g, rgbMin.b)) >= -1.0e-6 &&
+           aMin >= 0.9999 && aMax <= 1.0001)
+        {
+            return;
+        }
+
+        float centerDistance = sceneDistanceFast(ndcForUv(uv), texelFetch(sceneDepth, pixel, 0).r);
+        vec4 accum = vec4(0.0);
+        float weightSum = 0.0;
+
+        float d0 = sceneDistanceFast(ndcForUv(uv0), textureLod(sceneDepth, uv0, 0.0).r) - centerDistance;
+        float w0 = 1.0 / (1.0 + abs(d0) * (d0 > 0.0 ? VL_UPSAMPLE_DEPTH_SHARPNESS_FAR : VL_UPSAMPLE_DEPTH_SHARPNESS_NEAR));
+        accum += v0 * w0; weightSum += w0;
+
+        float dL = sceneDistanceFast(ndcForUv(uvL), textureLod(sceneDepth, uvL, 0.0).r) - centerDistance;
+        float wL = 1.0 / (1.0 + abs(dL) * (dL > 0.0 ? VL_UPSAMPLE_DEPTH_SHARPNESS_FAR : VL_UPSAMPLE_DEPTH_SHARPNESS_NEAR));
+        accum += vL * wL; weightSum += wL;
+
+        float dR = sceneDistanceFast(ndcForUv(uvR), textureLod(sceneDepth, uvR, 0.0).r) - centerDistance;
+        float wR = 1.0 / (1.0 + abs(dR) * (dR > 0.0 ? VL_UPSAMPLE_DEPTH_SHARPNESS_FAR : VL_UPSAMPLE_DEPTH_SHARPNESS_NEAR));
+        accum += vR * wR; weightSum += wR;
+
+        float dD = sceneDistanceFast(ndcForUv(uvD), textureLod(sceneDepth, uvD, 0.0).r) - centerDistance;
+        float wD = 1.0 / (1.0 + abs(dD) * (dD > 0.0 ? VL_UPSAMPLE_DEPTH_SHARPNESS_FAR : VL_UPSAMPLE_DEPTH_SHARPNESS_NEAR));
+        accum += vD * wD; weightSum += wD;
+
+        float dU = sceneDistanceFast(ndcForUv(uvU), textureLod(sceneDepth, uvU, 0.0).r) - centerDistance;
+        float wU = 1.0 / (1.0 + abs(dU) * (dU > 0.0 ? VL_UPSAMPLE_DEPTH_SHARPNESS_FAR : VL_UPSAMPLE_DEPTH_SHARPNESS_NEAR));
+        accum += vU * wU; weightSum += wU;
+
+        godRay = accum / max(weightSum, 1.0e-5);
+    }
+    else
+    {
+        float centerDistance = sceneDistanceFast(ndcForUv(uv), texelFetch(sceneDepth, pixel, 0).r);
+        godRay = bilateralGodRay(uv, centerDistance);
+    }
+#else
     if(any(greaterThanEqual(pixel, size)))
     {
         return;
@@ -92,6 +204,7 @@ void main()
         ndcForUv(uv), texelFetch(sceneDepth, pixel, 0).r);
 
     vec4 godRay = bilateralGodRay(uv, centerDistance);
+#endif
     // Underwater shafts and local lights are additive. Extinction is
     // already applied by the ray shader; never attenuate the scene twice.
     if(any(isnan(godRay)) || any(isinf(godRay))) godRay = vec4(0.0, 0.0, 0.0, 1.0);

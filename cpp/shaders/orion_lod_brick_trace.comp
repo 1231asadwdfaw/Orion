@@ -55,9 +55,16 @@ layout(std430, set = 0, binding = 5) readonly buffer FarVoxelMatPool
     uint g_voxelMats[];
 };
 
-layout(std430, set = 0, binding = 6) readonly buffer FarNearChunkMask
+layout(std430, set = 0, binding = 6) buffer FarNearChunkMask
 {
-    uint g_nearChunkMask[512];
+    uint g_nearChunkMask[512]; // legacy XZ, audit only
+    uint g_sectionMask[131072]; // 128 x 128 columns, 256 signed Y sections
+    uint g_handoffHits;
+    uint g_legacyRejected;
+    uint g_handoffTrace;
+    uint g_handoffMiss;
+    uint g_maxHitBlocks;
+    uint g_outerHits;
 };
 
 layout(rgba8, set = 0, binding = 7) uniform writeonly image2D orionLodColorImage;
@@ -80,6 +87,21 @@ layout(std430, set = 0, binding = 14) readonly buffer FarBrickPreFilterPool
     BrickPreFilterGpu g_preFilter[];
 };
 
+struct PTLandingRecord
+{
+    vec4 a;
+    uvec4 b;
+    uvec4 c;
+    vec4 d;
+};
+
+layout(std430, set = 0, binding = 15) readonly buffer FarPTLandingSSBO
+{
+    PTLandingRecord ptLandingRecords[];
+};
+
+layout(r32f, set = 0, binding = 16) uniform image2D sceneDepthOutImage;
+
 layout(push_constant) uniform FarVoxelTracePush
 {
     ivec3 camOriginInt;
@@ -87,7 +109,7 @@ layout(push_constant) uniform FarVoxelTracePush
     vec3 camOriginFrac;
     uint height;
     ivec3 tlasAnchorInt;
-    uint flags; // bit0=traceSunShadow, bit1=nearMaskValid, bit2=hasAtlas, bit3=hasNearTlas
+    uint flags; // bit0=traceSunShadow, bit1=nearMaskValid, bit2=hasAtlas, bit3=hasNearTlas, bit4=k1LandingGate, bit5=hasSceneDepthOut
     ivec2 maskCenterChunk;
     float maxTraceDist;
     uint grassTilesPacked; // low16 = grassTopTileId, high16 = grassSideTileId
@@ -139,25 +161,22 @@ vec4 sampleLodTileAtMip(vec2 tileOrigin, vec2 uv, float lod)
     return mix(a, b, cLod - level);
 }
 
-bool isChunkLoadedInVanilla(ivec2 chunkXZ)
+bool sectionCovered(ivec2 chunkXZ, int sy)
 {
     ivec2 rel = chunkXZ - pc.maskCenterChunk;
-    if (abs(rel.x) > 63 || abs(rel.y) > 63)
-    {
-        return false;
-    }
-    uint bitFlat = uint(((chunkXZ.y & 127) << 7) | (chunkXZ.x & 127));
-    return (g_nearChunkMask[bitFlat >> 5u] & (1u << (bitFlat & 31u))) != 0u;
+    if (any(greaterThan(abs(rel), ivec2(63)))) return false;
+    uint col = uint(((chunkXZ.y & 127) << 7) | (chunkXZ.x & 127));
+    if (sy == 256) // old XZ policy, diagnostic replay only
+        return (g_nearChunkMask[col >> 5u] & (1u << (col & 31u))) != 0u;
+    if (sy < -128 || sy > 127) return false;
+    uint y = uint(sy + 128);
+    return (g_sectionMask[col * 8u + (y >> 5u)] & (1u << (y & 31u))) != 0u;
 }
 
-// L0 逐体素原版视距裁剪（含 8 邻域接缝垫片，杜绝边/角白缝与河岸裂缝）
-bool shouldCullL0Voxel(ivec2 voxelWorldXZ, bool isWater)
+bool shouldCullL0Voxel(ivec2 voxelWorldXZ, bool isWater, int sy)
 {
     ivec2 chunkXZ = voxelWorldXZ >> 4;
-    if (!isChunkLoadedInVanilla(chunkXZ))
-    {
-        return false;
-    }
+    if (!sectionCovered(chunkXZ, sy)) return false;
     ivec2 localXZ = voxelWorldXZ & 15;
     int pad = isWater ? 1 : 0;
     bool nearLoX = (localXZ.x <= pad);
@@ -165,15 +184,15 @@ bool shouldCullL0Voxel(ivec2 voxelWorldXZ, bool isWater)
     bool nearLoZ = (localXZ.y <= pad);
     bool nearHiZ = (localXZ.y >= 15 - pad);
 
-    if (nearLoX && !isChunkLoadedInVanilla(chunkXZ + ivec2(-1, 0))) return false;
-    if (nearHiX && !isChunkLoadedInVanilla(chunkXZ + ivec2(1, 0))) return false;
-    if (nearLoZ && !isChunkLoadedInVanilla(chunkXZ + ivec2(0, -1))) return false;
-    if (nearHiZ && !isChunkLoadedInVanilla(chunkXZ + ivec2(0, 1))) return false;
+    if (nearLoX && !sectionCovered(chunkXZ + ivec2(-1, 0), sy)) return false;
+    if (nearHiX && !sectionCovered(chunkXZ + ivec2(1, 0), sy)) return false;
+    if (nearLoZ && !sectionCovered(chunkXZ + ivec2(0, -1), sy)) return false;
+    if (nearHiZ && !sectionCovered(chunkXZ + ivec2(0, 1), sy)) return false;
 
-    if (nearLoX && nearLoZ && !isChunkLoadedInVanilla(chunkXZ + ivec2(-1, -1))) return false;
-    if (nearHiX && nearLoZ && !isChunkLoadedInVanilla(chunkXZ + ivec2(1, -1))) return false;
-    if (nearLoX && nearHiZ && !isChunkLoadedInVanilla(chunkXZ + ivec2(-1, 1))) return false;
-    if (nearHiX && nearHiZ && !isChunkLoadedInVanilla(chunkXZ + ivec2(1, 1))) return false;
+    if (nearLoX && nearLoZ && !sectionCovered(chunkXZ + ivec2(-1, -1), sy)) return false;
+    if (nearHiX && nearLoZ && !sectionCovered(chunkXZ + ivec2(1, -1), sy)) return false;
+    if (nearLoX && nearHiZ && !sectionCovered(chunkXZ + ivec2(-1, 1), sy)) return false;
+    if (nearHiX && nearHiZ && !sectionCovered(chunkXZ + ivec2(1, 1), sy)) return false;
     return true;
 }
 
@@ -301,20 +320,22 @@ bool intersectBrickBitmaskDDA(
     const bool brickHasWater = (bmFlags & 1u) != 0u;
     // 整个 8x8x8 L0 Brick 严格落在单个 16x16 区块内：若该区块未被原版掩码覆盖则整块跳过逐体素裁剪；
     // 若该区块及 8 邻域全被原版覆盖则整块 Brick 直接 0 步返回，省掉全部 24 步 DDA 开销！
+    // A world-aligned 8-block brick cannot straddle a 16-block section.
+    int sy = brickWorldOrigin.y >> 4;
     bool doNearCull = false;
     if (checkNearMask && (lod == 0u))
     {
         ivec2 bChunk = brickWorldOrigin.xz >> 4;
-        if (isChunkLoadedInVanilla(bChunk))
+        if (sectionCovered(bChunk, sy))
         {
-            if (isChunkLoadedInVanilla(bChunk + ivec2(-1, 0)) &&
-                isChunkLoadedInVanilla(bChunk + ivec2(1, 0)) &&
-                isChunkLoadedInVanilla(bChunk + ivec2(0, -1)) &&
-                isChunkLoadedInVanilla(bChunk + ivec2(0, 1)) &&
-                isChunkLoadedInVanilla(bChunk + ivec2(-1, -1)) &&
-                isChunkLoadedInVanilla(bChunk + ivec2(1, -1)) &&
-                isChunkLoadedInVanilla(bChunk + ivec2(-1, 1)) &&
-                isChunkLoadedInVanilla(bChunk + ivec2(1, 1)))
+            if (sectionCovered(bChunk + ivec2(-1, 0), sy) &&
+                sectionCovered(bChunk + ivec2(1, 0), sy) &&
+                sectionCovered(bChunk + ivec2(0, -1), sy) &&
+                sectionCovered(bChunk + ivec2(0, 1), sy) &&
+                sectionCovered(bChunk + ivec2(-1, -1), sy) &&
+                sectionCovered(bChunk + ivec2(1, -1), sy) &&
+                sectionCovered(bChunk + ivec2(-1, 1), sy) &&
+                sectionCovered(bChunk + ivec2(1, 1), sy))
             {
                 return false;
             }
@@ -339,7 +360,7 @@ bool intersectBrickBitmaskDDA(
 
             if (occ && doNearCull)
             {
-                if (shouldCullL0Voxel(brickWorldOrigin.xz + vPos.xz, brickHasWater))
+                if (shouldCullL0Voxel(brickWorldOrigin.xz + vPos.xz, brickHasWater, sy))
                 {
                     occ = false;
                 }
@@ -408,13 +429,202 @@ bool intersectBrickBitmaskDDA(
     return false;
 }
 
+layout(std430, set = 0, binding = 17) buffer FogLodShadowOut {
+    vec4 light;
+    vec4 axisU;
+    vec4 axisV;
+    float depth[];
+} fogLodOut;
+
+// After shadow depth: validity, two raw grids followed by two filtered grids.
+// Raw surface samples are integer-valued floats. Filtered cells use the bit layout below.
+const int FOG_RAW = 65537;
+const int FOG_CELLS = 160*160;
+const int FOG_FIELD = FOG_RAW + 2*FOG_CELLS;
+int fogGridOffset() { return int(gl_GlobalInvocationID.z)*FOG_CELLS; }
+void probeFogSurface(ivec2 pixel)
+{
+    int pitch = 32 << int(gl_GlobalInvocationID.z);
+    ivec2 grid = ivec2(floor((vec2(pc.camOriginInt.xz)+pc.camOriginFrac.xz)/float(pitch)));
+    ivec2 xz = (grid + pixel - 80)*pitch + pitch/2;
+    ivec3 origin = ivec3(xz.x,352,xz.y);
+    vec3 frac = vec3(0.5,0.0,0.5);
+    vec3 start = vec3(origin - pc.tlasAnchorInt) + frac;
+    const vec3 down = vec3(0,-1,0);
+    float best = 448.0;
+    float code = 0.0;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q,farLodTlas,gl_RayFlagsNoneEXT,0xFFu,start,0.01,down,best);
+    while(rayQueryProceedEXT(q)) {
+        if(rayQueryGetIntersectionTypeEXT(q,false)!=gl_RayQueryCandidateIntersectionAABBEXT) continue;
+        uint reg = rayQueryGetIntersectionInstanceCustomIndexEXT(q,false);
+        uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q,false));
+        float hit;
+        vec3 n, local;
+        uint brick,vbase,sub,bit,lod;
+        if(intersectBrickBitmaskDDA(reg,prim,origin,frac,down,0.01,best,false,false,
+                                   hit,n,brick,vbase,sub,bit,lod,local) && hit < best) {
+            best = hit;
+            uint kind = (fetchBrickVoxelMat(brick,vbase,sub,bit)>>23u)&7u;
+            code = round(352.0-hit+128.0)*8.0 + float(kind);
+            rayQueryGenerateIntersectionEXT(q,hit);
+        }
+    }
+    fogLodOut.depth[FOG_RAW+fogGridOffset()+pixel.y*160+pixel.x] = code;
+}
+
+vec2 fogSurface(ivec2 p, float fallback)
+{
+    if(any(lessThan(p,ivec2(0))) || any(greaterThanEqual(p,ivec2(160)))) return vec2(fallback,-1);
+    float code = fogLodOut.depth[FOG_RAW+fogGridOffset()+p.y*160+p.x];
+    if(code == 0.0) return vec2(fallback,-1);
+    float kind = mod(code,8.0);
+    return vec2(floor(code/8.0)-128.0,kind==1.0 ? 1.0 : (kind==2.0 ? 0.38 : 0.0));
+}
+
+// For each column find the minimum altitude that can see the sun.
+// March on the dominant grid axis, interpolating across the other one.
+// This runs once per terrain cell, never inside the screen-space fog loop.
+float fogSunCeiling(ivec2 cell, float ground)
+{
+    if(cam.godRayParams0.x<0.5 || cam.godRayParams0.w<=0.001) return 0.0;
+    vec3 L=sunDirection();
+    if(L.y<=0.0 || !skyDirectIsSun(L.y)) return 0.0;
+    float major=max(abs(L.x),abs(L.z));
+    if(major<1e-4) return 0.0;
+    float pitch=gl_GlobalInvocationID.z==0u ? 32.0 : 64.0;
+    float rise=pitch*L.y/major;
+    bool alongX=abs(L.x)>=abs(L.z);
+    ivec2 across=alongX ? ivec2(0,1) : ivec2(1,0);
+    vec2 stepXZ=L.xz/major;
+    float top=ground;
+    for(int j=1;j<=24;++j) {
+        // Dense nearby, every second column beyond 12. Fade the last
+        // samples and map border to avoid popping on grid origin shifts.
+        float k=float(j+max(j-12,0));
+        float heightGain=k*rise;
+        if(top+heightGain>=352.0) break;
+        vec2 uv=vec2(cell)+k*stepXZ;
+        float border=min(min(uv.x,uv.y),159.0-max(uv.x,uv.y));
+        if(border<=0.0) break;
+        ivec2 p=ivec2(floor(uv));
+        float f=fract(alongX ? uv.y : uv.x);
+        float a=fogSurface(p,ground).x;
+        float b=fogSurface(p+across,ground).x;
+        float candidate=mix(a,b,f)-heightGain;
+        float weight=smoothstep(0.0,4.0,border)*(1.0-smoothstep(28.0,38.0,k));
+        top=max(top,mix(ground,candidate,weight));
+    }
+    return top-ground;
+}
+
+// Opposing slopes distinguish a basin from a single cliff or uniform hillside.
+void filterFogSurface(ivec2 p)
+{
+    if(gl_GlobalInvocationID.z==0u && all(equal(p,ivec2(0)))) fogLodOut.depth[65536] = 1.0;
+    int dst = FOG_FIELD+fogGridOffset()+p.y*160+p.x;
+    vec2 center = fogSurface(p,-512.0);
+    if(center.x < -400.0) { fogLodOut.depth[dst]=0.0; return; }
+    float basin=0.0, foot=0.0, crest=0.0, wet=center.y;
+    for(int j=0;j<4;++j) {
+        ivec2 axis = j==0 ? ivec2(1,0) : j==1 ? ivec2(0,1) :
+                     j==2 ? ivec2(1,1) : ivec2(1,-1);
+        for(int radius=1;radius<=4;radius*=2) {
+            vec2 a=fogSurface(p+axis*radius,center.x);
+            vec2 b=fogSurface(p-axis*radius,center.x);
+            float gain=radius==4 ? 0.78 : 1.0;
+            // A steep rise on one side and a flat apron on the other.
+            // Reject uniform slopes and missing columns at streamed edges.
+            float rise=max(a.x,b.x)-center.x;
+            float drop=center.x-min(a.x,b.x);
+            if(a.y>=0.0 && b.y>=0.0) {
+                float apron=1.0-smoothstep(3.0,15.0,drop);
+                foot=max(foot,gain*smoothstep(10.0,38.0,rise)*apron);
+            }
+            basin=max(basin,gain*smoothstep(5.0,36.0,min(a.x,b.x)-center.x));
+            crest=max(crest,gain*smoothstep(6.0,32.0,center.x-max(a.x,b.x)));
+            if(radius==1) wet=max(wet,0.55*max(a.y,b.y));
+        }
+    }
+    // Max 1.90 leaves headroom below the 2.0 packed-height carry.
+    float strength=(0.12+max(1.42*basin,1.14*foot)+0.36*wet)*(1.0-0.90*crest);
+    // Keep the original height/density in bits 0..18. Bits 19..28
+    // hold shadow height above ground in half-blocks. Bit 30 keeps all
+    // valid words normal finite floats, while missing columns stay zero.
+    uint base=uint(center.x+128.0)*1024u+uint(round(strength*512.0));
+    uint shadow=uint(round(clamp(fogSunCeiling(p,center.x)*2.0,0.0,1023.0)));
+    fogLodOut.depth[dst]=uintBitsToFloat(0x40000000u | (shadow<<19u) | base);
+}
+
+// Trace from the sun towards the camera plane. The closest occupied voxel
+// to the sun is the blocker for every receiver farther along this line.
+void buildFogLodShadow(ivec2 pixel)
+{
+    vec3 L = sunDirection();
+    if (L.y <= 0.0 || !skyDirectIsSun(L.y)) return;
+    vec3 U = normalize(cross(L, vec3(0.0, 0.0, 1.0)));
+    vec3 V = cross(U, L);
+    vec3 eye = vec3(pc.camOriginInt) + pc.camOriginFrac;
+    vec2 grid = vec2(dot(eye,U), dot(eye,V)) * 0.5;
+    vec2 offset = grid - floor(grid + 0.5);
+    if (all(equal(pixel,ivec2(0)))) {
+        fogLodOut.light = vec4(L, 1.0);
+        fogLodOut.axisU = vec4(U * 0.5,offset.x);
+        fogLodOut.axisV = vec4(V * 0.5,offset.y);
+    }
+    vec2 xy = (vec2(pixel) - 127.5 - offset) * 2.0;
+    float reach = min(4096.0,pc.maxTraceDist);
+    vec3 rel = pc.camOriginFrac + U*xy.x + V*xy.y + L*reach;
+    vec3 start = vec3(pc.camOriginInt - pc.tlasAnchorInt) + rel;
+    float best = reach + 512.0;
+    float depth = -1.0e8;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q,farLodTlas,gl_RayFlagsNoneEXT,0xFFu,start,0.01,-L,best);
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q,false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
+        uint reg = rayQueryGetIntersectionInstanceCustomIndexEXT(q,false);
+        uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q,false));
+        float hit;
+        vec3 n, frac;
+        uint brick,vbase,sub,bit,lod;
+        if (intersectBrickBitmaskDDA(reg,prim,pc.camOriginInt,rel,-L,0.01,best,
+                (pc.flags & 2u) != 0u,true,hit,n,brick,vbase,sub,bit,lod,frac) && hit < best) {
+            best = hit;
+            depth = reach - hit;
+            rayQueryGenerateIntersectionEXT(q,hit);
+        }
+    }
+    fogLodOut.depth[pixel.y*256+pixel.x] = depth;
+}
+
 void main()
 {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if ((pc.flags & 128u) != 0u) { probeFogSurface(pixel); return; }
+    if ((pc.flags & 256u) != 0u) { filterFogSurface(pixel); return; }
+    if ((pc.flags & 64u) != 0u) {
+        buildFogLodShadow(pixel);
+        return;
+    }
     ivec2 extent = ivec2(int(pc.width), int(pc.height));
     if (pixel.x >= extent.x || pixel.y >= extent.y)
     {
         return;
+    }
+
+    // 2026-12-25 (§140 P1): 后移至 K1-Glass 之后，直接读 ptLandingRecords.a.x > 0.1 精确早退
+    // （零 rayQuery 开销，同时覆盖前景地形、实体家具、OMM 镂空与指向室内的玻璃，跳过 60%-97% 像素）。
+    if ((pc.flags & 16u) != 0u)
+    {
+        uint slots = uint(max(1, int(clamp(cam.rtSampleParams.x, 0.5, 4.0) + 0.5)));
+        uint linearIdx = uint(pixel.y) * pc.width + uint(pixel.x);
+        if (ptLandingRecords[linearIdx * slots].a.x > 0.1 ||
+            ((pc.flags & 32u) != 0u && imageLoad(sceneDepthOutImage, pixel).r > 1.0e-5))
+        {
+            imageStore(orionLodDepthOutImage, pixel, vec4(0.0));
+            imageStore(orionLodHitInfoImage, pixel, uvec4(0u));
+            return;
+        }
     }
 
     vec2 frameJitter = cam.cloudLightParams.xy;
@@ -427,9 +637,8 @@ void main()
         ? normalize((cam.viewInverse * vec4(viewTgt * inversesqrt(viewLenSq), 0.0)).xyz)
         : vec3(0.0, 0.0, -1.0);
 
-    // 极速前景不透明硬件早退（~0.03 ms）：命中前景原版纯不透明地形（不含玻璃/水/半透明/实体）时
-    // 直接跳过整个 farLodTlas Brick DDA 与双阴影射线，节省 55%~75% 屏幕像素的远景光追耗时！
-    if ((pc.flags & 8u) != 0u)
+    // 兜底早退（仅未启用 K1 门控时生效）
+    if ((pc.flags & 16u) == 0u && (pc.flags & 8u) != 0u)
     {
         vec3 nearOrigin = vec3(pc.camOriginInt) + pc.camOriginFrac;
         rayQueryEXT nearRq;
@@ -458,6 +667,31 @@ void main()
     vec3 rayOriginTlas = vec3(pc.camOriginInt - pc.tlasAnchorInt) + pc.camOriginFrac;
     const bool nearMaskValid = (pc.flags & 2u) != 0u;
 
+    // World Y bounds from the current level (cloudDensityRandParams.zw).
+    float primMaxDist = pc.maxTraceDist;
+    const bool isOverworldDim = abs(cam.weatherParams.z - 1.0) < 0.25;
+    const float camWorldY = float(pc.camOriginInt.y) + pc.camOriginFrac.y;
+    if (isOverworldDim)
+    {
+        if ((camWorldY > cam.cloudDensityRandParams.w && rayDir.y >= 0.0) || (camWorldY < cam.cloudDensityRandParams.z && rayDir.y <= 0.0))
+        {
+            imageStore(orionLodColorImage, pixel, vec4(0.0));
+            imageStore(orionLodNormalMatImage, pixel, vec4(0.0));
+            imageStore(orionLodDepthOutImage, pixel, vec4(0.0));
+            imageStore(orionLodRtShadowImage, pixel, vec4(1.0, 0.0, 0.0, 0.0));
+            imageStore(orionLodHitInfoImage, pixel, uvec4(0u));
+            return;
+        }
+        if (rayDir.y > 0.01)
+        {
+            primMaxDist = min(primMaxDist, max((cam.cloudDensityRandParams.w - camWorldY) / rayDir.y, 0.5));
+        }
+        else if (rayDir.y < -0.01)
+        {
+            primMaxDist = min(primMaxDist, max((cam.cloudDensityRandParams.z - camWorldY) / rayDir.y, 0.5));
+        }
+    }
+
     rayQueryEXT rq;
     rayQueryInitializeEXT(
         rq,
@@ -467,10 +701,10 @@ void main()
         rayOriginTlas,
         0.5,
         rayDir,
-        pc.maxTraceDist
+        primMaxDist
     );
 
-    float bestT = pc.maxTraceDist;
+    float bestT = primMaxDist;
     vec3 bestNormal = vec3(0.0, 1.0, 0.0);
     uint bestBrickId = 0u;
     uint bestVoxelBase = 0u;
@@ -515,6 +749,26 @@ void main()
         }
     }
 
+    // Sample one pixel per 16x16 tile after primary misses. A miss may
+    // be sky. Compare only actual nearest L0 hits against the old mask.
+    if ((pc.flags & 18u) == 18u && (pixel.x & 15) == 7 && (pixel.y & 15) == 7)
+    {
+        atomicAdd(g_handoffTrace, 1u);
+        if (!hasHit) atomicAdd(g_handoffMiss, 1u);
+        else {
+            uint horizontal = uint(bestT * length(rayDir.xz));
+            atomicMax(g_maxHitBlocks, horizontal);
+            if (horizontal >= 8192u) atomicAdd(g_outerHits, 1u);
+        }
+        if (hasHit && bestLod == 0u)
+        {
+            atomicAdd(g_handoffHits, 1u);
+            ivec2 xz = pc.camOriginInt.xz + ivec2(floor(pc.camOriginFrac.xz +
+                       rayDir.xz * bestT - bestNormal.xz * 0.01));
+            if (shouldCullL0Voxel(xz, (g_bricks[bestBrickId].y & 0x01000000u) != 0u, 256))
+                atomicAdd(g_legacyRejected, 1u);
+        }
+    }
     if (!hasHit)
     {
         imageStore(orionLodColorImage, pixel, vec4(0.0));
@@ -558,7 +812,11 @@ void main()
         vec2 tileOrigin = tileGrid * TILE_UV_SIZE;
 
         vec4 texSample;
-        if (bestT < 380.0)
+        // Preserve resolved texels on daylight masonry. Keep steep grazing angles filtered.
+        float daylight = (matClass == 0u && abs(cam.weatherParams.z - 1.0) < 0.25)
+                         ? smoothstep(0.01, 0.15, sunDirection().y) : 0.0;
+        float detailEnd = mix(380.0, 960.0, daylight);
+        if (bestT < detailEnd)
         {
             // 用体素局部坐标 bestVoxelFrac ∈ [0.002, 0.998] 计算 UV：
             // 立面 V = 1 - bestVoxelFrac.y 严格不跨 0/1 卷绕（彻底消除崖底绿/青边），
@@ -591,7 +849,7 @@ void main()
             else
             {
                 vec4 texMacro = textureLod(lodBlockAtlas, tileOrigin + vec2(0.5 * TILE_UV_SIZE), 4.0);
-                texSample = mix(texDetail, texMacro, smoothstep(160.0, 380.0, bestT));
+                texSample = mix(texDetail, texMacro, mix(smoothstep(160.0, 380.0, bestT), max(smoothstep(0.42, 1.10, pixelFootprint), smoothstep(720.0, 960.0, bestT)), daylight));
             }
         }
         else
@@ -683,17 +941,37 @@ void main()
     imageStore(orionLodDepthOutImage, pixel, vec4(max(bestT, 0.5), 0.0, 0.0, 0.0));
     imageStore(orionLodHitInfoImage, pixel, uvec4(hitPack));
 
+    // 2026-12-25 (§141 hotfix2): 立即将本帧远景 LOD 的 reversed-Z 深度写回 sceneDepthOutImage (g_dlssDepthImage)，
+    // 使紧随其后的 Wave 1c Clouds-March / Fog-Froxel-Density、Wave 2 Clouds-Resolve / Fog-Froxel-Light
+    // 全部读到与 Wave 4 K2-I-Compose / Clouds-Composite / Fog-Screen-Apply 完全一致的远景深度，
+    // 彻底消除远景 LOD 被云雾覆盖与深度失配闪烁。
+    if ((pc.flags & 48u) == 48u && int(cam.dhFarFieldLight.x + 0.5) == 16)
+    {
+        vec3 lodWorldPos = (cam.viewInverse * vec4(0.0, 0.0, 0.0, 1.0)).xyz + rayDir * max(bestT, 0.5);
+        vec4 lodCurClip = cam.viewProj * vec4(lodWorldPos, 1.0);
+        if (abs(lodCurClip.w) > 1.0e-4)
+        {
+            float lodRawDepth = clamp(lodCurClip.z / lodCurClip.w, 2.0e-5, 1.0);
+            imageStore(sceneDepthOutImage, pixel, vec4(lodRawDepth, 0.0, 0.0, 0.0));
+        }
+    }
+
     // Phase 1.5 精确双 TLAS 硬件太阳阴影：先查远景 farLodTlas，未挡且在近边界内再查近场 nearVanillaTlas
     float sunVis = 1.0;
     if ((pc.flags & 1u) != 0u)
     {
         vec3 sunDir = sunDirection();
-        if (sunDir.y > 0.01 && dot(bestNormal, sunDir) > 0.01)
+        if (sunDir.y > 0.0 && dot(bestNormal, sunDir) > 0.01)
         {
             float stepBias = max(0.08, float(1u << bestLod) * 0.08);
             vec3 hitRelCamFrac = pc.camOriginFrac + rayDir * bestT + bestNormal * stepBias;
             vec3 shadowOriginTlas = vec3(pc.camOriginInt - pc.tlasAnchorInt) + hitRelCamFrac;
             float shadowMaxDist = min(2048.0, pc.maxTraceDist);
+            if (isOverworldDim && sunDir.y > 0.01)
+            {
+                const float hitWorldY = float(pc.camOriginInt.y) + hitRelCamFrac.y;
+                shadowMaxDist = min(shadowMaxDist, max((cam.cloudDensityRandParams.w - hitWorldY) / sunDir.y, 0.5));
+            }
 
             rayQueryEXT sq;
             rayQueryInitializeEXT(
@@ -745,7 +1023,7 @@ void main()
                     nearShadOrigin,
                     0.25,
                     sunDir,
-                    256.0
+                    min(256.0, shadowMaxDist)
                 );
                 rayQueryProceedEXT(nsq);
                 if (rayQueryGetIntersectionTypeEXT(nsq, true) != gl_RayQueryCommittedIntersectionNoneEXT)

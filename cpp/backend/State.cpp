@@ -194,6 +194,9 @@ float g_waterNearbySurfaceY = 0.0f;
 // 2026-11-22 (Batch 2): Active SECTION_AS_CLASS_WATER instance count from TLAS assembly.
 std::atomic<uint32_t> g_tlasWaterSectionCount{0u};
 std::atomic<bool> g_tlasWaterSectionCountValid{false};
+// 2026-12-26 (§154): Near-field TLAS geometry ceiling for fog_screen_apply god-ray skip/clamp.
+std::atomic<float> g_tlasMaxSectionTopY{320.0f};
+std::atomic<bool> g_tlasMaxSectionTopYValid{false};
 std::atomic<uint32_t> g_sharcUrgentResolveFrames{16u};
 bool g_waterSimOriginValid = false;
 float g_waterSimOriginX = 0.0f;
@@ -2589,6 +2592,10 @@ VkImage g_k2DirectImage = VK_NULL_HANDLE;
 VkDeviceMemory g_k2DirectMemory = VK_NULL_HANDLE;
 VkImageView g_k2DirectView = VK_NULL_HANDLE;
 VkImageLayout g_k2DirectLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+VkImage g_k2LocalDirectImage = VK_NULL_HANDLE;
+VkDeviceMemory g_k2LocalDirectMemory = VK_NULL_HANDLE;
+VkImageView g_k2LocalDirectView = VK_NULL_HANDLE;
+VkImageLayout g_k2LocalDirectLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 uint32_t g_k2DirectWidth = 0u;
 uint32_t g_k2DirectHeight = 0u;
 VkBuffer g_k1LandingBuffer = VK_NULL_HANDLE;
@@ -2964,3 +2971,6 @@ std::atomic<float> g_cloudCurvature{10.0f};
 std::atomic<float> g_cloudBacklitSilverLining{2.0f};
 std::atomic<float> g_cloudOnlineResidual{1.0f};
 std::atomic<int> g_denoiserMode{0};
+std::atomic<bool> g_oidn3CoopMatEnabled{false};
+std::atomic<bool> g_oidn3PushDescEnabled{false};
+std::atomic<bool> g_oidn3CoreFeaturesOk{false};

@@ -8,7 +8,6 @@
 |---|---|---|
 | `src/main/resources/shaders/uds/` 下的三份 BIN | b2f1a3e 引入，Clouds.cpp 按旧名加载。14d9c5c 将模式名改为 Dynamic。 | 三份纹理各自的原文件、作者、生成或导出过程、允许分发的依据。仅凭 UDS 名称无法确认供应方。 |
 | `src/main/resources/assets/orion/icon.png` | 9eedc08 已有该图标，fabric.mod.json 引用 | 原作者或项目自制说明及源文件。 |
-| `cloud_weather_nubis_512.rgba8` 的输入 `weather.bmp` | 本地 Godot 示例中的原图经重算与发布数据逐字节一致。 | 示例许可分别列出了代码和大气着色器，未单列原位图。需追溯位图原作者与许可。 |
 
 ## 已有来源线索，记录尚不完整
 
@@ -26,7 +25,6 @@
 
 - icon.png  `e7681741df50ccd1fa3c35e7e4d1db63d7122f3356f2d79f86c09180b3369ec0`
 
-- cloud_weather_nubis_512.rgba8  `008696c27e2bf6c2828de1fe7fc3cffa630efa6b5bb5301b2037eb4efe25a55d`
 
 - uds_2d_pack_1024_rgba8.bin  `2b09c48fb86047ec5d3b75c01a1fb91aa96e972c43d34b4366ec0d64c7071519`
 

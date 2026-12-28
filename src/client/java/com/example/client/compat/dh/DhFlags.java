@@ -34,7 +34,8 @@ final class DhFlags {
 
     // 2026-11-19 DH LOD「G-buffer 光栅光影」总闸（默认 false = 完全惰性：
     // C++ 七挂载点不摘除、compute 投影不派发、rgen mode=14 永不出现）。
-    // 开启时需要同时 -Dorion.dh.matrices=true（mode=14 的本引擎 MVP 经    // updateDhFarField 载荷下发，C++ 旗标也从该载荷的 reserved lane 取）。
+    // 开启时需要同时 -Dorion.dh.matrices=true（mode=14 的本引擎 MVP 经
+    // updateDhFarField 载荷下发，C++ 旗标也从该载荷的 reserved lane 取）。
     static final boolean RASTER_LOD = flag("orion.dh.rasterLod", false);
 
     

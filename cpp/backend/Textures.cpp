@@ -1269,6 +1269,23 @@ void pbrEncodeBc7BlockRows(
                 }
             }
 
+            // LabPBR G=238..255 all use albedo as F0, but 237 selects silver.
+            // BC7 mode 1 can round a constant 238 to 237 when Toksvig varies R
+            // across the block. Give uniform generic-metal blocks headroom in
+            // the encoder's scratch copy only. Never bias mixed material edges,
+            // the mip generator's input, or normal-map Y.
+            if (isSpecular && block[1] >= 238u)
+            {
+                uint32_t i = 1u;
+                while (i < 16u && block[i * 4u + 1u] >= 238u)
+                    ++i;
+                if (i == 16u)
+                {
+                    for (uint32_t j = 0u; j < 16u; ++j)
+                        block[j * 4u + 1u] = 247u;
+                }
+            }
+
             bool opaqueAlpha = true;
 
             for (uint32_t i = 0u; i < 16u; ++i)

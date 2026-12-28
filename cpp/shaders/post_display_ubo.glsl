@@ -23,7 +23,7 @@ layout(binding = 5, set = 0, std140) uniform PostDisplayBlock
     vec4 gradeGain;         // x gainR           y gainG        z gainB        w todRain
     vec4 gradeSplitTone;    // x shadowHue       y shadowStrength z highlightHue w highlightStrength
     vec4 gradeAtmosA;       // x vibrance        y fade         z vignette     w vignetteRadius
-    vec4 gradeAtmosB;       // x hueRotate       y tintGreen    z todActive    w 未用
+    vec4 gradeAtmosB;       // x hueRotate       y tintGreen    z TOD flag or negative dry-overcast weight, w fusedBloomScale
     // 2026-12-06 原版视觉效果（Frame.cpp 逐帧填写）
     mat4 viewFxProjInverse; // 本帧投影逆矩阵（= CameraUBO.projInverse）
     vec4 viewFxFog;         // x 模式(0 无/1 岩浆/2 细雪/3 失明·黑暗) y 起点(格) z 终点(格) w 不透明度

@@ -316,17 +316,19 @@ void skyHilEvaluateLight(
     bool hitsGround = skyHilRaySphere(
         origin, rayDirection, SKY_HIL_BOTTOM_KM, groundEntry, groundExit);
 
+    float marchStart = max(atmosphereEntry, 0.0);
     float marchEnd = atmosphereExit;
     if(hitsGround && groundEntry > 0.0)
     {
         marchEnd = min(marchEnd, groundEntry);
     }
-    if(marchEnd <= 0.0)
+    float marchDist = marchEnd - marchStart;
+    if(marchDist <= 0.0)
     {
         return;
     }
 
-    float stepLength = marchEnd / float(steps);
+    float stepLength = marchDist / float(steps);
     vec3 throughput = vec3(1.0);
 
     float cosTheta = dot(rayDirection, lightDirection);
@@ -339,7 +341,7 @@ void skyHilEvaluateLight(
 
     for(int i = 0; i < steps; ++i)
     {
-        float t = (float(i) + 0.5) * stepLength;
+        float t = marchStart + (float(i) + 0.5) * stepLength;
         vec3 position = origin + rayDirection * t;
         float radius = length(position);
         float altitude = radius - SKY_HIL_BOTTOM_KM;

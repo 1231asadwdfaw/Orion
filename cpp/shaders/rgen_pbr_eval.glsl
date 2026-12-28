@@ -420,6 +420,16 @@ vec3 fresnelConductorExact(
     return clamp(0.5 * (rs + rp), vec3(0.0), vec3(1.0));
 }
 
+#ifndef ORION_GENERIC_METAL_GRAZING_TINT
+// 2026-12-25: Hue-preserving grazing Fresnel for LabPBR generic/custom metals
+// (f0MetalCode >= 238, where F0 = albedo). Prevents dark saturated blocks encoded
+// as generic metal (e.g. SPBR-21 lapis_block G=238, linear F0=(0.009,0.053,0.267))
+// from exploding 10x into colorless silver-white at 10-20 deg grazing angles and
+// drowning out their 16x16 albedo texture. True hardcoded conductors (230..237)
+// keep exact complex (n,k) Fresnel; dielectrics (<=229) keep standard Schlick.
+#define ORION_GENERIC_METAL_GRAZING_TINT 1
+#endif
+
 vec3 fresnelConductorOrSchlick(
     float cosTheta,
     vec3 f0,
@@ -428,10 +438,59 @@ vec3 fresnelConductorOrSchlick(
 {
 #if ORION_FRESNEL_CONDUCTOR_EXACT
     vec3 F = fresnelConductorExact(cosTheta, f0MetalCode);
-    return F.x >= 0.0 ? F : fresnelSchlick(cosTheta, f0);
-#else
-    return fresnelSchlick(cosTheta, f0);
+    if(F.x >= 0.0)
+    {
+        return F;
+    }
 #endif
+#if ORION_GENERIC_METAL_GRAZING_TINT
+    if(f0MetalCode >= 238)
+    {
+        const float c = clamp(cosTheta, 0.0, 1.0);
+        const float f0Luma = dot(f0, vec3(0.2126, 0.7152, 0.0722));
+        const float darkMetal = 1.0 - smoothstep(0.18, 0.65, f0Luma);
+        const float x = 1.0 - c;
+        const float x2 = x * x;
+        const float x4 = x2 * x2;
+        const float x5 = x4 * x;
+        const vec3 fStd = f0 + (vec3(1.0) - f0) * x5;
+        if(darkMetal <= 0.001)
+        {
+            return fStd;
+        }
+        const float x8 = x4 * x4;
+        const float x16 = x8 * x8;
+        const vec3 fTint = clamp(f0 * 1.85 + vec3(0.025), f0, vec3(1.0));
+        const vec3 fPres = f0 + (fTint - f0) * x5 + (vec3(1.0) - fTint) * x16;
+        return mix(fStd, fPres, darkMetal);
+    }
+#endif
+    return fresnelSchlick(cosTheta, f0);
+}
+
+// Keep DLSS-RR specular albedo guide aligned with ORION_GENERIC_METAL_GRAZING_TINT
+// so dark colored generic metals are not demodulated against a bright white grazing guide.
+vec3 rrSpecularAlbedoForCode(
+    vec3 specularColor,
+    float alpha,
+    float NoV,
+    int f0MetalCode
+)
+{
+    const vec3 envSpec = rrEnvBRDFApprox2(specularColor, alpha, NoV);
+#if ORION_GENERIC_METAL_GRAZING_TINT
+    if(f0MetalCode >= 238)
+    {
+        const float f0Luma = dot(specularColor, vec3(0.2126, 0.7152, 0.0722));
+        const float darkMetal = 1.0 - smoothstep(0.18, 0.65, f0Luma);
+        if(darkMetal > 0.001)
+        {
+            const vec3 tintedF = fresnelConductorOrSchlick(abs(NoV), specularColor, f0MetalCode);
+            return mix(envSpec, tintedF * (1.0 - 0.15 * clamp(alpha, 0.0, 1.0)), darkMetal);
+        }
+    }
+#endif
+    return envSpec;
 }
 
 
@@ -902,24 +961,93 @@ float swellIntensity(float exposure)
 }
 
 float swellSpacing() { return clamp(cam.waterWaveShapeParams.x/5.7,0.35,1.41); }
-vec4 surfaceSwell(inout vec2 p, vec3 eye, vec2 wind, float t, float scale, float dist, float pixel)
+// Isolated, surface-bound caps on convex wave tops.
+float crestTuft(vec2 p, vec4 w, float t, float fp, float spacing, vec2 wind, float waveScale) {
+    if(w.x<=.25 || fp>=.8 || cam.waterWaveShapeParams.y<=0. || waveScale<=0.) return 0.;
+    // Use the displaced crest in the same wind frame as swellHit.
+    p=p*mat2(wind,vec2(-wind.y,wind.x));
+    vec2 q=p/spacing;
+    // The preview sampled 0.16 blocks at spacing 3/5.7. Hold the
+    // radius fixed in wave coordinates as the world-space spacing changes.
+    const vec2 stepX=vec2(.304,0.);
+    const vec2 stepZ=stepX.yx;
+#if DIRECTIONAL_SWELL_S171_OPT
+    SwellProbeConst tc = swellMakeProbeConst(t, 0.);
+    float center=swellProbeHeightConst(q,tc);
+#else
+    float center=swellProbeHeight(q,t,0.);
+#endif
+    float top=smoothstep(.31,.58,mix(w.x,center*(1.17*waveScale),.55));
+    // Strength cannot exceed top. Below the final mask onset none of
+    // the four neighbours or breakup textures can affect coverage.
+    if(top<=.105) return 0.;
+#if DIRECTIONAL_SWELL_S171_OPT
+    float behind=swellProbeHeightConst(q-stepX,tc), ahead=swellProbeHeightConst(q+stepX,tc);
+    float rim=.25*(behind+ahead+
+                   swellProbeHeightConst(q-stepZ,tc)+swellProbeHeightConst(q+stepZ,tc));
+#else
+    float behind=swellProbeHeight(q-stepX,t,0.), ahead=swellProbeHeight(q+stepX,t,0.);
+    float rim=.25*(behind+ahead+
+                   swellProbeHeight(q-stepZ,t,0.)+swellProbeHeight(q+stepZ,t,0.));
+#endif
+    float convex=smoothstep(.002,.044,center-rim);
+    float strength=top*(.13+.87*convex);
+    if(strength<=.105) return 0.;
+    // Wind-local slope is a continuous proxy for position across a passing crest.
+    // It is estimated from the existing curvature probes, before micro-normal detail.
+    float phase=smoothstep(-.135,.145,ahead-behind);
+    float birth=smoothstep(.015,.39,phase);
+    float tail=smoothstep(.49,.99,phase);
+    float opening=.32+.68*birth;
+    vec2 drift=p-vec2(.30,.043)*t;
+    float group=foamNoise(drift*vec2(1.16,.94)+7.);
+    vec2 uv=drift+.047*vec2(foamNoise(drift*5.1+t*.29),foamNoise(drift*4.7-t*.26));
+    // Spread a passing tuft down the back face, with unequal shear across clusters.
+    uv+=vec2(.105,.035*(group-.5))*tail;
+    float patchy=foamNoise(uv*vec2(4.8,3.3)+group);
+#if DIRECTIONAL_SWELL_S171_OPT
+    float holes=fp<.075 ? mix(foamNoise(uv*vec2(16.2,13.8)+.83*patchy),.5,smoothstep(.015,.075,fp)) : .5;
+    float fleck=fp<.035 ? mix(foamNoise(uv*52.+holes),.5,smoothstep(.005,.035,fp)) : .5;
+    float lace=fp<.013 ? mix(foamNoise(uv*129.),.5,smoothstep(.002,.013,fp)) : .5;
+#else
+    float holes=mix(foamNoise(uv*vec2(16.2,13.8)+.83*patchy),.5,smoothstep(.015,.075,fp));
+    float fleck=mix(foamNoise(uv*52.+holes),.5,smoothstep(.005,.035,fp));
+    float lace=mix(foamNoise(uv*129.),.5,smoothstep(.002,.013,fp));
+#endif
+    // Late foam survives mainly in disconnected flecks.
+    float cells=.38*group+.62*patchy;
+    float aa=min(.125,fp*.76);
+    float cluster=smoothstep(.405-aa,.695+aa,cells);
+    float density=.36*strength+.048*birth-.115*tail+.20*group+.19*patchy+.16*holes+.09*fleck;
+    float pores=.64*(holes-.5)+.43*(fleck-.5)+.29*(lace-.5);
+    float fragments=smoothstep(.56-aa,.745+aa,density+pores*(.76+.78*tail));
+    float core=smoothstep(.66-aa,.82+aa,density);
+    float veil=mix(fragments,core,.14-.13*tail)*(.06+.94*cluster);
+    veil*=opening*(1.-.68*tail);
+    return .62*veil*smoothstep(.105,.44,strength)*smoothstep(.25,.42,w.x)*(1.-smoothstep(.14,.8,fp));
+}
+
+vec4 surfaceSwell(inout vec2 p, vec3 eye, vec2 wind, float t, float scale, float dist, float pixel, out vec2 shadingSlope)
 {
     float spacing=swellSpacing();
     vec2 q=p/spacing;
-    vec4 w=swellHit(q,eye,wind,t,scale/spacing,dist/spacing,pixel/spacing);
+    vec4 w=swellHit(q,eye,wind,t,scale/spacing,dist/spacing,pixel/spacing,shadingSlope);
     p=q*spacing;
     w.xw*=spacing;
     return w;
 }
 
-vec3 swellNormal(vec3 n,vec4 w,float exposure,float lod)
+vec3 swellNormal(vec3 n,vec2 shadingSlope,float exposure,float lod)
 {
     if(cam.waterFftParams.y<=0.0 || cam.waterFftParams2.z<=0.0) return n;
     float detail = mix(0.055,0.10,exposure)*(1.0-0.55*smoothstep(2.0,6.0,lod));
-    vec2 slope = w.yz + clamp(-n.xz/max(n.y,0.35),vec2(-0.75),vec2(0.75))*detail;
+    vec2 slope = shadingSlope + clamp(-n.xz/max(n.y,0.35),vec2(-0.75),vec2(0.75))*detail;
     return normalize(vec3(-slope.x,1.0,-slope.y));
 }
 
+#ifndef WATER_CONTACT_S159_OPT
+#define WATER_CONTACT_S159_OPT 1
+#endif
 vec3 waterContactNormal(vec3 pos, vec3 n, float distanceToEye, vec4 swell, float lod, out float wash)
 {
     wash = 0.0;
@@ -928,11 +1056,22 @@ vec3 waterContactNormal(vec3 pos, vec3 n, float distanceToEye, vec4 swell, float
        cam.waterWaveParams.y>0.0 && cam.waterSimState.y!=0u)
     {
         float matchY=1.0-smoothstep(0.65,1.50,abs(pos.y-cam.waterSimSurfaceAndOrigin.x));
-        float border;
-        vec2 wake=waterInteractionSlope(pos.xz,border);
-        vec2 slope=waterBlendWaveSlopes(-n.xz/max(n.y,0.3),wake*(border*matchY*0.90),waterWaveBlendMode());
-        n=normalize(vec3(-slope.x,1.0,-slope.y));
+#if WATER_CONTACT_S159_OPT
+        if(matchY > 0.0)
+#endif
+        {
+            float border;
+            vec2 wake=waterInteractionSlope(pos.xz,border);
+            vec2 slope=waterBlendWaveSlopes(-n.xz/max(n.y,0.3),wake*(border*matchY*0.90),waterWaveBlendMode());
+            n=normalize(vec3(-slope.x,1.0,-slope.y));
+        }
     }
+#if WATER_CONTACT_S159_OPT
+    // 2026-12-27 (§159): Beyond 64m fade == 0 so ripple/bend == 0. When foam is disabled
+    // (waterWaveShapeParams.y <= 0.0), wash is never read by waterWhitecaps either, so
+    // returning early avoids waterBiomeMaskMap + 3-4 VLI hash lookups + swellWash (100% bit-exact).
+    if(distanceToEye >= 64.0 && cam.waterWaveShapeParams.y <= 0.0) return n;
+#endif
     ivec2 cell = ivec2(floor(pos.xz - cam.glassCausticParams.xy));
     ivec2 extent = textureSize(waterBiomeMaskMap,0);
     bool inMask = cam.glassCausticParams.w >= 0.5 &&
@@ -1010,9 +1149,15 @@ vec3 waterFoamLight(vec3 color,vec3 sun,float spray)
     return  vec3(0.98,0.995,1.0)*radiance*(1.0+0.28*spray);
 }
 
+#ifndef WATER_WHITECAPS_S171_OPT
+#define WATER_WHITECAPS_S171_OPT 1
+#endif
 vec3 waterWhitecaps(vec3 color, vec3 pos, vec3 eyeDir, float dist, float wash,
                     vec2 waveFoam, float lod, vec4 swell, vec2 crestPos, float waveScale, vec3 sun)
 {
+#if WATER_WHITECAPS_S171_OPT
+    if(cam.waterWaveShapeParams.y <= 0.0 && (cam.waterWaveShapeParams.w <= 1.0 || dist >= 54.0)) return color;
+#endif
     float cap = waveFoam.x;
     vec2 wind = windDirXZ();
     if(cam.waterWaveShapeParams.y>0.0 && dist < 16.0 && cam.waterSimState.y != 0u && cam.waterSimSurfaceAndOrigin.w > 0.0 &&
@@ -1023,19 +1168,30 @@ vec3 waterWhitecaps(vec3 color, vec3 pos, vec3 eyeDir, float dist, float wash,
     }
     float t = swellTimeSeconds();
     float sprayGain = clamp((cam.waterWaveShapeParams.w-1.0)*0.2,0.0,2.0);
-    if(max(cap,wash)<0.0001 && waveFoam.y*sprayGain<0.008) return color;
+    // A convex crest can be flat at the apex. Evaluate the tuft independently
+    // of the legacy steep-front gate, without increasing spray or shore wash.
     float projection=float(rtLaunchSize().y)/(2.0*max(tan(cam.cameraParams.z*0.5),0.05));
+    float tuft=crestTuft(crestPos,swell,t,swellFootprint(dist,projection,eyeDir.y),
+                         swellSpacing(),wind,waveScale);
+    if(max(max(cap,wash),tuft)<0.0001 && waveFoam.y*sprayGain<0.008) return color;
     float spray = waterCrestSpray(pos.xz,crestPos,swell.x,eyeDir,dist,wind,t,
                                   waveFoam.y*sprayGain,projection,waveScale,swellSpacing());
-    if(max(max(cap,wash),spray) < 0.0001) return color;
+    if(max(max(cap,wash),max(tuft,spray)) < 0.0001) return color;
     // When the lace becomes subpixel resolve to its mean coverage.
     float pixel = exp2(lod)*cam.waterFftParams.x/512.0;
     float lace = cam.waterWaveShapeParams.y>0.0 ? swellLace(crestPos,pos.xz,wind,t,pixel,swell,cap,wash) : 0.0;
-    float coverage = clamp(lace*cam.waterWaveShapeParams.y,0.0,1.0);
+    float coverage = clamp(max(lace,tuft)*cam.waterWaveShapeParams.y,0.0,1.0);
     coverage += (1.0-coverage)*spray;
     // Diffuse scattering replaces part of the transmitted radiance. Keep
     // shadows and highlights, but avoid painting saturated sun tint on water.
+#if WATER_WHITECAPS_S171_OPT
+    vec3 sunRad = (max(sun.r, max(sun.g, sun.b)) > 1.0e-6)
+        ? (sun * getTimeDrivenSkyLightColorRaw() * getTimeDrivenSkyLightRadianceScale())
+        : vec3(0.0);
+    vec3 foam = waterFoamLight(color,sunRad,spray);
+#else
     vec3 foam = waterFoamLight(color,sun,spray);
+#endif
     return mix(color,foam+0.035*color,coverage);
 }
 
@@ -1348,12 +1504,29 @@ void buildAxisAlignedTangentFrame(vec3 N, out vec3 T, out vec3 B)
     B = cross(N, T);
 }
 
-float computeSurfaceAnisotropy(float metallic, float roughness, float f0Max, float porosity)
+#ifndef ORION_ANISO_TRUE_METAL_ONLY
+// 2026-12-25: Restrict brushed-metal anisotropy to physical LabPBR conductors
+// (230..237: iron, gold, aluminum, chrome, copper, lead, platinum, silver) so
+// gemstones/blocks encoded as generic metal (238..255, e.g. lapis_block) are
+// not artificially streaked along world axes at grazing angles.
+#define ORION_ANISO_TRUE_METAL_ONLY 1
+#endif
+
+float computeSurfaceAnisotropy(float metallic, float roughness, float f0Max, float porosity, int f0MetalCode)
 {
     // Brushed metals (iron, aluminum, chrome, copper, gold) in mid roughness [0.10..0.58]
+#if ORION_ANISO_TRUE_METAL_ONLY
+    const bool brushedMetalEligible =
+        (f0MetalCode >= 230 && f0MetalCode <= 237) ||
+        (f0MetalCode < 0 && f0Max >= 0.45);
+    const float metalMask = (brushedMetalEligible ? clamp(metallic, 0.0, 1.0) : 0.0) *
+        smoothstep(0.06, 0.16, roughness) *
+        (1.0 - smoothstep(0.48, 0.72, roughness));
+#else
     const float metalMask = clamp(metallic, 0.0, 1.0) *
         smoothstep(0.06, 0.16, roughness) *
         (1.0 - smoothstep(0.48, 0.72, roughness));
+#endif
     // Subtle wood-grain / woven dielectric anisotropy for semi-rough non-mirror surfaces
     const float woodMask = (1.0 - clamp(metallic, 0.0, 1.0)) *
         smoothstep(0.22, 0.40, roughness) *
@@ -1362,6 +1535,11 @@ float computeSurfaceAnisotropy(float metallic, float roughness, float f0Max, flo
         (1.0 - smoothstep(0.09, 0.14, f0Max)) *
         clamp(porosity * 1.4, 0.0, 1.0);
     return clamp(metalMask * 0.48 + woodMask * 0.24, 0.0, 0.65);
+}
+
+float computeSurfaceAnisotropy(float metallic, float roughness, float f0Max, float porosity)
+{
+    return computeSurfaceAnisotropy(metallic, roughness, f0Max, porosity, -1);
 }
 
 void computeAnisoRoughnessAlphas(float roughness, float anisotropy, out float ax, out float ay)

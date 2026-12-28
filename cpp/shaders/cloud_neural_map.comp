@@ -108,10 +108,8 @@ float evalCloudCovAt(vec2 uv, NcCloudParams p, bool applyNeural, out float outCe
 
     float macroField = clamp(bandFbm * 0.44 + windStreets * 0.40 + islandFbm * 0.22 - 0.04, 0.0, 1.0);
 
-    vec4 reg = ncEvalSkyRegimeWeights(uv, p.morphMode);
-    float breakupCum = smoothstep(0.24, 0.78, islandFbm);
-    float breakupAlto = smoothstep(0.30, 0.78, outCell1 * 0.58 + outCell2 * 0.42);
-    float breakup = mix(breakupCum, breakupAlto, reg.w);
+    vec3 reg = ncEvalSkyRegimeWeights(uv, p.morphMode);
+    float breakup = smoothstep(0.24, 0.78, islandFbm);
     float breakupMask = mix(1.0, breakup, clamp(p.clusterBreakup * 0.85, 0.0, 1.0));
 
     float waveW = min(p.waveDeckStrength * ((p.morphMode == 4) ? 0.85 : 1.0), 2.0) * reg.z;
@@ -134,7 +132,7 @@ float evalCloudCovAt(vec2 uv, NcCloudParams p, bool applyNeural, out float outCe
         vec4 in0 = vec4(sin(wuv.x * TWO_PI), cos(wuv.x * TWO_PI), sin(wuv.y * TWO_PI), cos(wuv.y * TWO_PI));
         vec4 in1 = vec4(sin(wuv.x * 2.0 * TWO_PI), cos(wuv.y * 2.0 * TWO_PI), bandFbm, outCell1);
         vec4 in2 = vec4(outCell2, baseCov, p.coverage, clamp(p.clusterBreakup * 0.667, 0.0, 1.0));
-        outNeuralRes = evalWeatherMLP3(in0, in1, in2, reg);
+        outNeuralRes = evalWeatherMLP3(in0, in1, in2, vec4(reg, 0.0));
         if(any(isnan(outNeuralRes)) || any(isinf(outNeuralRes)))
         {
             outNeuralRes = vec3(0.0);
@@ -151,6 +149,47 @@ float evalCloudCovAt(vec2 uv, NcCloudParams p, bool applyNeural, out float outCe
     return baseCov;
 }
 
+// Bake the V16 stamp envelopes once into the existing weather texture.
+// Wrapped strata keep centres fixed when either diameter is adjusted.
+vec2 yjStamp(vec2 uv, float count, float diameter, float tileKm, bool satellite) {
+    if(count<.5)return vec2(0.,1.);
+    float n=ceil(sqrt(count));
+    vec2 grid=uv*n;
+    float kind=cam.ueCloudA.x;
+    bool anvil=kind==5.&&!satellite;
+    float aspect=kind==6.?.29:kind==2.?.66:kind==4.?.91:.85;
+    float weight=0.;
+    float radius=.74*diameter*n/tileKm;
+    float reach=anvil?2.75:1.;
+    int limit=max(1,int(ceil(radius*reach)));
+    float safe=max(0.,float(limit)-radius*reach);
+    float nearest=1000.;
+    for(int y=-limit;y<=limit;y++)for(int x=-limit;x<=limit;x++){
+        vec2 cell=floor(grid)+vec2(x,y);
+        vec2 id=mod(cell,n);
+        if(mod(id.x+3.*id.y,n)*n+id.y>=count)continue;
+        vec3 seed=fract(vec3(id.xyx+vec3(19.,71.,37.)+(satellite?43.:0.))*vec3(.1031,.1030,.0973));
+        seed+=dot(seed,seed.yzx+33.33);
+        vec3 rand=fract((seed.xxy+seed.yzz)*seed.zyx);
+        vec2 delta=grid-cell-.1-.8*rand.xy;
+        float r=radius*(.68+.32*rand.z);
+        nearest=min(nearest,length(delta)-r*reach);
+        vec2 axis=kind>=5.?windDirXZ():normalize(vec2(rand.x-.5,rand.y-.4999)+vec2(.0001,0.));
+        vec2 q=vec2(dot(delta,axis),dot(delta,vec2(-axis.y,axis.x)))/r;
+        if(anvil){
+            vec2 shelf=(q-vec2(.58,0.))/vec2(2.12,.93);
+            weight=max(weight,.47*pow(max(0.,1.-dot(shelf,shelf)),.36));
+            q/=.83;
+        }
+        q.y/=aspect;
+        float gain=anvil?.68:kind==4.&&!satellite?.56:.72;
+        weight=max(weight,sqrt(max(0.,1.-dot(q,q)))*(gain+.42*rand.z));
+    }
+    // A lower bound for all unvisited cells. Subtract bilinear footprint.
+    safe=max(safe,float(limit)+.1-radius*reach);
+    return vec2(min(1.,weight),max(0.,min(nearest,safe)/n-.006));
+}
+
 void main()
 {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
@@ -163,6 +202,14 @@ void main()
     NcCloudParams p = ncLoadCloudParams();
     vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
 
+    if(yjEnabled()){
+        float tileKm=NC_WEATHER_TILE*.001*p.weatherScale;
+        vec2 big=yjStamp(uv,cam.ueCloudA.w,cam.ueCloudA.y,tileKm,false);
+        vec2 small=yjStamp(uv,cam.ueCloudB.x,cam.ueCloudA.z,tileKm,true);
+        float turbulence=textureLod(dynamic2dPackTex,uv*2.5,0.).a;
+        imageStore(cloudMapOut,pixel,vec4(big.x,small.x,turbulence,min(big.y,small.y)));
+        return;
+    }
     float cell1 = 0.0;
     float cell2 = 0.0;
     float outBuoy = 0.0;
@@ -229,7 +276,7 @@ void main()
     float heightMix = smoothstep(0.14, 0.88, outBuoy * 0.68 + cov * 0.32);
     float topMod = mix(0.38, 1.14, pow(max(heightMix, 1.0e-4), 1.0 / clamp(p.profileCurve, 0.55, 1.85)));
     float ctype = clamp(p.cloudType * mix(0.42, 0.88, outBuoy) + cov * 0.22, 0.0, 1.0);
-    vec4 reg = ncEvalSkyRegimeWeights(uv, p.morphMode);
+    vec3 reg = ncEvalSkyRegimeWeights(uv, p.morphMode);
     if(reg.y > 0.01)
     {
         ctype = mix(ctype, clamp(max(ctype, 0.68 + 0.32 * cov), 0.0, 1.0), reg.y);
@@ -239,10 +286,6 @@ void main()
     {
         ctype = mix(ctype, max(ctype * 0.75, 0.45), 0.45 * reg.z);
         topMod = mix(topMod, min(topMod, 0.86), 0.35 * reg.z);
-    }
-    if(reg.w > 0.01)
-    {
-        topMod = mix(topMod, max(topMod, 0.86), reg.w);
     }
     ctype = clamp(ctype + neuralRes.y * 0.25, 0.0, 1.0);
     topMod = clamp(topMod + neuralRes.z * 0.25, 0.35, 1.30);

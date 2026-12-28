@@ -190,6 +190,12 @@ float sampleLabPBRDepthInSpritePrepared(
     float a11 =
         pomHeightAlpha(baseTexel + ivec2(1, 1), lo, hi);
 
+    // Smooth POM only. Steepen transitions near texel boundaries while
+    // retaining some linear slope near centres. Both view and shadow rays
+    // use these same bounded weights and the original four height samples.
+    const float smoothRelief = 0.70;
+    f = mix(f, f * f * (3.0 - 2.0 * f), smoothRelief);
+
     float a =
         mix(
             mix(a00, a10, f.x),

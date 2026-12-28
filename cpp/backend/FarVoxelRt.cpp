@@ -21,6 +21,7 @@
 // ============================================================================
 
 #include "OrionInternal.h"
+extern std::vector<uint64_t> g_primaryLodSections;
 
 #include <algorithm>
 #include <array>
@@ -41,6 +42,9 @@ namespace {
 static constexpr uint32_t kFarRingCount = 4u;
 static constexpr uint64_t kFarRetireDelayFrames = 6u;
 
+// Render-thread interval, including disk cache uploads and region rebuilds.
+static int g_uploadLoY = 32767, g_uploadHiY = -32768;
+static uint64_t g_uploadAbove = 0, g_uploadBelow = 0;
 static constexpr uint32_t kMaxRegions = 16384u;
 static constexpr uint32_t kMaxBricks = 500000u;
 static constexpr uint32_t kMaxVoxels = 36000000u;
@@ -68,10 +72,20 @@ static constexpr VkDeviceSize kBlasBudgetHardBytes = 48ull * 1024ull * 1024ull;
 static constexpr VkDeviceSize kStagingRingBytes = 16ull * 1024ull * 1024ull;
 static constexpr uint32_t kAabbStagingMaxBricks = 65536u;
 static constexpr VkDeviceSize kSharedScratchBytes = 16ull * 1024ull * 1024ull;
-static constexpr VkDeviceSize kNearChunkMaskBytes = 512ull * sizeof(uint32_t); // 2 KB = 128x128 bits
+static constexpr uint32_t kSectionWords = 128u * 128u * 8u;
+static constexpr VkDeviceSize kNearChunkMaskBytes = (512u + kSectionWords + 6u) * sizeof(uint32_t);
+struct HandoffStats {
+  uint64_t hits=0, rescued=0, traces=0, misses=0, outer=0;
+  uint32_t maxHit=0, sections=0;
+  uint64_t evicted=0, recent=0, bricks=0, voxels=0, forced=0, retryFailed=0;
+  uint64_t byLod[7]{};
+};
+static HandoffStats g_handoff;
+static uint64_t g_maskEpoch[kFarRingCount]{};
 
-static constexpr int32_t kMacroBlocks[5] = {64, 128, 256, 512, 512};
-static constexpr int32_t kColsPerRegSide[5] = {2, 2, 2, 2, 1};
+static constexpr int32_t kFarLevels = 7;
+static constexpr int32_t kMacroBlocks[kFarLevels] = {64, 128, 256, 512, 512, 1024, 2048};
+static constexpr int32_t kColsPerRegSide[kFarLevels] = {2, 2, 2, 2, 1, 1, 1};
 
 struct alignas(16) FarLodRegionMeta {
   int32_t originWorldX;
@@ -159,6 +173,24 @@ struct BrickCacheTaskGpu {
   uint32_t regIdx;   // regionSlot
 };
 static_assert(sizeof(BrickCacheTaskGpu) == 8u, "BrickCacheTaskGpu must be 8 bytes");
+constexpr VkDeviceSize kTaskEnd = kMaxBrickCacheTasks * sizeof(BrickCacheTaskGpu);
+static_assert(kTaskEnd == 32768u);
+// Binding 10 has a separate timestamp tail for every sixteenth brick.
+// Both compute shaders address the tail in uints, not bytes.
+constexpr VkDeviceSize kCacheStride = kBrickRadCacheUintsPerBrick * sizeof(uint32_t);
+constexpr VkDeviceSize kCacheDataBytes = VkDeviceSize(kMaxBricks) * kCacheStride;
+static_assert(kCacheDataBytes / sizeof(uint32_t) == 24000000u && kMaxBricks % 16 == 0);
+struct NightAuditBin {
+  uint32_t count, source, brightened, before, added, clipped;
+  uint32_t reads, lit, surface, delta, probes, valid, age, stale;
+};
+static_assert(sizeof(NightAuditBin) == 14u*sizeof(uint32_t));
+static constexpr uint32_t kNightBins = 6;
+static constexpr const char *kNightRanges[kNightBins] = {
+    "0-900","900-1800","1800-2600","2600-4096","4096-8192","8192+"};
+static VkEvent g_nightAuditEvent = VK_NULL_HANDLE;
+static bool g_nightAuditPending = false;
+static uint32_t g_nightAuditFrame = 0;
 
 struct alignas(16) FarNightLightGpu {
   float posX;
@@ -222,6 +254,8 @@ inline uint32_t farLightCellHash(int32_t cx, int32_t cy, int32_t cz, uint32_t ma
   h ^= h >> 15u;
   return h & mask;
 }
+
+#include "NightLightBudget.h"
 
 inline void farLightFamilyRgb(uint32_t fam, float &r, float &g, float &b) {
   r = 1.00f; g = 0.64f; b = 0.27f;
@@ -390,6 +424,7 @@ struct MacroRegion {
   int32_t originWorldZ = 0;
   std::unordered_map<uint8_t, CpuColumnBricks> columns;
   uint16_t presentColMask = 0u;
+  uint16_t gpuColMask = 0u; // Only committed BLAS columns can replace a parent.
   bool dirty = false;
   uint64_t dirtySinceFrame = 0u;
   uint64_t lastUsedFrame = 0u;
@@ -410,10 +445,13 @@ struct MacroRegion {
   bool compacted = false;
   uint64_t blasGen = 0u;
   std::vector<FarNightLightGpu> lights;
+  uint32_t beforeRegionCap = 0;
+  double regionalLoss = 0, regionalFolded = 0;
   std::vector<uint8_t> brickSubMasks;
   uint32_t freshPassesLeft = 0u;
   uint32_t freshCursor = 0u;
   uint32_t steadyCursor = 0u;
+  bool scheduledFresh = false;
 };
 
 struct PendingCompaction {
@@ -543,7 +581,12 @@ static VkImageView g_farHitInfoView = VK_NULL_HANDLE;
 static uint32_t g_farRtShadowW = 0u;
 static uint32_t g_farRtShadowH = 0u;
 
-// Compute 管线与描述符（15 绑定：含 binding 11 nearVanillaTlas, 12 atlas, 13 hitInfo, 14 preFilter）
+// 2026-12-25 (§141 Clean P1): Orion LOD (mode=16) 合成已从 K1-Primary 迁至 Wave 4 K2-I-Compose，
+// K1-Primary 不再读 orionLod*，故 Far-Voxel Brick RT 可安全在 K1-Glass 之后与 K2-Mat-Resolve 并发执行，
+// 零 1 帧滞后鬼影抖动，并借 ptLandingRecords 跳过 60%-97% 近场像素。回退：置 false（并置 ORION_LOD_COMPOSE_IN_K2I 0）。
+static constexpr bool kFAR_VOXEL_RT_POST_K1_OPT = true;
+
+// Compute 管线与描述符（17 绑定：含 binding 11 nearVanillaTlas, 12 atlas, 13 hitInfo, 14 preFilter, 15 k1Landing, 16 sceneDepthOut）
 static VkDescriptorSetLayout g_farDescLayout = VK_NULL_HANDLE;
 static VkDescriptorPool g_farDescPool = VK_NULL_HANDLE;
 static VkPipelineLayout g_farPipeLayout = VK_NULL_HANDLE;
@@ -557,6 +600,19 @@ static std::array<VkImageView, kFarRingCount> g_farBoundHitInfo{};
 static std::array<VkBuffer, kFarRingCount> g_farBoundCam{};
 static std::array<VkAccelerationStructureKHR, kFarRingCount> g_farBoundNearTlas{};
 static std::array<VkImageView, kFarRingCount> g_farBoundAtlas{};
+static std::array<VkBuffer, kFarRingCount> g_farBoundK1Landing{};
+static std::array<uint64_t, kFarRingCount> g_farFogGeneration{};
+static std::array<VkImageView, kFarRingCount> g_farBoundSceneDepth{};
+
+struct DeferredFarVoxelTraceState {
+  bool pending = false;
+  uint32_t ringIdx = 0u;
+  uint32_t width = 0u;
+  uint32_t height = 0u;
+  FarVoxelTracePush pc{};
+  VkImage targets[5]{};
+};
+static DeferredFarVoxelTraceState g_deferredFarTrace{};
 
 // 主 RT 绑定追踪（bindings 112..117）
 static VkDescriptorPool g_farBoundMainRtPool = VK_NULL_HANDLE;
@@ -622,6 +678,14 @@ static VkImageView g_farNightBoundAtlas = VK_NULL_HANDLE;
 static VkImageView g_farNightBoundAerial = VK_NULL_HANDLE;
 
 static std::vector<FarNightLightGpu> g_cpuNightLights;
+static std::mutex g_cityMutex;
+static cloud_city::Field g_cityMap;
+static uint32_t g_cityFrame = 0;
+
+static void clearCityMap() {
+  std::lock_guard<std::mutex> lock(g_cityMutex);
+  g_cityMap = {};
+}
 static std::vector<FarLightGridBucketGpu> g_cpuGridL0;
 static std::vector<FarLightGridBucketGpu> g_cpuGridL1;
 static std::vector<float> g_cpuGridL0Flux;
@@ -1081,8 +1145,7 @@ static bool ensureFarVoxelRtResources() {
       !createFarBuffer(VkDeviceSize(kMaxBricks) * sizeof(BrickPreFilterGpu),
                        ssboUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false,
                        g_brickPreFilterBuf, g_brickPreFilterMem) ||
-      !createFarBuffer(VkDeviceSize(kMaxBricks) * kBrickRadCacheUintsPerBrick *
-                           sizeof(uint32_t),
+      !createFarBuffer(kCacheDataBytes + kCacheDataBytes / 16u,
                        ssboUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false,
                        g_brickRadCacheBuf, g_brickRadCacheMem) ||
       !createFarBuffer(sizeof(FarLodParamsUBO),
@@ -1219,8 +1282,8 @@ static bool ensureFarVoxelRtResources() {
   }
   g_compactQueryInUse.fill(false);
 
-  // Compute 描述符布局（15 绑定：+13 hitInfo R32UI, +14 preFilter SSBO）
-  std::array<VkDescriptorSetLayoutBinding, 15> bindings{};
+  // Compute 描述符布局（17 绑定：+13 hitInfo R32UI, +14 preFilter SSBO, +15 k1Landing SSBO, +16 sceneDepthOut R32F）
+  std::array<VkDescriptorSetLayoutBinding, 18> bindings{};
   bindings[0] = {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u,
                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   bindings[1] = {1u, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1u,
@@ -1241,6 +1304,12 @@ static bool ensureFarVoxelRtResources() {
                   VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   bindings[14] = {14u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u,
                   VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  bindings[15] = {15u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u,
+                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  bindings[17] = {17u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u,
+                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  bindings[16] = {16u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
+                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
 
   VkDescriptorSetLayoutCreateInfo dslci{
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -1255,8 +1324,8 @@ static bool ensureFarVoxelRtResources() {
   VkDescriptorPoolSize poolSizes[5] = {
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kFarRingCount},
       {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kFarRingCount * 2u},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFarRingCount * 6u},
-      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kFarRingCount * 5u},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFarRingCount * 8u},
+      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kFarRingCount * 6u},
       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFarRingCount}};
   VkDescriptorPoolCreateInfo dpci{
       VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1397,7 +1466,7 @@ static void evictFarthestRegionsIfNeeded(double camX, double camZ,
       continue;
     }
     const int32_t lod = it->first.lod;
-    if (lod >= 0 && lod < 5) {
+    if (lod >= 0 && lod < kFarLevels) {
       const int32_t colsSide = kColsPerRegSide[lod];
       for (const auto &ckv : it->second.columns) {
         const int32_t localCx = static_cast<int32_t>(ckv.first) % colsSide;
@@ -1407,6 +1476,12 @@ static void evictFarthestRegionsIfNeeded(double camX, double camZ,
             it->first.regZ * colsSide + localCz));
       }
     }
+    ++g_handoff.evicted;
+    g_handoff.recent += c.inActiveTlas;
+    g_handoff.forced += forceOne;
+    g_handoff.bricks += it->second.brickCount;
+    g_handoff.voxels += it->second.voxelCount;
+    if (lod >= 0 && lod < kFarLevels) ++g_handoff.byLod[lod];
     retireRegionGpuState(it->second, false);
     g_farRegions.erase(it);
     g_tlasTopologyDirty = true;
@@ -1691,6 +1766,7 @@ static void processDirtyRegionBuilds(VkCommandBuffer cmd, uint32_t ringIdx,
       gotBrick = g_brickAlloc.alloc(totalBricks, newBrickOff);
       gotVoxel = gotBrick && g_voxelAlloc.alloc(totalVoxels, newVoxelOff);
       if (!gotBrick || !gotVoxel) {
+        ++g_handoff.retryFailed;
         if (gotBrick) {
           g_brickAlloc.freeRange(newBrickOff, totalBricks);
         }
@@ -1748,6 +1824,10 @@ static void processDirtyRegionBuilds(VkCommandBuffer cmd, uint32_t ringIdx,
         aabb.maxX = (static_cast<float>(bm.localBrickX) * 8.0f + bMaxX) * xzStep;
         aabb.maxY = static_cast<float>(bm.localBrickY) * 8.0f + bMaxY;
         aabb.maxZ = (static_cast<float>(bm.localBrickZ) * 8.0f + bMaxZ) * xzStep;
+        g_uploadLoY = std::min(g_uploadLoY, int(aabb.minY));
+        g_uploadHiY = std::max(g_uploadHiY, int(aabb.maxY));
+        g_uploadAbove += aabb.maxY > 320.f;
+        g_uploadBelow += aabb.minY < -64.f;
         flatAabbs.push_back(aabb);
       }
       flatMasks.insert(flatMasks.end(), col.masks.begin(), col.masks.end());
@@ -1780,6 +1860,18 @@ static void processDirtyRegionBuilds(VkCommandBuffer cmd, uint32_t ringIdx,
         uint32_t glassCount = 0u;
 
         BrickPreFilterGpu &pf = flatPreFilter[bi];
+        // L2+ surface bricks: bounds[18..31] and flags[3..7] carry
+        // eight density tiers and the strongest source's colour family.
+        if (lod >= 2) {
+          const uint32_t summary = (bm.packedBounds >> 18u) |
+                                   (uint32_t(bm.flags >> 3u) << 14u);
+          pf.pad0 = summary & 65535u;
+          if (pf.pad0) {
+            float r, g, b;
+            farLightFamilyRgb(summary >> 16u, r, g, b);
+            pf.pad1 = packRgb9e5Cpu(r, g, b);
+          }
+        }
         uint32_t rank = 0u;
         for (uint32_t s = 0u; s < 8u; ++s) {
           if ((bm.subMask & (1u << s)) == 0u) {
@@ -1910,17 +2002,15 @@ static void processDirtyRegionBuilds(VkCommandBuffer cmd, uint32_t ringIdx,
         }
       }
 
+      reg.beforeRegionCap = static_cast<uint32_t>(reg.lights.size());
+      reg.regionalLoss = reg.regionalFolded = 0;
       if (reg.lights.size() > kMaxLightsPerRegion) {
-        auto lightLuma = [](const FarNightLightGpu &l) -> float {
-          return l.fluxR * 0.2126f + l.fluxG * 0.7152f + l.fluxB * 0.0722f;
-        };
-        std::partial_sort(reg.lights.begin(),
-                          reg.lights.begin() + kMaxLightsPerRegion,
-                          reg.lights.end(),
-                          [&](const FarNightLightGpu &a, const FarNightLightGpu &b) {
-                            return lightLuma(a) > lightLuma(b);
-                          });
-        reg.lights.resize(kMaxLightsPerRegion);
+        static night_budget::Planner local;
+        local.select(reg.lights,0,0,true);
+        local.fold(reg.lights);
+        const auto &e=local.energy[0];
+        reg.regionalFolded=e.folded;
+        reg.regionalLoss=std::max(0.,e.input-e.selected-e.folded);
       }
       g_farNightLightsDirty = true;
     }
@@ -2046,6 +2136,13 @@ static void processDirtyRegionBuilds(VkCommandBuffer cmd, uint32_t ringIdx,
         VkDeviceSize(newBrickOff) * kBrickRadCacheUintsPerBrick * sizeof(uint32_t),
         VkDeviceSize(totalBricks) * kBrickRadCacheUintsPerBrick * sizeof(uint32_t),
         0u);
+    // Only clear timestamps whose sampled brick belongs to this allocation.
+    const auto firstStamp = (newBrickOff + 15u) / 16u;
+    const auto endStamp = (newBrickOff + totalBricks + 15u) / 16u;
+    if (endStamp > firstStamp)
+      vkCmdFillBuffer(cmd, g_brickRadCacheBuf,
+                      kCacheDataBytes + firstStamp * kCacheStride,
+                      (endStamp - firstStamp) * kCacheStride, 0u);
     VkBufferCopy cpReg{offReg, VkDeviceSize(regSlot) * sizeof(FarLodRegionMeta),
                        sizeof(rm)};
     vkCmdCopyBuffer(cmd, g_stagingBuf[ringIdx], g_regionMetaBuf, 1u, &cpReg);
@@ -2132,6 +2229,7 @@ static void processDirtyRegionBuilds(VkCommandBuffer cmd, uint32_t ringIdx,
     reg.blasGen = ++g_farBlasGenCounter;
     reg.dirty = false;
     reg.lastUsedFrame = g_farFrame;
+    reg.gpuColMask = reg.presentColMask;
     g_totalBlasBytes += blasAllocBytes;
     g_tlasTopologyDirty = true;
     ++builtCount;
@@ -2163,7 +2261,7 @@ static MacroRegion *findReadyRegion(int32_t lod, int32_t rx, int32_t rz) {
   return &it->second;
 }
 
-static std::array<uint32_t, 5> g_lastLodInstCounts{};
+static std::array<uint32_t, kFarLevels> g_lastLodInstCounts{};
 
 static bool isRegionComplete(const MacroRegion *reg) {
   if (reg == nullptr || reg->blas == VK_NULL_HANDLE || reg->blasAddr == 0u ||
@@ -2173,7 +2271,7 @@ static bool isRegionComplete(const MacroRegion *reg) {
   const uint32_t fullMask =
       (1u << (kColsPerRegSide[reg->key.lod] * kColsPerRegSide[reg->key.lod])) -
       1u;
-  return (reg->presentColMask & fullMask) == fullMask;
+  return (reg->gpuColMask & fullMask) == fullMask;
 }
 
 static void emitTlasRegion(MacroRegion *reg, int32_t anchorX, int32_t anchorZ,
@@ -2198,7 +2296,7 @@ static void emitTlasRegion(MacroRegion *reg, int32_t anchorX, int32_t anchorZ,
   inst.accelerationStructureReference = reg->blasAddr;
   out.push_back(inst);
   g_activeTlasRegionKeys.push_back(reg->key);
-  if (reg->key.lod >= 0 && reg->key.lod < 5) {
+  if (reg->key.lod >= 0 && reg->key.lod < kFarLevels) {
     ++g_lastLodInstCounts[static_cast<size_t>(reg->key.lod)];
   }
 }
@@ -2228,16 +2326,11 @@ static void rebuildDisjointTlasList(double camX, double camZ,
   const double r2 = std::max(r1 * base, static_cast<double>(vanillaBlocks) + 1280.0);
   const double r3 = std::max(r2 * base, static_cast<double>(vanillaBlocks) + 2560.0);
   const double maxDist = static_cast<double>(outerRadiusBlocks) + 512.0;
-  const double innerVanillaSafe = std::max(0.0, static_cast<double>(vanillaBlocks) - 80.0);
 
   const int32_t anchorX = floorDivInt(static_cast<int32_t>(std::floor(camX)), 128) * 128;
   const int32_t anchorZ = floorDivInt(static_cast<int32_t>(std::floor(camZ)), 128) * 128;
   g_cachedTlasAnchorX = anchorX;
   g_cachedTlasAnchorZ = anchorZ;
-
-  const int32_t camR512X = floorDivInt(static_cast<int32_t>(std::floor(camX)), 512);
-  const int32_t camR512Z = floorDivInt(static_cast<int32_t>(std::floor(camZ)), 512);
-  const int32_t rad512 = std::max(1, static_cast<int32_t>(std::ceil(maxDist / 512.0)));
 
   auto cellDist = [&](int32_t ox, int32_t oz, int32_t size) -> double {
     const double cx = static_cast<double>(ox) + 0.5 * static_cast<double>(size);
@@ -2245,41 +2338,10 @@ static void rebuildDisjointTlasList(double camX, double camZ,
     return std::hypot(cx - camX, cz - camZ);
   };
 
-  auto cellFullyInsideVanilla = [&](int32_t ox, int32_t oz, int32_t size) -> bool {
-    if (innerVanillaSafe <= 0.0) {
-      return false;
-    }
-    const double fx = std::max(std::abs(static_cast<double>(ox) - camX),
-                               std::abs(static_cast<double>(ox + size) - camX));
-    const double fz = std::max(std::abs(static_cast<double>(oz) - camZ),
-                               std::abs(static_cast<double>(oz + size) - camZ));
-    return (fx * fx + fz * fz) < (innerVanillaSafe * innerVanillaSafe);
-  };
-
-  // 判断 64m L0 区块是否已覆盖全部非原版区域（缺失的子列若全在原版视距内亦算完整）
-  auto isL0CellFull = [&](int32_t rx64, int32_t rz64) -> bool {
-    const int32_t ox = rx64 * 64;
-    const int32_t oz = rz64 * 64;
-    if (cellFullyInsideVanilla(ox, oz, 64)) {
-      return true;
-    }
-    MacroRegion *l0 = findReadyRegion(0, rx64, rz64);
-    if (l0 == nullptr) {
-      return false;
-    }
-    if ((l0->presentColMask & 0xFu) == 0xFu) {
-      return true;
-    }
-    for (int32_t sz = 0; sz < 2; ++sz) {
-      for (int32_t sx = 0; sx < 2; ++sx) {
-        const uint8_t bit = static_cast<uint8_t>(sz * 2 + sx);
-        if ((l0->presentColMask & (1u << bit)) == 0u &&
-            !cellFullyInsideVanilla(ox + sx * 32, oz + sz * 32, 32)) {
-          return false;
-        }
-      }
-    }
-    return true;
+  // No distance-only coverage shortcut. Keep a coarser fallback until
+  // all four columns have actually reached the GPU, including below camera.
+  auto isL0CellFull = [&](int32_t x, int32_t z) -> bool {
+    return isRegionComplete(findReadyRegion(0, x, z));
   };
 
   auto hasAnyL0In128 = [&](int32_t rx128, int32_t rz128) -> bool {
@@ -2294,9 +2356,6 @@ static void rebuildDisjointTlasList(double camX, double camZ,
   };
 
   auto is128Full = [&](int32_t rx128, int32_t rz128) -> bool {
-    if (cellFullyInsideVanilla(rx128 * 128, rz128 * 128, 128)) {
-      return true;
-    }
     if (isRegionComplete(findReadyRegion(1, rx128, rz128))) {
       return true;
     }
@@ -2316,9 +2375,6 @@ static void rebuildDisjointTlasList(double camX, double camZ,
   };
 
   auto is256Full = [&](int32_t rx256, int32_t rz256) -> bool {
-    if (cellFullyInsideVanilla(rx256 * 256, rz256 * 256, 256)) {
-      return true;
-    }
     if (isRegionComplete(findReadyRegion(2, rx256, rz256))) {
       return true;
     }
@@ -2375,93 +2431,130 @@ static void rebuildDisjointTlasList(double camX, double camZ,
     }
   };
 
-  for (int32_t dz5 = -rad512; dz5 <= rad512; ++dz5) {
-    for (int32_t dx5 = -rad512; dx5 <= rad512; ++dx5) {
-      const int32_t rx5 = camR512X + dx5;
-      const int32_t rz5 = camR512Z + dz5;
-      const double d5 = cellDist(rx5 * 512, rz5 * 512, 512);
-      if (d5 > maxDist + 362.0) {
-        continue;
-      }
+  auto visit512 = [&](int32_t rx5, int32_t rz5) {
+    const double d5 = cellDist(rx5 * 512, rz5 * 512, 512);
+    if (d5 > maxDist + 362.0) {
+      return;
+    }
 
-      MacroRegion *l3 = findReadyRegion(3, rx5, rz5);
-      MacroRegion *l4 = findReadyRegion(4, rx5, rz5);
-      // L3 未全满时若有 L4 则暂用 L4 防半缺，除非 L4 为空
-      MacroRegion *coarse512 =
-          (d5 <= r3 + 256.0 && (isRegionComplete(l3) || l4 == nullptr) &&
-           l3 != nullptr)
-              ? l3
-              : (l4 != nullptr ? l4 : l3);
+    MacroRegion *l3 = findReadyRegion(3, rx5, rz5);
+    MacroRegion *l4 = findReadyRegion(4, rx5, rz5);
+    // L3 未全满时若有 L4 则暂用 L4 防半缺，除非 L4 为空
+    MacroRegion *coarse512 =
+        (d5 <= r3 + 256.0 && (isRegionComplete(l3) || l4 == nullptr) &&
+         l3 != nullptr)
+            ? l3
+            : (l4 != nullptr ? l4 : l3);
 
-      const bool wantSub512 = (d5 <= r2 + 362.0);
-      bool all256Full = false;
-      bool any256 = false;
-      if (wantSub512 || coarse512 == nullptr) {
-        all256Full = true;
-        for (int32_t c2z = 0; c2z < 2; ++c2z) {
-          for (int32_t c2x = 0; c2x < 2; ++c2x) {
-            const int32_t rx2 = rx5 * 2 + c2x;
-            const int32_t rz2 = rz5 * 2 + c2z;
-            if (!is256Full(rx2, rz2)) {
-              all256Full = false;
-            }
-            if (hasAnyIn256(rx2, rz2)) {
-              any256 = true;
-            }
-          }
-        }
-      }
-
-      // 若无粗级兜底（如玩家周边 512m 圈），只要存在任意子级就必须下钻，绝不整格留空
-      const bool descend512 =
-          (wantSub512 && all256Full) || (coarse512 == nullptr && any256);
-      if (!descend512) {
-        if (coarse512 != nullptr) {
-          emitTlasRegion(coarse512, anchorX, anchorZ, g_cachedTlasInstances);
-        }
-        continue;
-      }
-
+    const bool wantSub512 = (d5 <= r2 + 362.0);
+    bool all256Full = false;
+    bool any256 = false;
+    if (wantSub512 || coarse512 == nullptr) {
+      all256Full = true;
       for (int32_t c2z = 0; c2z < 2; ++c2z) {
         for (int32_t c2x = 0; c2x < 2; ++c2x) {
           const int32_t rx2 = rx5 * 2 + c2x;
           const int32_t rz2 = rz5 * 2 + c2z;
-          const double d2 = cellDist(rx2 * 256, rz2 * 256, 256);
-          MacroRegion *l2 = findReadyRegion(2, rx2, rz2);
-          const bool wantSub256 = (d2 <= r1 + 181.0);
-          bool all128Full = false;
-          bool any128 = false;
-          if (wantSub256 || l2 == nullptr) {
-            all128Full = true;
-            for (int32_t c1z = 0; c1z < 2; ++c1z) {
-              for (int32_t c1x = 0; c1x < 2; ++c1x) {
-                const int32_t rx1 = rx2 * 2 + c1x;
-                const int32_t rz1 = rz2 * 2 + c1z;
-                if (!is128Full(rx1, rz1)) {
-                  all128Full = false;
-                }
-                if (hasAnyIn128(rx1, rz1)) {
-                  any128 = true;
-                }
-              }
-            }
+          if (!is256Full(rx2, rz2)) {
+            all256Full = false;
           }
-
-          const bool descend256 =
-              (wantSub256 && all128Full) || (l2 == nullptr && any128);
-          if (descend256) {
-            for (int32_t c1z = 0; c1z < 2; ++c1z) {
-              for (int32_t c1x = 0; c1x < 2; ++c1x) {
-                emit128Cell(rx2 * 2 + c1x, rz2 * 2 + c1z);
-              }
-            }
-          } else if (l2 != nullptr) {
-            emitTlasRegion(l2, anchorX, anchorZ, g_cachedTlasInstances);
+          if (hasAnyIn256(rx2, rz2)) {
+            any256 = true;
           }
         }
       }
     }
-  }
+
+    // 若无粗级兜底（如玩家周边 512m 圈），只要存在任意子级就必须下钻，绝不整格留空
+    const bool descend512 =
+        (wantSub512 && all256Full) || (coarse512 == nullptr && any256);
+    if (!descend512) {
+      if (coarse512 != nullptr) {
+        emitTlasRegion(coarse512, anchorX, anchorZ, g_cachedTlasInstances);
+      }
+      return;
+    }
+
+    for (int32_t c2z = 0; c2z < 2; ++c2z) {
+      for (int32_t c2x = 0; c2x < 2; ++c2x) {
+        const int32_t rx2 = rx5 * 2 + c2x;
+        const int32_t rz2 = rz5 * 2 + c2z;
+        const double d2 = cellDist(rx2 * 256, rz2 * 256, 256);
+        MacroRegion *l2 = findReadyRegion(2, rx2, rz2);
+        const bool wantSub256 = (d2 <= r1 + 181.0);
+        bool all128Full = false;
+        bool any128 = false;
+        if (wantSub256 || l2 == nullptr) {
+          all128Full = true;
+          for (int32_t c1z = 0; c1z < 2; ++c1z) {
+            for (int32_t c1x = 0; c1x < 2; ++c1x) {
+              const int32_t rx1 = rx2 * 2 + c1x;
+              const int32_t rz1 = rz2 * 2 + c1z;
+              if (!is128Full(rx1, rz1)) {
+                all128Full = false;
+              }
+              if (hasAnyIn128(rx1, rz1)) {
+                any128 = true;
+              }
+            }
+          }
+        }
+
+        const bool descend256 =
+            (wantSub256 && all128Full) || (l2 == nullptr && any128);
+        if (descend256) {
+          for (int32_t c1z = 0; c1z < 2; ++c1z) {
+            for (int32_t c1x = 0; c1x < 2; ++c1x) {
+              emit128Cell(rx2 * 2 + c1x, rz2 * 2 + c1z);
+            }
+          }
+        } else if (l2 != nullptr) {
+          emitTlasRegion(l2, anchorX, anchorZ, g_cachedTlasInstances);
+        }
+      }
+    }
+  };
+
+  // L5/L6 each cover four children. Emit one parent or its children,
+  // never both. Keep a ready parent over incomplete children at a split.
+  const int root = outerRadiusBlocks > 8192.f ? 6 : outerRadiusBlocks > 4096.f ? 5 : 4;
+  const int size = kMacroBlocks[root];
+  const int rootX = floorDivInt(static_cast<int>(std::floor(camX)), size);
+  const int rootZ = floorDivInt(static_cast<int>(std::floor(camZ)), size);
+  const int radius = static_cast<int>(std::ceil(maxDist / size));
+  auto visit = [&](auto &&self, int level, int x, int z) -> void {
+    if (level == 4) {
+      visit512(x, z);
+      return;
+    }
+    const int span = kMacroBlocks[level];
+    const double d = cellDist(x * span, z * span, span);
+    if (d > maxDist + span * 0.708) return;
+    const double split = level == 6 ? 9216.0 : 4864.0;
+    if (d > split - span * 0.5) {
+      MacroRegion *parent = findReadyRegion(level, x, z);
+      bool useParent = d > split;
+      if (parent && !useParent) {
+        for (int i = 0; i < 4; ++i) {
+          if (!findReadyRegion(level - 1, 2*x + (i & 1), 2*z + (i >> 1))) {
+            useParent = true;
+            break;
+          }
+        }
+      }
+      if (parent && useParent) {
+        emitTlasRegion(parent, anchorX, anchorZ, g_cachedTlasInstances);
+        return;
+      }
+      // Outside the child prefetch band no finer work is scheduled.
+      if (d > split + span) return;
+    }
+    for (int i = 0; i < 4; ++i)
+      self(self, level - 1, 2*x + (i & 1), 2*z + (i >> 1));
+  };
+  for (int z = rootZ - radius; z <= rootZ + radius; ++z)
+    for (int x = rootX - radius; x <= rootX + radius; ++x)
+      visit(visit, root, x, z);
   if constexpr (kFAR_RT_CPU_BUDGET_OPT) {
     if (prevActiveKeys != g_activeTlasRegionKeys) {
       g_farNightLightsDirty = true;
@@ -2469,32 +2562,56 @@ static void rebuildDisjointTlasList(double camX, double camZ,
   }
 }
 
-static void syncNearChunkMaskBits(uint32_t ringIdx,
-                                  const uint8_t *mask128x128) {
+static void syncNearChunkMaskBits(uint32_t ringIdx, const uint8_t *legacy,
+                                  int32_t cx, int32_t cz) {
   auto *dst = static_cast<uint32_t *>(g_nearMaskMapped[ringIdx]);
-  if (dst == nullptr) {
-    return;
+  if (!dst) return;
+  // Same host-coherent frame slot as the mask. Read only on slot reuse.
+  auto *counts = dst + 512 + kSectionWords;
+  if (g_maskEpoch[ringIdx] == g_farRenderedEpoch) {
+    g_handoff.hits += counts[0];
+    g_handoff.rescued += counts[1];
+    g_handoff.traces += counts[2];
+    g_handoff.misses += counts[3];
+    g_handoff.maxHit = std::max(g_handoff.maxHit, counts[4]);
+    g_handoff.outer += counts[5];
   }
-  if (mask128x128 == nullptr) {
-    std::memset(dst, 0, kNearChunkMaskBytes);
-    return;
+  g_maskEpoch[ringIdx] = g_farRenderedEpoch;
+  std::memset(counts, 0, 6 * sizeof(uint32_t));
+  std::memset(dst, 0, 512 * sizeof(uint32_t));
+  if (legacy) for (unsigned i=0; i<16384; ++i)
+    if (legacy[i]) dst[i >> 5] |= 1u << (i & 31);
+  // Only touch words that contained sections on this ring slot.
+  static std::vector<uint32_t> touched[kFarRingCount];
+  auto &changed = touched[ringIdx];
+  auto *mask = dst + 512;
+  static std::array<uint32_t, kSectionWords> cpuBits{};
+  for (auto i : changed) mask[i] = 0;
+  changed.clear();
+  g_handoff.sections = 0;
+  if (!legacy) return;
+  std::lock_guard<std::mutex> guard(g_tlasPrimaryChunksMutex);
+  for (uint64_t sk : g_primaryLodSections) {
+    int x = sectionKeyColumnX(sk), z = sectionKeyColumnZ(sk);
+    int y = static_cast<int16_t>(sk >> 44);
+    if (std::abs(x-cx)>63 || std::abs(z-cz)>63 || y < -128 || y > 127) continue;
+    uint32_t col = ((z & 127) << 7) | (x & 127);
+    uint32_t i = col*8 + ((y+128)>>5), bit = 1u << ((y+128)&31);
+    if (!cpuBits[i]) changed.push_back(i);
+    if (!(cpuBits[i] & bit)) ++g_handoff.sections;
+    cpuBits[i] |= bit;
   }
-  for (uint32_t w = 0u; w < 512u; ++w) {
-    uint32_t bits = 0u;
-    const uint32_t base = w * 32u;
-    for (uint32_t b = 0u; b < 32u; ++b) {
-      if (mask128x128[base + b] != 0u) {
-        bits |= (1u << b);
-      }
-    }
-    dst[w] = bits;
+  for (auto i : changed) {
+    mask[i] = cpuBits[i];
+    cpuBits[i] = 0;
   }
 }
 
 static void updateTraceDescriptorSetIfNeeded(
     uint32_t ringIdx, VkImageView lodColorView, VkImageView lodNormalMatView,
     VkImageView lodDepthView, VkAccelerationStructureKHR nearTlasHandle,
-    VkImageView atlasView, VkSampler atlasSampler) {
+    VkImageView atlasView, VkSampler atlasSampler, VkBuffer k1LandingBuf,
+    VkImageView sceneDepthView) {
   if (g_farBoundCol[ringIdx] == lodColorView &&
       g_farBoundNorm[ringIdx] == lodNormalMatView &&
       g_farBoundDepth[ringIdx] == lodDepthView &&
@@ -2502,7 +2619,10 @@ static void updateTraceDescriptorSetIfNeeded(
       g_farBoundHitInfo[ringIdx] == g_farHitInfoView &&
       g_farBoundCam[ringIdx] == g_cameraUboBuffer &&
       g_farBoundNearTlas[ringIdx] == nearTlasHandle &&
-      g_farBoundAtlas[ringIdx] == atlasView) {
+      g_farBoundAtlas[ringIdx] == atlasView &&
+      g_farBoundK1Landing[ringIdx] == k1LandingBuf &&
+      g_farFogGeneration[ringIdx] == g_lodFogShadowGeneration &&
+      g_farBoundSceneDepth[ringIdx] == sceneDepthView) {
     return;
   }
 
@@ -2534,8 +2654,16 @@ static void updateTraceDescriptorSetIfNeeded(
   VkDescriptorImageInfo hitInfoImg{VK_NULL_HANDLE, g_farHitInfoView,
                                    VK_IMAGE_LAYOUT_GENERAL};
   VkDescriptorBufferInfo preFilterInfo{g_brickPreFilterBuf, 0u, VK_WHOLE_SIZE};
+  VkDescriptorBufferInfo k1LandingInfo{k1LandingBuf, 0u, VK_WHOLE_SIZE};
+  VkDescriptorImageInfo sceneDepthImg{VK_NULL_HANDLE, sceneDepthView,
+                                      VK_IMAGE_LAYOUT_GENERAL};
 
-  std::array<VkWriteDescriptorSet, 15> writes{};
+  std::array<VkWriteDescriptorSet, 18> writes{};
+  VkDescriptorBufferInfo fogMap{g_lodFogShadowBuffer ? g_lodFogShadowBuffer : g_brickPreFilterBuf,
+                                0, VK_WHOLE_SIZE};
+  writes[17] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 17u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &fogMap, nullptr};
+  g_farFogGeneration[ringIdx] = g_lodFogShadowGeneration;
   writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                nullptr, ds, 0u, 0u, 1u,
                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &camInfo, nullptr};
@@ -2571,6 +2699,14 @@ static void updateTraceDescriptorSetIfNeeded(
                 nullptr, ds, 14u, 0u, 1u,
                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &preFilterInfo,
                 nullptr};
+  writes[15] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                nullptr, ds, 15u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &k1LandingInfo,
+                nullptr};
+  writes[16] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                nullptr, ds, 16u, 0u, 1u,
+                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sceneDepthImg, nullptr,
+                nullptr};
   vkUpdateDescriptorSets(g_device, static_cast<uint32_t>(writes.size()),
                          writes.data(), 0u, nullptr);
 
@@ -2582,6 +2718,8 @@ static void updateTraceDescriptorSetIfNeeded(
   g_farBoundCam[ringIdx] = g_cameraUboBuffer;
   g_farBoundNearTlas[ringIdx] = nearTlasHandle;
   g_farBoundAtlas[ringIdx] = atlasView;
+  g_farBoundK1Landing[ringIdx] = k1LandingBuf;
+  g_farBoundSceneDepth[ringIdx] = sceneDepthView;
 }
 
 static void recordSingleTlasBuild(VkCommandBuffer cmd, uint32_t ringIdx,
@@ -2671,6 +2809,74 @@ static void updateParamsUboInline(VkCommandBuffer cmd,
 // ============================================================================
 // 公共接口实现（供 NativeLod.cpp / Vli.cpp / Cleanup.cpp 调用）
 // ============================================================================
+
+// One sampled frame per 120 calls. Fence the previous frame on the same
+// graphics queue, even when an early return skipped the normal frame tail.
+namespace {
+struct CloudLodAudit {
+  VkBuffer buf{};
+  VkDeviceMemory mem{};
+  VkEvent ready{};
+  void *map{};
+  bool armed=false, pending=false;
+  uint32_t tick=0;
+} cloudAudit;
+void freeCloudAudit() {
+  auto &a = cloudAudit;
+  if (a.ready) vkDestroyEvent(g_device, a.ready, nullptr);
+  if (a.map) vkUnmapMemory(g_device, a.mem);
+  destroyFarBuffer(a.buf,a.mem);
+  a = {};
+}
+}
+VkDeviceAddress cloudLodAuditFrame(VkCommandBuffer cmd) {
+  auto &a = cloudAudit;
+  if (a.armed) {
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_HOST_BIT,
+                         0,1,&barrier,0,nullptr,0,nullptr);
+    vkCmdSetEvent(cmd,a.ready,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    a.armed=false;
+    a.pending=true;
+    return 0;
+  }
+  if (a.pending) {
+    if (vkGetEventStatus(g_device,a.ready)!=VK_EVENT_SET) return 0;
+    const auto *v=static_cast<const uint32_t *>(a.map);
+    if (v[0] || v[4] || v[8] || v[10] || v[12] || v[14]) {
+      auto n=[&](int i){return std::to_string(v[i]);};
+      RTLog("[LOD-CLOUD] lodSamples="+n(0)+" blockedTaps="+n(1)+" frontTaps="+n(2)+
+            " behindOnly="+n(3)+" skySamples="+n(4)+" gap1="+n(5)+" gap4="+n(6)+" gap12="+n(7)+
+            " resolveBlocked="+n(16)+" historyRejected="+n(17)+" missingDepth="+n(18));
+      std::string line="[LOD-ATM] metres";
+      for (int i=0;i<4;++i) {
+        uint32_t count=v[8+i*2];
+        line+=" band"+std::to_string(i)+"="+std::to_string(count)+"/"+
+              (count ? std::to_string(double(v[9+i*2])/(4096.0*count)) : "NA");
+      }
+      RTLog(line);
+    }
+    vkResetEvent(g_device,a.ready);
+    a.pending=false;
+  }
+  if (!g_farInitialized || (++a.tick % 120)!=1) return 0;
+  if (!a.map) {
+    VkEventCreateInfo ci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    if (!createFarBuffer(128,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         false,a.buf,a.mem) ||
+        vkCreateEvent(g_device,&ci,nullptr,&a.ready)!=VK_SUCCESS ||
+        vkMapMemory(g_device,a.mem,0,128,0,&a.map)!=VK_SUCCESS) {
+      freeCloudAudit();
+      return 0;
+    }
+  }
+  std::memset(a.map,0,128);
+  a.armed=true;
+  return getBufferDeviceAddress(g_device,a.buf);
+}
 
 void updateFarVoxelRtMainRtDescriptors() {
   if (g_device == VK_NULL_HANDLE || g_rayTracingDescriptorSet == VK_NULL_HANDLE ||
@@ -2769,7 +2975,10 @@ void updateFarVoxelRtMainRtDescriptors() {
 
 bool farVoxelRtRenderedThisFrame() { return g_farRenderedThisFrame; }
 
-void resetFarVoxelRtFrameFlag() { g_farRenderedThisFrame = false; }
+void resetFarVoxelRtFrameFlag() {
+  g_farRenderedThisFrame = false;
+  g_deferredFarTrace.pending = false;
+}
 
 bool getFarVoxelRtShadowSamplerView(VkSampler &outSampler,
                                     VkImageView &outView) {
@@ -2806,14 +3015,90 @@ void clearFarVoxelRtState() {
   g_farRenderedThisFrame = false;
   g_activeTlasRegionKeys.clear();
   g_farNightLightsDirty = true;
+  clearCityMap();
   g_farNightLightCount = 0u;
   g_lastLightGridBuildFrame = 0u;
   g_brickCacheNearRegionCursor = 0u;
   g_brickCacheFarRegionCursor = 0u;
 }
 
+// Nonblocking GPU timing. Read only after the event following the final
+// dispatch, so a new command buffer cannot observe stale available queries.
+struct NightTimer {
+  VkQueryPool pool{};
+  VkEvent done{};
+  uint64_t mask{};
+  double ms{};
+  bool tried{}, pending{}, rebuilt{};
+  uint32_t frame{}, tasks{};
+  void init() {
+    tried=true;
+    uint32_t n=0;
+    vkGetPhysicalDeviceQueueFamilyProperties(g_physicalDevice,&n,nullptr);
+    std::vector<VkQueueFamilyProperties> families(n);
+    vkGetPhysicalDeviceQueueFamilyProperties(g_physicalDevice,&n,families.data());
+    if(g_queueFamily>=n || !families[g_queueFamily].timestampValidBits) return;
+    mask=UINT64_MAX>>(64u-families[g_queueFamily].timestampValidBits);
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(g_physicalDevice,&props);
+    ms=double(props.limits.timestampPeriod)*1e-6;
+    VkQueryPoolCreateInfo ci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    ci.queryType=VK_QUERY_TYPE_TIMESTAMP;
+    ci.queryCount=5;
+    VkEventCreateInfo ei{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    if(vkCreateQueryPool(g_device,&ci,nullptr,&pool)!=VK_SUCCESS) {pool={}; return;}
+    if(vkCreateEvent(g_device,&ei,nullptr,&done)!=VK_SUCCESS) done={};
+  }
+  void destroy() {
+    if(done) vkDestroyEvent(g_device,done,nullptr);
+    if(pool) vkDestroyQueryPool(g_device,pool,nullptr);
+    *this={};
+  }
+  void stamp(VkCommandBuffer cmd,uint32_t index) {
+    vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,pool,index);
+  }
+  bool begin(VkCommandBuffer cmd,bool rebuild,uint32_t id) {
+    if(!tried) {
+      init();
+      if(!done) RTLog("[LOD-NIGHT-GPU] timestamps unavailable");
+    }
+    if(!done) return false;
+    if(pending) {
+      if(vkGetEventStatus(g_device,done)!=VK_EVENT_SET) return false;
+      uint64_t t[5]{};
+      if(vkGetQueryPoolResults(g_device,pool,0,5,sizeof(t),t,sizeof(uint64_t),
+                               VK_QUERY_RESULT_64_BIT)!=VK_SUCCESS) return false;
+      auto dt=[&](unsigned i,unsigned j){return double((t[j]-t[i])&mask)*ms;};
+      char line[256];
+      std::snprintf(line,sizeof(line),
+        "[LOD-NIGHT-GPU] frame=%u rebuild=%u tasks=%u uploadMs=%.5f cacheMs=%.5f shadeMs=%.5f passMs=%.5f",
+        frame,unsigned(rebuilt),tasks,rebuilt?dt(0,1):0.,tasks?dt(2,3):0.,dt(3,4),dt(0,4));
+      RTLog(line);
+      if(vkResetEvent(g_device,done)!=VK_SUCCESS) return false;
+      pending=false;
+    }
+    if(!rebuild && (g_farNightLogCounter%120u)!=0u) return false;
+    rebuilt=rebuild;
+    frame=id;
+    vkCmdResetQueryPool(cmd,pool,0,5);
+    stamp(cmd,0);
+    return true;
+  }
+  void finish(VkCommandBuffer cmd,uint32_t count) {
+    tasks=count;
+    stamp(cmd,4);
+    vkCmdSetEvent(cmd,done,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    pending=true;
+  }
+};
+static NightTimer g_nightTimer;
+
 static void destroyFarNightRtResources() {
   if (g_device != VK_NULL_HANDLE) {
+    g_nightTimer.destroy();
+    if (g_nightAuditEvent) vkDestroyEvent(g_device, g_nightAuditEvent, nullptr);
+    g_nightAuditEvent = VK_NULL_HANDLE;
+    g_nightAuditPending = false;
     if (g_farLightUploadMapped != nullptr && g_farLightUploadMem != VK_NULL_HANDLE) {
       vkUnmapMemory(g_device, g_farLightUploadMem);
       g_farLightUploadMapped = nullptr;
@@ -2865,6 +3150,7 @@ static void destroyFarNightRtResources() {
   g_farNightInitialized = false;
   g_farNightInitFailed = false;
   g_farNightLightsDirty = true;
+  clearCityMap();
   g_farNightLightCount = 0u;
   g_lastLightGridBuildFrame = 0u;
   g_brickCacheNearRegionCursor = 0u;
@@ -2876,6 +3162,7 @@ void destroyFarVoxelRtResources() {
   if (g_device != VK_NULL_HANDLE) {
     FGDeviceWaitIdle(g_device);
   }
+  freeCloudAudit();
   destroyFarNightRtResources();
   auto destroyAS = getDestroyAccelerationStructure();
   for (auto &kv : g_farRegions) {
@@ -2942,8 +3229,11 @@ void destroyFarVoxelRtResources() {
       g_farBoundCam[i] = VK_NULL_HANDLE;
       g_farBoundNearTlas[i] = VK_NULL_HANDLE;
       g_farBoundAtlas[i] = VK_NULL_HANDLE;
+      g_farBoundK1Landing[i] = VK_NULL_HANDLE;
+      g_farBoundSceneDepth[i] = VK_NULL_HANDLE;
     }
   }
+  g_deferredFarTrace.pending = false;
   destroyFarBuffer(g_farBlasPoolBuf, g_farBlasPoolMem);
   destroyFarBuffer(g_sharedScratchBuf, g_sharedScratchMem);
   destroyFarBuffer(g_farParamsUboBuf, g_farParamsUboMem);
@@ -2974,6 +3264,7 @@ bool recordFarVoxelRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
                           VkImageView atlasFallbackView,
                           VkSampler atlasSampler) {
   g_farRenderedThisFrame = false;
+  g_deferredFarTrace.pending = false;
   if (!kORION_LOD_BRICK_RT_PHASE1 || cmd == VK_NULL_HANDLE ||
       renderWidth == 0u || renderHeight == 0u ||
       g_cameraUboBuffer == VK_NULL_HANDLE || lodColorImg == VK_NULL_HANDLE ||
@@ -2993,6 +3284,7 @@ bool recordFarVoxelRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
 
   const uint64_t curEpoch = g_farEpoch.load();
   if (g_farRenderedEpoch != curEpoch) {
+    g_handoff = {};
     for (auto &kv : g_farRegions) {
       retireRegionGpuState(kv.second, false);
     }
@@ -3026,7 +3318,7 @@ bool recordFarVoxelRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
     }
     for (auto &kv : localBatch) {
       const int32_t lod = kv.first.lod;
-      if (lod < 0 || lod >= 5) {
+      if (lod < 0 || lod >= kFarLevels) {
         continue;
       }
       const int32_t colsSide = kColsPerRegSide[lod];
@@ -3119,7 +3411,7 @@ bool recordFarVoxelRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
   activeUbo.flags = hasAtlas ? 1u : 0u;
   updateParamsUboInline(cmd, activeUbo);
 
-  syncNearChunkMaskBits(ringIdx, nearMaskValid ? nearChunkMask128x128 : nullptr);
+  syncNearChunkMaskBits(ringIdx, nearMaskValid ? nearChunkMask128x128 : nullptr, maskCenterCx, maskCenterCz);
   if (!ensureFarShadowTarget(renderWidth, renderHeight)) {
     return false;
   }
@@ -3132,10 +3424,21 @@ bool recordFarVoxelRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
   const bool hasNearTlas = (g_tlas != VK_NULL_HANDLE);
   VkAccelerationStructureKHR boundNearTlas =
       hasNearTlas ? g_tlas : g_farSingleTlas;
+  const bool deferAfterK1 =
+      kFAR_VOXEL_RT_POST_K1_OPT && k1k2SplitEnabled() &&
+      (g_k1LandingBuffer != VK_NULL_HANDLE);
+  const bool hasSceneDepthOut =
+      deferAfterK1 && (g_dlssDepthView != VK_NULL_HANDLE) &&
+      (g_dlssDepthWidth == renderWidth) && (g_dlssDepthHeight == renderHeight);
+  VkBuffer boundK1Landing =
+      deferAfterK1 ? g_k1LandingBuffer : g_brickPreFilterBuf;
+  VkImageView boundSceneDepth =
+      hasSceneDepthOut ? g_dlssDepthView : lodDepthView;
 
   updateTraceDescriptorSetIfNeeded(ringIdx, lodColorView, lodNormalMatView,
                                    lodDepthView, boundNearTlas, boundAtlasView,
-                                   atlasSampler);
+                                   atlasSampler, boundK1Landing,
+                                   boundSceneDepth);
 
   VkImageMemoryBarrier preImgs[5]{};
   VkImage targets[5] = {lodColorImg, lodNormalMatImg, lodDepthImg,
@@ -3161,6 +3464,7 @@ bool recordFarVoxelRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
                        0u, nullptr, 5u, preImgs);
 
   bool traceSunShadow = false;
+  bool traceFogTerrain = false;
   if (g_cameraUboMapped != nullptr) {
     const CameraUBO *ubo = static_cast<const CameraUBO *>(g_cameraUboMapped);
     const bool isOverworld = std::abs(ubo->weatherParams[2] - 1.0f) < 0.25f;
@@ -3168,6 +3472,8 @@ bool recordFarVoxelRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
     const float angle = (phase - std::floor(phase)) * 6.28318530718f;
     const float sdy = solarLatitudeCos() * std::sin(angle);
     traceSunShadow = isOverworld && (sdy > 0.01f);
+    traceFogTerrain = isOverworld && !ubo->cameraInWater && g_fogEnabled.load() &&
+                      g_fogShapeStrength.load() > 0.01f && g_fogBaseDensity.load() > 0.001f;
   }
 
   double effCamX = camX;
@@ -3196,49 +3502,161 @@ bool recordFarVoxelRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
   pc.tlasAnchorInt[1] = 0;
   pc.tlasAnchorInt[2] = g_cachedTlasAnchorZ;
   pc.flags = (traceSunShadow ? 1u : 0u) | (nearMaskValid ? 2u : 0u) |
-             (hasAtlas ? 4u : 0u) | (hasNearTlas ? 8u : 0u);
+             (hasAtlas ? 4u : 0u) | (hasNearTlas ? 8u : 0u) |
+             (deferAfterK1 ? 16u : 0u) | (hasSceneDepthOut ? 32u : 0u);
   pc.maskCenterChunk[0] = maskCenterCx;
   pc.maskCenterChunk[1] = maskCenterCz;
   pc.maxTraceDist = maxTraceDist;
   pc.grassTilesPacked = grassTilesPacked;
 
-  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_farTracePipeline);
-  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_farPipeLayout,
-                          0u, 1u, &g_farDescSets[ringIdx], 0u, nullptr);
-  vkCmdPushConstants(cmd, g_farPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u,
-                     sizeof(pc), &pc);
-  vkCmdDispatch(cmd, (renderWidth + 7u) / 8u, (renderHeight + 7u) / 8u, 1u);
-
-  VkImageMemoryBarrier postImgs[5]{};
-  for (uint32_t i = 0u; i < 5u; ++i) {
-    postImgs[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    postImgs[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    postImgs[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    postImgs[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    postImgs[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    postImgs[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    postImgs[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    postImgs[i].image = targets[i];
-    postImgs[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+  // Fog may overlap K1. Generate the light-space map before any deferred camera trace.
+  if (g_lodFogShadowBuffer && (traceFogTerrain ||
+      (traceSunShadow && (g_fogEnabled.load() || g_godRayEnabled.load())))) {
+    auto shadow = pc;
+    shadow.flags = (pc.flags & 2u) | 64u;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_farTracePipeline);
+    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g_farPipeLayout,
+                            0u,1u,&g_farDescSets[ringIdx],0u,nullptr);
+    if (traceSunShadow) {
+      vkCmdPushConstants(cmd,g_farPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(shadow),&shadow);
+      vkCmdDispatch(cmd,32,32,1);
+    }
+    if (traceFogTerrain) {
+      shadow.flags = 128u;
+      vkCmdPushConstants(cmd,g_farPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(shadow),&shadow);
+      // Two world-aligned 160^2 grids at 32 and 64 blocks per cell.
+      vkCmdDispatch(cmd,20,20,2);
+      VkMemoryBarrier probes{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      probes.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      probes.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0,1,&probes,0,nullptr,0,nullptr);
+      shadow.flags = 256u;
+      vkCmdPushConstants(cmd,g_farPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(shadow),&shadow);
+      vkCmdDispatch(cmd,20,20,2);
+    }
+    VkBufferMemoryBarrier ready{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    ready.srcQueueFamilyIndex = ready.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ready.buffer = g_lodFogShadowBuffer;
+    ready.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0,0,nullptr,1,&ready,0,nullptr);
+    if ((g_farFrame % 300u) == 0u)
+      RTLog("[LOD-FOG-SHADOW] terrain=" + std::to_string(traceFogTerrain) + " sun=" + std::to_string(traceSunShadow) + " map=256 pitch=2 reach=" +
+            std::to_string(std::min(4096.0f,pc.maxTraceDist)));
   }
-  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       0u, 0u, nullptr, 0u, nullptr, 5u, postImgs);
+
+  if (deferAfterK1) {
+    g_deferredFarTrace.pending = true;
+    g_deferredFarTrace.ringIdx = ringIdx;
+    g_deferredFarTrace.width = renderWidth;
+    g_deferredFarTrace.height = renderHeight;
+    g_deferredFarTrace.pc = pc;
+    for (uint32_t i = 0u; i < 5u; ++i) {
+      g_deferredFarTrace.targets[i] = targets[i];
+    }
+  } else {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_farTracePipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_farPipeLayout,
+                            0u, 1u, &g_farDescSets[ringIdx], 0u, nullptr);
+    vkCmdPushConstants(cmd, g_farPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u,
+                       sizeof(pc), &pc);
+    vkCmdDispatch(cmd, (renderWidth + 7u) / 8u, (renderHeight + 7u) / 8u, 1u);
+
+    VkImageMemoryBarrier postImgs[5]{};
+    for (uint32_t i = 0u; i < 5u; ++i) {
+      postImgs[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      postImgs[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      postImgs[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      postImgs[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+      postImgs[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      postImgs[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      postImgs[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      postImgs[i].image = targets[i];
+      postImgs[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0u, 0u, nullptr, 0u, nullptr, 5u, postImgs);
+  }
 
   g_farRenderedThisFrame = true;
   g_lastNightMaxTraceDist = maxTraceDist;
 
   if (g_farFrame == 60u || g_farFrame % 600u == 0u) {
+    // Snapshot the committed footprints, not CPU tasks. A missing tile
+    // can be outside the save or empty space, not necessarily a screen hole.
+    constexpr int grid = 1024; // 32-block tiles across a 1024-chunk radius
+    static std::vector<uint8_t> covered(grid*grid);
+    std::fill(covered.begin(), covered.end(), 0);
+    const int tx = floorDivInt(int(std::floor(camX)), 32);
+    const int tz = floorDivInt(int(std::floor(camZ)), 32);
+    const int radius = std::min(grid/2, int(outerRadiusBlocks/32));
+    for (const auto &key : g_activeTlasRegionKeys) {
+      auto it = g_farRegions.find(key);
+      if (it == g_farRegions.end()) continue;
+      const auto &r = it->second;
+      const int side = kColsPerRegSide[key.lod], span = 1 << key.lod;
+      for (int c=0; c<side*side; ++c) {
+        if (!(r.gpuColMask & (1u<<c))) continue;
+        int x = r.originWorldX/32 + c%side*span - tx + grid/2;
+        int z = r.originWorldZ/32 + c/side*span - tz + grid/2;
+        for (int iz=std::max(0,z); iz<std::min(grid,z+span); ++iz)
+          for (int ix=std::max(0,x); ix<std::min(grid,x+span); ++ix)
+            covered[iz*grid+ix] = 1;
+      }
+    }
+    unsigned n[4]{}, ready[4]{}, gaps=0, nearTiles=0;
+    for (int z=-radius; z<radius; ++z) for (int x=-radius; x<radius; ++x) {
+      double dx=(tx+x)*32.0+16-camX, dz=(tz+z)*32.0+16-camZ;
+      double d2=(dx*dx+dz*dz)/256.0;
+      if (d2 > double(outerRadiusBlocks)*outerRadiusBlocks/256.0) continue;
+      int band = d2<=128*128 ? 0 : d2<=256*256 ? 1 : d2<=512*512 ? 2 : 3;
+      bool ok=covered[(z+grid/2)*grid+x+grid/2]!=0;
+      ++n[band]; ready[band]+=ok;
+      if (d2<=double(vanillaBlocks+32)*(vanillaBlocks+32)/256.0) {
+        ++nearTiles; gaps+=!ok;
+      }
+    }
+    const auto &h = g_handoff;
+    RTLog("[LOD-HANDOFF] xyzSections="+std::to_string(h.sections)+
+          " missingFallbackTiles="+std::to_string(gaps)+"/"+std::to_string(nearTiles)+
+          " sampleStride=16 traces="+std::to_string(h.traces)+" missInclSky="+std::to_string(h.misses)+
+          " L0hits="+std::to_string(h.hits)+" oldMaskRejected="+std::to_string(h.rescued)+
+          " maxHitChunks="+std::to_string(h.maxHit/16)+" hits512plus="+std::to_string(h.outer));
+    std::string bands, byLod;
+    for (int i=0;i<4;++i)
+      bands+=" to"+std::to_string(128<<i)+"="+std::to_string(ready[i])+"/"+std::to_string(n[i]);
+    for (int i=0;i<kFarLevels;++i)
+      byLod+=" L"+std::to_string(i)+"="+std::to_string(h.byLod[i]);
+    RTLog("[LOD-COVERAGE] tileBlocks=32 disjointBands"+bands);
+    RTLog("[LOD-EVICT] regions="+std::to_string(h.evicted)+" recent30="+std::to_string(h.recent)+
+          " forced="+std::to_string(h.forced)+" retryFailed="+std::to_string(h.retryFailed)+
+          " bricks="+std::to_string(h.bricks)+" voxels="+std::to_string(h.voxels)+
+          " effectiveVoxels="+std::to_string(g_voxelAlloc.used-std::min(g_voxelAlloc.used,g_pendingRetireVoxels))+byLod);
+    g_handoff = {};
     const double blasMb =
         static_cast<double>(g_totalBlasBytes) / (1024.0 * 1024.0);
+    if (g_uploadHiY > g_uploadLoY) {
+      RTLog("[LOD-HEIGHT] builtY=[" + std::to_string(g_uploadLoY) + "," +
+            std::to_string(g_uploadHiY) + ") bricksAbove320=" + std::to_string(g_uploadAbove) +
+            " bricksBelowMinus64=" + std::to_string(g_uploadBelow));
+      g_uploadLoY = 32767; g_uploadHiY = -32768;
+      g_uploadAbove = g_uploadBelow = 0;
+    }
     RTLog("[FAR-VOXEL-RT] regions=" + std::to_string(g_farRegions.size()) +
           " tlasInst=" + std::to_string(g_cachedTlasInstances.size()) +
           " (L0=" + std::to_string(g_lastLodInstCounts[0]) +
           "/L1=" + std::to_string(g_lastLodInstCounts[1]) +
           "/L2=" + std::to_string(g_lastLodInstCounts[2]) +
           "/L3=" + std::to_string(g_lastLodInstCounts[3]) +
-          "/L4=" + std::to_string(g_lastLodInstCounts[4]) + ")" +
+          "/L4=" + std::to_string(g_lastLodInstCounts[4]) +
+          "/L5=" + std::to_string(g_lastLodInstCounts[5]) +
+          "/L6=" + std::to_string(g_lastLodInstCounts[6]) + ") radiusChunks=" +
+          std::to_string(static_cast<int>(outerRadiusBlocks / 16.0f)) +
           " bricks=" + std::to_string(g_brickAlloc.used) + "/" +
           std::to_string(kMaxBricks) +
           " voxels=" + std::to_string(g_voxelAlloc.used) + "/" +
@@ -3247,6 +3665,47 @@ bool recordFarVoxelRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
           " phase2=ON");
   }
   return true;
+}
+
+void recordFarVoxelRtDeferredTrace(VkCommandBuffer cmd,
+                                   bool emitTrailingBarrier) {
+  if (!g_deferredFarTrace.pending || cmd == VK_NULL_HANDLE ||
+      g_farTracePipeline == VK_NULL_HANDLE || g_farPipeLayout == VK_NULL_HANDLE) {
+    g_deferredFarTrace.pending = false;
+    return;
+  }
+  const DeferredFarVoxelTraceState st = g_deferredFarTrace;
+  g_deferredFarTrace.pending = false;
+
+  {
+    ScopedVkDebugLabel farTraceLabel(cmd, "FarVoxel-BrickRT-PostK1");
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_farTracePipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            g_farPipeLayout, 0u, 1u,
+                            &g_farDescSets[st.ringIdx], 0u, nullptr);
+    vkCmdPushConstants(cmd, g_farPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u,
+                       sizeof(st.pc), &st.pc);
+    vkCmdDispatch(cmd, (st.width + 7u) / 8u, (st.height + 7u) / 8u, 1u);
+  }
+
+  if (emitTrailingBarrier) {
+    VkImageMemoryBarrier postImgs[5]{};
+    for (uint32_t i = 0u; i < 5u; ++i) {
+      postImgs[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      postImgs[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      postImgs[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      postImgs[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+      postImgs[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      postImgs[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      postImgs[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      postImgs[i].image = st.targets[i];
+      postImgs[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0u, 0u, nullptr, 0u, nullptr, 5u, postImgs);
+  }
 }
 
 // ============================================================================
@@ -3285,8 +3744,7 @@ static bool ensureFarNightRtResources() {
   const VkDeviceSize gridL1Bytes =
       VkDeviceSize(kLightGridL1Buckets) * sizeof(FarLightGridBucketGpu);
   const VkDeviceSize uploadTotalBytes = lightPoolBytes + gridL0Bytes + gridL1Bytes;
-  const VkDeviceSize taskBufBytes =
-      VkDeviceSize(kMaxBrickCacheTasks) * sizeof(BrickCacheTaskGpu);
+  const VkDeviceSize taskBufBytes = kTaskEnd + sizeof(NightAuditBin) * kNightBins;
 
   const VkBufferUsageFlags devSsbo =
       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -3318,6 +3776,11 @@ static bool ensureFarNightRtResources() {
   }
   std::memset(g_farLightUploadMapped, 0, uploadTotalBytes);
   std::memset(g_brickTaskMapped, 0, taskBufBytes);
+  VkEventCreateInfo auditEvent{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+  if (vkCreateEvent(g_device, &auditEvent, nullptr, &g_nightAuditEvent) != VK_SUCCESS) {
+    g_nightAuditEvent = VK_NULL_HANDLE;
+    RTLog("[LOD-NIGHT-Y] event unavailable, sampling disabled");
+  }
 
   // 24 shared bindings for orion_lod_brick_cache_update + orion_lod_night_rt
   std::array<VkDescriptorSetLayoutBinding, 24> bindings{};
@@ -3438,36 +3901,56 @@ static bool ensureFarNightRtResources() {
   return true;
 }
 
+void populateCloudCityLights(cloud_city::Field &out, uint32_t frame) {
+  std::lock_guard<std::mutex> lock(g_cityMutex);
+  out = frame - g_cityFrame <= 4u ? g_cityMap : cloud_city::Field{};
+}
+
 static void rebuildAndUploadNightLightGrid(VkCommandBuffer cmd, double camX,
                                            double camZ) {
   g_cpuNightLights.clear();
+  uint32_t rawLights = 0;
+  double regionalLoss = 0, regionalFolded = 0;
   for (const RegionKey &rk : g_activeTlasRegionKeys) {
     auto it = g_farRegions.find(rk);
     if (it == g_farRegions.end() || it->second.lights.empty()) {
       continue;
     }
     const auto &rl = it->second.lights;
+    rawLights += it->second.beforeRegionCap;
+    regionalLoss += it->second.regionalLoss;
+    regionalFolded += it->second.regionalFolded;
     g_cpuNightLights.insert(g_cpuNightLights.end(), rl.begin(), rl.end());
   }
 
-  if (g_cpuNightLights.size() > kMaxFarNightLights) {
-    auto scoreLight = [&](const FarNightLightGpu &l) -> float {
-      const float dx = l.posX - static_cast<float>(camX);
-      const float dz = l.posZ - static_cast<float>(camZ);
-      const float d2 = dx * dx + dz * dz + 4096.0f;
-      const float luma = l.fluxR * 0.2126f + l.fluxG * 0.7152f + l.fluxB * 0.0722f;
-      return luma / d2;
-    };
-    std::partial_sort(g_cpuNightLights.begin(),
-                      g_cpuNightLights.begin() + kMaxFarNightLights,
-                      g_cpuNightLights.end(),
-                      [&](const FarNightLightGpu &a, const FarNightLightGpu &b) {
-                        return scoreLight(a) > scoreLight(b);
-                      });
-    g_cpuNightLights.resize(kMaxFarNightLights);
+  {
+    auto field = cloud_city::build(g_cpuNightLights, camX, camZ);
+    std::lock_guard<std::mutex> lock(g_cityMutex);
+    g_cityMap = field;
   }
-
-  g_farNightLightCount = static_cast<uint32_t>(g_cpuNightLights.size());
+  const auto beforeGlobal = g_cpuNightLights.size();
+  auto countRanges = [&](uint32_t *bins, size_t count) {
+    for (size_t i=0;i<count;++i) {
+      const auto &lt=g_cpuNightLights[i];
+      const double x=lt.posX-camX, z=lt.posZ-camZ;
+      ++bins[night_budget::band(x*x+z*z)];
+    }
+  };
+  uint32_t before[kNightBins]{}, after[kNightBins]{};
+  countRanges(before,beforeGlobal);
+  static night_budget::Planner plan;
+  const auto cpuStart=std::chrono::steady_clock::now();
+  g_farNightLightCount=plan.select(g_cpuNightLights,camX,camZ);
+  const auto cpuGrid=std::chrono::steady_clock::now();
+  countRanges(after,g_farNightLightCount);
+  char summary[384];
+  std::snprintf(summary,sizeof(summary),
+      "[LOD-NIGHT-LIGHTS] raw=%u regionDropped=%u globalInput=%u globalDropped=%u kept=%u "
+      "xzBeforeAfter=0-900:%u/%u,900-1800:%u/%u,1800-2600:%u/%u,2600-4096:%u/%u,4096-8192:%u/%u,8192+:%u/%u",
+      rawLights,rawLights-uint32_t(beforeGlobal),uint32_t(beforeGlobal),
+      uint32_t(beforeGlobal)-g_farNightLightCount,g_farNightLightCount,
+      before[0],after[0],before[1],after[1],before[2],after[2],
+      before[3],after[3],before[4],after[4],before[5],after[5]);
 
   if (g_cpuGridL0.size() != kLightGridL0Buckets) {
     g_cpuGridL0.resize(kLightGridL0Buckets);
@@ -3558,6 +4041,40 @@ static void rebuildAndUploadNightLightGrid(VkCommandBuffer cmd, double camX,
     }
   }
 
+  const auto cpuMerge=std::chrono::steady_clock::now();
+  for (const auto *grid : {&g_cpuGridL0,&g_cpuGridL1})
+    for (const auto &bucket : *grid)
+      for (unsigned j=0;j<bucket.count;++j) plan.mark(bucket.lights[j]);
+  plan.fold(g_cpuNightLights);
+  const auto cpuEnd=std::chrono::steady_clock::now();
+  auto elapsed=[](auto start,auto end) {
+    return std::chrono::duration<double,std::milli>(end-start).count();
+  };
+  RTLog(summary);
+  double input=regionalLoss, output=0;
+  auto pct=[](double n,double d){ return d>0. ? 100.*n/d : -1.; };
+  for(unsigned b=0;b<kNightBins;++b) {
+    const auto &e=plan.energy[b];
+    input+=e.input;
+    output+=e.reachable+e.folded;
+    char line[448];
+    std::snprintf(line,sizeof(line),
+        "[LOD-NIGHT-ENERGY] frame=%llu range=%s input=%u kept=%u grid=%u cells=%u/%u "
+        "flux=%.3f selectedPct=%.3f gridPct=%.3f merged=%u limited=%u unmatched=%u "
+        "recoveredFlux=%.3f finalPct=%.3f",
+        (unsigned long long)g_farFrame,kNightRanges[b],before[b],after[b],e.live,e.covered,e.cells,
+        e.input,pct(e.selected,e.input),pct(e.reachable,e.input),e.merged,e.limited,e.unmatched,
+        e.folded,pct(e.reachable+e.folded,e.input));
+    RTLog(line);
+  }
+  char line[320];
+  std::snprintf(line,sizeof(line),
+      "[LOD-NIGHT-BUDGET] frame=%llu rawFlux=%.3f regionFolded=%.3f regionLoss=%.3f "
+      "gridFlux=%.3f totalPct=%.3f selectCpuMs=%.3f gridCpuMs=%.3f mergeCpuMs=%.3f",
+      (unsigned long long)g_farFrame,input,regionalFolded,regionalLoss,output,pct(output,input),
+      elapsed(cpuStart,cpuGrid),elapsed(cpuGrid,cpuMerge),elapsed(cpuMerge,cpuEnd));
+  RTLog(line);
+
   const VkDeviceSize lightPoolBytes =
       VkDeviceSize(kMaxFarNightLights) * sizeof(FarNightLightGpu);
   const VkDeviceSize gridL0Bytes =
@@ -3637,6 +4154,7 @@ static uint32_t buildBrickCacheUpdateTasks(double camX, double camZ,
     const double dx = (static_cast<double>(r.originWorldX) + half) - camX;
     const double dz = (static_cast<double>(r.originWorldZ) + half) - camZ;
     const double d2 = dx * dx + dz * dz;
+    r.scheduledFresh = false;
     if (r.freshPassesLeft > 0u) {
       freshRegs.push_back({&r, d2});
     }
@@ -3694,14 +4212,19 @@ static uint32_t buildBrickCacheUpdateTasks(double camX, double camZ,
 
   // Tier 0: Newly loaded / unlit regions (closest to camera first, up to 2,048 tasks/frame)
   if (!freshRegs.empty()) {
-    std::sort(freshRegs.begin(), freshRegs.end(),
-              [](const RegRef &a, const RegRef &b) { return a.distSq < b.distSq; });
+    // Give distant bricks their first pass before repeating nearby warmups.
+    std::sort(freshRegs.begin(), freshRegs.end(), [](const RegRef &a, const RegRef &b) {
+      if (a.reg->freshPassesLeft != b.reg->freshPassesLeft)
+        return a.reg->freshPassesLeft > b.reg->freshPassesLeft;
+      return a.distSq < b.distSq;
+    });
     const uint32_t freshCap = std::min(2048u, totalBudget);
     for (const RegRef &rr : freshRegs) {
       if (total >= freshCap) {
         break;
       }
       const uint32_t slice = std::min(192u, freshCap - total);
+      rr.reg->scheduledFresh = true; // single writer per face per dispatch
       outFreshTasks += emitFromRegion(*rr.reg, rr.reg->freshCursor, slice, true);
     }
   }
@@ -3718,26 +4241,30 @@ static uint32_t buildBrickCacheUpdateTasks(double camX, double camZ,
   if (nearBudget > 0u && !nearRegs.empty()) {
     const uint32_t nReg = static_cast<uint32_t>(nearRegs.size());
     uint32_t left = nearBudget;
-    for (uint32_t i = 0u; i < nReg && left > 0u; ++i) {
-      MacroRegion *r = nearRegs[(g_brickCacheNearRegionCursor + i) % nReg];
+    uint32_t visited = 0;
+    while (visited < nReg && left > 0u) {
+      MacroRegion *r = nearRegs[(g_brickCacheNearRegionCursor + visited++) % nReg];
+      if (r->scheduledFresh) continue;
       const uint32_t slice = std::min(64u, left);
       const uint32_t done = emitFromRegion(*r, r->steadyCursor, slice, false);
       left -= done;
     }
-    g_brickCacheNearRegionCursor = (g_brickCacheNearRegionCursor + 7u) % nReg;
+    g_brickCacheNearRegionCursor = (g_brickCacheNearRegionCursor + visited) % nReg;
     farBudget += left;
   }
 
   if (farBudget > 0u && !farRegs.empty()) {
     const uint32_t nReg = static_cast<uint32_t>(farRegs.size());
     uint32_t left = farBudget;
-    for (uint32_t i = 0u; i < nReg && left > 0u; ++i) {
-      MacroRegion *r = farRegs[(g_brickCacheFarRegionCursor + i) % nReg];
+    uint32_t visited = 0;
+    while (visited < nReg && left > 0u) {
+      MacroRegion *r = farRegs[(g_brickCacheFarRegionCursor + visited++) % nReg];
+      if (r->scheduledFresh) continue;
       const uint32_t slice = std::min(48u, left);
       const uint32_t done = emitFromRegion(*r, r->steadyCursor, slice, false);
       left -= done;
     }
-    g_brickCacheFarRegionCursor = (g_brickCacheFarRegionCursor + 11u) % nReg;
+    g_brickCacheFarRegionCursor = (g_brickCacheFarRegionCursor + visited) % nReg;
   }
 
   return total;
@@ -3901,19 +4428,22 @@ bool recordFarVoxelNightRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
   const double effCamY = static_cast<double>(ubo->viewInverse[13]);
   const double effCamZ = static_cast<double>(ubo->viewInverse[14]);
 
-  // Throttle CPU verified Light Grid rebuilds
-  if (g_farNightLightsDirty &&
-      (g_farNightLightCount == 0u ||
-       (g_farFrame - g_lastLightGridBuildFrame) >=
-           kNightLightGridRebuildIntervalFrames)) {
-    rebuildAndUploadNightLightGrid(cmd, effCamX, effCamZ);
-  }
-
   const bool hasAtlas = (atlasView != VK_NULL_HANDLE && atlasSampler != VK_NULL_HANDLE);
   VkImageView boundAtlas = hasAtlas ? atlasView : atlasFallbackView;
   if (boundAtlas == VK_NULL_HANDLE || atlasSampler == VK_NULL_HANDLE) {
     return false;
   }
+  // Rescore a static grid as the camera moves across distance bands.
+  static double lastX=0, lastZ=0;
+  const double dx=effCamX-lastX, dz=effCamZ-lastZ;
+  const bool rebuild=(g_farNightLightsDirty || dx*dx+dz*dz>=64.*64.) &&
+      (g_farNightLightCount==0u || g_farFrame-g_lastLightGridBuildFrame>=kNightLightGridRebuildIntervalFrames);
+  const bool timed=g_nightTimer.begin(cmd,rebuild,ubo->frameCount);
+  if(rebuild) {
+    rebuildAndUploadNightLightGrid(cmd,effCamX,effCamZ);
+    lastX=effCamX; lastZ=effCamZ;
+  }
+  if(timed) g_nightTimer.stamp(cmd,1);
   const bool effAerial =
       (hasSkyAerial && skyAerialView != VK_NULL_HANDLE &&
        g_hilLutSampler != VK_NULL_HANDLE);
@@ -3949,6 +4479,10 @@ bool recordFarVoxelNightRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
   pc.tlasAnchorInt[0] = g_cachedTlasAnchorX;
   pc.tlasAnchorInt[1] = 0;
   pc.tlasAnchorInt[2] = g_cachedTlasAnchorZ;
+  {
+    std::lock_guard<std::mutex> lock(g_cityMutex);
+    g_cityFrame = ubo->frameCount;
+  }
   pc.frameSeed = ubo->frameCount;
   pc.lightCount = g_farNightLightCount;
   pc.flags = (hasNearTlas ? 1u : 0u) | (hasAtlas ? 2u : 0u) |
@@ -3959,12 +4493,55 @@ bool recordFarVoxelNightRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
   pc.jitterY = ubo->cloudLightParams[1];
   pc.numUpdateTasks = numTasks;
 
+  // One sparse capture at a time. The task prefix remains available to
+  // the cache updater. Read the coherent tail only after device completion.
+  auto *auditTail = static_cast<uint8_t *>(g_brickTaskMapped) + kTaskEnd;
+  if (g_nightAuditPending && vkGetEventStatus(g_device, g_nightAuditEvent) == VK_EVENT_SET) {
+    NightAuditBin bins[kNightBins];
+    std::memcpy(bins, auditTail, sizeof(bins));
+    for (uint32_t i = 0; i < kNightBins; ++i) {
+      const auto &b = bins[i];
+      const double denom = 4096.0 * std::max(b.count, 1u);
+      char line[256];
+      std::snprintf(line,sizeof(line),
+          "[LOD-NIGHT-Y] frame=%u range=%s n=%u source=%u lifted=%u before=%.7f added=%.7f after=%.7f clipped=%u",
+          g_nightAuditFrame,kNightRanges[i],b.count,b.source,b.brightened,
+          b.before/denom,b.added/denom,(double(b.before)+b.added)/denom,b.clipped);
+      RTLog(std::string(line));
+      const double scale = 16384.0 * std::max(b.count, 1u);
+      const double now = (double(b.before)+b.added)/denom;
+      const double delta = b.delta/scale;
+      char cacheLine[384];
+      std::snprintf(cacheLine,sizeof(cacheLine),
+          "[LOD-NIGHT-CACHE] frame=%u range=%s n=%u reads=%u lit=%u surfaceY=%.8f "
+          "oldFadeY=%.8f newFadeY=%.8f deltaY=%.8f probes=%u valid=%u meanAgeFrames=%.2f over600=%u",
+          g_nightAuditFrame,kNightRanges[i],b.count,b.reads,b.lit,b.surface/scale,
+          std::max(0.0,now-delta),now,delta,b.probes,b.valid,
+          b.valid ? double(b.age)/b.valid : -1.0,b.stale);
+      RTLog(std::string(cacheLine));
+    }
+    if (vkResetEvent(g_device, g_nightAuditEvent) != VK_SUCCESS) {
+      RTLog("[LOD-NIGHT-Y] event reset failed");
+      vkDestroyEvent(g_device, g_nightAuditEvent, nullptr);
+      g_nightAuditEvent = VK_NULL_HANDLE;
+    }
+    g_nightAuditPending = false;
+  }
+  const bool sampleNight = g_nightAuditEvent && !g_nightAuditPending &&
+                           g_farNightLogCounter % 120u == 0u;
+  if (sampleNight) {
+    std::memset(auditTail, 0, sizeof(NightAuditBin)*kNightBins);
+    pc.flags |= 8u;
+    g_nightAuditFrame = pc.frameSeed;
+  }
+
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                           g_farNightPipeLayout, 0u, 1u, &g_farNightDescSet, 0u,
                           nullptr);
   vkCmdPushConstants(cmd, g_farNightPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u,
                      sizeof(pc), &pc);
 
+  if(timed) g_nightTimer.stamp(cmd,2);
   // Pass 1 (M3): Async World-Space Brick Surface Radiance Cache Updater (3 shadow rays + 1 GI ray / task)
   if (numTasks > 0u) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -3979,9 +4556,20 @@ bool recordFarVoxelNightRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
                          0u, nullptr, 0u, nullptr);
   }
 
+  if(timed) g_nightTimer.stamp(cmd,3);
   // Pass 2 (M2 + M3): Trilinear Brick Cache Read + Pre-Filtered Emissives + Shimmer-Free RT Reflections
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_farNightPipeline);
   vkCmdDispatch(cmd, (renderWidth + 7u) / 8u, (renderHeight + 7u) / 8u, 1u);
+  if(timed) g_nightTimer.finish(cmd,numTasks);
+  if (sampleNight) {
+    VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    host.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,
+                         0,1,&host,0,nullptr,0,nullptr);
+    vkCmdSetEvent(cmd,g_nightAuditEvent,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    g_nightAuditPending = true;
+  }
 
   VkImageMemoryBarrier postImgs[4]{};
   VkImage postTargets[4] = {g_rtOutputImage, g_rrDiffuseAlbedoImage,
@@ -4022,7 +4610,7 @@ Java_com_example_vulkan_NativeVulkan_submitOrionLodColumnBricks(
     JNIEnv *env, jclass, jint lodLevel, jint colX, jint colZ,
     jbyteArray brickMetaBytes, jbyteArray brickMaskBytes,
     jintArray voxelMats) {
-  if (env == nullptr || lodLevel < 0 || lodLevel >= 5 ||
+  if (env == nullptr || lodLevel < 0 || lodLevel >= kFarLevels ||
       brickMetaBytes == nullptr || brickMaskBytes == nullptr ||
       voxelMats == nullptr) {
     return;

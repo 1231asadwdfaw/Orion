@@ -152,8 +152,18 @@ static std::vector<float> sSlimeShellMotion;
 // 命中时 Java 取消原版 prepareSubmit 且 0 字节 JNI 拷贝；C++ 按桶比对活跃 key 列表，
 // 静态集合未变时 0 哈希、0 顶点拷贝、0 Staging、0 BLAS 重建。回退：置 false。
 static constexpr bool kSTATIC_ENTITY_GROUP_CACHE_OPT = true;
+// 2026-12-25 (§139): 延长静态物品组空闲淘汰时间 180 -> 1800 帧（~30s）并按 60 帧批量淘汰，
+// 根治室内多隔间/城区转身导致 bucketRebuilds300f=339~500 逐帧滴漏抖动；
+// <=8m 正前交互破坏仍保持 3 帧瞬时移除，>112m 瞬时淘汰。回退：置 false。
+// 2026-12-25 (§142A): 静态实体分桶改为 64x64m 周期空间网格（8x4=32 桶，覆盖 512x256m，
+// 在 124m 活跃半径内零碰撞重叠）：① 走入新区块时同区块静态实体归入单一桶而非随机打散到 20 桶，
+// 大幅压低 bucketRebuilds300f / [RT PHASE SLOW] / [GBLAS SLOW]；② 消除 32 个全城重叠 BLAS AABB，
+// 降低全部光追 pass 的 BVH 遍历开销（100% 几何无损）。回退：置 false。
+static constexpr bool kSTATIC_BUCKET_SPATIAL_HASH_OPT = true;
+static constexpr bool kSTATIC_BUCKET_BATCH_EVICT_OPT = true;
 static constexpr size_t kMaxCachedEntityGroupBytes = 256ull * 1024ull * 1024ull;
-static constexpr uint64_t kCachedEntityGroupEvictIdleFrames = 180u;
+static constexpr uint64_t kCachedEntityGroupEvictIdleFrames =
+    kSTATIC_BUCKET_BATCH_EVICT_OPT ? 1800u : 180u;
 
 struct CachedEntityGroup
 {
@@ -201,7 +211,11 @@ static bool updateStaticEntityCacheBucketsLocked(size_t dynVerts)
         return false;
     }
 
-    std::array<std::vector<uint64_t>, ENTITY_RT_STATIC_CACHE_BUCKETS> activeKeys;
+    static std::array<std::vector<uint64_t>, ENTITY_RT_STATIC_CACHE_BUCKETS> activeKeys;
+    for(auto& bucketKeys : activeKeys)
+    {
+        bucketKeys.clear();
+    }
     for(uint64_t k : g_touchedStaticGroupKeys)
     {
         auto it = g_cachedEntityGroups.find(k);
@@ -236,9 +250,19 @@ static bool updateStaticEntityCacheBucketsLocked(size_t dynVerts)
         fz = -1.0f;
     }
 
+    // 2026-12-25 (§146A): Stagger static-bucket idle & 96-124m far eviction across
+    // 64 frames (1 bucket/frame instead of all 64 buckets simultaneously every 60 frames),
+    // eliminating periodic 15-24MB pCap=5ms / staging=1.8ms CPU bursts. Rollback: set false.
+    static constexpr bool kSTATIC_BUCKET_STAGGER_EVICT_OPT = true;
+
     size_t keptByFrustum = 0u;
     for(uint32_t sb = 0u; sb < ENTITY_RT_STATIC_CACHE_BUCKETS; ++sb)
     {
+        const bool bucketEvictTurn =
+            !kSTATIC_BUCKET_BATCH_EVICT_OPT ||
+            (kSTATIC_BUCKET_STAGGER_EVICT_OPT
+                ? ((g_staticEntityCacheFrame % ENTITY_RT_STATIC_CACHE_BUCKETS) == sb)
+                : ((g_staticEntityCacheFrame % 60u) == 0u));
         auto& keys = activeKeys[sb];
         for(uint64_t prevKey : g_lastStaticBucketKeys[sb])
         {
@@ -252,24 +276,37 @@ static bool updateStaticEntityCacheBucketsLocked(size_t dynVerts)
             {
                 continue; // 已在本帧 touched 中
             }
-            if(g_staticEntityCacheFrame >= grp.lastTouchedFrame + kCachedEntityGroupEvictIdleFrames)
+            if(g_staticEntityCacheFrame >= grp.lastTouchedFrame + kCachedEntityGroupEvictIdleFrames &&
+               bucketEvictTurn)
             {
-                continue; // 超时淘汰
+                continue; // 超时淘汰（按桶错峰 1 桶/帧收口，彻底消除每 60 帧全 64 桶同时爆仓）
             }
             const float dx = grp.cx - camX;
             const float dy = grp.cy - camY;
             const float dz = grp.cz - camZ;
             const float distSq = dx * dx + dy * dy + dz * dz;
-            if(distSq > 96.0f * 96.0f)
+            // 2026-12-24/25/26 (§136/§139/§142A/§146A/§154): 20m 远距退避滞回（124->144m 立刻清理、
+            // 96->108m 错峰清理），消除 Java 124m 实体追踪边缘每 2 帧进出抖动引发的整桶重建。
+            static constexpr bool kSTATIC_BUCKET_3D_SLICE_S154_OPT = true;
+            const float immediateEvictDist =
+                kSTATIC_BUCKET_3D_SLICE_S154_OPT
+                    ? 144.0f
+                    : (kSTATIC_BUCKET_SPATIAL_HASH_OPT ? 124.0f : 112.0f);
+            const float staggerEvictDist =
+                kSTATIC_BUCKET_3D_SLICE_S154_OPT ? 108.0f : 96.0f;
+            if(distSq > immediateEvictDist * immediateEvictDist ||
+               (distSq > staggerEvictDist * staggerEvictDist && bucketEvictTurn))
             {
                 continue; // 远离/传送
             }
-            // 2026-12-23 (§132): 仅对玩家实际破坏交互距离 (<= 8m) 且正对视野中心的物体做 3 帧快速逐出；
-            // 超过 8m 的多隔间室内墙后家具被原版遮挡剔除时不再误逐，根治 bucketRebuilds300f=1128 整桶抖动。
+            // 2026-12-23 (§132): 仅对玩家实际破坏交互距离 (<= 8m) 且正对视野中心的物体做快速逐出；
+            // 超过 8m 的多隔间室内墙后家具被原版遮挡剔除时不再误逐，根治 bucketRebuilds300f 整桶抖动。
             const float dist = std::sqrt(distSq);
             const float cosAng = (dist > 1e-3f) ? ((dx * fx + dy * fy + dz * fz) / dist) : 1.0f;
             const bool inFrontCore = (dist <= 8.0f) && (dist <= grp.radius + 2.0f || cosAng >= 0.65f);
-            const bool keep = !inFrontCore || (g_staticEntityCacheFrame < grp.lastTouchedFrame + 3u);
+            const uint64_t frontEvictGraceFrames =
+                kSTATIC_BUCKET_3D_SLICE_S154_OPT ? 4u : 3u;
+            const bool keep = !inFrontCore || (g_staticEntityCacheFrame < grp.lastTouchedFrame + frontEvictGraceFrames);
             if(keep)
             {
                 keys.push_back(prevKey);
@@ -356,11 +393,18 @@ static bool updateStaticEntityCacheBucketsLocked(size_t dynVerts)
     g_staticCacheActiveVertsLast = totalActiveVerts;
 
     // Periodic idle eviction (every 60 frames) so teleporting / leaving rooms frees memory cleanly.
+    // 2026-12-25 (§148): Keep map entries alive for +ENTITY_RT_STATIC_CACHE_BUCKETS+8 frames
+    // past kCachedEntityGroupEvictIdleFrames so staggered per-bucket eviction (frame % 64 == sb)
+    // drops each bucket cleanly one-by-one instead of all 64 buckets firing simultaneously at % 60 == 0.
     if((g_staticEntityCacheFrame % 60u) == 0u && !g_cachedEntityGroups.empty())
     {
+        const uint64_t mapEvictDelay =
+            kSTATIC_BUCKET_BATCH_EVICT_OPT
+                ? (kCachedEntityGroupEvictIdleFrames + ENTITY_RT_STATIC_CACHE_BUCKETS + 8u)
+                : kCachedEntityGroupEvictIdleFrames;
         for(auto it = g_cachedEntityGroups.begin(); it != g_cachedEntityGroups.end(); )
         {
-            if(g_staticEntityCacheFrame >= it->second.lastTouchedFrame + kCachedEntityGroupEvictIdleFrames)
+            if(g_staticEntityCacheFrame >= it->second.lastTouchedFrame + mapEvictDelay)
             {
                 const size_t bytes = it->second.vertices.size() * sizeof(Vertex);
                 g_cachedEntityGroupBytes =
@@ -579,7 +623,50 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_commitCachedEnti
         (static_cast<uint32_t>(gy) * 19349663u) ^
         (static_cast<uint32_t>(gz) * 83492791u);
     h ^= (h >> 16u);
-    g_buildingCachedGroupData.staticBucket = h % ENTITY_RT_STATIC_CACHE_BUCKETS;
+    if constexpr (kSTATIC_BUCKET_SPATIAL_HASH_OPT && ENTITY_RT_STATIC_CACHE_BUCKETS == 256u)
+    {
+        // 2026-12-26 (§154): 8x8x4 周期 32x32x12m 3D 空间网格（256x256m XZ 零回绕碰撞，
+        // 纵向每 12m 切分 4 个楼层桶），彻底打散摩天大楼 126.9k 三角 / 18.3MB 单桶。
+        const int32_t cellX = static_cast<int32_t>(std::floor(cx * (1.0f / 32.0f)));
+        const int32_t cellZ = static_cast<int32_t>(std::floor(cz * (1.0f / 32.0f)));
+        const int32_t cellY = static_cast<int32_t>(std::floor(cy * (1.0f / 12.0f)));
+        g_buildingCachedGroupData.staticBucket =
+            (static_cast<uint32_t>(cellX) & 7u) |
+            ((static_cast<uint32_t>(cellZ) & 7u) << 3u) |
+            ((static_cast<uint32_t>(cellY) & 3u) << 6u);
+    }
+    else if constexpr (kSTATIC_BUCKET_SPATIAL_HASH_OPT && ENTITY_RT_STATIC_CACHE_BUCKETS == 128u)
+    {
+        // 2026-12-26 (§158): 8x8x2 周期 32x32x32m 3D 空间网格（256x256m XZ 零回绕碰撞，
+        // 纵向每 32m 切分上下 2 个楼层桶），平衡打散摩天大楼单桶与压低 TLAS 实例数。
+        const int32_t cellX = static_cast<int32_t>(std::floor(cx * (1.0f / 32.0f)));
+        const int32_t cellZ = static_cast<int32_t>(std::floor(cz * (1.0f / 32.0f)));
+        const int32_t cellY = static_cast<int32_t>(std::floor(cy * (1.0f / 32.0f)));
+        g_buildingCachedGroupData.staticBucket =
+            (static_cast<uint32_t>(cellX) & 7u) |
+            ((static_cast<uint32_t>(cellZ) & 7u) << 3u) |
+            ((static_cast<uint32_t>(cellY) & 1u) << 6u);
+    }
+    else if constexpr (kSTATIC_BUCKET_SPATIAL_HASH_OPT && ENTITY_RT_STATIC_CACHE_BUCKETS == 64u)
+    {
+        // 2026-12-25 (§144): 8x8 周期 32x32m 空间网格（256x256m 周期，124m 活跃半径内零碰撞），
+        // 把高密市中心单桶峰值从 39.8k 三角 / 9.6MB 再压降 4 倍至 ~10k / 2.4MB。
+        const int32_t cellX = static_cast<int32_t>(std::floor(cx * (1.0f / 32.0f)));
+        const int32_t cellZ = static_cast<int32_t>(std::floor(cz * (1.0f / 32.0f)));
+        g_buildingCachedGroupData.staticBucket =
+            (static_cast<uint32_t>(cellX) & 7u) | ((static_cast<uint32_t>(cellZ) & 7u) << 3u);
+    }
+    else if constexpr (kSTATIC_BUCKET_SPATIAL_HASH_OPT && ENTITY_RT_STATIC_CACHE_BUCKETS == 32u)
+    {
+        const int32_t cellX = static_cast<int32_t>(std::floor(cx * (1.0f / 64.0f)));
+        const int32_t cellZ = static_cast<int32_t>(std::floor(cz * (1.0f / 64.0f)));
+        g_buildingCachedGroupData.staticBucket =
+            (static_cast<uint32_t>(cellX) & 7u) | ((static_cast<uint32_t>(cellZ) & 3u) << 3u);
+    }
+    else
+    {
+        g_buildingCachedGroupData.staticBucket = h % ENTITY_RT_STATIC_CACHE_BUCKETS;
+    }
     g_buildingCachedGroupData.lastTouchedFrame = g_staticEntityCacheFrame;
 
     auto oldIt = g_cachedEntityGroups.find(key);

@@ -31,7 +31,11 @@ layout(set = 0, binding = 9)  uniform sampler2D skyTransmittanceTex;
 layout(set = 0, binding = 10) uniform sampler3D skyAerialPerspectiveTex;
 layout(set = 0, binding = 11) uniform sampler2D sunShadowMapFar;
 
+#ifdef LOD_NN_EMA
+layout(std430, set = 0, binding = 16) readonly buffer LodNeuralWeights
+#else
 layout(std430, set = 0, binding = 12) readonly buffer LodNeuralWeights
+#endif
 {
     float w[];
 } nnWeights;
@@ -46,6 +50,76 @@ layout(std430, set = 0, binding = 14) buffer LodNeuralGrads
     int g[];
 } nnGrads;
 
+// Scalar std430 layout shared with NativeLod.cpp. First 16 are exclusive rejections.
+struct NnAudit {
+    uint sparse;
+    uint depth;
+    uint nearCut;
+    uint farCut;
+    uint landing;
+    uint overlap;
+    uint normal;
+    uint rough;
+    uint albedo;
+    uint negTag;
+    uint emptyTag;
+    uint badGi;
+    uint badRt;
+    uint shadow;
+    uint fbBright;
+    uint implausible;
+    uint k2Seen;
+    uint tagPlain;
+    uint tagHistory;
+    uint tagBad;
+    uint tagDebug;
+    uint negRgbFinite;
+    uint negRgbLit;
+    uint negGuided;
+    uint negBorrowed;
+    uint negAperture;
+    uint k2Used;
+    uint fbUsed;
+    uint downWeight;
+    uint giClip;
+    uint envClip;
+    uint envUsed;
+    uint envNonFinite;
+    uint envBright;
+    uint aoDefault;
+    uint dirNoSun;
+    uint dirAngle;
+    uint dirDim;
+    uint dirLow;
+    uint dirHigh;
+    uint dirBad;
+    uint dirUsed;
+    uint dirBeforeGi;
+    uint dirClip;
+};
+#if defined(LOD_NN_VALIDATE) || defined(LOD_NN_REFILL)
+#define COUNT_LABEL(name)
+#else
+#define COUNT_LABEL(name) atomicAdd(nnMeta.audit.name, 1u)
+#endif
+
+// Training-window counters. Direction is relative to the target before each clamp.
+struct NnClip {
+    uint giDark, giBright, giMixed, giLumaLo, giLumaHi;
+    uint giChromaLo, giChromaHi, giChromaBoth;
+    uint giOutLo, giOutHi, giOutBoth;
+    uint envLo, envHi, envBoth, giCap12, envCap6;
+};
+
+// One slot per held-out invocation. The two validation dispatches write
+// disjoint vec4s. No per-pixel data is collected on normal training frames.
+struct NnPair {
+    vec4 giRef, giBase;   // w = direct luminance and unoccluded luminance
+    vec4 envRef, envBase; // w = environment label present and raw sample present
+    vec4 rawGi, rawEnv;   // w = decoded direct gain and prediction present
+    vec4 emaGi, emaEnv;
+};
+
 layout(std430, set = 0, binding = 15) buffer LodNeuralMeta
 {
     uint trainStep;
@@ -53,9 +127,23 @@ layout(std430, set = 0, binding = 15) buffer LodNeuralMeta
     int lossSumFix;
     uint lastValidSamples;
     float lastMeanLoss;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    uint directBase;
+    uint directTickets;
+    uint directWeight10;
+    uint seam[24];
+    uint attempts, accepted, candidatesValid, lastAttemptValid;
+    uint metrics[16]; // raw / EMA: count, sum for GI, direct, env, nonfinite, reserved
+    NnAudit audit;
+    uint comparison[12]; // raw, EMA: 3 pairs of baseline Q16 sum and model wins
+    NnClip clip;
+    uint ratioBins[3075]; // GI, direct, env: log2 [-16,16], 32 bins/octave
+    uint alignPair;
+#ifdef LOD_NN_VALIDATE
+    NnPair pairs[2048];
+#elif defined(LOD_NN_REFILL)
+    layout(offset=275680) uint refill[12];
+    layout(offset=275984) uint timing[20];
+#endif
 } nnMeta;
 
 layout(rgba16f, set = 0, binding = 17) uniform readonly image2D k2GiTraceImage;
@@ -96,7 +184,7 @@ layout(push_constant) uniform LodNeuralPush
 #define SUN_SHADOW_FAR_MAP 1
 #include "sun_shadow.glsl"
 
-shared int s_mlpGradFix[LOD_NN_MLP_PARAMS];
+
 
 uint lodNnPcg(inout uint state)
 {
@@ -110,6 +198,28 @@ float lodNnRng01(inout uint state)
     return float(lodNnPcg(state) >> 8u) * (1.0 / 16777216.0);
 }
 
+#ifdef LOD_NN_VALIDATE
+void recordError(uint head, float err, float baseline)
+{
+#ifdef LOD_NN_EMA
+    const uint base = 8u;
+#else
+    const uint base = 0u;
+#endif
+    if(isnan(err) || isinf(err) || isnan(baseline) || isinf(baseline))
+    {
+        atomicAdd(nnMeta.metrics[base + 6u], 1u);
+        return;
+    }
+    // Identity corrections: log gain 0 (GI/env), normalized direct gain 0.5.
+    const uint pairBase = (base / 8u) * 6u;
+    atomicAdd(nnMeta.comparison[pairBase + head], uint(round(baseline * 65536.0)));
+    if(err < baseline) atomicAdd(nnMeta.comparison[pairBase + head + 1u], 1u);
+    atomicAdd(nnMeta.metrics[base + head], 1u);
+    atomicAdd(nnMeta.metrics[base + head + 1u], uint(round(err * 65536.0)));
+}
+#else
+shared int s_mlpGradFix[LOD_NN_MLP_PARAMS];
 int lodNnFix(float v)
 {
     return int(round(clamp(v * LOD_NN_GRAD_SCALE, -32768.0 * LOD_NN_GRAD_SCALE, 32768.0 * LOD_NN_GRAD_SCALE)));
@@ -120,7 +230,11 @@ void lodNnAccumS(uint idx, float val)
     int q = lodNnFix(val);
     if(q != 0)
     {
+#ifdef LOD_NN_REFILL
+        atomicAdd(nnGrads.g[idx], q);
+#else
         atomicAdd(s_mlpGradFix[idx], q);
+#endif
     }
 }
 
@@ -253,8 +367,50 @@ void lodNnScatterHashGradLevel(vec3 worldPos, float invCellSize, uint tableBase,
     }
 }
 
+#endif
+#ifndef LOD_NN_VALIDATE
+void recordRatio(uint head, float refY, float baseY)
+{
+    if(!(baseY > 1e-6) || !(refY >= 0.0) || isinf(baseY) || isinf(refY)) return;
+    float stops = log2(max(refY / baseY, 1.0 / 65536.0));
+    uint bin = uint(clamp(round(stops * 32.0) + 512.0, 0.0, 1024.0));
+    atomicAdd(nnMeta.ratioBins[head * 1025u + bin], 1u);
+}
+void recordGiClip(vec3 original, float luma, vec3 chroma, vec3 target)
+{
+    float lum = dot(original, vec3(0.2126, 0.7152, 0.0722));
+    if(lum < -0.65) atomicAdd(nnMeta.clip.giLumaLo, 1u);
+    if(lum >  0.65) atomicAdd(nnMeta.clip.giLumaHi, 1u);
+    bool lo = any(lessThan(original - vec3(luma), vec3(-0.22)));
+    bool hi = any(greaterThan(original - vec3(luma), vec3(0.22)));
+    if(lo) atomicAdd(nnMeta.clip.giChromaLo, 1u);
+    if(hi) atomicAdd(nnMeta.clip.giChromaHi, 1u);
+    if(lo && hi) atomicAdd(nnMeta.clip.giChromaBoth, 1u);
+    vec3 pre = vec3(luma) + chroma;
+    lo = any(lessThan(pre, vec3(-LOD_NN_OUT_SCALE)));
+    hi = any(greaterThan(pre, vec3(LOD_NN_OUT_SCALE)));
+    if(lo) atomicAdd(nnMeta.clip.giOutLo, 1u);
+    if(hi) atomicAdd(nnMeta.clip.giOutHi, 1u);
+    if(lo && hi) atomicAdd(nnMeta.clip.giOutBoth, 1u);
+    // Mutually exclusive, using the same tolerance as the existing giClip.
+    lo = any(greaterThan(target - original, vec3(1e-5)));
+    hi = any(greaterThan(original - target, vec3(1e-5)));
+    if(lo && hi) atomicAdd(nnMeta.clip.giMixed, 1u);
+    else if(lo) atomicAdd(nnMeta.clip.giDark, 1u);
+    else if(hi) atomicAdd(nnMeta.clip.giBright, 1u);
+}
+#endif
+
+#ifndef LOD_NN_VALIDATE
+float directDerivative(float y, float target, float weight)
+{
+    return weight * 0.65 * clamp(y - target, -0.25, 0.25) * y * (1.0-y);
+}
+#endif
+
 void main()
 {
+#if !defined(LOD_NN_VALIDATE) && !defined(LOD_NN_REFILL)
     uint tid = gl_LocalInvocationID.x;
     for(uint i = tid; i < LOD_NN_MLP_PARAMS; i += 64u)
     {
@@ -262,7 +418,26 @@ void main()
     }
     barrier();
 
+    #endif
+#ifdef LOD_NN_REFILL
+    // The preceding shared batch is complete. Only tickets and weight
+    // change during this dispatch. Never inspect them non-atomically here.
+    if(nnMeta.validSamples < 32u || nnMeta.directBase >= 256u ||
+       (pc.flags & 32u)==0u || pc.strength<=0.001 ||
+       abs(cam.weatherParams.z-1.0)>=0.25 || sunDirection().y<=0.03) return;
+    uint lane = gl_GlobalInvocationID.x;
+    uint budget = nnMeta.directBase < 64u ? 8192u : 4096u;
+    if(lane>=budget) return;
+    if(lane==0u) atomicAdd(nnMeta.refill[budget==8192u ? 1 : 0],1u);
+    // One packed word per timestamp slot, reset with the stats window.
+    uint slot=pc.flags>>16u;
+    if(lane==0u && slot>0u && slot<=20u)
+        atomicAdd(nnMeta.timing[slot-1u],(budget>>12u)<<16u);
+    // An odd stride permutes the 2048 strata before the atomic cutoff.
+    uint gid = (lane*1259u + pc.frameSeed*733u) & 2047u;
+#else
     uint gid = gl_GlobalInvocationID.x;
+#endif
     if(gid < 2048u && pc.width > 0u && pc.height > 0u && pc.strength > 0.001)
     {
         uint rng = (pc.frameSeed * 747796405u + 2891336453u) ^ (gid * 1597334677u);
@@ -273,6 +448,40 @@ void main()
             clamp(int((float(cellX) + lodNnRng01(rng)) * (float(pc.width) * (1.0 / 64.0))), 0, extent.x - 1),
             clamp(int((float(cellY) + lodNnRng01(rng)) * (float(pc.height) * (1.0 / 32.0))), 0, extent.y - 1));
 
+#if defined(LOD_NN_VALIDATE) || defined(LOD_NN_REFILL)
+        // Reject the training block and all blocks straddling cell boundaries.
+        // Sparse remapping stays inside a 4x2 block, including at image edges.
+        ivec2 trainBlock = pixel / ivec2(4, 2);
+        rng ^= 0x9e3779b9u;
+        vec2 jitter;
+        jitter.x = lodNnRng01(rng);
+        jitter.y = lodNnRng01(rng);
+        vec2 cell = vec2(cellX, cellY);
+        vec2 span = vec2(extent) / vec2(64, 32);
+        pixel = ivec2((cell + jitter) * span);
+        ivec2 blockMin = (pixel / ivec2(4, 2)) * ivec2(4, 2);
+#ifdef LOD_NN_REFILL
+        // Four distinct fully enclosed 4x2 blocks per cell at most.
+        // Reproduce both original selections above before sparse remapping.
+        ivec2 lo = (ivec2(ceil(cell*span)) + ivec2(3,1)) / ivec2(4,2);
+        ivec2 dim = ivec2(floor((cell+1.0)*span))/ivec2(4,2) - lo;
+        if(any(lessThanEqual(dim,ivec2(0)))) return;
+        uint count = uint(dim.x*dim.y);
+        uint roundId = lane >> 11u;
+        if(roundId>=count) return;
+        uint offset = (lodNnPcg(rng)%count + roundId*count/min(count,budget>>11u))%count;
+        ivec2 block = lo + ivec2(int(offset)%dim.x,int(offset)/dim.x);
+        if(all(equal(block,trainBlock)) || all(equal(block,blockMin/ivec2(4,2)))) return;
+        uint pick = lodNnPcg(rng)&7u;
+        pixel = block*ivec2(4,2) + ivec2(pick&3u,pick>>2u);
+        atomicAdd(nnMeta.refill[2],1u);
+#else
+        if(all(equal(pixel / ivec2(4, 2), trainBlock)) ||
+           any(lessThan(vec2(blockMin), ceil(cell * span))) ||
+           any(greaterThan(vec2(blockMin + ivec2(4, 2)), floor((cell + 1.0) * span))))
+            return;
+#endif
+#endif
         bool valid = true;
         if((pc.flags & 64u) != 0u)
         {
@@ -281,6 +490,7 @@ void main()
             uint maskVal = imageLoad(sparseActiveMaskImage, blockCoord).r;
             if(maskVal == 0u)
             {
+                COUNT_LABEL(sparse);
                 valid = false;
             }
             else if(((maskVal >> bitIndex) & 1u) == 0u)
@@ -294,6 +504,13 @@ void main()
         float realDist = valid ? lodNnSceneDistFromDepth(pixel, extent, clipDepth) : 0.0;
         if(!valid || clipDepth <= 2.5e-5 || realDist < 1.5 || realDist > 384.0)
         {
+#ifndef LOD_NN_VALIDATE
+            if(valid) {
+                if(clipDepth <= 2.5e-5) COUNT_LABEL(depth);
+                else if(realDist < 1.5) COUNT_LABEL(nearCut);
+                else COUNT_LABEL(farCut);
+            }
+#endif
             valid = false;
         }
 
@@ -305,6 +522,7 @@ void main()
                 uint linearIdx = uint(pixel.y) * pc.width + uint(pixel.x);
                 if(ptLandingRecords[linearIdx * slots].a.x <= 0.5)
                 {
+                    COUNT_LABEL(landing);
                     valid = false;
                 }
             }
@@ -314,6 +532,7 @@ void main()
             float lodDist = valid ? imageLoad(orionLodDepthImage, pixel).r : 0.0;
             if(valid && lodDist > 0.5 && (realDist + max(1.0, realDist * 0.03) >= lodDist))
             {
+                COUNT_LABEL(overlap);
                 valid = false;
             }
         }
@@ -323,6 +542,10 @@ void main()
         float nLenSq = dot(N, N);
         if(valid && (any(isnan(nr)) || any(isinf(nr)) || nLenSq <= 0.25 || nr.w < 0.45))
         {
+#ifndef LOD_NN_VALIDATE
+            if(any(isnan(nr)) || any(isinf(nr)) || nLenSq <= 0.25) COUNT_LABEL(normal);
+            else COUNT_LABEL(rough);
+#endif
             valid = false;
         }
         N = valid ? (N * inversesqrt(nLenSq)) : vec3(0.0, 1.0, 0.0);
@@ -330,11 +553,14 @@ void main()
         vec3 albedo = valid ? imageLoad(diffuseAlbedoImage, pixel).rgb : vec3(0.0);
         if(valid && (any(isnan(albedo)) || any(isinf(albedo)) || dot(albedo, vec3(0.2126, 0.7152, 0.0722)) < 0.04))
         {
+            COUNT_LABEL(albedo);
             valid = false;
         }
 
         vec3 worldPos = vec3(0.0);
         vec3 E_gt = vec3(0.0);
+        vec3 giRef = vec3(0.0), envRef = vec3(0.0);
+        vec2 directPair = vec2(0.0);
         float sampleW = 1.0;
         vec3 lightDir = lodNnLightDir();
         vec3 skyGi = vec3(0.0);
@@ -345,6 +571,11 @@ void main()
         float rtaoGt = 1.0;
         bool hasSunVis = false;
         float sunVisGt = 1.0;
+        // Classify direct labels only after the GI plausibility gate.
+        uint dirGate = 0u;
+        bool dirClipped = false;
+        bool aoDefaulted = false;
+        bool envBad = false;
         bool hasDirRatio = false;
         float dirRatioNorm = 0.5;
         bool hasEnv = false;
@@ -360,8 +591,29 @@ void main()
             {
                 vec4 giRaw = imageLoad(k2GiTraceImage, pixel);
                 vec4 dirRaw = imageLoad(k2DirectImage, pixel);
+#ifndef LOD_NN_VALIDATE
+                COUNT_LABEL(k2Seen);
+                if(cam.rtSampleParams.z == 2.0) COUNT_LABEL(tagDebug);
+                if(isnan(giRaw.a) || isinf(giRaw.a)) COUNT_LABEL(tagBad);
+                else if(giRaw.a >= 2.0) COUNT_LABEL(tagHistory);
+                else if(giRaw.a == 1.0) COUNT_LABEL(tagPlain);
+                if(giRaw.a < 0.0 && !isinf(giRaw.a)) {
+                    if(giRaw.a == -3.0) COUNT_LABEL(negAperture);
+                    else if(giRaw.a <= -4.0) COUNT_LABEL(negBorrowed);
+                    else if(giRaw.a <= -1.0 && giRaw.a >= -2.0) COUNT_LABEL(negGuided);
+                    if(!any(isnan(giRaw.rgb)) && !any(isinf(giRaw.rgb))) {
+                        COUNT_LABEL(negRgbFinite);
+                        if(any(greaterThan(giRaw.rgb, vec3(0.0)))) COUNT_LABEL(negRgbLit);
+                    }
+                }
+#endif
                 if(giRaw.a <= 0.5 || any(isnan(giRaw.rgb)) || any(isinf(giRaw.rgb)))
                 {
+#ifndef LOD_NN_VALIDATE
+                    if(giRaw.a < 0.0) COUNT_LABEL(negTag);
+                    else if(giRaw.a <= 0.5) COUNT_LABEL(emptyTag);
+                    else COUNT_LABEL(badGi);
+#endif
                     valid = false;
                 }
                 else
@@ -371,10 +623,12 @@ void main()
                     bool isOverworld = abs(cam.weatherParams.z - 1.0) < 0.25;
                     float giScale = isOverworld ? 1.8 : 1.0;
                     float rtao = (!isnan(dirRaw.a) && !isinf(dirRaw.a) && dirRaw.a > 0.01) ? clamp(dirRaw.a, 0.15, 1.0) : 1.0;
+                    aoDefaulted = isnan(dirRaw.a) || isinf(dirRaw.a) || dirRaw.a <= 0.01;
                     hasRtao = true;
                     rtaoGt = rtao;
                     vec3 E_gi = (max(giRaw.rgb, vec3(0.0)) / max(albedo * 0.96, vec3(0.05))) * giScale * rtao;
-                    E_gt = clamp(E_gi + ambBase * rtao, vec3(0.0), vec3(12.0));
+                    giRef = E_gi + ambBase * rtao;
+                    E_gt = clamp(giRef, vec3(0.0), vec3(12.0));
                     sampleW = 1.0;
                     if(cam.giRayParams.x > 0.5 && N.y > 0.5 && rtao > 0.70)
                     {
@@ -388,6 +642,7 @@ void main()
 
                     vec3 sunDir0 = sunDirection();
                     float NdotL = dot(N, sunDir0);
+                    if(isOverworld && sunDir0.y > 0.03) dirGate = 1u;
                     if(isOverworld && sunDir0.y > 0.03 && NdotL > 0.08)
                     {
                         vec3 sunRad = lodNnDirectSunRadiance(skyTransmittanceTex, (pc.flags & 2u) != 0u);
@@ -395,26 +650,40 @@ void main()
                         const vec3 lumaW = vec3(0.2126, 0.7152, 0.0722);
                         float unoccLuma = dot(max(L_sun_unocc, vec3(0.0)), lumaW);
                         float dirLuma = dot(max(dirRaw.rgb, vec3(0.0)), lumaW);
+#ifndef LOD_NN_VALIDATE
+                        if(any(isnan(dirRaw.rgb)) || any(isinf(dirRaw.rgb)) ||
+                           isnan(unoccLuma) || isinf(unoccLuma)) dirGate = 5u;
+                        else if(NdotL <= 0.15) dirGate = 1u;
+                        else if(unoccLuma <= 0.03) dirGate = 2u;
+                        else if(dirLuma <= unoccLuma * LOD_NN_DIRECT_MIN) dirGate = 3u;
+                        else dirGate = 4u;
+#endif
                         if(unoccLuma > 0.04 && dirLuma <= unoccLuma * 1.45)
                         {
                             sunVisGt = clamp(dirLuma / unoccLuma, 0.0, 1.0);
                             hasSunVis = true;
                         }
-                        if(NdotL > 0.15 && unoccLuma > 0.03 && dirLuma > unoccLuma * 0.45 && dirLuma < unoccLuma * 2.4)
+                        if(NdotL > 0.15 && unoccLuma > 0.03 && dirLuma > unoccLuma * LOD_NN_DIRECT_MIN &&
+                           dirLuma < unoccLuma * LOD_NN_DIRECT_MAX)
                         {
-                            float dirRatio = clamp(dirLuma / unoccLuma, 0.60, 1.85);
-                            dirRatioNorm = clamp(0.5 + log(dirRatio) * (1.0 / 1.4), 0.0, 1.0);
+                            float dirRatio = dirLuma / unoccLuma;
+                            dirRatioNorm = lodNnEncodeDirectGain(dirRatio);
                             hasDirRatio = true;
+                            directPair = vec2(dirLuma, unoccLuma);
+                            dirClipped = dirRatio < LOD_NN_DIRECT_MIN || dirRatio > LOD_NN_DIRECT_MAX;
+                            COUNT_LABEL(dirBeforeGi);
                         }
                     }
 
                     vec3 L_rt = imageLoad(rtOutputImage, pixel).rgb;
+                    envBad = any(isnan(L_rt)) || any(isinf(L_rt));
                     if(!any(isnan(L_rt)) && !any(isinf(L_rt)) && max(L_rt.r, max(L_rt.g, L_rt.b)) < 24.0)
                     {
                         float apT = 1.0;
                         vec3 apInscatter = vec3(0.0);
                         lodNnAerialParams(camPos, rayDir, realDist, skyAerialPerspectiveTex, (pc.flags & 4u) != 0u, apT, apInscatter);
                         vec3 L_surf = max((L_rt - apInscatter) / max(apT, 0.05), vec3(0.0));
+                        envRef = L_surf;
                         envSurfGt = clamp(L_surf, vec3(0.0), vec3(6.0));
                         hasEnv = true;
                     }
@@ -425,6 +694,7 @@ void main()
                 vec3 L_rt = imageLoad(rtOutputImage, pixel).rgb;
                 if(any(isnan(L_rt)) || any(isinf(L_rt)) || max(L_rt.r, max(L_rt.g, L_rt.b)) >= 48.0)
                 {
+                    COUNT_LABEL(badRt);
                     valid = false;
                 }
                 else
@@ -435,6 +705,7 @@ void main()
 
                     vec3 L_surf = max((L_rt - apInscatter) / max(apT, 0.05), vec3(0.0));
                     vec3 E_obs = L_surf / max(albedo, vec3(0.06));
+                    envRef = L_surf;
                     envSurfGt = clamp(L_surf, vec3(0.0), vec3(6.0));
                     hasEnv = true;
 
@@ -465,6 +736,7 @@ void main()
                         }
                         else
                         {
+                            COUNT_LABEL(shadow);
                             valid = false;
                         }
                     }
@@ -481,9 +753,11 @@ void main()
                         }
                         else
                         {
+                            COUNT_LABEL(fbBright);
                             valid = false;
                         }
                     }
+                    giRef = E_gt;
                     E_gt = clamp(E_gt, vec3(0.0), vec3(12.0));
                 }
             }
@@ -501,9 +775,42 @@ void main()
             float maxPlausibleGi = max(baseLuma * 3.0 + 0.06, 0.04);
             if(gtLuma <= maxPlausibleGi)
             {
+#ifndef LOD_NN_VALIDATE
+                if((pc.flags & 32u) != 0u) {
+                    COUNT_LABEL(k2Used);
+                    if(aoDefaulted) COUNT_LABEL(aoDefault);
+                    if(hasDirRatio) {
+                        COUNT_LABEL(dirUsed);
+#ifndef LOD_NN_REFILL
+                        atomicAdd(nnMeta.directBase,1u);
+                        atomicAdd(nnMeta.directWeight10,uint(round(sampleW*10.0)));
+#endif
+                        if(dirClipped) COUNT_LABEL(dirClip);
+                    } else if(dirGate == 0u) COUNT_LABEL(dirNoSun);
+                    else if(dirGate == 1u) COUNT_LABEL(dirAngle);
+                    else if(dirGate == 2u) COUNT_LABEL(dirDim);
+                    else if(dirGate == 3u) COUNT_LABEL(dirLow);
+                    else if(dirGate == 4u) COUNT_LABEL(dirHigh);
+                    else COUNT_LABEL(dirBad);
+                } else COUNT_LABEL(fbUsed);
+                if(sampleW < 1.0) COUNT_LABEL(downWeight);
+                if(hasEnv) COUNT_LABEL(envUsed);
+                else if(envBad) COUNT_LABEL(envNonFinite);
+                else COUNT_LABEL(envBright);
+#endif
+#ifdef LOD_NN_REFILL
+                if(!hasDirRatio || isnan(dirRatioNorm) || isinf(dirRatioNorm)) return;
+                if(atomicAdd(nnMeta.directTickets,1u) >= 256u-nnMeta.directBase) return;
+                if(slot>0u && slot<=20u) atomicAdd(nnMeta.timing[slot-1u],1u);
+                atomicAdd(nnMeta.directWeight10,uint(round(sampleW*10.0)));
+#endif
                 vec4 x0, x1, x2, x3;
                 lodNnBuildFeatures(worldPos, N, lightDir, baseUnocc, x0, x1, x2, x3);
                 vec4 x4 = lodNnBuildHashFeature(worldPos);
+#ifdef LOD_NN_VALIDATE
+                float fade = 1.0 - smoothstep(140.0, 320.0, realDist);
+                x4 = fade > 0.005 ? x4 * fade : vec4(0.0);
+#endif
 
                 vec4 z0_0, z0_1, z0_2, z0_3, z0_4, z0_5;
                 vec4 h0_0, h0_1, h0_2, h0_3, h0_4, h0_5;
@@ -518,26 +825,78 @@ void main()
                     h1_0, h1_1, h1_2, h1_3, h1_4, h1_5,
                     yA, yB, t2A, t2B);
 
+#ifdef LOD_NN_REFILL
+                // Freeze the shared trunk, spatial hash and every other output.
+                lodNnAccumRowW2(3u,directDerivative(yA.w,dirRatioNorm,sampleW),
+                    h1_0,h1_1,h1_2,h1_3,h1_4,h1_5);
+#else
                 vec3 rawRatioLog = log((max(E_gt, vec3(0.0)) + vec3(0.01)) / (max(baseUnocc, vec3(0.0)) + vec3(0.01)));
                 float rawLuma = clamp(dot(rawRatioLog, vec3(0.2126, 0.7152, 0.0722)), -0.65, 0.65);
                 vec3 rawChroma = clamp(rawRatioLog - vec3(rawLuma), vec3(-0.22), vec3(0.22));
                 vec3 targetRatioLog = clamp(vec3(rawLuma) + rawChroma, vec3(-LOD_NN_OUT_SCALE), vec3(LOD_NN_OUT_SCALE));
+#ifndef LOD_NN_VALIDATE
+                recordGiClip(rawRatioLog, rawLuma, rawChroma, targetRatioLog);
+                if(any(greaterThan(giRef, vec3(12.0)))) atomicAdd(nnMeta.clip.giCap12, 1u);
+                recordRatio(0u, dot(giRef, vec3(0.2126,0.7152,0.0722)), baseLuma);
+                if(hasDirRatio) recordRatio(1u, directPair.x, directPair.y);
+                if(any(greaterThan(abs(targetRatioLog - rawRatioLog), vec3(1e-5)))) COUNT_LABEL(giClip);
+#endif
                 vec3 errGi = yA.xyz - targetRatioLog;
+#ifdef LOD_NN_VALIDATE
+                // Mirror the active ORION_LOD_NEAR_MATCH_R8 head decode in
+                // lod_neural_infer.comp. Evaluate before material/AO/compositing.
+                const vec3 lumW = vec3(0.2126,0.7152,0.0722);
+                float blend = clamp(pc.strength * smoothstep(0.0,24.0,float(nnMeta.trainStep)),0.0,1.0);
+                float yl = clamp(dot(yA.xyz,lumW), -0.55,0.95);
+                vec3 yc = clamp(yA.xyz - vec3(yl), vec3(-0.45),vec3(0.45));
+                float el = clamp(dot(yB.xyz,lumW), -0.65,0.65);
+                vec3 ec = clamp(yB.xyz - vec3(el), vec3(-0.22),vec3(0.22));
+                float dg = lodNnDecodeDirectGain(yA.w);
+                vec4 giGain = mix(vec4(1.0),vec4(exp(vec3(yl)+yc),dg),blend);
+                vec4 envGain = vec4(mix(vec3(1.0),exp(vec3(el)+ec),blend),1.0);
+#ifdef LOD_NN_EMA
+                nnMeta.pairs[gid].emaGi = giGain;
+                nnMeta.pairs[gid].emaEnv = envGain;
+#else
+                nnMeta.pairs[gid].giRef = vec4(giRef, directPair.x);
+                nnMeta.pairs[gid].giBase = vec4(max(baseUnocc,vec3(0.0)), directPair.y);
+                nnMeta.pairs[gid].envRef = vec4(envRef, hasEnv ? 1.0 : 0.0);
+                nnMeta.pairs[gid].envBase = vec4(lodNnSkyEnvProxy(lightDir, skyScatteringTex, (pc.flags & 1u) != 0u), 1.0);
+                nnMeta.pairs[gid].rawGi = giGain;
+                nnMeta.pairs[gid].rawEnv = envGain;
+#endif
+                recordError(0u, dot(abs(errGi), vec3(1.0 / 3.0)), dot(abs(targetRatioLog), vec3(1.0 / 3.0)));
+                if(hasDirRatio) recordError(2u, abs(yA.w - dirRatioNorm), abs(0.5 - dirRatioNorm));
+#else
                 vec4 g_z2A;
                 g_z2A.xyz = sampleW * clamp(errGi, vec3(-0.25), vec3(0.25)) * (vec3(1.0) - t2A.xyz * t2A.xyz);
-                g_z2A.w = hasDirRatio ? (sampleW * 0.65 * clamp(yA.w - dirRatioNorm, -0.25, 0.25) * yA.w * (1.0 - yA.w)) : 0.0;
+                g_z2A.w = hasDirRatio ? (directDerivative(yA.w,dirRatioNorm,sampleW)) : 0.0;
 
                 vec4 g_z2B = vec4(0.0);
+#endif
                 if(hasEnv)
                 {
                     vec3 skyProxy = lodNnSkyEnvProxy(lightDir, skyScatteringTex, (pc.flags & 1u) != 0u);
+                    vec3 rawEnvLog = log((envSurfGt + vec3(0.02)) / (skyProxy + vec3(0.02)));
                     vec3 targetEnvLog = clamp(
-                        log((envSurfGt + vec3(0.02)) / (skyProxy + vec3(0.02))),
+                        rawEnvLog,
                         vec3(-LOD_NN_OUT_SCALE),
                         vec3(LOD_NN_OUT_SCALE));
+#ifdef LOD_NN_VALIDATE
+                    recordError(4u, dot(abs(yB.xyz - targetEnvLog), vec3(1.0 / 3.0)), dot(abs(targetEnvLog), vec3(1.0 / 3.0)));
+#else
+                    bool envLo = any(lessThan(rawEnvLog, vec3(-LOD_NN_OUT_SCALE)));
+                    bool envHi = any(greaterThan(rawEnvLog, vec3(LOD_NN_OUT_SCALE)));
+                    if(envLo) atomicAdd(nnMeta.clip.envLo, 1u);
+                    if(envHi) atomicAdd(nnMeta.clip.envHi, 1u);
+                    if(envLo && envHi) atomicAdd(nnMeta.clip.envBoth, 1u);
+                    if(any(greaterThan(envRef,vec3(6.0)))) atomicAdd(nnMeta.clip.envCap6, 1u);
+                    recordRatio(2u, dot(envRef,vec3(0.2126,0.7152,0.0722)), dot(skyProxy,vec3(0.2126,0.7152,0.0722)));
+                    if(any(notEqual(rawEnvLog, targetEnvLog))) COUNT_LABEL(envClip);
                     g_z2B.xyz = sampleW * 0.35 * clamp(yB.xyz - targetEnvLog, vec3(-0.25), vec3(0.25)) * (vec3(1.0) - t2B.xyz * t2B.xyz);
+#endif
                 }
-
+#ifndef LOD_NN_VALIDATE
                 float huber = dot(abs(errGi), vec3(1.0 / 3.0));
                 atomicAdd(nnMeta.validSamples, 1u);
                 atomicAdd(nnMeta.lossSumFix, int(clamp(huber * 1024.0, 0.0, 16384.0)));
@@ -635,10 +994,16 @@ void main()
             vec4 gx4 = lodNnBackW0X4(gz0_0, gz0_1, gz0_2, gz0_3, gz0_4, gz0_5);
             lodNnScatterHashGradLevel(worldPos, 1.0 / 32.0, LOD_NN_HASH_L0_BASE, 0x13579bdfu, gx4.xy);
             lodNnScatterHashGradLevel(worldPos, 1.0 / 8.0,  LOD_NN_HASH_L1_BASE, 0x2468ace1u, gx4.zw);
+#endif
+#endif // LOD_NN_REFILL
             }
+#ifndef LOD_NN_VALIDATE
+            else { COUNT_LABEL(implausible); }
+#endif
         }
     }
 
+#if !defined(LOD_NN_VALIDATE) && !defined(LOD_NN_REFILL)
     barrier();
     for(uint i = tid; i < LOD_NN_MLP_PARAMS; i += 64u)
     {
@@ -648,4 +1013,5 @@ void main()
             atomicAdd(nnGrads.g[i], v);
         }
     }
+#endif
 }

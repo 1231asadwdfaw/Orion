@@ -231,7 +231,7 @@ Java 客户端（Fabric / Mixin）
    - 显式排除 `**/*.bak_*` 与资源根目录重复的 `rtx_backend.dll`（所以仓库里那些 `.spv.bak_pre_...`、`.json.bak_*` 只留在 Git 仓库中，**不会打进最终 JAR**）。
    - `rtxRuntimeShaderFiles` 清单递归过滤规则：文件名不以 `.` 开头、路径不含 `.bak`、不以 `_bak_pre_20261002b` 结尾，扩展名属于 `.spv`、`.bin`、`.rgba8`、`.r8`。
      - 在 **远端 HEAD（`db87998`）** 上：`src/main/resources/shaders` 有 175 个非点文件 `.spv`，加 4 个顶层数据文件与 3 个 UDS `.bin`，共 **182 个运行时清单文件**。
-     - 在 **本地工作树** 上：顶层共 194 个 `.spv`（其中点文件 `.rahit.spv` 不入选），入选 **193 个 `.spv`** + 4 个数据文件（`blue_noise_128x128x64.r8`、`cloud_weather_nubis_512.rgba8`、`crest_foam.r8`、`lens_water.rgba8`）+ 3 个 UDS `.bin`（`uds_2d_pack_1024_rgba8.bin` 4 MB、`uds_cells_128x128x128_rgba8.bin` 8 MB、`uds_formation_256x256x128_rgba8.bin` 32 MB）= **200 个运行时清单文件**。
+     - 当前顶层数据文件为 `blue_noise_128x128x64.r8` 和 `lens_water.rgba8`，另有 3 个 UDS `.bin`。构建时自动统计着色器清单。
 3. **`NativeVulkan` 释放规则**：启动时把 `natives/windows` 下所有 `.dll` **平铺释放到 `gameDir` 根目录**（`gameDir.resolve(fileName)`），把 shader 资源集释放到 **`gameDir/shaders`**，再 `System.load(gameDir/rtx_backend.dll)`。
 4. **C++ 侧 `shaders/...` 路径解析**：`Platform.cpp` 的 `ResolveRTXRuntimePath` 将相对路径拼到后端 DLL 所在目录（`GetRTXBackendDirectory()`）后，因此 C++ 里的 `loadSpv("shaders/xxx.spv")` 实际读取的是 `gameDir/shaders/xxx.spv`。
 5. **`loadSpv` 与二进制数据加载**：`Shaders.cpp` 的 `loadSpv` 校验 SPIR-V magic `0x07230203` 并记录内容哈希（供管线与计时反查）；蓝噪声等非 SPV 文件通过 `loadBinaryFile` 读取。
@@ -611,7 +611,7 @@ Orion 已弃用旧 Bruneton 预计算路线作为大气主链，采用 **Hillair
    - `temporalMode == 2` 时使用共享内存加载 6×6 重叠瓦片（36 线程预取 `cloudCurrent`、YCoCg 转换与 `cloudCurrentDepth`），并通过 `subgroupBallot(needsResolve)` 实现空瓦片快速跳过（所有 lane 无有效深度需求时直接 `storeEmptyResolved` 返回）。
    - 非空像素计算当前帧与重投影历史的 YCoCg 亮度对数差、不透明度差、UV 移动差、包围盒距离与邻域方差等 16 维特征，调用 **`evalCloudResolveMLP4`**（UBO `resNn`，16→24→24→4），输出神经混合权重建议，带 `isnan/isinf` 回退保护（回退常量 `vec4(0.0, 1.4, -1.0, -1.2)`）。
 5. **时空神经超分与合成（`volumetric_cloud_composite.comp`）**
-   - 合成阶段调用 **`evalCloudStSrMLP10`**（ST-NCSR，时空神经体积云超分重建网络，32→32→32→10，权重 UBO `srNn`，`cloud_sr_mlp_common.glsl`），输入亚像素相位、四邻域/八邻域不透明度差、亮度导数与历史有效性/亮度差/深度差/运动权重等 32 维特征，输出 10 维重建参数（`o0, o1, o2` 三组输出），最终合成到云输出缓冲并叠加 `cloud_weather_nubis_512.rgba8` 等基础天气数据（该 512 天气贴图源自 `weather.bmp`，来源缺口已在 `SOURCE_GAPS.md` 声明）。
+   - 合成阶段调用 **`evalCloudStSrMLP10`**（ST-NCSR，时空神经体积云超分重建网络，32→32→32→10，权重 UBO `srNn`，`cloud_sr_mlp_common.glsl`），输入亚像素相位、四邻域/八邻域不透明度差、亮度导数与历史有效性/亮度差/深度差/运动权重等 32 维特征，输出 10 维重建参数（`o0, o1, o2` 三组输出），最终合成到云输出缓冲。
 
 <a id="zh-lod"></a>
 
@@ -958,7 +958,7 @@ rawNoDenoise       = !useSR && !useRR && !nrdFullscreenActive
 - **本机绝对路径硬编码**：除 `gradle.properties` 的 `D:/RTX` 外，`_deploy_stale_spv.py` 硬编码 `C:\VulkanSDK\1.4.309.0\Bin\...`；`THIRD_PARTY_NOTICES.md` 引用的 `tools/aces2/` 与 `tools/snow_atlas/` 不在 Git 仓库中。
 - **缺少开源协作治理文件**：没有 `CONTRIBUTING.md`、`SECURITY.md`、`CODE_OF_CONDUCT.md`、`CODEOWNERS`、issue/PR 模板、`.editorconfig`、`.clang-format`（原生与 GLSL 代码风格不一）。`.gitattributes` 只有 `gradlew`/`*.bat` 的行尾规则，缺少通用的 `* text=auto eol=lf` 或源码文本规范，导致 Windows 下 `git add`/`git diff` 大量刷 `LF will be replaced by CRLF` 警告。
 - **正面项（值得保留）**：
-  - 许可证合规文件相对齐全：仓库有 `THIRD_PARTY_NOTICES.md`、`licenses/`（包含 NVIDIA RTX SDK 许可、LGPL/GPL 文本等）以及主动披露未决资产来源缺口的 **`SOURCE_GAPS.md`**（如实列出了 UDS 3 个 `.bin`、源自 `weather.bmp` 的云天气贴图、`rt_end_atlas.png`、星图、icon/cull 等资产的来源/授权缺口待补）。`build.gradle` 的 `jar` 任务会把 `LICENSE`（重命名为 `LICENSE_<项目名>`）、`THIRD_PARTY_NOTICES.md`、`SOURCE_GAPS.md` 和 `licenses/` 打进 JAR。
+  - 许可证合规文件相对齐全：仓库有 `THIRD_PARTY_NOTICES.md`、`licenses/`（包含 NVIDIA RTX SDK 许可、LGPL/GPL 文本等）以及主动披露未决资产来源缺口的 **`SOURCE_GAPS.md`**（如实列出了 UDS 3 个 `.bin`、`rt_end_atlas.png`、星图、icon/cull 等资产的来源/授权缺口待补）。`build.gradle` 的 `jar` 任务会把 `LICENSE`（重命名为 `LICENSE_<项目名>`）、`THIRD_PARTY_NOTICES.md`、`SOURCE_GAPS.md` 和 `licenses/` 打进 JAR。
   - 4 个 Mixin 配置文件引用的所有 Mixin 类**零缺失**；DH 与 Indigo Mixin 都配有存在性门控插件，不会在未安装对应模组时硬加载崩溃。
   - 核心源码在正确的宏参数下（以 `_deploy_stale_spv.py` 部署指纹为准）可以通过 glslang 编译；预编译 SPV 使玩家侧 `gradlew build` 和 JAR 运行无需本机配置 C++ 工具链。
 
@@ -1230,7 +1230,7 @@ External runtimes and data
    - `processResources` and `jar` exclude `**/*.bak_*` and the duplicate root-level `src/main/resources/rtx_backend.dll`, so `.bak` files in Git **do not enter the JAR**.
    - `rtxRuntimeShaderFiles` includes only files whose names do not start with `.`, whose paths contain no `.bak`, that do not end with `_bak_pre_20261002b`, and whose extensions are `.spv`, `.bin`, `.rgba8` or `.r8`.
      - **Remote HEAD (`db87998`)**: 175 non-dot `.spv` files + 4 top-level data files + 3 UDS `.bin` files = **182 runtime manifest files**.
-     - **Local worktree**: 194 top-level `.spv` files on disk (dot file `.rahit.spv` excluded) → **193 `.spv`** + 4 data files (`blue_noise_128x128x64.r8`, `cloud_weather_nubis_512.rgba8`, `crest_foam.r8`, `lens_water.rgba8`) + 3 UDS `.bin` (4 MB, 8 MB, 32 MB) = **200 runtime manifest files**.
+     - The build collects compiled shaders, two top-level data files (`blue_noise_128x128x64.r8` and `lens_water.rgba8`) and three UDS `.bin` files.
 3. **`NativeVulkan` extraction**: at startup, all `.dll` files from `natives/windows` are extracted **flat into `gameDir`** and shader resources into **`gameDir/shaders`**, then `System.load(gameDir/rtx_backend.dll)` is invoked.
 4. **C++ shader path resolution**: `ResolveRTXRuntimePath` in `Platform.cpp` anchors relative paths to the directory containing `rtx_backend.dll`, so `loadSpv("shaders/xxx.spv")` opens `gameDir/shaders/xxx.spv`.
 5. **`loadSpv` validation**: `Shaders.cpp` checks SPIR-V magic `0x07230203` and registers content hashes for pipeline profiling lookups. Non-SPV data files use `loadBinaryFile`.
@@ -1596,7 +1596,7 @@ Relevant environment toggles in `Settings.cpp`: `ORION_GI_NEAR_RATE` (default 2)
    - Both `cloud_neural_ms_cache.comp` and `cloud_online_residual.comp` share `cloud_neural_mlp_common.glsl` (`evalFroxelMLP` / `evalFroxelMLP7`, `24 → 64 → 64 → 7`, UBO `nn` **12,416 B**), with 24-dimensional features from `ncExtractNeuralFeatures` and piecewise activations (softplus formula on outputs `[0..3]`, tanh on `[4..5]`, sigmoid on `[6]`). Strength parameter: `cloudNeuralSrStrength = 1.25` (JSON default verified).
 3. **Temporal subsampling (`bayer2x2Offset`)**: `volumetric_cloud_resolve.comp` defines `ivec2 bayer2x2Offset(uint m)` (2×2 Bayer pattern indexed by `cam.frameCount & 3u`) for temporal resolve subsampling, alongside `cloudTemporalParams` UBO block. JSON temporal defaults: `cloudTemporalMode = 2` and `cloudTemporalDampStrength = 1.0` (`cloudMeanDepthReproject = True`).
 4. **Temporal resolve (`volumetric_cloud_resolve.comp`, line ~815)**: calls `evalCloudResolveMLP4` (`cloud_resolve_mlp_common.glsl`, `16 → 24 → 24 → 4`, UBO `resNn` **2,208 B**); when `temporalMode == 2` uses a 6×6 shared tile and `subgroupBallot(needsResolve)` to skip inactive lanes/blocks, with NaN fallback `vec4(0.0, 1.4, -1.0, -1.2)`.
-5. **ST-NCSR spatial-temporal super-resolution (`volumetric_cloud_composite.comp`, line ~543)**: calls `evalCloudStSrMLP10` (`cloud_sr_mlp_common.glsl`, `32 → 32 → 32 → 10`, UBO `srNn` **4,896 B**) for 10-channel reconstruction weights during cloud upscaling/composition, blending with weather map data (`cloud_weather_nubis_512.rgba8`).
+5. **ST-NCSR spatial-temporal super-resolution (`volumetric_cloud_composite.comp`, line ~543)**: calls `evalCloudStSrMLP10` (`cloud_sr_mlp_common.glsl`, `32 → 32 → 32 → 10`, UBO `srNn` **4,896 B**) for 10-channel reconstruction weights during cloud upscaling/composition.
 
 Representative verified cloud JSON defaults (when clouds are turned on): `cloudCoverage = 0.55`, `cloudDensity = 1.8`, `cloudDetailStrength = 0.1`, `cloudDetailScale = 0.55`, `cloudType = 0.05`, `cloudBottom = 1696.0`, `cloudThickness = 2304.0`, `cloudViewDistance = 60000.0`, `cloudFarFadeDistance = 134000.0`, `cloudWeatherScale = 0.25`, `cloudWeatherCoupling = 0.8`, `cloudMsOctaves = 3.0`, `cloudMsEccentricity = 0.5`, `cloudMsAttenuation = 1.0`, `cloudQuality = 2`, `cloudTwoTierStep = True`, `cloudPowderEffect = 1.8`, `cloudAnvilStrength = 1.5`. Legacy `volumetric_clouds*.comp` / `v2`–`v4` precomputed SPVs are residue and are **not** the current cloud pipelines.
 
@@ -1965,7 +1965,7 @@ We ran `ci/check_shaders.py` locally using Vulkan SDK **1.4.309.0** `glslangVali
   - `THIRD_PARTY_NOTICES.md` mentions `tools/aces2/` and `tools/snow_atlas/` directories which are **not in the Git repository** (`/tools/` is gitignored; only `tools/perf_step0.py` is tracked).
 - **Missing collaboration/governance files**: no `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CODEOWNERS`, issue/PR templates, `.editorconfig` or `.clang-format`.
 - **Positive engineering practices worth keeping**:
-  - License and attribution hygiene is comparatively strong: `THIRD_PARTY_NOTICES.md`, `licenses/` (NVIDIA RTX SDK licenses, LGPL/GPL texts) and an unusually honest **`SOURCE_GAPS.md`** that proactively documents unresolved asset provenance/licensing gaps (UDS 3 `.bin` volumes, `cloud_weather_nubis_512.rgba8` derived from `weather.bmp`, `rt_end_atlas.png`, star maps, icons/culling textures). `build.gradle`'s `jar` task packs `LICENSE` (renamed `LICENSE_<project>`), `THIRD_PARTY_NOTICES.md`, `SOURCE_GAPS.md` and `licenses/` into the mod JAR.
+  - License and attribution hygiene is comparatively strong: `THIRD_PARTY_NOTICES.md`, `licenses/` (NVIDIA RTX SDK licenses, LGPL/GPL texts) and an unusually honest **`SOURCE_GAPS.md`** that proactively documents unresolved asset provenance/licensing gaps (UDS 3 `.bin` volumes, `rt_end_atlas.png`, star maps, icons/culling textures). `build.gradle`'s `jar` task packs `LICENSE` (renamed `LICENSE_<project>`), `THIRD_PARTY_NOTICES.md`, `SOURCE_GAPS.md` and `licenses/` into the mod JAR.
   - All classes referenced by the 4 Mixin configs exist (0 missing), and DH / Indigo Mixin configs are guarded by their respective compatibility plugin classes.
   - Precompiled `rtx_backend.dll` and precompiled SPVs mean end users can run `gradlew build` and the mod without a local C++ compiler or Vulkan SDK, and core shader sources compile cleanly under the complete macro sets defined in `_deploy_stale_spv.py`.
 

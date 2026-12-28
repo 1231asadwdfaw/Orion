@@ -48,7 +48,7 @@ struct BrickPreFilterGpu
 {
     uvec4 em0;     // sub-cells 0..3 RGB9E5
     uvec4 em1;     // sub-cells 4..7 RGB9E5
-    uvec4 auxPack; // x = sub 0..3 (4x uint8), y = sub 4..7 (4x uint8), zw = pad
+    uvec4 auxPack; // xy: subcell aux, z: 8 density tiers, w: RGB9E5 source family
 };
 
 layout(std430, set = 0, binding = 2) readonly buffer FarRegionTable
@@ -81,6 +81,10 @@ layout(std430, set = 0, binding = 10) readonly buffer FarBrickRadCachePool
     uint g_radCache[]; // brickId * 48u + subIdx * 6u + faceIdx (RGB9E5)
 };
 
+// Binding 11 starts with 4096 cache tasks, untouched by this pass.
+layout(std430, set = 0, binding = 11) buffer NightAudit {
+    layout(offset = 32768) uint sums[84];
+} audit;
 layout(rgba16f, set = 0, binding = 12) uniform image2D rtOutputImage;
 layout(r32f,    set = 0, binding = 13) uniform readonly image2D depthImage;
 layout(rgba16f, set = 0, binding = 14) uniform image2D diffuseAlbedoImage;
@@ -114,6 +118,7 @@ layout(push_constant) uniform FarNightRtPush
 
 #include "sky_model_common.glsl"
 #include "sky_hillaire_lut.glsl"
+#include "lod_far_light.glsl"
 
 shared uint s_anyNightLodPixel;
 
@@ -191,7 +196,7 @@ vec3 sampleBrickCacheTrilinear(uint brickId, uint subIdx, uint faceIdx, vec3 wor
 {
     uvec4 rawMeta = g_bricks[brickId];
     uint subMask = (rawMeta.y >> 16u) & 0xFFu;
-    float xzStep = float(1u << min(lod, 4u));
+    float xzStep = float(1u << min(lod, 6u));
     float brickSpanXZ = 8.0 * xzStep;
     // Fractional position inside the 8x8x8 brick (world-aligned 8*xzStep grid!)
     vec3 fBrick = vec3(
@@ -475,7 +480,7 @@ void main()
     float tanHalfFov = max(tan(cam.cameraParams.z * 0.5), 0.15);
     float cosInc = max(abs(dot(lodN, rayDirJittered)), 0.20);
     float wPxSurf = ((2.0 * lodDist * tanHalfFov) / max(float(extent.y), 360.0)) / cosInc;
-    float sVox = float(1u << min(hitLod, 4u));
+    float sVox = float(1u << min(hitLod, 6u));
     float alphaPf = smoothstep(0.32 * sVox, 1.10 * sVox, wPxSurf);
     vec3 E_sub = fetchPreFilterEmissive(brickId, subIdx);
 
@@ -488,7 +493,14 @@ void main()
         {
             // Blend raw single-voxel emissive toward energy-conserving 4x4x4 sub-cell mean
             vec3 L_surf_cur = max(L_out.rgb / max(apT, 0.05), vec3(0.0));
-            vec3 L_filtered = mix(L_surf_cur, E_sub, alphaPf);
+            // Lift only the filtered emitter mean. Preserve the spatial filter and hue.
+            float peak = max(E_sub.r, max(E_sub.g, E_sub.b));
+            float gain = 0.75 * nightFactor * smoothstep(256.0, 1100.0, lodDist)
+                       * (1.0 - smoothstep(0.5, 2.5, peak));
+            vec3 filteredEm = E_sub * (1.0 + gain);
+            if (lodDist > 1800.0)
+                filteredEm = lodLiftFarLight(filteredEm, 0.45 * lodFarLightWeight(lodDist, nightFactor), 1.5);
+            vec3 L_filtered = mix(L_surf_cur, filteredEm, alphaPf);
             vec3 L_out_new = L_filtered * apT;
             if (!any(isnan(L_out_new)) && !any(isinf(L_out_new)))
             {
@@ -507,30 +519,57 @@ void main()
     // 2) M3 World-Space Brick Surface Radiance Cache Read (0 rays, 0 flicker!)
     // =========================================================================
     vec3 cacheAdd = vec3(0.0);
-    if (lodMatClass != 1 && pc.lightCount > 0u && lodDist < 2600.0)
+    // Keep the previous near-field response, then blend towards coarser
+    // surface lighting. Fade to the emissive summary at the view boundary.
+    float oldWeight = 1.0 - smoothstep(1800.0, 2600.0, lodDist);
+    float viewRange = max(512.0, pc.maxTraceDist - 512.0);
+    float horizon = 1.0 - smoothstep(0.72, 0.99, lodDist / viewRange);
+    float coarse = 1.0 / (1.0 + 0.25 * max(float(hitLod) - 3.0, 0.0));
+    float extraWeight = (1.0 - oldWeight) * coarse * horizon;
+    bool readCache = lodMatClass != 1 && pc.lightCount > 0u && oldWeight + extraWeight > 0.0;
+    vec3 surfaceCache = vec3(0.0);
+    vec3 extraCache = vec3(0.0);
+    if (readCache)
     {
         // Nudge strictly inside the hit voxel so brick faces on exact 8*sVox boundaries NEVER wrap fract()!
-        vec3 cacheSamplePos = worldPos - lodN * (0.08 * sVox);
+        // Outer levels widen XZ only. A vertical nudge of several metres
+        // would sample a different cache subcell through the terrain.
+        vec3 cacheSamplePos = worldPos - lodN * (0.08 * vec3(sVox, hitLod >= 5u ? 1.0 : sVox, sVox));
         vec3 E_cache = sampleBrickCacheTrilinear(brickId, subIdx, faceIdx, cacheSamplePos, hitLod);
         // 1m voxel high-frequency modulation via skyAo (crisp architectural relief without crushing dark walls)
         float aoMod = 0.34 + 0.66 * lodSkyAo;
-        float distFade = 1.0 - smoothstep(1800.0, 2600.0, lodDist);
+
         // Compensate linear albedo conversion (albedo^2) so asphalt roads get rich warm street-light pools
         // and building podiums/facades pick up authentic street bounce without ever washing out!
         float surfGain = (abs(lodN.y) >= 0.5) ? 2.60 : 1.45;
         float matGain = (lodMatClass == 3) ? 0.14 : surfGain;
         // Convert UNORM sRGB lodAlbedo to linear space so dark stone/concrete facades keep real material contrast
         vec3 lodLinAlb = max(lodAlbedo * lodAlbedo, vec3(0.035));
-        vec3 L_diff = lodLinAlb * (E_cache * (0.318309886 * aoMod * matGain * distFade * nightFactor));
+        vec3 L_diff = lodLinAlb * (E_cache * (0.318309886 * aoMod * matGain * nightFactor));
 
-        // Do NOT bleed glass/emissive sub-cell averages onto solid opaque walls in mid-range (causes painted sticker blocks).
-        // Only apply gentle linear-albedo-modulated sub-pixel flux preservation beyond 550-1100m.
-        float farBleedFade = smoothstep(550.0, 1100.0, lodDist);
-        vec3 E_bleed = ((lodMatClass == 0 || lodMatClass == 2) && farBleedFade > 0.005)
-            ? (E_sub * max(lodLinAlb, vec3(0.15)) * (alphaPf * 0.18 * farBleedFade * nightFactor))
-            : vec3(0.0);
-        cacheAdd = min(L_diff + E_bleed, vec3(2.2));
+        cacheAdd = L_diff * oldWeight;
+        surfaceCache = min(cacheAdd, vec3(2.2)) * apT;
+        extraCache = L_diff * extraWeight;
     }
+    // E_sub is already loaded and remains valid outside the surface cache.
+    // Crossfade to lit opaque hits only. This term is independent of the surface cache.
+    if ((lodMatClass == 0 || lodMatClass == 2) && lodDist > 550.0 && alphaPf > 0.0)
+    {
+        float handoff = smoothstep(1800.0, 2600.0, lodDist);
+        float lit = (lodMatClass == 0 && lodNormalMat.a > 0.03) ? 1.0 : 0.0;
+        float keep = mix(pc.lightCount > 0u ? 1.0 : 0.0, lit, handoff);
+        float fade = smoothstep(550.0, 1100.0, lodDist);
+        // Follow the same horizon dissolve as the city surface pass.
+        float rangeBlocks = max(pc.maxTraceDist - 512.0, 512.0);
+        float edge = smoothstep(0.72, 0.99, lodDist / rangeBlocks);
+        keep *= 1.0 - handoff * edge;
+        if (fade > 0.005)
+            cacheAdd += E_sub * max(lodAlbedo * lodAlbedo, vec3(0.15))
+                      * (alphaPf * 0.18 * fade * nightFactor * keep);
+    }
+    // Account only for additional radiance within the existing soft budget.
+    extraCache = min(extraCache, max(vec3(2.2) - cacheAdd, vec3(0.0))) * apT;
+    cacheAdd = min(cacheAdd, vec3(2.2));
 
     // =========================================================================
     // 3) M3 Unjittered Shimmer-Free Hardware Reflections (Water & Glass < 1400m)
@@ -589,6 +628,75 @@ void main()
     }
 
     vec3 totalAdd = (cacheAdd + trueRefl) * apT;
+    // L2-L6 disk-backed surface summaries survive both light-list caps.
+    // Keep existing window/road detail, shade only opaque and glass hits.
+    if (lodMatClass == 0 || lodMatClass == 3) {
+        uint tier = 0u;
+        vec3 aggregate = vec3(0.0);
+        if (hitLod >= 2u && lodDist > 900.0) {
+            uvec2 data = g_preFilter[brickId].auxPack.zw;
+            tier = (data.x >> (subIdx * 2u)) & 3u;
+            if (tier != 0u) {
+                vec3 family = unpackRgb9e5(data.y);
+                float density = tier == 3u ? 0.155 : (tier == 2u ? 0.072 : 0.024);
+                float coverage = smoothstep(900.0, 1800.0, lodDist)
+                               * mix(0.35, 1.0, smoothstep(1800.0, 2600.0, lodDist));
+                float range = max(512.0, pc.maxTraceDist - 512.0);
+                coverage *= 1.0 - smoothstep(0.72, 0.99, lodDist / range);
+                // Keep spatial contrast within the coarse cell. Dim unlit
+                // neighbours get diffuse spill only, never a new window.
+                float local = lodNormalMat.a > 0.03 ? 1.0 : 0.16;
+                float detail = 0.36 + 0.64 * smoothstep(0.005, 0.15, max(L_out.r, max(L_out.g, L_out.b)));
+                float material = (lodMatClass == 3) ? 1.0 : mix(0.58, 1.0, lodSkyAo);
+                aggregate = family * (density * coverage * local * detail * material * nightFactor * apT);
+            }
+        }
+        // On non-emitting surfaces the summary already estimates diffuse
+        // spill. Use the stronger contribution instead of summing both.
+        // Window emission is independent of incident surface lighting.
+        vec3 incremental = lodNormalMat.a > 0.03 ? extraCache : max(extraCache - aggregate, vec3(0.0));
+        // Same-hit comparison in linear HDR before post-processing. One
+        // randomly shifted sample per 16x16 tile on capture frames.
+        uint offset = (uint(pixel.x) & 15u) | ((uint(pixel.y) & 15u) << 4u);
+        uint tileHash = ((uint(pixel.x) >> 4u) * 747796405u)
+                      ^ ((uint(pixel.y) >> 4u) * 2891336453u) ^ (pc.frameSeed * 277803737u);
+        if ((pc.flags & 8u) != 0u && offset == (tileHash >> 24u)) {
+            uint bin = lodDist < 900.0 ? 0u : lodDist < 1800.0 ? 1u :
+                       lodDist < 2600.0 ? 2u : lodDist < 4096.0 ? 3u : lodDist < 8192.0 ? 4u : 5u;
+            uint k = bin * 14u;
+            const vec3 Y = vec3(0.2126, 0.7152, 0.0722);
+            float before = max(0.0, dot(L_out.rgb + totalAdd + incremental, Y));
+            float added = dot(aggregate, Y);
+            float delta = dot(incremental, Y);
+            if (readCache) {
+                atomicAdd(audit.sums[k+6u], 1u);
+                float cacheY = dot(surfaceCache + incremental, Y);
+                if (cacheY > 0.00012207) atomicAdd(audit.sums[k+7u], 1u);
+                atomicAdd(audit.sums[k+8u], uint(round(cacheY * 16384.0)));
+                atomicAdd(audit.sums[k+9u], uint(round(delta * 16384.0)));
+                // Exact hit subcell/face, sampled independently of radiance.
+                if ((brickId & 15u) == 0u) {
+                    atomicAdd(audit.sums[k+10u], 1u);
+                    uint stamp = g_radCache[24000000u + (brickId >> 4u)*48u + subIdx*6u + faceIdx];
+                    if (stamp != 0u) {
+                        uint age = pc.frameSeed + 1u - stamp;
+                        atomicAdd(audit.sums[k+11u], 1u);
+                        atomicAdd(audit.sums[k+12u], min(age,65535u));
+                        if (age > 600u) atomicAdd(audit.sums[k+13u], 1u);
+                    }
+                }
+            }
+            atomicAdd(audit.sums[k], 1u);
+            if (tier != 0u) atomicAdd(audit.sums[k+1u], 1u);
+            if (added > 0.00012207) atomicAdd(audit.sums[k+2u], 1u);
+            atomicAdd(audit.sums[k+3u], uint(round(min(before, 4.0) * 4096.0)));
+            atomicAdd(audit.sums[k+4u], uint(round(added * 4096.0)));
+            if (before > 4.0) atomicAdd(audit.sums[k+5u], 1u);
+        }
+        totalAdd += aggregate + incremental;
+    } else {
+        totalAdd += extraCache;
+    }
     if (dot(totalAdd, vec3(1.0)) > 1.0e-5 || (wroteSpecHitDist && lodMatClass == 1))
     {
         vec3 baseRgb = (wroteSpecHitDist && lodMatClass == 1) ? (L_out.rgb * 0.40) : L_out.rgb;

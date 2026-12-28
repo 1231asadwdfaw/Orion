@@ -1,6 +1,8 @@
 #version 460
 // Copyright (c) 2026 yani-neko7 (Orion contributors)
 // SPDX-License-Identifier: Apache-2.0
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_GOOGLE_include_directive : require
 
@@ -15,7 +17,15 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform CameraProperties
 {
     #include "camera_ubo.glsl"
+    uvec4 lodFactorAddress;
+    #include "cloud_storm_ubo.glsl"
 } cam;
+#include "cloud_storm.glsl"
+#include "cloud_lod_audit.glsl"
+#define CLOUD_LOD_SCREEN 1
+layout(set=0,binding=9) uniform sampler2D sceneDepth;
+#define CLOUD_LOD_BINDING 8
+#include "cloud_lod_distance.glsl"
 
 layout(set = 0, binding = 1) uniform sampler2D cloudCurrent;
 layout(set = 0, binding = 2) uniform sampler2D cloudHistory;
@@ -271,6 +281,7 @@ vec4 clampToYCoCgVarianceBox(
     return vec4(yCoCgToRgb(histYcc), clamp(history.a, minABound, maxABound));
 }
 
+vec3 yjCross;
 vec4 sampleHistoryCatmullRom(vec2 uv, ivec2 size)
 {
     vec2 texSize = vec2(size);
@@ -321,6 +332,7 @@ vec4 sampleHistoryCatmullRom(vec2 uv, ivec2 size)
     vec4 nMin = min(min(t00, t10), min(t01, t11));
     vec4 nMax = max(max(t00, t10), max(t01, t11));
 #endif
+    yjCross=.25*(s01.rgb+s10.rgb+s12.rgb+s21.rgb);
     vec4 res = clamp(cubic, nMin, nMax);
     return vec4(max(res.rgb, vec3(0.0)), clamp(res.a, 0.0, 1.0));
 }
@@ -541,6 +553,11 @@ void main()
     }
     else if(any(greaterThanEqual(pixel, size))) return;
 
+    // After all shared-memory barriers. Use this receiver's ray, even
+    // when temporal subsampling borrows a different pixel's cloud.
+    float blocker = lodScreenBlocker(lodScreenPixel((vec2(pixel)+0.5)/vec2(size)));
+    bool lodReceiver = blocker < 1.0e29;
+    bool auditReceiver = lodReceiver && auditCloudLod(pixel);
     if(tracedThisFrame)
     {
         if(temporalMode == 2)
@@ -603,6 +620,11 @@ void main()
                 ivec2 sp = snapTracedMode1(pixel + off, size, cam.frameCount);
                 vec4 sc = texelFetch(cloudCurrent, sp, 0);
                 vec2 sd = texelFetch(cloudCurrentDepth, sp, 0).xy;
+                if (cloudBehindLod(sd, blocker)) {
+                    if (auditReceiver && sc.a < 0.9995) auditCloudAdd(16u,1u);
+                    sc = vec4(0,0,0,1);
+                    sd = vec2(CLOUD_DEPTH_EMPTY);
+                }
                 float sdReproj = (sd.y > 0.0 && sd.y < CLOUD_DEPTH_EMPTY) ? sd.y : sd.x;
                 float opacity = 1.0 - sc.a;
                 spatialAccum += sc;
@@ -654,6 +676,11 @@ void main()
                 int sIdx = (qLocalBase.y + oy) * 6 + (qLocalBase.x + ox);
                 vec4 sc = s_qCloud[sIdx];
                 vec2 sd = s_qDepth[sIdx];
+                if (cloudBehindLod(sd, blocker)) {
+                    if (auditReceiver && sc.a < 0.9995) auditCloudAdd(16u,1u);
+                    sc = vec4(0,0,0,1);
+                    sd = vec2(CLOUD_DEPTH_EMPTY);
+                }
                 float sdReproj = (sd.y > 0.0 && sd.y < CLOUD_DEPTH_EMPTY) ? sd.y : sd.x;
                 if(w > 0.0 && sd.x > 0.0 && sd.x < CLOUD_DEPTH_EMPTY)
                 {
@@ -669,6 +696,11 @@ void main()
         }
     }
 
+    if (cloudBehindLod(vec2(currentDistance,reprojectDistance), blocker)) {
+        if (auditReceiver && currentCloud.a < 0.9995) auditCloudAdd(16u,1u);
+        storeEmptyResolved(pixel);
+        return;
+    }
     if((currentDistance >= CLOUD_DEPTH_EMPTY && minNeighborDist >= CLOUD_DEPTH_EMPTY) ||
        (minA > 0.9995 && maxA > 0.9995 && maxYcc.x < 1.0e-5 && reprojectDistance >= CLOUD_DEPTH_EMPTY))
     {
@@ -716,6 +748,7 @@ void main()
         ivec2 hBase = ivec2(floor(hCoord));
         float expectedDistance = length(historyPoint - cam.prevViewInverse[3].xyz);
 
+        ivec2 validHistoryPixel = ivec2(0);
         float bestPrevDepth = CLOUD_DEPTH_EMPTY;
         float bestDiff = 1.0e30;
         for(int dy = 0; dy <= 1; ++dy)
@@ -723,6 +756,10 @@ void main()
         {
             ivec2 hp = clamp(hBase + ivec2(dx, dy), ivec2(0), size - 1);
             vec4 hd = texelFetch(cloudHistoryDepth, hp, 0);
+            if (lodReceiver && cloudBehindLod(hd.rg, expectedDistance + (blocker-reprojectDistance))) {
+                if (auditReceiver && hd.r < CLOUD_DEPTH_EMPTY) auditCloudAdd(17u,1u);
+                continue;
+            }
             float pd = (hd.g > 0.0 && hd.g < CLOUD_DEPTH_EMPTY) ? hd.g : hd.r;
             if(pd > 0.0 && pd < CLOUD_DEPTH_EMPTY)
             {
@@ -730,6 +767,7 @@ void main()
                 if(diff < bestDiff)
                 {
                     bestDiff = diff;
+                    validHistoryPixel = hp;
                     bestPrevDepth = pd;
                 }
             }
@@ -768,18 +806,32 @@ void main()
             float slack;
             float wSpat;
             vec4 rawHistory;
+// 2026-12-27 Far-Cloud Quality Opt #6b (0.00ms): keep Catmull-Rom sharpness on
+// distant cloud edges by tightening smoothInteriorCloud thresholds beyond 6 km
+// and reducing static/slow-motion cross-blur damping on distant clouds.
+#ifndef CLOUD_FAR_RESOLVE_SHARP_OPT
+#define CLOUD_FAR_RESOLVE_SHARP_OPT 1
+#endif
 #if CLOUD_RESOLVE_R10_OPT
             const float nightSunYRes = SOLAR_LATITUDE_COS * sin(fract(cam.historyParams.w) * 6.28318530718);
             const bool nightFastResolve = (nightSunYRes < -0.04) && !edgeBorrow && (motionT < 0.35);
+#if CLOUD_FAR_RESOLVE_SHARP_OPT
+            const bool isFarCloud = (reprojectDistance > 6000.0);
+            const float smoothAlphaThresh = isFarCloud ? 0.015 : 0.04;
+            const float smoothLumaThresh  = isFarCloud ? 0.025 : 0.06;
+#else
+            const float smoothAlphaThresh = 0.04;
+            const float smoothLumaThresh  = 0.06;
+#endif
             const bool smoothInteriorCloud =
                 nightFastResolve ||
                 (!edgeBorrow &&
                  motionT < 0.18 &&
-                 (maxA - minA) < 0.04 &&
-                 (maxYcc.x - minYcc.x) < 0.06);
+                 (maxA - minA) < smoothAlphaThresh &&
+                 (maxYcc.x - minYcc.x) < smoothLumaThresh);
             if(smoothInteriorCloud)
             {
-                vec4 linHist = textureLod(cloudHistory, historyUV, 0.0);
+                vec4 linHist = lodReceiver ? texelFetch(cloudHistory, validHistoryPixel, 0) : textureLod(cloudHistory, historyUV, 0.0);
                 rawHistory = vec4(max(linHist.rgb, vec3(0.0)), clamp(linHist.a, 0.0, 1.0));
                 gamma = nightFastResolve ? 1.65 : 1.55;
                 wHist = nightFastResolve ? (tracedThisFrame ? 0.90 : 0.94) : (tracedThisFrame ? 0.86 : 0.90);
@@ -789,7 +841,20 @@ void main()
             else
 #endif
             {
-                rawHistory = sampleHistoryCatmullRom(historyUV, size);
+                rawHistory = lodReceiver ? texelFetch(cloudHistory, validHistoryPixel, 0) : sampleHistoryCatmullRom(historyUV, size);
+                if(!lodReceiver && yjEnabled() && !edgeBorrow){
+                    vec3 delta=yjCross-rawHistory.rgb;
+                    float elevation=(hitPoint.y-cameraPosition.y)/max(1.,reprojectDistance);
+                    float body=cam.ueCloudA.x==4. ? .055*smoothstep(.04,.22,elevation) : 0.;
+#if CLOUD_FAR_RESOLVE_SHARP_OPT
+                    float farDamp=.022*smoothstep(10000.,22000.,reprojectDistance);
+                    float gain=max(body,farDamp)*smoothstep(.22,.65,motionT);
+#else
+                    float farDamp=.046*smoothstep(7000.,18000.,reprojectDistance);
+                    float gain=max(body,farDamp)*smoothstep(.08,.55,motionT);
+#endif
+                    rawHistory.rgb+=gain*(1.-smoothstep(.018,.075,abs(delta.g)))*delta;
+                }
 #if CLOUD_RESOLVE_CELL_SIGMA_OPT
                 vec3 meanYcc = preMeanYcc;
                 vec3 sigmaYcc = preSigmaYcc;
@@ -841,6 +906,27 @@ void main()
                 vec4 spatAvg = spatialAccum / spatialW;
                 currentCloud = mix(currentCloud, spatAvg, wSpat * 0.35);
             }
+#ifndef CLOUD_V10_RIM_STAB_OPT
+#define CLOUD_V10_RIM_STAB_OPT 1
+#endif
+#if CLOUD_V10_RIM_STAB_OPT
+            if(tracedThisFrame && !lodReceiver && currentCloud.a < 0.985)
+            {
+                float curPeak = max(currentCloud.r, max(currentCloud.g, currentCloud.b));
+                float sunDisk = smoothstep(10.0, 22.0, curPeak) * smoothstep(0.85, 0.99, currentCloud.a);
+                float rimBlend = smoothstep(1.2, 4.5, curPeak) * 0.22 * (1.0 - sunDisk);
+                if(rimBlend > 1.0e-4)
+                {
+#if CLOUD_RESOLVE_CELL_SIGMA_OPT
+                    vec4 meanCloud = vec4(yCoCgToRgb(preMeanYcc), clamp(preMeanA, 0.0, 1.0));
+#else
+                    float invCntRim = 1.0 / max(statsCount, 1.0);
+                    vec4 meanCloud = vec4(yCoCgToRgb(m1Ycc * invCntRim), clamp(sumA * invCntRim, 0.0, 1.0));
+#endif
+                    currentCloud = mix(currentCloud, meanCloud, rimBlend);
+                }
+            }
+#endif
 
 #if CLOUD_RESOLVE_CELL_SIGMA_OPT
             vec4 historyCloud = clampToYCoCgVarianceBoxPrecomputed(
@@ -854,6 +940,10 @@ void main()
                 minYcc, maxYcc, m1Ycc, m2Ycc,
                 minA, maxA, sumA, sumSqA, statsCount, gamma, slack, dummySigmaA);
 #endif
+            if(stormActive14()){
+                float diff=length(rawHistory.rgb-currentCloud.rgb)/max(.006,max(length(rawHistory.rgb),length(currentCloud.rgb)));
+                wHist*=1.-.88*smoothstep(.14,.65,diff);
+            }
             currentCloud = mix(currentCloud, historyCloud, wHist);
         }
     }

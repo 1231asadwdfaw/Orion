@@ -276,6 +276,11 @@ float fogScreenTapDepthWeight(
         tileMinDist, tileMaxDist, 1.0);
 }
 
+const float FOG_LOD_END = 4096.0;
+#ifdef FOG_LOD_TERRAIN
+#include "fog_lod_terrain.glsl"
+#endif
+
 // Shared Far/LOD Distance Attenuation Fog + Sparse Far-Field Clump Fog (团雾 on LOD).
 // Shared 1:1 between fog_screen_apply.comp and rr_guide_relax.comp so Color and DLSS-RR
 // guides always see identical far-field transmittance (zero silhouette mismatch).
@@ -302,8 +307,19 @@ void fogEvalFarLodMedium(
     float timeSec,
     out float outDistTau,
     out float outClumpTau,
-    out float outClumpDist)
+    out float outClumpDist
+#ifdef FOG_LOD_SUN
+    , out vec2 sunVisibility
+#endif
+)
 {
+#ifdef FOG_LOD_SUN
+    // x = smooth haze, y = clumps. Never change extinction or RR guides.
+    sunVisibility=vec2(1.0);
+    float hazeIntegral=0.0;
+    float blockedHaze=0.0;
+    float blockedClumps=0.0;
+#endif
     outDistTau = 0.0;
     outClumpTau = 0.0;
     outClumpDist = sceneDistance;
@@ -321,6 +337,9 @@ void fogEvalFarLodMedium(
     const float goldenW = smoothstep(-0.14, 0.02, sunElev) * (1.0 - smoothstep(0.10, 0.30, sunElev));
     const float dawnFactor = mix(1.0, clamp(dawnBoost, 1.0, 3.0), goldenW);
     const float rainFarMul = mix(1.0, 1.0 + max(rainBoost - 1.0, 0.0) * 0.55, rain);
+    // LOD surfaces already carry sky LUT aerial perspective. Keep a lighter
+    // lowland layer in clear air and restore the full medium in heavy rain.
+    const float lodFogScale = mix(0.24, 1.0, smoothstep(0.0, 1.0, rain));
 
     if(dB > farStart)
     {
@@ -350,7 +369,10 @@ void fogEvalFarLodMedium(
             heightIntegral = 0.5 * (expA + expB) * segLen;
         }
 
-        const float sigmaFar = (0.24 / max(farVisScale, 128.0)) *
+#ifdef FOG_LOD_SUN
+        hazeIntegral=heightIntegral;
+#endif
+        const float sigmaFar = (0.24 * lodFogScale / max(farVisScale, 128.0)) *
             clamp(effectiveDensity / 2.0, 0.20, 2.5) *
             rainFarMul * mix(1.0, dawnFactor, 0.50) *
             (1.0 + farCloudCov * cloudFogCoupling * 0.25);
@@ -358,17 +380,23 @@ void fogEvalFarLodMedium(
     }
 
     // 2) Sparse Far-Field Clump Fog (偶尔浮现在远景 LOD 山谷/山腰上的独立雾团):
-    // 5 deterministic stratified points (zero per-frame jitter, zero ghosting, zero local arrays).
-    if(shapeStrength > 0.01 && effectiveDensity > 0.001)
+    // Fixed intervals keep the foreground samples independent of background depth.
+    bool useClumps=shapeStrength>0.01 && effectiveDensity>0.001;
+#ifdef FOG_LOD_SUN
+    bool cloudShafts=s_lodCloudGap.x>0.0 && outDistTau>0.0;
+    if(useClumps || cloudShafts)
+#else
+    if(useClumps)
+#endif
     {
         const float dClumpStart = max(farStart * 0.85, 130.0);
-        const float dClumpEnd = min(sceneDistance, 2400.0);
+        const float dClumpEnd = min(sceneDistance, FOG_LOD_END);
         if(dClumpEnd > dClumpStart + 8.0)
         {
             const float span = dClumpEnd - dClumpStart;
             const vec2 driftXZ = windDir * (timeSec * 0.85 * max(windSpd, 0.25));
             const float timeBreath = timeSec * 0.006;
-            const float clumpScale = mix(0.0020, 0.0028, rain) *
+            const float clumpScale = lodFogScale * mix(0.0020, 0.0028, rain) *
                 clamp(effectiveDensity / 2.2, 0.30, 2.0) *
                 shapeStrength * rainFarMul * mix(1.0, dawnFactor, 0.45);
             const float macroLow = mix(0.57, 0.43, rain);
@@ -380,27 +408,80 @@ void fogEvalFarLodMedium(
             float distWeightSum = 0.0;
             float distAcc = 0.0;
 
-            for(int i = 0; i < 5; ++i)
+#ifdef FOG_LOD_TERRAIN
+            bool haveTerrain = fogLod.depth[65536] > 0.5;
+            vec2 gridOrigin = fract(cameraPos.xz/32.0) + vec2(79.484375);
+            vec2 outerOrigin = fract(cameraPos.xz/64.0) + vec2(79.4921875);
+#endif
+            // Fixed bins; full interval length for opacity, clipped last bin.
+            float split = max(dClumpStart,2048.0);
+            float nearStep = (split-dClumpStart)/32.0;
+#ifdef FOG_LOD_SUN
+            // Project once per ray. Adjacent short bins share one filtered
+            // lookup; long bins get one each. No additional march.
+            vec2 slope=(worldDir.xz-worldDir.y*s_lodSunSlope)/(float(LOD_CLOUD_SIZE)*LOD_CLOUD_PITCH);
+            vec2 plane=s_lodPlaneOrigin/(float(LOD_CLOUD_SIZE)*LOD_CLOUD_PITCH);
+            float cloudBlock=0.0;
+#endif
+            for(int i = 0; i < 48; ++i)
             {
-                const float u = (i == 0) ? 0.10 :
-                                (i == 1) ? 0.30 :
-                                (i == 2) ? 0.52 :
-                                (i == 3) ? 0.76 : 0.96;
-                const float wSeg = (i == 4) ? 0.16 : 0.21;
-                const float t = dClumpStart + span * u;
-                const vec3 p = cameraPos + worldDir * t;
-
-                // Keep clumps nestled in lowland/foothill valleys (y ~ 50..185); clean peaks.
-                const float hBand = smoothstep(24.0, 56.0, p.y) *
-                    exp(-max(p.y - 78.0, 0.0) / heightDecay);
-                if(hBand > 0.02)
+                if(i<32 && nearStep<=0.0) continue;
+                float offset = i<32 ? float(i)*nearStep : split-dClumpStart+float(i-32)*128.0;
+                float ds = min(i<32 ? nearStep : 128.0,span-offset);
+                if(ds <= 0.0) break;
+                float t = dClumpStart + offset + 0.5*ds;
+                vec3 p = cameraPos + worldDir*t;
+                float hBand = smoothstep(24.0,56.0,p.y)*exp(-max(p.y-78.0,0.0)/heightDecay);
+                float affinity = 0.0;
+                float bank = 0.0;
+#ifdef FOG_LOD_SUN
+                float shadow=0.0;
+#endif
+#ifdef FOG_LOD_TERRAIN
+                if(haveTerrain) {
+                    float blend = smoothstep(1856.0,2304.0,t);
+                    vec4 land = vec4(0);
+                    if(blend < 1.0) land = fogTerrainAt(gridOrigin + worldDir.xz*(t/32.0),0);
+                    if(blend > 0.0) land = mix(land,fogTerrainAt(outerOrigin + worldDir.xz*(t/64.0),1),blend);
+                    land.xyw /= max(land.z,0.001);
+                    float above = p.y-land.x;
+                    float layer = smoothstep(-12.0,2.0,above) *
+                        exp(-max(above-4.0,0.0)/mix(24.0,48.0,rain));
+                    float confidence = smoothstep(0.0,1.0,land.z);
+#ifdef FOG_LOD_SUN
+                    shadow=fogMountainShadow(land.w,above,confidence,blend);
+#endif
+                    affinity = confidence*clamp(land.y,0.0,1.0);
+                    // Flat water peaks at 0.48. Only sheltered terrain
+                    // gets a persistent, wind-modulated bank under the wisps.
+                    bank = confidence*smoothstep(0.50,1.40,land.y);
+                    hBand = mix(hBand,layer*land.y,confidence);
+                }
+#endif
+#ifdef FOG_LOD_SUN
+                if(cloudShafts && (i>=32 || (i&1)==0)) {
+                    float sampleT=i>=32 ? t : dClumpStart+offset+0.5*min(2.0*nearStep,span-offset);
+                    cloudBlock=lodCloudBlock(plane+slope*sampleT);
+                }
+                // Independent occluders multiply in transmission, never add.
+                shadow+=(1.0-shadow)*cloudBlock*
+                    smoothstep(0.0,96.0,max(cam.cloudParams0.x,96.0)-p.y);
+                if(shadow>0.0) {
+                    float covered=clamp(t+0.5*ds-farStart,0.0,ds);
+                    float h=max(p.y-clamp(max(bandBottom,62.0),56.0,118.0),0.0);
+                    blockedHaze+=shadow*covered*exp(-h/mix(64.0,140.0,rain));
+                }
+#endif
+                if(useClumps && hBand > 0.02)
                 {
                     const vec3 pMacro = vec3(
                         (p.x + driftXZ.x) * (1.0 / 420.0),
                         p.y * (1.0 / 110.0) + timeBreath,
                         (p.z + driftXZ.y) * (1.0 / 420.0));
                     const float macroN = fogValueNoise3D(pMacro);
-                    const float pocket = smoothstep(macroLow, macroHigh, macroN);
+                    // Even a sheltered valley needs noise; avoid a uniform layer.
+                    const float pocket = smoothstep(macroLow, macroHigh, macroN + 0.14*affinity);
+                    float structure = bank*mix(0.55,1.55,macroN)*mix(1.0,0.28,rain);
                     if(pocket > 0.002)
                     {
                         const vec3 pDetail = vec3(
@@ -410,17 +491,29 @@ void fogEvalFarLodMedium(
                         const float warp = (fogValueNoise3D(pDetail * 0.8 + vec3(5.7, 1.3, -4.2)) - 0.5) * curlAmt;
                         const float dN = fogFbm3D(pDetail + vec3(warp, warp * 0.25, -warp));
                         const float puff = smoothstep(0.34, 0.76, dN);
-                        const float localSigma = clumpScale * hBand * pocket * puff;
-                        const float dTau = localSigma * (span * wSeg);
-                        tauSum += dTau;
-                        distAcc += t * dTau;
-                        distWeightSum += dTau;
+                        structure += pocket*puff;
                     }
+                    float dTau = clumpScale*hBand*structure*ds;
+#ifdef FOG_LOD_SUN
+                    // Front-to-back extinction within the bank; a hidden
+                    // foreground layer must attenuate the lit layers behind.
+                    if(shadow>0.0 && dTau>0.0)
+                        blockedClumps+=shadow*exp(-tauSum)*(1.0-exp(-dTau));
+#endif
+                    tauSum += dTau;
+                    distAcc += t*dTau;
+                    distWeightSum += dTau;
                 }
             }
 
             const float endGate = smoothstep(dClumpStart, dClumpStart + 80.0, dClumpEnd);
             outClumpTau = clamp(tauSum * endGate, 0.0, 4.5);
+#ifdef FOG_LOD_SUN
+            if(blockedHaze>0.0)
+                sunVisibility.x=1.0-clamp(blockedHaze/max(hazeIntegral,0.001),0.0,1.0);
+            if(blockedClumps>0.0)
+                sunVisibility.y=1.0-clamp(blockedClumps/max(1.0-exp(-tauSum),1e-5),0.0,1.0);
+#endif
             if(distWeightSum > 1.0e-5)
             {
                 outClumpDist = distAcc / distWeightSum;

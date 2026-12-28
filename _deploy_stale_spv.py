@@ -324,10 +324,21 @@ def collect_targets():
         if spv not in [t[1] for t in targets]:
             targets.append((source, spv, extra))
 
+    add('lod_direct_audit.comp', 'lod_direct_audit.comp.spv', [])
+    add('lod_direct_audit.comp', 'lod_direct_capture.comp.spv', ['-DLOD_DIRECT_CAPTURE=1'])
+    add('lod_neural_train.comp', 'lod_neural_refill.comp.spv', ['-DLOD_NN_REFILL=1'])
+    add('lod_neural_train.comp', 'lod_neural_validate.comp.spv', ['-DLOD_NN_VALIDATE=1'])
+    add('lod_neural_train.comp', 'lod_neural_validate_ema.comp.spv', ['-DLOD_NN_VALIDATE=1', '-DLOD_NN_EMA=1'])
     add('lava_flow.comp', 'lava_flow.comp.spv', [])
+    add('lod_neural_adam.comp', 'lod_neural_finalize.comp.spv', ['-DLOD_NN_FINALIZE=1'])
+    add('oidn_motion_25d.comp', 'oidn_motion_25d.comp.spv', [])
     # Bootstrap the first build. Subsequent builds are found by glob above.
     if not os.path.exists(os.path.join(ROOT, 'end_native.comp.spv')):
         add('end_native.comp', 'end_native.comp.spv', [])
+    if not os.path.exists(os.path.join(ROOT, 'cloud_shadow_cache.comp.spv')):
+        add('cloud_shadow_cache.comp', 'cloud_shadow_cache.comp.spv', [])
+    if not os.path.exists(os.path.join(ROOT, 'cloud_v10_ms_net.comp.spv')):
+        add('cloud_v10_ms_net.comp', 'cloud_v10_ms_net.comp.spv', [])
 
     # 2) SER 变体：同一份源码 + -DRT_ENABLE_SER。
     add('rt_test.rgen', 'rt_test_ser.rgen.spv', ['-DRT_ENABLE_SER'])
@@ -433,6 +444,7 @@ def collect_targets():
     add('rt_vis_dummy.rchit', 'rt_vis_dummy.rchit.spv', [])
     add('rt_vis_only.rmiss', 'rt_vis_only.rmiss.spv', [])
     add('rt_secondary_gi.rchit', 'rt_secondary_gi.rchit.spv', [])
+    add('rt_secondary_gi.rchit', 'rt_k1_glass_translucent.rchit.spv', ['-DORION_K1_GLASS_LANDING_CHIT=1'])
     add('rt_test.rahit', 'rt_secondary.rahit.spv', ['-DORION_SECONDARY_RAHIT=1'])
     add('rt_test_translucent.rahit', 'rt_secondary_translucent.rahit.spv', ['-DORION_SECONDARY_RAHIT=1'])
 

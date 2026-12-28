@@ -5,9 +5,21 @@
 // 函数体保持逐字不变；共享声明见 OrionInternal.h。
 
 #include "OrionInternal.h"
+VkDeviceAddress cloudLodAuditFrame(VkCommandBuffer);
 #include "LavaFlow.h"
 #include "TrackingHooks.h"
 #include "EndBelt.h"
+#include "CloudStorm.h"
+
+// Both JNI calls execute consecutively on the render thread. Consume once,
+// so a clear-weather frame cannot inherit a stale flash.
+static thread_local cloud_storm::Event pendingCloudStorm;
+extern "C" JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_setCloudStorm(
+    JNIEnv*, jclass, jint kind, jint seed, jfloat age, jfloat x, jfloat y, jfloat z,
+    jfloat fx, jfloat fz) {
+  pendingCloudStorm={kind,seed,age,x,y,z,fx,fz};
+}
+
 #include <filesystem>
 
 // 2026-11-14：卡死探针 —— 当前帧录制阶段（0=帧外 2=几何重建前 3=几何重建后）。
@@ -140,7 +152,7 @@ Java_com_example_vulkan_NativeVulkan_updateCameraWithWeather(
     jfloat cameraFar, jfloat cameraFov, jfloat overworldTimePhase, jfloat lunarOrbitPhase,
     jfloat precipitation, jfloat thunderLevel, jfloat liquidRain, jfloat snowfall,
     jfloat weatherWind, jfloat presetCoverage, jfloat presetWeight,
-    jfloat fogMultiplier, jfloat dust, jfloat dimensionCode, jfloat playerX,
+    jfloat mistWeight, jfloat overcast, jfloat dimensionCode, jfloat playerX,
     jfloat playerY, jfloat playerZ, jfloat playerVelocityX,
     jfloat playerVelocityY, jfloat playerVelocityZ, jfloat playerInWater,
     jfloat waterSurfaceY, jfloat cameraInWater) {
@@ -792,7 +804,8 @@ Java_com_example_vulkan_NativeVulkan_updateCameraWithWeather(
   ubo->waterBiomeTintValid = g_waterBiomeTintValid.load() ? 1.0f : 0.0f;
 
   ubo->weatherParams[0] = std::clamp(static_cast<float>(precipitation), 0.0f, 1.0f);
-  std::fill_n(ubo->highCloudParams, 16, 0.0f);
+  populateCirrusParams(ubo->highCloudParams);
+  populateCloudCityLights(ubo->cityLights, ubo->frameCount);
   ubo->surfacePrecipitation[0] = std::clamp(liquidRain, 0.0f, 1.0f);
   ubo->surfacePrecipitation[1] = std::clamp(snowfall, 0.0f, 1.0f);
   ubo->surfacePrecipitation[2] = ubo->surfacePrecipitation[3] = 0.0f;
@@ -852,6 +865,13 @@ Java_com_example_vulkan_NativeVulkan_updateCameraWithWeather(
   }
   populateSkyParams(ubo->skyParams);
   populateSkyModelParams(ubo->skyModelParams);
+  populateUeCloudParams(ubo->ueCloudA, ubo->ueCloudB);
+  // Negative thickness tags the Yunjing layout. Override only this frame,
+  // so every pass (including composite) agrees and legacy settings survive.
+  if (ubo->skyModelParams[0] > 0.5f && ubo->ueCloudB[3] <= -300.0f &&
+      ubo->ueCloudB[3] >= -12000.0f) {
+    ubo->cloudParams[1] = -ubo->ueCloudB[3];
+  }
   populateAtmoParams(ubo->atmoParams0, ubo->atmoParams1, ubo->atmoParams2);
   applyTimeOfDayAtmoProfile(ubo->atmoParams0, ubo->atmoParams1,
                             static_cast<float>(overworldTimePhase),
@@ -887,10 +907,25 @@ Java_com_example_vulkan_NativeVulkan_updateCameraWithWeather(
   if (dimensionCode == 1.0f) {
     ubo->windParams[1] = std::clamp(weatherWind, 0.0f, 2.5f);
     if (presetWeight > 0.0f) {
-      ubo->skyModelParams[1] = dust;
+      // The retired dust preset argument now carries dry overcast. Keep the
+      // dust channel zero. skyParams1.z was constant 1 and is hashed by Sky.cpp.
+      if (overcast > 0.0f) {
+        const float amount = std::clamp(overcast, 0.0f, 1.0f);
+        const float sunY = solarLatitudeCos() * std::sin(overworldTimePhase * 6.28318530718f);
+        const float x = std::clamp((sunY + 0.06f) / 0.06f, 0.0f, 1.0f);
+        const float daylight = amount * x * x * (3.0f - 2.0f * x);
+        ubo->skyParams[6] = 1.0f - amount;
+        // The disk multiplier is shared by the moon. Release it after sunset.
+        ubo->skyParams[0] *= 1.0f - daylight;
+        ubo->skyParams[4] *= 1.0f - 0.86f * daylight;
+        // Keep the legacy LUT enable lane >= 1. The sky hash includes this lane.
+        const float mist = std::clamp(mistWeight, 0.0f, amount);
+        ubo->skyParams[5] = 1.0f + mist;
+        ubo->atmoParams1[1] *= 1.0f + 0.12f * mist * x * x * (3.0f - 2.0f * x);
+      }
       ubo->cloudParams[2] = std::clamp(
           ubo->cloudParams[2] * (1.0f - presetWeight) + presetCoverage, 0.0f, 1.0f);
-      ubo->cloudParams[29] *= fogMultiplier;
+
     }
   }
 
@@ -958,9 +993,21 @@ Java_com_example_vulkan_NativeVulkan_updateCameraWithWeather(
 #endif
 
   populateCloudSkyHueParams(ubo->cloudSkyHueParams);
+  cloud_storm::pack(ubo->storm,pendingCloudStorm,ubo->cloudParams[0],ubo->cloudParams[1],
+                    ubo->cloudSkyHueParams[1],ubo->weatherParams[0],ubo->weatherParams[1],ubo->weatherParams[2]);
+  if(ubo->storm[0][3]>0.f){
+    static thread_local int loggedSeed=-1;
+    if(loggedSeed!=pendingCloudStorm.seed){
+      loggedSeed=pendingCloudStorm.seed;
+      RTLog("[CLOUD V14] thunder kind="+std::to_string(pendingCloudStorm.kind)+
+            " seed="+std::to_string(loggedSeed)+" level="+std::to_string(ubo->weatherParams[1]));
+    }
+  }
+  pendingCloudStorm={};
   populateCloudPhysicsParams(ubo->cloudPhysicsParams);
   populateCloudDensityRandParams(ubo->cloudDensityRandParams);
-  populateUeCloudParams(ubo->ueCloudA, ubo->ueCloudB);
+  // Only xy are used by cloud noise. zw carry conservative world Y limits.
+  orionWorldHeight(ubo->cloudDensityRandParams[2], ubo->cloudDensityRandParams[3]);
 
   {
     const uint64_t sharcAddresses[4] = {
@@ -1999,9 +2046,9 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     VkDescriptorImageInfo normalInfo{};
     VkDescriptorImageInfo specularInfo{};
     VkDescriptorImageInfo atlasInfo{};
-    VkDescriptorImageInfo entityInfos[ENTITY_RT_TEXTURE_SLOT_COUNT]{};
-    VkDescriptorImageInfo entityNormalInfos[ENTITY_RT_TEXTURE_SLOT_COUNT]{};
-    VkDescriptorImageInfo entitySpecularInfos[ENTITY_RT_TEXTURE_SLOT_COUNT]{};
+    static thread_local VkDescriptorImageInfo entityInfos[ENTITY_RT_TEXTURE_SLOT_COUNT]{};
+    static thread_local VkDescriptorImageInfo entityNormalInfos[ENTITY_RT_TEXTURE_SLOT_COUNT]{};
+    static thread_local VkDescriptorImageInfo entitySpecularInfos[ENTITY_RT_TEXTURE_SLOT_COUNT]{};
     VkDescriptorImageInfo particleInfos[PARTICLE_RT_TEXTURE_SLOT_COUNT]{};
     VkDescriptorImageInfo rainStreakInfo{};
     VkDescriptorImageInfo starMapInfo{};
@@ -2716,6 +2763,10 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       g_cameraUboHost.historyValid = 0u;
       g_cameraUboHost.sparseParams[3] = 0.0f;
     }
+    const VkDeviceAddress audit = cloudLodAuditFrame(cmd);
+    std::memcpy(g_cameraUboHost.lodFactorAddress + 2, &audit, sizeof(audit));
+    const VkDeviceAddress factorAddress = lodFactorAddressForFrame();
+    std::memcpy(g_cameraUboHost.lodFactorAddress, &factorAddress, sizeof(factorAddress));
     vkCmdUpdateBuffer(cmd, g_cameraUboBuffer, 0u, sizeof(CameraUBO),
                       &g_cameraUboHost);
 
@@ -2881,16 +2932,24 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
   // 降噪器非 RR 档，或 RR/SR 函数缺失 ⇒ 未降噪直出（不再 return）。
   // 2026-12-05 Q1-C：NRD 档是独立的「全屏降噪直出」路径，不算 rawNoDenoise。
-  const bool nrdFullscreenActive = denoiserMode == DENOISER_MODE_NRD;
-  const bool rawNoDenoise = !useSR && !useRR && !nrdFullscreenActive;
+  // 2026-12-28：OIDN v3 档走独立的 vk_oidn 时域降噪+超分路径（跨卡可用）。
+  const bool useOidn3 = (denoiserMode == DENOISER_MODE_OIDN3);
+  const bool nrdFullscreenActive = (denoiserMode == DENOISER_MODE_NRD);
+  const bool rawNoDenoise = !useSR && !useRR && !nrdFullscreenActive && !useOidn3;
+
+  if (!useOidn3) {
+    releaseOidn3RuntimeResources();
+  }
 
   {
     static int lastDenoiserKey = -1;
-    const int denoiserKey = denoiserMode * 100 + (useSR ? 2 : (useRR ? 1 : 0));
+    const int denoiserKey = denoiserMode * 100 +
+                            (useOidn3 ? 3 : (useSR ? 2 : (useRR ? 1 : 0)));
     if (denoiserKey != lastDenoiserKey) {
       lastDenoiserKey = denoiserKey;
       RTLog(std::string("[DENOISER] mode=") + std::to_string(denoiserMode) +
             " useRR=" + (useRR ? "1" : "0") + " useSR=" + (useSR ? "1" : "0") +
+            " useOidn3=" + (useOidn3 ? "1" : "0") +
             " rawNoDenoise=" + (rawNoDenoise ? "1" : "0") +
             " rrReady=" + (g_dlssRRReady ? "1" : "0") +
             " rrGetOptimal=" + (g_slDLSSDGetOptimalSettings ? "1" : "0") +
@@ -3253,7 +3312,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     }
   }
 
-  if (!rawNoDenoise && !nrdFullscreenActive &&
+  if (!rawNoDenoise && !nrdFullscreenActive && !useOidn3 &&
       ((!useSR && (rrOptimalResult != sl::Result::eOk ||
                    rrOptimal.optimalRenderWidth == 0 ||
                    rrOptimal.optimalRenderHeight == 0)) ||
@@ -3291,12 +3350,15 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   // 时仍然生效（下方的 customUpscalePct 分支会覆盖这里），用来压未降噪档的
   // 性能开销。RR/SR 档逐位不变。
   // Q1-C：NRD 档当前也走 1:1 原生（Q3-A），NRD 之后直接 blit 到显示分辨率。
-  if (rawNoDenoise || nrdFullscreenActive) {
+  if (useOidn3) {
+    computeOidn3RenderSize(outputWidth, outputHeight, rrMode, customUpscalePct,
+                           renderWidth, renderHeight);
+  } else if (rawNoDenoise || nrdFullscreenActive) {
     renderWidth = outputWidth;
     renderHeight = outputHeight;
   }
 
-  if (customUpscalePct >= 33 && customUpscalePct <= 100) {
+  if (!useOidn3 && customUpscalePct >= 33 && customUpscalePct <= 100) {
     const uint32_t minW =
         useSR ? cachedSROptimal.renderWidthMin : rrOptimal.renderWidthMin;
     const uint32_t maxW =
@@ -3524,7 +3586,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 #define ORION_RR_FREE_ON_RESIZE 1
 #endif
 #if ORION_RR_FREE_ON_RESIZE
-  if (!rawNoDenoise && !nrdFullscreenActive && g_slInitialized) {
+  if (!rawNoDenoise && !nrdFullscreenActive && !useOidn3 && g_slInitialized) {
     static uint64_t s_upscaleCfgEpoch = 0u;
     static bool s_upscaleCfgValid = false;
     static bool s_upscaleCfgSR = false;
@@ -3593,7 +3655,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   {
     static uint64_t sizingMirrorKey = UINT64_MAX;
     const uint64_t sizingMirrorKeyNow =
-        (static_cast<uint64_t>(useSR ? 1 : 0) << 48) |
+        (static_cast<uint64_t>(useOidn3 ? 2 : (useSR ? 1 : 0)) << 48) |
         (static_cast<uint64_t>(customUpscalePct & 0xFF) << 40) |
         (static_cast<uint64_t>(g_rrMode.load() & 0xF) << 36) |
         (static_cast<uint64_t>(g_srMode.load() & 0xF) << 32) |
@@ -3603,7 +3665,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       sizingMirrorKey = sizingMirrorKeyNow;
       std::stringstream sizingMirror;
       sizingMirror << "[SIZING]"
-                   << " path=" << (useSR ? "SR" : "RR")
+                   << " path=" << (useOidn3 ? "OIDN3" : (useSR ? "SR" : "RR"))
                    << " rrMode=" << g_rrMode.load()
                    << " srMode=" << g_srMode.load()
                    << " customPct=" << customUpscalePct
@@ -3627,7 +3689,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
             " render=%ux%u"
             " output=%ux%u\n",
 
-            useSR ? "SR" : "RR", renderWidth, renderHeight,
+            useOidn3 ? "OIDN3" : (useSR ? "SR" : "RR"), renderWidth, renderHeight,
 
             outputWidth, outputHeight);
 
@@ -3888,7 +3950,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     return;
   }
 
-  VkImageMemoryBarrier rrGuideBarriers[8]{};
+  VkImageMemoryBarrier rrGuideBarriers[12]{};
 
   uint32_t rrGuideBarrierCount = 0;
 
@@ -3940,6 +4002,9 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
   if (k2DirectIndirectSplitEnabled()) {
     prepareRRGuideForRayGen(g_k2DirectImage, g_k2DirectLayout);
+    if (g_k2LocalDirectImage != VK_NULL_HANDLE) {
+      prepareRRGuideForRayGen(g_k2LocalDirectImage, g_k2LocalDirectLayout);
+    }
     prepareRRGuideForRayGen(g_k2GiTraceImage, g_k2GiTraceLayout);
   }
   if (rrGuideBarrierCount > 0) {
@@ -4139,7 +4204,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
   {
     ScopedVkDebugLabel cloudPrepassLabel(cmd, "Clouds-Prepass-RT");
-    recordCloudPrepassForRt(cmd);
+    prepareCloudPrepassForRt(cmd);
   }
 
   writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_RTPIPE);
@@ -4157,10 +4222,31 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   // 旗标关闭时内部首行短路，不录任何命令，行为与改前逐位一致。
   // 2026-12-16 Batch 6: 全室内/地下 0 天空且 0 玻璃水像素时自动跳过 LOD 光栅化。
   // ===================================================================
+  ensureLodFogBuffer();
+  // Invalidate before any LOD early-out. Don't reuse another world's shadows.
+  if (g_lodFogShadowBuffer) {
+    VkBufferMemoryBarrier bar{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    bar.buffer = g_lodFogShadowBuffer;
+    bar.size = VK_WHOLE_SIZE;
+    bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0,0,nullptr,1,&bar,0,nullptr);
+    vkCmdFillBuffer(cmd, g_lodFogShadowBuffer, 0, 16, 0);
+    // Terrain availability is independent of sunlight.
+    vkCmdFillBuffer(cmd, g_lodFogShadowBuffer, (12u + 256u*256u)*4u, 4, 0);
+    bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0,0,nullptr,1,&bar,0,nullptr);
+  }
   if (!g_sceneSkipLodThisFrame) {
     recordDhLodRasterPass(cmd);
     recordOrionLodPass(cmd);
   }
+  syncCloudLodDepth(orionCloudDepthView());
 
   recordSharcZeroFillIfNeeded(cmd);
   if (!k2DirectIndirectSplitEnabled()) {
@@ -4186,10 +4272,10 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   rtCheckpoint(cmd, "frame:sky-atmo");
   {
     ScopedVkDebugLabel skyLabel(cmd, "Sky-Atmosphere");
-    recordSkyAtmosphere(cmd);
+    recordSkyAtmosphere(cmd, true);
   }
 
-  recordVolumeRestir(cmd, renderWidth, renderHeight);
+  prepareVolumeRestirOverlapped(cmd, renderWidth, renderHeight);
   rtSpikeSky = rtMark();
 
   writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_SKY);
@@ -4216,6 +4302,10 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     if (!traceK1K2(cmd, renderWidth, renderHeight)) {
       resetDeferredVliAndLightGridCompute();
     }
+    flushDeferredCloudPrepassForRt(cmd);
+    flushDeferredAerialLutBarrier(cmd);
+    finishDeferredVolumeRestirIfNeeded(cmd);
+    recordFarVoxelRtDeferredTrace(cmd, true);
   }
   rtCheckpoint(cmd, "frame:trace-done");
   rtProbeRecordMidFrameCopy(cmd);
@@ -4584,7 +4674,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   // Ensure previous frame's compute/transfer reads from g_dlssOutputImage
   // complete before DLSS writes into it (WAR hazard protection).
   if (dlssOutputAlreadyGeneral && !rawNoDenoise && !nrdFullscreenActive &&
-      g_dlssOutputImage != VK_NULL_HANDLE) {
+      !useOidn3 && g_dlssOutputImage != VK_NULL_HANDLE) {
     VkImageMemoryBarrier dlssOutWarBarrier{};
     dlssOutWarBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     dlssOutWarBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -4617,7 +4707,68 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   // Halton），画面会有亚像素抖动 + 1-spp 噪点，这正是「未降噪」应有的样子；
   // 是否要给未降噪档单独关抖动，见 NRD降噪器接入顾问咨询_2026-12-05.md。
   // =====================================================
-  if (rawNoDenoise || nrdFullscreenActive) {
+  bool runRawBlit = (rawNoDenoise || nrdFullscreenActive);
+  bool denoiserOutputFresh = false;
+  bool denoiserDispatched = false;
+
+  if (useOidn3) {
+    float oidnJitterX = 0.0f;
+    float oidnJitterY = 0.0f;
+    if (g_cameraUboMapped) {
+      const CameraUBO *cameraUbo =
+          static_cast<const CameraUBO *>(g_cameraUboMapped);
+      oidnJitterX = cameraUbo->cloudLightParams[0];
+      oidnJitterY = cameraUbo->cloudLightParams[1];
+    } else {
+      GetDLSSFrameJitter(
+          static_cast<uint32_t>(std::max(g_lastCameraFrame, 0)), oidnJitterX,
+          oidnJitterY);
+    }
+
+    static uint32_t lastOidnOutW = 0u;
+    static uint32_t lastOidnOutH = 0u;
+    static uint32_t lastOidnRenW = 0u;
+    static uint32_t lastOidnRenH = 0u;
+    static int lastOidnMv = -1;
+    static int lastOidnLod = -1;
+    const int curOidnMv = (g_motionVectorsEnabled.load() != 0u) ? 1 : 0;
+    const int curOidnLod = orionBuiltinLodActive() ? 1 : 0;
+    const bool oidnSparseReset =
+        g_sparseRateHistoryReset.exchange(false, std::memory_order_relaxed);
+    const bool oidnReset =
+        (lastOidnOutW != outputWidth) || (lastOidnOutH != outputHeight) ||
+        (lastOidnRenW != renderWidth) || (lastOidnRenH != renderHeight) ||
+        (lastOidnMv != curOidnMv) ||
+        (lastOidnLod != -1 && lastOidnLod != curOidnLod) || oidnSparseReset;
+    lastOidnOutW = outputWidth;
+    lastOidnOutH = outputHeight;
+    lastOidnRenW = renderWidth;
+    lastOidnRenH = renderHeight;
+    lastOidnMv = curOidnMv;
+    lastOidnLod = curOidnLod;
+
+    const bool oidnOk = recordOidn3Denoiser(
+        cmd, renderWidth, renderHeight, outputWidth, outputHeight, oidnJitterX,
+        oidnJitterY, oidnReset);
+    if (oidnOk) {
+      if (g_rayTracingPipeline != VK_NULL_HANDLE) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                          g_rayTracingPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                                g_rayTracingPipelineLayout, 0, 1,
+                                &g_rayTracingDescriptorSet, 0, nullptr);
+      }
+      g_slOutputFreshThisFrame.store(false, std::memory_order_relaxed);
+      g_hasPrevCameraMatrices = false;
+      denoiserOutputFresh = true;
+      denoiserDispatched = true;
+      rtCheckpoint(cmd, "frame:post-oidn3");
+    } else {
+      runRawBlit = true;
+    }
+  }
+
+  if (runRawBlit) {
     ScopedVkDebugLabel rawLabel(cmd, "RAW-NO-DENOISE");
 
     VkImageMemoryBarrier rawBefore[2]{};
@@ -4720,8 +4871,10 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       }
     }
 
+    denoiserOutputFresh = true;
+    denoiserDispatched = true;
     rtCheckpoint(cmd, "frame:post-raw");
-  } else if (g_dlssRRReady || g_dlssReady) {
+  } else if (!useOidn3 && (g_dlssRRReady || g_dlssReady)) {
     if (!g_currentSLFrameValid || g_currentSLFrameToken == nullptr) {
       logFrameSkip(
           "slFrameInvalid",
@@ -5683,11 +5836,15 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       g_hasPrevCameraMatrices = false;
     }
 
+    denoiserOutputFresh = (dlssResult == sl::Result::eOk);
+    denoiserDispatched = true;
     rtCheckpoint(cmd, "frame:post-rr");
+  }
 
-    // 2026-11-16：远带云在 RR 之后按显示分辨率合成。
+  if (denoiserDispatched) {
+    // 2026-11-16：远带云在降噪器（DLSS-RR / OIDN v3 / Raw）之后按显示分辨率合成。
     recordCloudFarBandComposite(cmd);
-    if(dlssResult==sl::Result::eOk) recordEndNativeSky(cmd);
+    if (denoiserOutputFresh) recordEndNativeSky(cmd);
 
     rtCheckpoint(cmd, "frame:cloud-farband");
 
@@ -6299,6 +6456,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
     // 2026-12-13 R2-2: 当仅有 LensFlare 开启而无需多采样 CameraFx 时，
     // 太阳光晕直接融合进 Display-Post（与 Bloom 融合共存，省去 2 趟全屏 RGBA16F Pass）。
+    bool fusedFlareActive = false;
     if (PostDisplayUbo *uboFlare = acquirePostDisplayUboForWrite()) {
       float flareSunUvX = -10.0f;
       float flareSunUvY = -10.0f;
@@ -6358,6 +6516,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       uboFlare->wbColumn0[3] = flareSunUvX;
       uboFlare->wbColumn1[3] = flareSunUvY;
       uboFlare->wbColumn2[3] = flareBaseFade;
+      fusedFlareActive = flareBaseFade > 1.0e-4f;
     }
 
     const float postSharpenStrength =
@@ -6451,12 +6610,16 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
         push.sharpness =
             fusedRcas ? std::clamp(postSharpenStrength, 0.0f, 1.0f) : 0.0f;
         push.flags = colorCapture ? 1 : 0;
+        if (fusedFlareActive) {
+          recordFlareProbe(cmd, push);
+          push.flags |= 8;
+        }
         vkCmdPushConstants(cmd, g_displayPostPipelineLayout,
                            VK_SHADER_STAGE_COMPUTE_BIT, 0u,
                            static_cast<uint32_t>(sizeof(push)), &push);
       }
 
-      // rr_display_post.comp：16×16 线程组（锐化与非锐化路径同组大小）。
+      // rr_display_post.comp：16×16 线程组（2026-12-26 §149C 恢复 16×16 RCAS 瓦片并保留 s_postFlags）。
       vkCmdDispatch(cmd, (g_dlssOutputWidth + 15u) / 16u,
                     (g_dlssOutputHeight + 15u) / 16u, 1u);
       if (colorCapture)

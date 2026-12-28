@@ -1,0 +1,103 @@
+#version 460
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
+#extension GL_GOOGLE_include_directive : require
+
+// ============================================================================
+// 2026-12-28 OIDN v3 (vk_oidn Filter::eViewportTemporal) 输入适配器
+//
+// 将 Orion 现有 G-buffer 转换为 OIDN 3.0 时域降噪/超分要求的线性深度与 2.5D 运动矢量：
+//   · oidnLinearDepthOut (R32F)   : 相机平面线性深度（>0；天空为 0.0）
+//   · oidnMotion3dOut    (RGBA32F):
+//       xy = (上一帧像素位置 - 本帧像素位置)，输入像素单位、y 向下、不含抖动
+//            （由 Orion UV 空间 MV 乘渲染分辨率得到）
+//       z  = 上一帧线性深度 - 本帧线性深度（相机静止或平移均解析精确）
+//       w  = 0.0
+// ============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0, r32f) uniform readonly image2D depthImage;
+layout(binding = 1, rg16f) uniform readonly image2D motionImage;
+layout(binding = 2, r32f) uniform writeonly image2D oidnLinearDepthOut;
+layout(binding = 3, rgba32f) uniform writeonly image2D oidnMotion3dOut;
+layout(binding = 4) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(push_constant) uniform OidnMotionPush
+{
+    mat4 prevViewMatrix; // 上一帧 viewMatrix（JOML 列主序）
+    vec2 frameJitter;    // 本帧像素抖动 (dlssJitterX, dlssJitterY)
+    uint hasPrevCamera;  // 1 = prevViewMatrix 有效；0 = 首帧或 reset
+    uint mvEnabled;      // 1 = 启用运动矢量
+} pc;
+
+void main()
+{
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 extent = imageSize(oidnLinearDepthOut);
+    if (any(greaterThanEqual(pixel, extent)))
+    {
+        return;
+    }
+
+    const float rawDepth = imageLoad(depthImage, pixel).r;
+    vec2 mvUv = (pc.mvEnabled != 0u) ? imageLoad(motionImage, pixel).rg : vec2(0.0);
+    if (any(isnan(mvUv)) || any(isinf(mvUv)))
+    {
+        mvUv = vec2(0.0);
+    }
+
+    const vec2 fExtent = vec2(extent);
+    const vec2 mvPx = mvUv * fExtent;
+
+    // Reverse-Z NDC: 0.0 表示天空/无穷远。OIDN v3 约定天空线性深度写 0 或 +inf。
+    if (rawDepth <= 1.0e-7 || isnan(rawDepth) || isinf(rawDepth))
+    {
+        imageStore(oidnLinearDepthOut, pixel, vec4(0.0));
+        imageStore(oidnMotion3dOut, pixel, vec4(mvPx, 0.0, 0.0));
+        return;
+    }
+
+    // 与 rgen_main_body.glsl 主射线完全一致的像素中心 + 抖动 → NDC 映射（y 向下 → NDC y 向上）。
+    const vec2 inUV = (vec2(pixel) + vec2(0.5) + pc.frameJitter) / fExtent;
+    const vec2 ndc = vec2(inUV.x * 2.0 - 1.0, 1.0 - inUV.y * 2.0);
+
+    const vec4 viewH = cam.projInverse * vec4(ndc, rawDepth, 1.0);
+    if (abs(viewH.w) <= 1.0e-12 || any(isnan(viewH)) || any(isinf(viewH)))
+    {
+        imageStore(oidnLinearDepthOut, pixel, vec4(0.0));
+        imageStore(oidnMotion3dOut, pixel, vec4(mvPx, 0.0, 0.0));
+        return;
+    }
+
+    const vec3 curViewPos = viewH.xyz / viewH.w;
+    // 右手系相机朝 -Z，距相机平面距离为 -curViewPos.z；取符号自适应避免负深。
+    const float viewZSign = (curViewPos.z < 0.0) ? -1.0 : 1.0;
+    const float curLinZ = curViewPos.z * viewZSign;
+
+    if (isnan(curLinZ) || isinf(curLinZ) || curLinZ <= 0.0)
+    {
+        imageStore(oidnLinearDepthOut, pixel, vec4(0.0));
+        imageStore(oidnMotion3dOut, pixel, vec4(mvPx, 0.0, 0.0));
+        return;
+    }
+
+    float dz = 0.0;
+    if (pc.hasPrevCamera != 0u)
+    {
+        const vec3 worldPos = (cam.viewInverse * vec4(curViewPos, 1.0)).xyz;
+        const vec3 prevViewPos = (pc.prevViewMatrix * vec4(worldPos, 1.0)).xyz;
+        const float prevLinZ = prevViewPos.z * viewZSign;
+        dz = prevLinZ - curLinZ;
+        if (isnan(dz) || isinf(dz))
+        {
+            dz = 0.0;
+        }
+    }
+
+    imageStore(oidnLinearDepthOut, pixel, vec4(curLinZ, 0.0, 0.0, 0.0));
+    imageStore(oidnMotion3dOut, pixel, vec4(mvPx, dz, 0.0));
+}

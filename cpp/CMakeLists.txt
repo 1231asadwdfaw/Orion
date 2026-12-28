@@ -14,6 +14,8 @@ include_directories(
         ${Vulkan_INCLUDE_DIRS}
         ${CMAKE_CURRENT_SOURCE_DIR}/deps/streamline/include
         ${CMAKE_CURRENT_SOURCE_DIR}/deps/NRD/Include
+        # 2026-12-28：vk_oidn v0.3.1（Apache 2.0，Intel OIDN 3.0 实时光追时域降噪/超分 Vulkan 静态库）。
+        ${CMAKE_CURRENT_SOURCE_DIR}/deps/vk_oidn/vk_oidn-0.3.1-windows-x64/include
         # 2026-10-29：BC7 编码器（bc7enc_rdo，MIT / public domain，
         # 见 external/bc7enc/LICENSE-bc7enc.txt）。只用于运行时把 PBR 图集压成
         # VK_FORMAT_BC7_UNORM_BLOCK，与 RTX Remix 的"消费 BC7"口径一致。
@@ -40,6 +42,13 @@ if(NOT EXISTS "${NRD_SHADERMAKE_BLOB_LIB}")
     message(FATAL_ERROR "ShaderMakeBlob.lib not found at ${NRD_SHADERMAKE_BLOB_LIB}. It is produced by the NRD build.")
 endif()
 
+# 2026-12-28：vk_oidn v0.3.1 预编译静态库（含内置 SPIR-V 与 OIDN 3.0 权重，MSVC /MD Release）。
+set(VK_OIDN_LIB
+    "${CMAKE_CURRENT_SOURCE_DIR}/deps/vk_oidn/vk_oidn-0.3.1-windows-x64/lib/vk_oidn.lib")
+if(NOT EXISTS "${VK_OIDN_LIB}")
+    message(FATAL_ERROR "vk_oidn.lib not found at ${VK_OIDN_LIB}. Extract vk_oidn-0.3.1-windows-x64.zip into cpp/deps/vk_oidn/.")
+endif()
+
 # 源文件
 # 2026-11-01 规范化拆分：原单文件 VulkanCore.cpp（约 7.1 万行）拆为 backend/ 下
 # 按领域划分的编译单元；共享声明在 backend/OrionInternal.h，全局变量定义集中在
@@ -64,6 +73,7 @@ set(SOURCES
         backend/NativeLod.cpp
         backend/FarVoxelRt.cpp
         backend/Nrd.cpp
+        backend/Oidn3.cpp
         backend/Particles.cpp
         backend/Perf.cpp
         backend/PipelineCache.cpp
@@ -160,6 +170,7 @@ target_link_libraries(rtx_backend PRIVATE
         ${Vulkan_LIBRARIES}
         "${NRD_LIB}"
         "${NRD_SHADERMAKE_BLOB_LIB}"
+        "${VK_OIDN_LIB}"
         # 2026-10-09：psapi 只为 GetProcessMemoryInfo()（[RT MEM] 诊断行的 rssMB）。
         # 排查"玩久了占满内存"时必须能把**进程工作集**和各结构占用放在同一行里看，
         # 否则无法区分"是这些结构在涨"还是"涨在别处（Java 堆 / 驱动）"。
@@ -230,6 +241,7 @@ target_link_libraries(orion_precache PRIVATE
         ${Vulkan_LIBRARIES}
         "${NRD_LIB}"
         "${NRD_SHADERMAKE_BLOB_LIB}"
+        "${VK_OIDN_LIB}"
         psapi
 )
 

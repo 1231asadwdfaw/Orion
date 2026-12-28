@@ -40,7 +40,7 @@ layout(push_constant) uniform FogFroxelPush
 // Calibrated so near-field stays crystal clear except inside 3D clumps, rain mist, or sunbeams.
 const float FOG_CLUMP_EXTINCTION_UNIT   = 0.0040;
 const float FOG_RAIN_MIST_UNIT          = 0.0048;
-const float FOG_SHAFT_CARRIER_UNIT      = 0.00088;
+const float FOG_AEROSOL_UNIT           = 0.00024;
 const float FOG_SHAFT_SCALE_HEIGHT      = 56.0;
 const float FOG_SIGMA_CLAMP             = 0.25;
 
@@ -61,6 +61,13 @@ shared vec2  sLaneBestSkyUv[4][4][4];
 shared uint  sTileHasSky[4][4];
 shared float sTileSolidCount[4][4];
 shared vec2  sTileSolidCentroid[4][4];
+// 2026-12-25 (§143): 工作组共享帧常量（复用既有 barrier，0 额外同步），省 64x 三角函数与标量计算。
+shared float s_densDawnFactor;
+shared vec2  s_densWDir;
+shared float s_densWSpd;
+shared vec3  s_densWindDrift;
+shared float s_densWTile;
+shared vec2  s_densCloudDrift;
 
 // 2026-12-13 R11-1: 地形半球高度采样从 9-tap 精简为 5-tap（中心+4 对角 ±12m，4m 高度图本身平滑），
 // 并在基础雾密度极低且无神光时跳过 fbmMacro 计算。回退：置 FOG_DENSITY_R11_OPT 0。
@@ -264,6 +271,31 @@ void main()
     }
     barrier();
 
+    const int wgZBase = int(gl_WorkGroupID.z * 4u);
+    const int wgZLast = min(wgZBase + 3, segmentCount - 1);
+    const float wgD0First = fogSliceBoundaryDistance(min(wgZBase, segmentCount), layers, maxDistance);
+    const float wgD0Last = fogSliceBoundaryDistance(max(wgZLast, 0), layers, maxDistance);
+
+    if(gl_LocalInvocationIndex == 0u)
+    {
+        const float timeSec0 = max(uintBitsToFloat(cam.padding), 0.0);
+        const vec2 wDir0 = windDirXZ();
+        const float rawWindSpd0 = windStrength();
+        const float wSpd0 = max(rawWindSpd0, 0.25);
+        s_densWDir = wDir0;
+        s_densWSpd = wSpd0;
+        s_densWindDrift = vec3(wDir0.x * timeSec0 * 1.10 * wSpd0, timeSec0 * 0.04, wDir0.y * timeSec0 * 1.10 * wSpd0);
+        s_densWTile = 40000.0 * mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
+        const float driftMul0 = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
+        s_densCloudDrift = wDir0 * (12.0 * driftMul0 * rawWindSpd0 * timeSec0);
+        const float sunElev0 = sunDirection().y;
+        const float goldenW0 = skySunGoldenHourWeight(sunElev0);
+        const float twilightB0 = smoothstep(-0.06, 0.04, sunElev0) * (1.0 - smoothstep(0.18, 0.40, sunElev0));
+        const float dawnBoost0 = clamp(cam.fogMoodParams.y, 1.0, 3.0);
+        s_densDawnFactor = mix(1.0, dawnBoost0,
+            clamp(max(goldenW0, twilightB0 * mix(0.85, 1.0, 1.0 - twilightEveningWeight())), 0.0, 1.0));
+    }
+
     {
         const uint lx = gl_LocalInvocationID.x;
         const uint ly = gl_LocalInvocationID.y;
@@ -273,7 +305,11 @@ void main()
         float bestScore = -1.0e20;
         vec2 bestSkyUv = centerUv;
 
-        if(((sTileMaxDist[lx][ly] - sTileMinDist[lx][ly]) > 1.0) && sTileSolidCount[lx][ly] > 0.5 &&
+        // 2026-12-25 (§143): Z-WG 区间跳过 —— sTileFarUv 仅在 d0 >= tileMinDist && d0 < tileMaxDist 时读取，
+        // 落在 [tileMinDist, tileMaxDist) 之外的 ~90% Z 工作组直接跳过二次 256 采样（100% 逐位无损）。
+        if(wgZBase < segmentCount &&
+           wgD0Last >= sTileMinDist[lx][ly] && wgD0First < sTileMaxDist[lx][ly] &&
+           ((sTileMaxDist[lx][ly] - sTileMinDist[lx][ly]) > 1.0) && sTileSolidCount[lx][ly] > 0.5 &&
            coord.x < size.x && coord.y < size.y && depthSize.x > 1 && depthSize.y > 1)
         {
             const bool hasSky = sTileHasSky[lx][ly] != 0u;
@@ -318,7 +354,9 @@ void main()
     {
         const uint lx = gl_LocalInvocationID.x;
         const uint ly = gl_LocalInvocationID.y;
-        if(((sTileMaxDist[lx][ly] - sTileMinDist[lx][ly]) > 1.0) && sTileSolidCount[lx][ly] > 0.5)
+        if(wgZBase < segmentCount &&
+           wgD0Last >= sTileMinDist[lx][ly] && wgD0First < sTileMaxDist[lx][ly] &&
+           ((sTileMaxDist[lx][ly] - sTileMinDist[lx][ly]) > 1.0) && sTileSolidCount[lx][ly] > 0.5)
         {
             float bestScore = -1.0e20;
             vec2 bestSkyUv = sTileFarUv[lx][ly];
@@ -435,9 +473,9 @@ void main()
             smoothGroundY, rawGroundY, groundValidWeight, hemiSkyOpenness);
     }
 
-    const vec2 wDir = windDirXZ();
-    const float wSpd = max(windStrength(), 0.25);
-    const vec3 windDrift = vec3(wDir.x * timeSec * 1.10 * wSpd, timeSec * 0.04, wDir.y * timeSec * 1.10 * wSpd);
+    const vec2 wDir = s_densWDir;
+    const float wSpd = s_densWSpd;
+    const vec3 windDrift = s_densWindDrift;
     // 2026-12-14 Perf Round 2: 100% lossless lazy 3D noise gating (0 = rollback)
 #ifndef FOG_DENSITY_LOSSLESS_OPT
 #define FOG_DENSITY_LOSSLESS_OPT 1
@@ -468,12 +506,7 @@ void main()
 
     if(isOverworld)
     {
-        const vec3 sunDir = sunDirection();
-        const float sunElev = sunDir.y;
-        const float goldenWeight = skySunGoldenHourWeight(sunElev);
-        const float twilightBand = smoothstep(-0.06, 0.04, sunElev) * (1.0 - smoothstep(0.18, 0.40, sunElev));
-        const float dawnFactor = mix(1.0, dawnBoostSetting,
-            clamp(max(goldenWeight, twilightBand * mix(0.85, 1.0, 1.0 - twilightEveningWeight())), 0.0, 1.0));
+        const float dawnFactor = s_densDawnFactor;
 
         // Ground-anchored height band: fixes -64/-64 settings dragging effectiveTop underground.
         const float bandTop = max(cam.cloudParams7.z, cam.cloudParams7.w);
@@ -509,9 +542,7 @@ void main()
         float cloudHumid = 1.0;
         if(cloudFogCoupling > 0.001)
         {
-            const float wTile = 40000.0 * mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
-            const float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
-            const vec2 cUv = (fogPos.xz - cam.cloudParams3.xy - wDir * (12.0 * driftMul * windStrength() * timeSec)) / wTile + 0.5;
+            const vec2 cUv = (fogPos.xz - cam.cloudParams3.xy - s_densCloudDrift) / s_densWTile + 0.5;
             localCloudCov = clamp(textureLod(cloudAtlas, cUv, 0.0).r, 0.0, 1.0);
             cloudHumid = 1.0 + cloudFogCoupling * 0.42 * localCloudCov * (1.0 + 0.25 * rain);
         }
@@ -605,34 +636,21 @@ void main()
 #endif
         }
 
-        // 3) Volumetric Light Carrier Medium (体积光回归介质: 极薄光束载体，不雾化近场)
-        if(godRayOn)
+        // Thin boundary-layer aerosol. The intensity slider controls light
+        // only; extinction follows the same terrain and fog density as haze.
+        if(godRayOn && effectiveDensity > 0.001)
         {
-            const float godRayIntensity = clamp(cam.godRayParams0.w, 0.0, 4.0);
-            const float shaftGroundY = mix(bandTop, smoothGroundY, groundValidWeight);
-            const float aboveShaftGround = max(fogPos.y - shaftGroundY, 0.0);
-            const float shaftHeightProfile = exp(-aboveShaftGround / FOG_SHAFT_SCALE_HEIGHT);
-            const float rainShaftFade = 1.0 - rain * 0.72;
-            const float shaftDistEnv = smoothstep(3.0, 14.0, dist) *
-                (1.0 - smoothstep(maxDistance * 0.78, maxDistance * 0.99, dist));
-#if FOG_DENSITY_LOSSLESS_OPT
-            const float shaftBase = godRayIntensity * shaftHeightProfile * rainShaftFade * shaftDistEnv;
-            if(shaftBase > 1.0e-6)
+            float groundY = mix(bandTop, smoothGroundY, groundAnchor * groundValidWeight);
+            float above = max(fogPos.y - groundY, 0.0);
+            float envelope = smoothstep(startDistance, startDistance + 6.0, dist) * farHandoff;
+            if(envelope > 0.0)
             {
-                const float fbmShaft = fogFbm3D((fogPos + windDrift * 0.65) * (1.0 / 96.0));
-                const float macroFlow = mix(0.88, 1.12, fbmShaft);
-                carrierSigmaT = shaftBase * FOG_SHAFT_CARRIER_UNIT *
-                    clamp(effectiveDensity, 0.35, 2.2) *
-                    mix(1.0, min(dawnFactor, 2.2), 0.75) *
-                    macroFlow;
+                float flow = fogFbm3D((fogPos + windDrift * 0.65) / 96.0);
+                carrierSigmaT = FOG_AEROSOL_UNIT * min(effectiveDensity,2.2) *
+                    exp(-above / FOG_SHAFT_SCALE_HEIGHT) * envelope *
+                    mix(0.65,1.35,flow) * mix(1.0,min(dawnFactor,1.45),0.65) *
+                    (1.0 - 0.72*rain);
             }
-#else
-            const float macroFlow = mix(0.88, 1.12, fbmMacro);
-            carrierSigmaT = godRayIntensity * FOG_SHAFT_CARRIER_UNIT *
-                clamp(effectiveDensity, 0.35, 2.2) *
-                mix(1.0, min(dawnFactor, 2.2), 0.75) *
-                shaftHeightProfile * rainShaftFade * shaftDistEnv * macroFlow;
-#endif
         }
 
         skyOpenness = hemiSkyOpenness;
