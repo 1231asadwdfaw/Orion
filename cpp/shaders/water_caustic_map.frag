@@ -1,4 +1,6 @@
 #version 460
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 layout(location = 0) in vec2 vSrc;
 layout(location = 0) out vec4 outColor;
 

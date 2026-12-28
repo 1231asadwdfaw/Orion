@@ -587,7 +587,7 @@ struct CameraUBO {
     //   y = Hillaire 分支的辐亮度标定倍率（1 = 出厂；两模型量纲不完全一致）
     //   z/w = 保留，写 0
     // 消费方：cpp/shaders/sky_atmosphere.comp（模型选择）
-    //         + cpp/shaders/sky_hillaire_common.glsl（标定倍率）。
+    //         + cpp/shaders/sky_hillaire_lut.glsl（标定倍率）。
     float skyModelParams[4];
 
     // ── 2026-11-02 屏幕空间降级链（SSR + SSPT）──（追加在末尾）

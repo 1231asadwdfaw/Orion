@@ -28,7 +28,7 @@ import java.util.List;
  *
  * <p><b>确定性。</b>回放不用墙钟，用"渲染帧计数 × 固定步长"（默认取路径文件里的
  * {@code fixedStepHz}，通常 60）：同一台机器上跑两次，第 N 帧的相机位姿逐位相同。
- * 这正是参考实现（rtx-remix-minecraft 的 {@code FixedStepClock}）的做法：墙钟会让
+ * 固定步长时钟的作用正在于此：墙钟会让
  * 一次掉帧把整段路径推后，截图与帧号就对不上了。</p>
  *
  * <p><b>开关（Java 系统属性，不是 {@code ORION_*} 环境变量）。</b>

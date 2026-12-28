@@ -1,4 +1,6 @@
 #version 460
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // 2026-10-23：延迟材质路径（RT_DEFERRED_MATERIAL）已整段删除。材质只在命中着色器
 // 里求值（resolveHitMaterial），ray generation 不再承担材质体；原先"两种模式"的
 // 条件编译与兜底 #define 一并不存在了。

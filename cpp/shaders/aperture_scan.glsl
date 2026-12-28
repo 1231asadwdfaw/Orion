@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Match binding 22/23 in rt_test.rgen (8192 linear-probed slots, 16^3 words).
 // One invocation per cell, first 128 groups only. No extra dispatch or readback.
 layout(std430,binding=22,set=0) readonly buffer ApertureTable { uvec4 slots[]; } apertureTable;

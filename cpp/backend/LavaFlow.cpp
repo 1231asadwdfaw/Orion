@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #include "OrionInternal.h"
 #include "LavaFlow.h"
 #include "TrackingHooks.h"

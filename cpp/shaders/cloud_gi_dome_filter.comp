@@ -1,4 +1,6 @@
 #version 460
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 
 // 360-degree Octahedral Cloud Sky-Dome Spherical Low-Pass Prefilter (384x384 mip0 -> 48x48 mip3).
 // Produces a low-variance irradiance-smoothed dome for diffuse GI (rt_test_nocloud.rmiss / SHaRC),

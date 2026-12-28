@@ -12,7 +12,7 @@
 		"sources": "https://github.com/yani-neko7/Orion",
 		"issues": "https://github.com/yani-neko7/Orion/issues"
 	},
-	"license": "MIT",
+	"license": "Apache-2.0",
 	"icon": "assets/orion/icon.png",
 	"environment": "*",
 	"entrypoints": {

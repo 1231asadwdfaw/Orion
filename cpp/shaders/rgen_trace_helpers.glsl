@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 
 // Temporary decode used only while rgen's existing transport calls are moved
 // one by one in subsequent blocks.  No hit shader writes a legacy ID.

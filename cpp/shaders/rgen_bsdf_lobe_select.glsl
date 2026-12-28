@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef RGEN_BSDF_LOBE_SELECT_GLSL
 #define RGEN_BSDF_LOBE_SELECT_GLSL
 

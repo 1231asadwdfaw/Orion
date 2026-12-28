@@ -72,7 +72,7 @@ std::atomic<bool> g_cloudSrHistoryNeedsClear{true};
 } // namespace
 
 // -------------------------------------------------------------------------
-// Tyndall cloud-noise resources
+// Orion cloud-noise resources
 // -------------------------------------------------------------------------
 // The reference cloud implementations sample a persistent shape/detail field
 // and a decorrelating curl field.  Generate both once, upload once, and never
@@ -557,7 +557,7 @@ void createCloudNoiseResources() {
                        "cloud curl view create failed",
                        "cloud curl sampler create failed");
   updateCloudNoiseRayDescriptors();
-  RTLog("[CLOUD] Tyndall 128^3 shape/detail + 64^3 curl fields uploaded "
+  RTLog("[CLOUD] Orion 128^3 shape/detail + 64^3 curl fields uploaded "
         "(mip-mapped, shape=" +
         std::to_string(shapeMipLevels) +
         " curl=" + std::to_string(curlMipLevels) + " levels)");

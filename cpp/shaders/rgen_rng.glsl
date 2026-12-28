@@ -10,18 +10,11 @@ float rand(inout uint state) {
 }
 
 // =====================================================
-// 2026-10-26 稀疏渲染白噪声。
+// Orion 稀疏渲染白噪声兜底。
 //
-// 逐字移植 RTX Remix（_ref/dxvk-remix）：
-//   src/dxvk/shaders/rtx/utility/noise.slangh       uintHash / whiteNoise
-//   src/dxvk/shaders/rtx/utility/packing.slangh     unorm23ToFloat
-//   src/dxvk/shaders/rtx/pass/sparse_rendering/per_pixel_rate.slangh
-//
-// ⚠ 2026-10-27 更正：Remix 的 per-pixel rate **默认是蓝噪声**
-// （Options::perPixelRateNoiseSource 默认 BlueNoise128x128x64x8），
-// 白噪声只是可选项 PerPixelRateNoiseSource::WhiteNoise
-// （whiteNoise(pixelCoordinate, frameIdx, 0u)）。原注释写反了。
-// 下面这条 uintHash 保留：蓝噪声表缺失时的兜底与 A/B 用。
+// uintHash / unorm23ToFloat 源自 NVIDIA RTX Remix（MIT，见
+// licenses/RTX-Remix-MIT.txt）。当前默认主路径使用 128^3 蓝噪声纹理，
+// 这里保留白噪声作为蓝噪声表缺失时的兜底与 A/B 对照分支。
 // =====================================================
 uint uintHash(uint x)
 {

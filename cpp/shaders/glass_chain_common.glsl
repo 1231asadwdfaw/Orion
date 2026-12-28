@@ -9,38 +9,26 @@
 // 本文件把"链的状态"收进一个入口函数，并统一"一个事件该乘多少"，
 // 让 rgen（发起点）与两个 rahit（事件点）不可能再各自漂移。
 //
-// 与 dxvk-remix 的对应关系（对照 src/dxvk/shaders/rtx/）：
-//   · 每像素状态只在开始处初始化一次 —— geometry_resolver.slangh:3223-3240
-//     （geometryResolver 里 createEmpty 后只由 vertex 函数推进）；
-//   · 一个事件该乘多少 —— translucent_surface_material_interaction.slangh:648-683
-//     （thin-walled：方向不变 + attenuated geometric series），
-//     数学在 utility/brdf.slangh:499-539；
-//   · 上限 —— cb.psrRayMaxInteractions（geometry_resolver.slangh:3203）。
+// Orion 透射链架构约定：
+//   · 每像素链状态只在主射线开始处初始化一次，此后由透射事件推进；
+//   · 单次薄壁透射事件按衰减几何级数折算成透射率；
+//   · 交互次数上限与透射率阈值集中由 glassChainShouldAbort() 判定。
 //
-// ⚠ 与本仓库架构的已知差异（这里必须说明，不能假装一致）：
-//   Remix 用 RAY_FLAG_FORCE_OPAQUE + raygen 循环，终止条件在 raygen 里判。
-//   本引擎不能那样做：树叶/粒子/雨的 alpha cutout 只在 any-hit 里执行，
-//   FORCE_OPAQUE 会让它们变成实心卡片。因此本引擎的终止（层数上限 / 透射率阈值）
-//   只能留在 any-hit 里，但**判定逻辑集中在 glassChainShouldAbort() 一处**。
+// 终止条件放在 any-hit 而非 rgen 循环：树叶/粒子/雨的 alpha cutout 只在
+// any-hit 中执行，RAY_FLAG_FORCE_OPAQUE 会把它们变成实心卡片。
 // =====================================================
 #ifndef GLASS_CHAIN_COMMON_GLSL
 #define GLASS_CHAIN_COMMON_GLSL
 
 // =====================================================
-// 2026-10-26：MC translucent 层的 **alpha blend** 口径（对齐 RTX Remix）。
+// Orion MC translucent 层 alpha-blend 口径。
 //
-// Remix 的映射链（都在 _ref/rtx-remix-minecraft）：
-//   RenderLayerUtils.java:210  TRANSLUCENT_TRANSPARENCY → SurfaceMode.TRANSLUCENT
-//   RemixEntitySubmitter.java:1541  → BlockTextureManager.ATLAS_TRANSLUCENT_BLEND
-//   ⇒ 走 dxvk-remix 的 AlphaBlendSurface（并发 alpha 混合层），**不是**折射材质。
-//
-// 合成式（dxvk-remix/concept/surface/alpha_blend_surface.slangh:128-158 原文注释）：
+// 多层并发 alpha 混合的合成式为：
 //   C' = C1·a1 + C2·(1−a1)·a2 + … + CB·(1−a1)(1−a2)(1−a3)
-// 其中 C_surface 的辐射由 stochasticAlphaBlendUseNeighborSearch 从**邻居不透明像素**
-// 取得（rtx_composite.h:108-122）。我们这条链拿不到屏幕空间邻居辐射，于是用
-// "背景辐射自己"当 C_surface 的代理（同一个近似），每一层的乘数退化为
+// 背景辐射代理与 C_surface 采用同一近似时，每一层的乘数退化为
 //       透射率 = (1 − a) + a · tint
-// 即 vanilla 的 out = src·a + dst·(1−a) 在"src ≈ dst"近似下的乘数形式。
+// 即原版 out = src·a + dst·(1−a) 在 src ≈ dst 近似下的乘数形式。
+// 状态竞争合成参考 NVIDIA RTX Remix（MIT，见 licenses/RTX-Remix-MIT.txt）。
 //
 // 旧口径（薄壁折射 + dye^0.5 + profile 标量 + 多格染料 DDA）在
 // VPT_GLASS_ALPHA_BLEND=0 时完整保留。
@@ -295,56 +283,23 @@ bool glassChainAcceptEntry(inout HitPayload payload, float hitT)
 }
 
 // =====================================================
-// 2026-10-26（第四轮，用户要求"严格搬 RTX Remix"）
-// AlphaBlendSurface 的**逐字移植**
+// Orion AlphaBlend 层状态合成契约。
 //
-// 原文：_ref/dxvk-remix/src/dxvk/shaders/rtx/concept/surface/alpha_blend_surface.slangh
+// 单像素槽位状态：color.rgb / normal / backgroundTransparency / hitT /
+// geometryHash / hasEmissive / randomThreshold。状态竞争 update 规则源自
+// NVIDIA RTX Remix AlphaBlendSurface（MIT，见 licenses/RTX-Remix-MIT.txt）。
 //
-//   struct AlphaBlendSurface {                                   // :29-37
-//     vec4 color;  vec3 normal;  float backgroundTransparency;
-//     float randomThreshold;  uint16_t geometryHash;  float hitT;  bool hasEmissive;
-//   };
+// 三条核心性质：
+//   1) 每像素只保留一个竞争槽位：多层按概率阈值竞争替换，而不是把每层
+//      都累加（旧累加口径层数一多必然饱和成纯色 tint）。
+//   2) 状态放在每像素 GBuffer（load -> update -> store），不进 ray payload。
+//   3) randomThreshold 在每条主射线开始处赋一次。
 //
-//   [mutating] void update(vec4 newColor, vec3 newNormal, float newHitT,
-//                          uint16_t newHash, bool newHasEmissive)  // :128-158
-//   {
-//     if (!isOpaque())                                           // color.a == 1  (:100-103)
-//     {
-//       if (randomThreshold >= 1.0 - backgroundTransparency)      // :144
-//       { color = newColor; hitT = newHitT; normal = newNormal;
-//         geometryHash = newHash; hasEmissive = newHasEmissive; }
-//       else
-//       { setOpaque(); }                                          // color.a = 1  (:105-108)
-//     }
-//     backgroundTransparency *= saturate(1.0f - float(newColor.a));  // :157
-//   }
-//
-// 三个必须照搬的性质：
-//   1) 每像素**只有一个槽位**：多层按概率竞争，最终只输出一层
-//      （原文 :130-141 注释给了无偏性证明）。这就是"斜面不会叠成纯色"的原因 ——
-//      旧实现把每层都累加（SUM tint_i*a_i*PI(1-a_j)），层数一多必然饱和成 tint。
-//   2) 状态存在**每像素 GBuffer**里、不在 ray payload 里：
-//      geometry_resolver.slangh:2196-2199 就是 load -> update -> store。
-//      我们同一做法 ⇒ 不需要扩 ray payload。
-//   3) randomThreshold 在**每条主射线开始处**赋一次（:3238）。
-//
-// 通道分配：三张 rgba16f = 12 个浮点，与原文 pack() 的 16 字节（:41-57）一一对应。
-//   73 gbuffer : color.rgba                       <- data.x（原文 4xunorm8，这里 fp16 更准）
+// 通道分配：三张 rgba16f = 12 个浮点：
+//   73 gbuffer : color.rgba
 //   74 meta    : (backgroundTransparency, hitT, normalOct.x, normalOct.y)
-//                                                 <- data.y（bgT+hitT 两个 f16）+ data.z（snorm2x16）
 //   75 aux     : (randomThreshold, geometryHash, hasEmissive, 0)
-//                                                 <- data.w（threshold f16 + hash 15bit + emissive 1bit）
 // =====================================================
-
-// 原文 resolve.slangh:471-524 的三个阈值，默认值取自
-//   rtx_options.h:715（1.0f/255.0f）、rtx_options.h（254.0f/255.0f）、
-//   rtx_composite.h:107（0.95f）。
-#ifndef GLASS_ALPHA_BLEND_TRANSPARENCY_THRESHOLD
-#define GLASS_ALPHA_BLEND_TRANSPARENCY_THRESHOLD (1.0 / 255.0)
-#endif
-#ifndef GLASS_ALPHA_BLEND_OPAQUENESS_THRESHOLD
-#define GLASS_ALPHA_BLEND_OPAQUENESS_THRESHOLD (254.0 / 255.0)
-#endif
 
 // =====================================================
 // 2026-11-21：清玻璃边框 Alpha-Cutout（顾问方案 A，用户已确认）

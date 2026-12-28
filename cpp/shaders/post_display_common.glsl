@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // post_display_common.glsl —— 显示变换库（2026-11-29 重写）
 //
 // 唯一消费者：rr_display_post.comp。SDR（gamma 编码）与 HDR10（PQ / Rec.2020）

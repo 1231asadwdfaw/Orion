@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Primary glass hits have no LabPBR B flag. Their output state can use
 // bits 24..26 for the geometric face while payload.normal carries shading.
 // Zero preserves the original normal for slopes and untextured surfaces.

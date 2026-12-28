@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // Neural Volumetric Fog Multi-Scattering & 6-Stage ToD Spectral Weights v4 (16->32x2->8 FP16 QAT, 3,728 B)
 // FP16 Hold-out R2: msSun2=0.5821 msSun3p=0.8930 msSky=0.9962 msGround=0.9843 sunTint=(0.9949,0.9859,0.9948) ambWarmCool=0.9836

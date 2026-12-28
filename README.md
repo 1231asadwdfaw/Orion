@@ -953,7 +953,7 @@ rawNoDenoise       = !useSR && !useRR && !nrdFullscreenActive
 - **模板残留与仓库迁移未收口**：
   - `src/main/resources/fabric.mod.json` 的 `contact`（homepage/sources/issues）仍指向旧仓库 `https://github.com/yani-neko7/Orion`，而非现仓库 `https://github.com/1231asadwdfaw/Orion`。
   - `maven_group = com.example`，根包名为 `com.example.*`，主入口类名为模板默认的 `com.example.ExampleMod`。
-  - `LICENSE` 为 MIT 许可证，但 copyright 行仍写 `yani-neko7`（若仓库已换手或联合维护，版权归属需核对）。
+  - `LICENSE` 为 Apache-2.0 许可证，版权署名为 `yani-neko7 (Orion contributors)`。
   - `CHANGELOG.md` 自称版本跟随 `fabric.mod.json`，但实际内容只更新到 `0.43`（当前版本 `alpha-0.69`）。
 - **本机绝对路径硬编码**：除 `gradle.properties` 的 `D:/RTX` 外，`_deploy_stale_spv.py` 硬编码 `C:\VulkanSDK\1.4.309.0\Bin\...`；`THIRD_PARTY_NOTICES.md` 引用的 `tools/aces2/` 与 `tools/snow_atlas/` 不在 Git 仓库中。
 - **缺少开源协作治理文件**：没有 `CONTRIBUTING.md`、`SECURITY.md`、`CODE_OF_CONDUCT.md`、`CODEOWNERS`、issue/PR 模板、`.editorconfig`、`.clang-format`（原生与 GLSL 代码风格不一）。`.gitattributes` 只有 `gradlew`/`*.bat` 的行尾规则，缺少通用的 `* text=auto eol=lf` 或源码文本规范，导致 Windows 下 `git add`/`git diff` 大量刷 `LF will be replaced by CRLF` 警告。
@@ -972,7 +972,7 @@ rawNoDenoise       = !useSR && !useRR && !nrdFullscreenActive
 Orion/
 ├─ README.md                          # 本文档（中英双语、含目录/技术索引/文件索引）
 ├─ CHANGELOG.md                       # 更新日志（目前停在 0.43，落后于 alpha-0.69）
-├─ LICENSE                            # MIT 许可证文本
+├─ LICENSE                            # Apache-2.0 许可证文本
 ├─ THIRD_PARTY_NOTICES.md             # 第三方组件声明
 ├─ SOURCE_GAPS.md                     # 第三方资产来源/授权缺口主动披露清单
 ├─ licenses/                          # 第三方许可证全文（NVIDIA RTX SDK、LGPL、GPL 等）
@@ -1009,7 +1009,7 @@ Orion/
 
 ### 22.2 许可证、商标与免责声明
 
-- 项目本体许可证见根目录 `LICENSE`（MIT 许可证文本，当前 copyright 署名 `yani-neko7`，见 §21.5 版权归属提醒）。
+- 项目本体许可证见根目录 `LICENSE`（Apache-2.0 许可证，版权署名 `yani-neko7 (Orion contributors)`）。
 - 第三方许可证与许可文本见 `THIRD_PARTY_NOTICES.md` 与 `licenses/` 目录（包括 NVIDIA RTX 相关 SDK、DLSS/Streamline 组件以及 LGPL/GPL 许可组件的条款说明）。
 - 第三方资产来源尚未完全闭环的部分已主动记录在 `SOURCE_GAPS.md`（UDS 体素数据、云天气贴图、末地大气贴图、星图与图标等）。二次分发前请阅读 `SOURCE_GAPS.md` 并自行确认相关资产授权与 NVIDIA SDK 再分发条款。
 - NVIDIA、DLSS、RTX、Reflex、Streamline 为 NVIDIA Corporation 的商标；Minecraft 为 Mojang Synergies AB 的商标。本项目为第三方非官方模组，与 Mojang、Microsoft 或 NVIDIA 无官方隶属关系。
@@ -1543,7 +1543,7 @@ Relevant environment toggles in `Settings.cpp`: `ORION_GI_NEAR_RATE` (default 2)
 | `sunDiffuseStrength` | `1.0` | `sunMarchFarDistance` | `128` |
 | `moonDaylightDim` | `0.8` | `moonLightFloor` | `1.0` |
 
-- `sky_hillaire_common.glsl` provides baseline Rayleigh/Mie helpers (`skyHillaireRayleighPhase`, `skyHillaireMiePhase`, `skyHillaireCoefficients`, `skyHillaireMultipleScattering`, `skyHillaireEvaluate`). `skyParams`/`skyParams0` and `skyModelParams` are filled in C++; C++ default `g_skyRainDim` is `1.65f` (written into `skyModelParams[3]` and scaled with rain; it is a C++ atomic default, not a JSON key).
+- `sky_hillaire_lut.glsl` provides the Hillaire 4-LUT atmosphere helpers (`skyHilRayleighPhase`, `skyHilMiePhase`, `skyHilSampleMedium`, `skyHilTransmittanceToTop`, `skyHilSampleMultiScatter`, `skyHilEvaluateLight`). `skyParams`/`skyParams0` and `skyModelParams` are filled in C++; C++ default `g_skyRainDim` is `1.65f` (written into `skyModelParams[3]` and scaled with rain; it is a C++ atomic default, not a JSON key).
 - 6 legacy Bruneton `precompute_*.comp.spv` binaries remain bundled in `shaders/`, with **0 C++ non-comment references**.
 
 ### 12.3 High Cirrus and Aerial Perspective
@@ -1960,7 +1960,7 @@ We ran `ci/check_shaders.py` locally using Vulkan SDK **1.4.309.0** `glslangVali
 - **Template residue and stale metadata**:
   - `fabric.mod.json` `contact` (`homepage`, `sources`, `issues`) still points to old repository `https://github.com/yani-neko7/Orion` instead of `https://github.com/1231asadwdfaw/Orion`.
   - Package name and `maven_group` remain template defaults `com.example` / `com.example.*`, with main entrypoint `com.example.ExampleMod`.
-  - `LICENSE` is MIT with copyright `yani-neko7` — verify copyright attribution after the repository move/ownership change.
+  - `LICENSE` is Apache-2.0 with copyright `yani-neko7 (Orion contributors)`.
   - `CHANGELOG.md` claims to follow `fabric.mod.json` version but its entries stop at `0.43` (current `alpha-0.69`).
   - `THIRD_PARTY_NOTICES.md` mentions `tools/aces2/` and `tools/snow_atlas/` directories which are **not in the Git repository** (`/tools/` is gitignored; only `tools/perf_step0.py` is tracked).
 - **Missing collaboration/governance files**: no `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CODEOWNERS`, issue/PR templates, `.editorconfig` or `.clang-format`.
@@ -1979,7 +1979,7 @@ We ran `ci/check_shaders.py` locally using Vulkan SDK **1.4.309.0** `glslangVali
 Orion/
 ├─ README.md                          # This bilingual document (TOC, tech & file indexes)
 ├─ CHANGELOG.md                       # Changelog (stops at 0.43, behind alpha-0.69)
-├─ LICENSE                            # MIT license text
+├─ LICENSE                            # Apache-2.0 license text
 ├─ THIRD_PARTY_NOTICES.md             # Third-party component notices
 ├─ SOURCE_GAPS.md                     # Proactive disclosure of asset provenance gaps
 ├─ licenses/                          # Full third-party license texts (NVIDIA SDK, LGPL, GPL)
@@ -2014,7 +2014,7 @@ Orion/
 
 ### 22.2 License, Third-Party Notices and Trademarks
 
-- **Project license**: see `LICENSE` at repository root (MIT license text, currently with copyright attribution `yani-neko7` — verify attribution per §21.6).
+- **Project license**: see `LICENSE` at repository root (Apache-2.0, copyright `yani-neko7 (Orion contributors)`; third-party components remain under their own licenses).
 - **Third-party licenses**: see `THIRD_PARTY_NOTICES.md` and `licenses/` for bundled SDK and library terms (including NVIDIA RTX / Streamline / DLSS redistribution terms and LGPL/GPL texts).
 - **Unresolved asset provenance**: `SOURCE_GAPS.md` explicitly documents third-party asset sources and authorization gaps (UDS binary volume packs, cloud weather texture, End sky atlas, star map, icons). Review `SOURCE_GAPS.md` and applicable NVIDIA SDK redistribution terms before redistributing packaged binaries.
 - NVIDIA, DLSS, RTX, Reflex and Streamline are trademarks of NVIDIA Corporation. Minecraft is a trademark of Mojang Synergies AB. This is an unofficial third-party mod with no official affiliation with Mojang, Microsoft or NVIDIA.

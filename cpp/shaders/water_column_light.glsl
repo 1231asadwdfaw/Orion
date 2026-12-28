@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Radiance of a water column, shared by traced receivers, missing seabed
 // rays and the distant raster surface. Does not include surface reflection.
 vec3 waterColumnLight(vec3 sigmaT,vec3 sigmaS,vec3 currentDirection,float opticalLength,

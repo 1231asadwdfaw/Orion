@@ -1,4 +1,6 @@
 #version 460
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #extension GL_GOOGLE_include_directive : require
 
 // 2026-12-13 R8-1: 面缓存烘焙提速开关（0=回退旧 4-subPoint + 96 步固定 DDA）。

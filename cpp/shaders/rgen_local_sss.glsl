@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Shared SSS for K2-SunB (sun/sky) and K2-Loc-NEE (local lights & translucent handoff).
 // Distances in blocks. All coefficients are artistic, not measured materials.
 #ifndef ORION_LOCAL_SSS_GLSL

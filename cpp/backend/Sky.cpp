@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Orion backend — Sky module (Full Physical Hillaire 2020 4-LUT System).
 // 2026-12-01: Removed Bruneton; added runtime medium re-bake & 3D Aerial Perspective LUT.
 

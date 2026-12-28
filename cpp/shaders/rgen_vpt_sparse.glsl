@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 const uint kVptSparseSlotCount = kVptSparseTileSize * kVptSparseTileSize;
 
 uint vptSparseBitReverse6(uint value)

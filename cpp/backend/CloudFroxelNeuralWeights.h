@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // v15 Multi-Layer 2-Deck + Sub-Horizon ToD Froxel Neural Cloud Weights (24->64x2->7 FP16 QAT, 12,432 B)
 // FP16 Hold-out R2: sun2=0.8771 sun3p=0.8543 sky=0.9360 gnd=0.9181 shL=0.6625 shU=0.8148 order=0.8995

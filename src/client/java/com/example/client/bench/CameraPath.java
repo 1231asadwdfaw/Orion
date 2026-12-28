@@ -20,8 +20,7 @@ import java.util.Set;
  *
  * <p><b>为什么需要它。</b>本工程所有 A/B 都是"手动摆位 + 截图"，同一个问题换一次
  * 运行就复现不了：视角差 3 度、站位差 0.4 格，画面的差异就盖过要比较的那个改动。
- * 参考实现（NVIDIA rtx-remix-minecraft 的 {@code CameraPath}/{@code CameraPathCodec}）
- * 的做法是：把位姿录成时间序列，回放用固定步长采样，于是每个基准帧的相机完全一致，
+ * Orion 基准回放的做法是：把位姿录成时间序列，回放用固定步长采样，于是每个基准帧的相机完全一致，
  * 截图、帧时间、GPU 数据都可以逐帧对比。</p>
  *
  * <p><b>数据。</b>一条路径 = 一串航点 {@code (t, x, y, z, yaw, pitch)}，{@code t}
@@ -30,12 +29,12 @@ import java.util.Set;
  * 折返），这样插值不会在正北附近突然转一圈 —— 展开在 {@link #unwrapYaw} 里做，
  * 录制端和读取端各做一次，保证手写 JSON 也不会出错。</p>
  *
- * <p><b>采样。</b>按时间做分段三次 Hermite（切向取相邻差分，端点单侧），即参考实现
- * 所说的 "time-aware shape-preserving cubic Hermite over nonuniform waypoint times"。
+ * <p><b>采样。</b>按时间做分段三次 Hermite（切向取相邻差分，端点单侧），即
+ * "time-aware shape-preserving cubic Hermite over nonuniform waypoint times"。
  * 只有两个航点时退化为线性；只有一个航点时恒定。所有运算都是 double 确定性运算，
  * 同样的 {@code t} 在任何一局都给出同一组数。</p>
  *
- * <p><b>编解码是严格的</b>（照参考实现 {@code CameraPathCodec} 的口径）：文件头必须是
+ * <p><b>编解码是严格的</b>（Orion 路径文件格式口径）：文件头必须是
  * {@code "kind":"orion-camera-path"}、{@code "version":1}；出现未知键、类型不符、
  * 非有限数、时间不严格递增、空航点表，一律抛 {@link InvalidCameraPathException}，
  * 而不是"尽量读进来"。理由是静默容错会让一次坏录制变成一次看起来正常、实际不可比的

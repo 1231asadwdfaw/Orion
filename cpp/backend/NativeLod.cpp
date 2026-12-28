@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Orion backend — Built-in Far-Field LOD Engine (NativeLod Phase 1)
 // 统一 5 级硬件光栅架构：8-Byte/Quad SSBO Vertex Pulling、5
 // 分区无驱逐地平线池、 Per-Chunk 128x128 占用掩码精准裁剪、真实资源包图集平铺与

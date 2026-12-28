@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Mip 0, in atlas units. Keep both hit stages inside the same quad,
 // including narrow pane strips. For connected edges skip the outer texel
 // only when there is room for an interior texel on that axis.

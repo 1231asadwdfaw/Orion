@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Match rt_k2_mat_resolve.comp and rgen_k1_landing.glsl. For a glass
 // handoff the material distance starts at the last interface, not the eye.
 // Binding 18 is the existing 64-byte GlassHandoffRecord (one per sample).

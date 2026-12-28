@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // ============================================================
 // orion_precache.exe — RT 管线无头预编译工具（2026-11-22 冷编治理 批B）
 //

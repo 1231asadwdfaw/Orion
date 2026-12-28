@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // =============================================================================
 // D1（材质 callable 化，2026-11-05）：K2 的材质求值改走 callable。
 //

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef RGEN_LOCAL_LIGHTS_GLSL
 #define RGEN_LOCAL_LIGHTS_GLSL
 

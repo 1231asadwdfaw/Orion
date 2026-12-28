@@ -18,8 +18,7 @@ import java.util.Locale;
  *
  * <p><b>为什么需要它。</b>本工程的性能数字一直是"看日志里最后几行"：`[PERF L10 CPU]`
  * 只有窗口平均、`[FRAME BUDGET]` 只有 60 帧一行，而且没有任何东西记录"这次跑得干不干净"。
- * 参考实现（NVIDIA rtx-remix-minecraft 的 {@code BenchmarkController} + {@code tools/benchmark}）
- * 把这件事拆成三件必须分开的东西，缺一件结论就不可比：</p>
+ * Orion 基准会话把这件事拆成三件必须分开的东西，缺一件结论就不可比：</p>
  *
  * <ol>
  *   <li><b>逐帧原始数据</b>（{@code frames.jsonl}）：每帧一行的间隔与 {@code render()}
@@ -28,7 +27,7 @@ import java.util.Locale;
  *       就能区分"还在跑"与"卡死"（进程活着但没帧）。冻结判据刻意不含序号自增之外的
  *       任何东西 —— 见 {@code tools/orion_bench/orion_bench.py}；</li>
  *   <li><b>可信性判定</b>（{@code summary.json} 的 {@code valid}/{@code reasons}）：
- *       退化帧（几乎空帧）比例、超长帧、预热帧数。这一层是参考实现里最容易被忽略、
+ *       退化帧（几乎空帧）比例、超长帧、预热帧数。这一层也最容易被忽略、
  *       也最容易让人得出错误结论的一条：一次"平均 3 ms"的运行，可能 40% 是空帧。</li>
  * </ol>
  *

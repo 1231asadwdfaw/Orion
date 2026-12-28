@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // std430 layout matches kRainGroundBytes. Grid origin snaps to whole blocks.
 layout(std430, set = 0, binding = 38)
 #ifndef RAIN_GROUND_UPDATE

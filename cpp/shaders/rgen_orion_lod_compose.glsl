@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // 2026-12-25 (§141 Clean P1): 抽出自 rgen_main_body.glsl 的 Orion 内置远景 LOD (mode=16) 合成块，
 // 由 K2-I-Compose (Wave 4) 与非 K1K2 兜底路径共用单一真源。
     float lodDist = orionLodLinearDistAt(pixelCoord);

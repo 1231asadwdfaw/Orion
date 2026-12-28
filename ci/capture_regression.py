@@ -1,3 +1,5 @@
+# Copyright (c) 2026 yani-neko7 (Orion contributors)
+# SPDX-License-Identifier: Apache-2.0
 # -*- coding: utf-8 -*-
 """确定性抓帧哈希：收集与比对（拆 rgen 等重构的回归安全网）。
 

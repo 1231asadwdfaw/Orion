@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Orion backend — Particles 模块。
 // 2026-11-01 规范化拆分：本文件由单文件 VulkanCore.cpp 机械拆出，
 // 函数体保持逐字不变；共享声明见 OrionInternal.h。

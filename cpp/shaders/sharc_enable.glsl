@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // ============================================================================
 // 2026-10-11 SHaRC（World-Space Hash Radiance Cache）接入开关 —— 所有消费者共用
 //

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // Neural Weather Map Weights (16->32x2->3 FP16 QAT, 3,408 B)
 // FP16 Hold-out R2: dCov=0.9509 dCtype=0.7631 dTopMod=0.8500

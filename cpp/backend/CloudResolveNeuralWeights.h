@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // Neural Temporal Cloud Resolver Weights (16->24x2->4 FP16 QAT, 2,224 B)
 // FP16 Hold-out Log-Luma RMSE=0.00825 Alpha RMSE=0.00661

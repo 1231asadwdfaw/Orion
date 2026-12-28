@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Cross-fade the air at neighboring floor heights, not the floor itself.
 // A roof or cliff must not pull a second mist layer into the current column.
 vec4 rainStepOffsets(vec2 xz, float floorY, out vec4 weights, out float edgeDistance)

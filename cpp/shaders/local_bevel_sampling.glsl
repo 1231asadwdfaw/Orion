@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef ORION_LOCAL_BEVEL_SAMPLING
 #define ORION_LOCAL_BEVEL_SAMPLING
 // A normal-mapped bevel may be only one texel wide. The geometric normal

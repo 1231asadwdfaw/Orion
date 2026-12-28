@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // ModLampShapes.BOXES: class 3 owns its transmission bits, 16+ reserved for guides.
 uint modLampPose(uint word)
 {

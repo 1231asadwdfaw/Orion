@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 
 #if defined(ORION_K2I_COMPOSE_COMPUTE) || defined(ORION_K2_SUNB_COMPUTE) || defined(ORION_K2_LOC_NEE_COMPUTE)
 HitPayload payload;

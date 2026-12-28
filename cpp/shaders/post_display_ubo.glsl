@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // post_display_ubo.glsl —— PostDisplayUbo（std140，binding 5）的唯一定义。
 //
 // 消费者：rr_display_post.comp（显示变换 + 胶片颗粒）与 rr_camera_fx.comp

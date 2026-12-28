@@ -1,3 +1,5 @@
+# Copyright (c) 2026 yani-neko7 (Orion contributors)
+# SPDX-License-Identifier: Apache-2.0
 # -*- coding: utf-8 -*-
 """编译/部署 RT 着色器 SPV（内容 + 编译口径指纹判据，替代旧的 mtime 判据）。
 

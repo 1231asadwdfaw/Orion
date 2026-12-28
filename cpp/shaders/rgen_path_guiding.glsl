@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifdef ORION_K2_INDIRECT_TRACE_ONLY
 // Two 512 KiB banks at the end of binding 100. See preparePathGuide in
 // Sharc.cpp. A dispatch only samples the previous frame, never its own writes.

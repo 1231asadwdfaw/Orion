@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef ORION_K2I_COMPOSE_COMPUTE
 #ifndef ORION_SECTION_VERTEX_ADDR_BUFFER_DEFINED
 #define ORION_SECTION_VERTEX_ADDR_BUFFER_DEFINED

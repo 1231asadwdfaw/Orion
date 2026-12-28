@@ -1,5 +1,6 @@
 #version 460
-// SPDX-License-Identifier: LicenseRef-Orion-Internal
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // ============================================================================
 // D1：材质层唯一所有权 TU（callable 着色器）。**生成文件，勿手改**。
 //

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Slots 1 and 4 are zero-filled per frame by Sharc.cpp. Mega-compact
 // publishes one framed voxel per orientation before the trace barrier.
 #ifndef ORION_APERTURE_MIS

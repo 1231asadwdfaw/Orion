@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef AURORA_COMMON_GLSL
 #define AURORA_COMMON_GLSL
 

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Sparse launch sites on the displaced surface. Each burst shares a launch
 // time and direction, with different ballistic velocities per droplet.
 float waterCrestSpray(vec2 flatXZ,vec2 crest,float h,vec3 eye,float dist,

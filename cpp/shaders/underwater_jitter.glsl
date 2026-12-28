@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef UNDERWATER_JITTER_GLSL
 #define UNDERWATER_JITTER_GLSL
 // Multiplying a linear pixel index by one constant leaves directional peaks

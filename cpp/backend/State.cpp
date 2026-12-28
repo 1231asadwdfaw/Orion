@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Orion backend — State 模块：全部文件级全局变量的定义。
 // 全局变量集中在同一个编译单元并保持原始声明顺序，
 // 以精确复现拆分前单翻译单元的静态初始化/析构次序。

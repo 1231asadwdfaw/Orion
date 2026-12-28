@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 yani-neko7 (Orion contributors)
+# SPDX-License-Identifier: Apache-2.0
 """CI：校验 shader 源码能编译，且仓库里的 .spv 与源码一一对应、两份副本一致。
 
 为什么不比字节

@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-`LICENSE` (MIT) covers **Orion's own source code and assets only**. The third-party
+`LICENSE` (Apache-2.0) covers **Orion's own source code and assets only**. The third-party
 components redistributed alongside it (NVIDIA RTX SDKs binaries, Distant Horizons,
 Dear ImGui, third-party textures, ...) remain under their own terms — see the
 sections below and the full texts in `licenses/`.
@@ -165,7 +165,7 @@ Full texts:
 * `licenses/NVIDIA-RTX-SDKs-License.txt`
 * `licenses/NVIDIA-SDK-License-Agreement.txt`
 
-`rtx_backend.dll` is this project's own code and is covered by the MIT license.
+`rtx_backend.dll` and `orion_farfield.dll` are this project's own code and are covered by the Apache-2.0 license.
 
 NVIDIA, DLSS, Reflex and RTX are trademarks of NVIDIA Corporation.
 
@@ -177,6 +177,11 @@ The NRD (`cpp/deps/NRD`) and OMM (`cpp/deps/OMM`) SDK headers and prebuilt
 libraries are pulled in for the build only and are **not** part of this
 repository. They ship under the NVIDIA RTX SDKs License
 (`cpp/deps/NRD/LICENSE.txt`, `cpp/deps/OMM/LICENSE.txt` in a local checkout).
+
+Small NRD helper function ports in `cpp/shaders/nrd_prepare.comp`,
+`rt_di_prepare.comp` and `rt_direct_atrous.comp` also remain subject to the
+NVIDIA RTX SDKs License. This software contains source code provided by
+NVIDIA Corporation.
 
 --------------------------------------------------------------------------------
 
@@ -257,3 +262,16 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+--------------------------------------------------------------------------------
+
+## NVIDIA RTX Remix source-level portions (MIT)
+
+Orion's own source code is licensed under Apache-2.0 (`LICENSE`). Source-level
+portions derived from NVIDIA RTX Remix — including the base material in
+`cpp/shaders/rgen_main_body.glsl`, `uintHash` / `unorm23ToFloat` in
+`cpp/shaders/rgen_rng.glsl`, and alpha-blend surface state accumulation in
+`cpp/shaders/glass_chain_common.glsl` — remain under the MIT license,
+Copyright (c) 2023-2024 NVIDIA CORPORATION. Full license text is preserved
+in `licenses/RTX-Remix-MIT.txt` (bundled in the JAR) and in the file header of
+`rgen_main_body.glsl`.

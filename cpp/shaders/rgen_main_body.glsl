@@ -19,7 +19,9 @@
 * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 * DEALINGS IN THE SOFTWARE.
 */
-// RTX Remix utility/math.slangh getBentNormal, specialized for a horizontal
+// Orion modifications Copyright (c) 2026 yani-neko7 (Orion contributors), licensed under Apache-2.0.
+// Original RTX Remix portions remain under the MIT notice above (see licenses/RTX-Remix-MIT.txt).
+// Water bent-normal interface correction, specialized for a horizontal
 // air-to-water hit. Correct the interface before Fresnel and both ray lobes.
 // Reflecting a negative Y component upward while retaining the original
 // grazing Fresnel turns hidden back slopes into bright sky patches.

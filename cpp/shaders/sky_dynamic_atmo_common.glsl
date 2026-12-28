@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef SKY_DYNAMIC_ATMO_COMMON_GLSL
 #define SKY_DYNAMIC_ATMO_COMMON_GLSL
 

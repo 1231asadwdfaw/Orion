@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // RT 阶段三计数器（GPU 侧）。
 //
 // 口径（与 cpp/backend/Perf.cpp 的 [RT STAGE CNT] 行、tools/perf_step0.py 的解析字段

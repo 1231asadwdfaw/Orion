@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // 2026-11-05 B①：从 rt_test.rchit 1063-2100 行原样切出的 POM/实体/杂项 helper 段。
 // rchit 在原位置 include 回来；K2 的 rgen（ORION_K2_TRANSPORT）也 include 它。
 

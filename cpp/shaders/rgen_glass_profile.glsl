@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 
 // Orion glass filter: base RGB is transmission_color directly.  The
 // profile argument is retained only to avoid changing the existing call

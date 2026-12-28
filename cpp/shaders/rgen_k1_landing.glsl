@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-Orion-Internal
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // ============================================================================
 // B①：K1/K2 拆分的 landing 平面（主射线前半 → 传输后半的显式交接）。
 //

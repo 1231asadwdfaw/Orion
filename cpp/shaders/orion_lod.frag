@@ -1,4 +1,6 @@
 #version 460
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef ORION_LOD_FRAG_R3_OPT
 #define ORION_LOD_FRAG_R3_OPT 1
 #endif

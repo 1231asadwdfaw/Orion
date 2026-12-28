@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 
 // Forward declaration only: the definition (11906) sits below
 // tracePrimaryGenericTransparentRadiance, which now calls it for glass

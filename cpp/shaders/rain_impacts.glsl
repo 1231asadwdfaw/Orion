@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef ORION_RAIN_IMPACTS
 #define ORION_RAIN_IMPACTS
 // Shared by puddles and both water hit paths. Each event starts with

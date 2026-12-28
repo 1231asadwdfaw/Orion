@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // GlassLightGuide reserves class 2 tags 24..29 for RGB555-filtered caps.
 // No extra reads in candidate ranking. Only resolve a selected light, and
 // skip full-power lamps: the shortest guide gives round(15 * 28 / 40) = 11.

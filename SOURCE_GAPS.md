@@ -15,7 +15,7 @@
 - `cpp/backend/*Neural*Weights*.h` 及根目录权重副本。头文件和本地训练工具记录了生成过程，尚缺逐个权重对应的训练输入、版本和可复现校验。尤其需要核查 Dynamic 模型是否使用了上表的纹理。
 - `com.example.client.cull` 中的调度策略。Java 注释指向 tr7zw，需区分独立实现与直接移植，并核实对应版本或单独授权。LogisticsCraft 的 MIT 文本仅覆盖其自身代码。
 - `rt_end_atlas.png` 和 `rt_star_map.png`。制作脚本和历史署名见 END_SKY_CREDITS.txt。尚缺最终图集逐通道的输入版本及构建记录，不能把历史象限说明直接套用到现版。
-- 本地预览目录之外的 `grasscheck9469.jpg` 和 `previews/water-v1/Water-preview.mp4` 未找到明确制作记录，未随本次提交上传。其他水面预览的脚本和署名见 previews 目录。
+- 本地预览素材 `grasscheck9469.jpg` 和早期水面预览录屏未找到明确制作记录，未随仓库上传；原第三方改编水面预览脚本目录 `previews/` 已从仓库移除。
 
 ## 复核范围
 

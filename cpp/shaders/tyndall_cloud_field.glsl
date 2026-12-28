@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef TYNDALL_CLOUD_FIELD_GLSL
 #define TYNDALL_CLOUD_FIELD_GLSL
 // 2026-11-21 统一风场：风向/阵风 helper。本文件的 4 个宿主 TU

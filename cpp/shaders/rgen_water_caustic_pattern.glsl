@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // ---- Shared analytical & photon-splat water caustic pattern modulation ------
 // Zero-ray, zero-local-array shared evaluator used by both:
 //   1. Above-water refracted water receiver path (rgen_water_receiver.glsl)

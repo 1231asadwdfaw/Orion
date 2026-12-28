@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 package com.example.client;
 
 /** One render-frame sample. World precipitation is classified per column.

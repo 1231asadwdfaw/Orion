@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // 2026-11-05 B①：从 rt_test.rchit 225-451 行原样切出的水/天空 helper 段。
 // rchit 在原位置 include 回来；K2 的 rgen（ORION_K2_TRANSPORT）也 include 它。
 // 段内原直接读的命中内建改为读下面三个全局量（resolveHitMaterial 开头写入

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef VFOG_SUN_HEIGHTVIS
 // 高度场太阳遮挡（见下面 fogSunHeightVisibility 的说明）。
 // 默认 0：只有 fog_screen_march.comp 显式打开（它绑定了 binding 7 的高度图）。

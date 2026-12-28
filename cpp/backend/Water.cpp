@@ -332,7 +332,7 @@ void createWaterCausticPipeline() {
   RTLog("[WATER CAUSTIC] 256x256 wavefront-area compute pipeline created");
 }
 // 写入 UBO 尾块 waterFftParams（偏移 1280，8 个 float）。**y = 0 是安全阀**：
-// 用户在设置里关掉「海浪」时恒写 0，着色端（Seascape 与 FFT 皆然）直接早退。
+// 用户在设置里关掉「海浪」时恒写 0，着色端（海浪与 FFT 皆然）直接早退。
 // 2026-10-03 方案 B：y 改为 **GUI 口径**（1 = 出厂），FFT 回退路径在宿主侧把
 // 视觉倍率乘回 120（见 waterFftDispatch），着色器两分支拿到同一口径。
 inline float effectiveWaterTilePeriod() {

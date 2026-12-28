@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // ============================================================================
 // 2026-10-11 sharc_ubo.glsl —— SHaRC 的「宿主下发的量」到「SHARC 结构体」的唯一真源
 //

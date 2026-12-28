@@ -1,3 +1,5 @@
+# Copyright (c) 2026 yani-neko7 (Orion contributors)
+# SPDX-License-Identifier: Apache-2.0
 # Step-0 frame-cost diagnosis for the Orion RT backend.
 #
 # Turns the existing PERF-L10 GPU timestamp scopes and the ORION_PERF_ABLATION

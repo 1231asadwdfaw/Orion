@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 
 vec3 tracePrimaryGenericTransparentRadiance(
     // 入射面命中点（2026-10-05 起回归入射面语义）：镜面反射射线与太阳 GGX

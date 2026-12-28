@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Orion backend — PipelineDiag 模块。
 //
 // 2026-11-02 P0（冷编分解）：把管线创建耗时按 SPV 名逐条记录，用于把

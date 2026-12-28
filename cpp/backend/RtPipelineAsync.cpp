@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Orion backend — RtPipelineAsync 模块。
 //
 // 2026-11-02 P1.5：主 RT 管线的**分片异步重建**（VK_KHR_deferred_host_operations）。

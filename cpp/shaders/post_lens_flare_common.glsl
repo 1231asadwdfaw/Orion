@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef POST_LENS_FLARE_COMMON_GLSL
 #define POST_LENS_FLARE_COMMON_GLSL
 

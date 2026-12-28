@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 #ifndef ORION_SOLAR_RADIANCE_COMMON_GLSL
 #define ORION_SOLAR_RADIANCE_COMMON_GLSL
 // Camera and Hillaire LUT helpers must be declared before this include.

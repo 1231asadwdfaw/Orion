@@ -1,3 +1,5 @@
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
 // Integral of a soft step centered at zero, with a 0.18-block half-width.
 // Outside the transition it is exactly max(h,0).
 vec4 rainStepIntegral(vec4 h)
