@@ -35,6 +35,8 @@ std::unique_ptr<vkoidn::Context> g_oidn3Context;
 std::unique_ptr<vkoidn::Denoiser> g_oidn3Denoiser;
 bool g_oidn3ContextFailed = false;
 VkDevice g_oidn3ContextDevice = VK_NULL_HANDLE;
+bool g_oidn3HasU8S8CoopMat = false;
+bool g_oidn3UsingTemporal = false;
 
 uint32_t g_oidn3DenoiserInW = 0u;
 uint32_t g_oidn3DenoiserInH = 0u;
@@ -58,6 +60,13 @@ VkImage g_oidn3Motion3dImage = VK_NULL_HANDLE;
 VkDeviceMemory g_oidn3Motion3dMemory = VK_NULL_HANDLE;
 VkImageView g_oidn3Motion3dView = VK_NULL_HANDLE;
 VkImageLayout g_oidn3Motion3dLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+// 当驱动未暴露 16x16x32 U8xS8->S32 coopMat（如 Ada 617.42）时，
+// Filter::eRT (F16xF16 Tensor Core) 在渲染分辨率降噪到此中间图再线性放大至输出。
+VkImage g_oidn3RtOutImage = VK_NULL_HANDLE;
+VkDeviceMemory g_oidn3RtOutMemory = VK_NULL_HANDLE;
+VkImageView g_oidn3RtOutView = VK_NULL_HANDLE;
+VkImageLayout g_oidn3RtOutLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
 uint32_t g_oidn3AdapterWidth = 0u;
 uint32_t g_oidn3AdapterHeight = 0u;
