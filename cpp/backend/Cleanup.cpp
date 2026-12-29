@@ -1136,6 +1136,7 @@ destroySharcUpdatePipeline();
         false;
 
 
+#if defined(_WIN32)
     if(g_slModule)
     {
         FreeLibrary(g_slModule);
@@ -1143,6 +1144,9 @@ destroySharcUpdatePipeline();
         g_slModule =
             NULL;
     }
+#else
+    shutdownLinuxNgx();
+#endif
     g_slDeviceConfigured =
     false;
 
@@ -1154,8 +1158,10 @@ destroySharcUpdatePipeline();
         nullptr;
 
 
+#if defined(_WIN32)
     g_slVkCreateWin32SurfaceKHRProxy =
         nullptr;
+#endif
 
     g_slVkDestroySurfaceKHRProxy =
         nullptr;

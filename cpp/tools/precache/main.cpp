@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -316,6 +317,22 @@ int main(int argc, char** argv)
     g_physicalDevice = physicalDevice;
     g_device = device;
 
+    // ensureK1K2Pipelines 末尾经 uploadDeviceLocalBufferOnce 上传 SBT，
+    // 需要 g_queue + g_rtCommandPool；游戏里由 Device.cpp 创建，此处补齐，
+    // 否则全部腿编完后在 vkAllocateCommandBuffers(NULL pool) 处崩溃。
+    g_queueFamily = static_cast<uint32_t>(queueFamily);
+    vkGetDeviceQueue(device, g_queueFamily, 0u, &g_queue);
+    {
+        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        cpci.queueFamilyIndex = g_queueFamily;
+        if(vkCreateCommandPool(device, &cpci, nullptr, &g_rtCommandPool) !=
+           VK_SUCCESS)
+        {
+            fail("vkCreateCommandPool failed");
+        }
+    }
+
     // OMM：照游戏顺序 probe（As.cpp probeOpacityMicromapSupport），
     // 它读扩展入口点 + maxOpacity4StateSubdivisionLevel，写 g_ommNativeEnabled。
     probeOpacityMicromapSupport();
@@ -390,6 +407,10 @@ int main(int argc, char** argv)
         std::chrono::steady_clock::now() - start).count();
     fprintf(stderr, "[PRECACHE] totalMs=%.0f\n", totalMs);
     fflush(stderr);
+    fflush(stdout);
 
-    return failed ? 2 : 0;
+    // 缓存已落盘。NVIDIA Linux 驱动的后台着色器编译线程（libnvidia-gpucomp）
+    // 会与 atexit 阶段的 libGLX_nvidia 析构竞争而 SIGSEGV（exit=139），
+    // 工具进程无需任何析构，直接 _Exit 跳过 atexit 处理。
+    std::_Exit(failed ? 2 : 0);
 }

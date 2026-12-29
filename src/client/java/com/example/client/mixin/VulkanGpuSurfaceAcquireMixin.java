@@ -67,7 +67,7 @@ public abstract class VulkanGpuSurfaceAcquireMixin {
     private void afterAcquire(CallbackInfo ci) {
         FrameBudget.acquireTail();
 
-        if (NativeVulkan.handlesPending) {
+        if (NativeVulkan.isLoaded() && NativeVulkan.handlesPending) {
             NativeVulkan.initDeviceHandles(
                     NativeVulkan.pendingInstanceHandle,
                     NativeVulkan.pendingPhysicalDeviceHandle,

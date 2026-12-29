@@ -1999,12 +1999,14 @@ void geometryCaptureWorkerLoop()
     // Sodium 几何上传、渲染线程抢核。降到 BELOW_NORMAL 后它不再和渲染线程
     // 抢同一档时间片（C2ME 的对应做法：worker 用 THREAD_PRIORITY_LOWEST +
     // power throttling，见 c2me-base/common/threadpriority/ThreadPriorityPresets）。
+#if defined(_WIN32)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
 
     fprintf(
         stderr,
         "[THREAD RC] geometryCaptureWorkerLoop tid=%lu\n",
-        static_cast<unsigned long>(GetCurrentThreadId())
+        static_cast<unsigned long>(orionCurrentThreadId())
     );
     fflush(stderr);
 
@@ -2296,15 +2298,32 @@ void geometryCaptureWorkerLoop()
                     update.split = std::move(pooledSplit);
                     const auto sectionCaptureStart =
                         std::chrono::steady_clock::now();
-                    ULONG64 sectionCaptureCyclesStart = 0ull;
+                    uint64_t sectionCaptureCyclesStart = 0ull;
+                    uint64_t sectionCaptureCyclesEnd = 0ull;
+#if defined(_WIN32)
+                    ULONG64 winCyclesStart = 0ull;
                     QueryThreadCycleTime(
                         GetCurrentThread(),
-                        &sectionCaptureCyclesStart);
+                        &winCyclesStart);
+                    sectionCaptureCyclesStart = static_cast<uint64_t>(winCyclesStart);
                     geometryCaptureSectionLocked(spatialKey, update.split);
-                    ULONG64 sectionCaptureCyclesEnd = 0ull;
+                    ULONG64 winCyclesEnd = 0ull;
                     QueryThreadCycleTime(
                         GetCurrentThread(),
-                        &sectionCaptureCyclesEnd);
+                        &winCyclesEnd);
+                    sectionCaptureCyclesEnd = static_cast<uint64_t>(winCyclesEnd);
+#else
+                    struct timespec tsStart{}, tsEnd{};
+                    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &tsStart);
+                    geometryCaptureSectionLocked(spatialKey, update.split);
+                    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &tsEnd);
+                    sectionCaptureCyclesStart =
+                        static_cast<uint64_t>(tsStart.tv_sec) * 1000000000ull +
+                        static_cast<uint64_t>(tsStart.tv_nsec);
+                    sectionCaptureCyclesEnd =
+                        static_cast<uint64_t>(tsEnd.tv_sec) * 1000000000ull +
+                        static_cast<uint64_t>(tsEnd.tv_nsec);
+#endif
                     const double sectionCaptureMs =
                         std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() -

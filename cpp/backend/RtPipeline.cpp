@@ -1603,6 +1603,7 @@ RtSpvFileStamp readRtSpvFileStamp(const std::string& fullPath)
 {
     RtSpvFileStamp stamp{};
 
+#if defined(_WIN32)
     WIN32_FILE_ATTRIBUTE_DATA data{};
 
     if(GetFileAttributesExA(fullPath.c_str(), GetFileExInfoStandard, &data))
@@ -1614,6 +1615,16 @@ RtSpvFileStamp readRtSpvFileStamp(const std::string& fullPath)
             (static_cast<uint64_t>(data.nFileSizeHigh) << 32) |
             static_cast<uint64_t>(data.nFileSizeLow);
     }
+#else
+    struct stat st{};
+    if(::stat(fullPath.c_str(), &st) == 0)
+    {
+        stamp.writeTime =
+            static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ull +
+            static_cast<uint64_t>(st.st_mtim.tv_nsec);
+        stamp.size = static_cast<uint64_t>(st.st_size);
+    }
+#endif
 
     return stamp;
 }

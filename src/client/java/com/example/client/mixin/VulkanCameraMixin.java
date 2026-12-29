@@ -591,7 +591,9 @@ public class VulkanCameraMixin {
             RRFovState.invalidateCalculatedFov();
         }
 
-        NativeVulkan.setInWorld(ready);
+        if (NativeVulkan.isLoaded()) {
+            NativeVulkan.setInWorld(ready);
+        }
     }
 
     @Inject(method = "renderLevel", at = @At("HEAD"))

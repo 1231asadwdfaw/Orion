@@ -600,6 +600,8 @@ static std::array<VkImageView, kFarRingCount> g_farBoundHitInfo{};
 static std::array<VkBuffer, kFarRingCount> g_farBoundCam{};
 static std::array<VkAccelerationStructureKHR, kFarRingCount> g_farBoundNearTlas{};
 static std::array<VkImageView, kFarRingCount> g_farBoundAtlas{};
+// A recreated atlas can have the same VkImageView value as the destroyed view.
+static std::array<uint64_t, kFarRingCount> g_farBoundAtlasGeneration{};
 static std::array<VkBuffer, kFarRingCount> g_farBoundK1Landing{};
 static std::array<uint64_t, kFarRingCount> g_farFogGeneration{};
 static std::array<VkImageView, kFarRingCount> g_farBoundSceneDepth{};
@@ -655,6 +657,9 @@ static void *g_farLightUploadMapped = nullptr;
 static VkBuffer g_brickTaskBuf = VK_NULL_HANDLE;
 static VkDeviceMemory g_brickTaskMem = VK_NULL_HANDLE;
 static void *g_brickTaskMapped = nullptr;
+static std::array<VkBuffer, kFarRingCount> g_brickTaskUploadBuf{};
+static std::array<VkDeviceMemory, kFarRingCount> g_brickTaskUploadMem{};
+static std::array<void *, kFarRingCount> g_brickTaskUploadMapped{};
 
 static VkDescriptorSetLayout g_farNightDescLayout = VK_NULL_HANDLE;
 static VkDescriptorPool g_farNightDescPool = VK_NULL_HANDLE;
@@ -675,6 +680,7 @@ static VkImageView g_farNightBoundHitInfo = VK_NULL_HANDLE;
 static VkBuffer g_farNightBoundCam = VK_NULL_HANDLE;
 static VkAccelerationStructureKHR g_farNightBoundNearTlas = VK_NULL_HANDLE;
 static VkImageView g_farNightBoundAtlas = VK_NULL_HANDLE;
+static uint64_t g_farNightBoundAtlasGeneration = 0u;
 static VkImageView g_farNightBoundAerial = VK_NULL_HANDLE;
 
 static std::vector<FarNightLightGpu> g_cpuNightLights;
@@ -2117,6 +2123,28 @@ static void processDirtyRegionBuilds(VkCommandBuffer cmd, uint32_t ringIdx,
     std::memcpy(stgBase + offReg, &rm, sizeof(rm));
     stagingCursor = alignUpSize(offReg + sizeof(rm), 16u);
 
+    if (!anyBufferCopied) {
+      VkMemoryBarrier preBar{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      preBar.srcAccessMask =
+          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+          VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+          VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+          VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+      preBar.dstAccessMask =
+          VK_ACCESS_TRANSFER_WRITE_BIT |
+          VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+          VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+      vkCmdPipelineBarrier(
+          cmd,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+              VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+              VK_PIPELINE_STAGE_TRANSFER_BIT |
+              VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+          VK_PIPELINE_STAGE_TRANSFER_BIT |
+              VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+          0u, 1u, &preBar, 0u, nullptr, 0u, nullptr);
+    }
+
     VkBufferCopy cpMeta{offMeta, VkDeviceSize(newBrickOff) * sizeof(FarLodBrickMeta),
                         metaBytes};
     vkCmdCopyBuffer(cmd, g_stagingBuf[ringIdx], g_brickMetaBuf, 1u, &cpMeta);
@@ -2620,6 +2648,7 @@ static void updateTraceDescriptorSetIfNeeded(
       g_farBoundCam[ringIdx] == g_cameraUboBuffer &&
       g_farBoundNearTlas[ringIdx] == nearTlasHandle &&
       g_farBoundAtlas[ringIdx] == atlasView &&
+      g_farBoundAtlasGeneration[ringIdx] == g_voxyAtlasGeneration &&
       g_farBoundK1Landing[ringIdx] == k1LandingBuf &&
       g_farFogGeneration[ringIdx] == g_lodFogShadowGeneration &&
       g_farBoundSceneDepth[ringIdx] == sceneDepthView) {
@@ -2718,6 +2747,7 @@ static void updateTraceDescriptorSetIfNeeded(
   g_farBoundCam[ringIdx] = g_cameraUboBuffer;
   g_farBoundNearTlas[ringIdx] = nearTlasHandle;
   g_farBoundAtlas[ringIdx] = atlasView;
+  g_farBoundAtlasGeneration[ringIdx] = g_voxyAtlasGeneration;
   g_farBoundK1Landing[ringIdx] = k1LandingBuf;
   g_farBoundSceneDepth[ringIdx] = sceneDepthView;
 }
@@ -3107,6 +3137,14 @@ static void destroyFarNightRtResources() {
       vkUnmapMemory(g_device, g_brickTaskMem);
       g_brickTaskMapped = nullptr;
     }
+    for (uint32_t i = 0u; i < kFarRingCount; ++i) {
+      if (g_brickTaskUploadMapped[i] != nullptr &&
+          g_brickTaskUploadMem[i] != VK_NULL_HANDLE) {
+        vkUnmapMemory(g_device, g_brickTaskUploadMem[i]);
+        g_brickTaskUploadMapped[i] = nullptr;
+      }
+      destroyFarBuffer(g_brickTaskUploadBuf[i], g_brickTaskUploadMem[i]);
+    }
     if (g_farBrickCacheUpdatePipeline != VK_NULL_HANDLE) {
       vkDestroyPipeline(g_device, g_farBrickCacheUpdatePipeline, nullptr);
       g_farBrickCacheUpdatePipeline = VK_NULL_HANDLE;
@@ -3146,6 +3184,7 @@ static void destroyFarNightRtResources() {
   g_farNightBoundCam = VK_NULL_HANDLE;
   g_farNightBoundNearTlas = VK_NULL_HANDLE;
   g_farNightBoundAtlas = VK_NULL_HANDLE;
+  g_farNightBoundAtlasGeneration = 0u;
   g_farNightBoundAerial = VK_NULL_HANDLE;
   g_farNightInitialized = false;
   g_farNightInitFailed = false;
@@ -3229,6 +3268,7 @@ void destroyFarVoxelRtResources() {
       g_farBoundCam[i] = VK_NULL_HANDLE;
       g_farBoundNearTlas[i] = VK_NULL_HANDLE;
       g_farBoundAtlas[i] = VK_NULL_HANDLE;
+      g_farBoundAtlasGeneration[i] = 0u;
       g_farBoundK1Landing[i] = VK_NULL_HANDLE;
       g_farBoundSceneDepth[i] = VK_NULL_HANDLE;
     }
@@ -3766,13 +3806,27 @@ static bool ensureFarNightRtResources() {
                        g_farLightUploadMem) ||
       vkMapMemory(g_device, g_farLightUploadMem, 0u, uploadTotalBytes, 0u,
                   &g_farLightUploadMapped) != VK_SUCCESS ||
-      !createFarBuffer(taskBufBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      !createFarBuffer(taskBufBytes,
+                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                           VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                        hostCoherent, false, g_brickTaskBuf, g_brickTaskMem) ||
       vkMapMemory(g_device, g_brickTaskMem, 0u, taskBufBytes, 0u,
                   &g_brickTaskMapped) != VK_SUCCESS) {
     RTLog("[FAR-BRICK-CACHE] failed to allocate upload/task buffers");
     g_farNightInitFailed = true;
     return false;
+  }
+  for (uint32_t i = 0u; i < kFarRingCount; ++i) {
+    if (!createFarBuffer(kTaskEnd, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                         hostCoherent, false, g_brickTaskUploadBuf[i],
+                         g_brickTaskUploadMem[i]) ||
+        vkMapMemory(g_device, g_brickTaskUploadMem[i], 0u, kTaskEnd, 0u,
+                    &g_brickTaskUploadMapped[i]) != VK_SUCCESS) {
+      RTLog("[FAR-BRICK-CACHE] failed to allocate task upload ring buffers");
+      g_farNightInitFailed = true;
+      return false;
+    }
+    std::memset(g_brickTaskUploadMapped[i], 0, kTaskEnd);
   }
   std::memset(g_farLightUploadMapped, 0, uploadTotalBytes);
   std::memset(g_brickTaskMapped, 0, taskBufBytes);
@@ -4120,9 +4174,10 @@ static void rebuildAndUploadNightLightGrid(VkCommandBuffer cmd, double camX,
 }
 
 static uint32_t buildBrickCacheUpdateTasks(double camX, double camZ,
-                                           uint32_t &outFreshTasks) {
+                                           uint32_t &outFreshTasks,
+                                           void *dstMapped) {
   outFreshTasks = 0u;
-  if (g_brickTaskMapped == nullptr || g_activeTlasRegionKeys.empty()) {
+  if (dstMapped == nullptr || g_activeTlasRegionKeys.empty()) {
     return 0u;
   }
 
@@ -4165,7 +4220,7 @@ static uint32_t buildBrickCacheUpdateTasks(double camX, double camZ,
     }
   }
 
-  auto *outTasks = static_cast<BrickCacheTaskGpu *>(g_brickTaskMapped);
+  auto *outTasks = static_cast<BrickCacheTaskGpu *>(dstMapped);
   uint32_t total = 0u;
   const uint32_t totalBudget =
       freshRegs.empty() ? kSteadyBrickCacheTasks : kMaxBrickCacheTasks;
@@ -4287,8 +4342,13 @@ static void updateFarNightDescriptorSetIfNeeded(
       g_farNightBoundCam == g_cameraUboBuffer &&
       g_farNightBoundNearTlas == nearTlasHandle &&
       g_farNightBoundAtlas == atlasView &&
+      g_farNightBoundAtlasGeneration == g_voxyAtlasGeneration &&
       g_farNightBoundAerial == aerialView) {
     return;
+  }
+
+  if (g_farNightBoundCam != VK_NULL_HANDLE) {
+    FGDeviceWaitIdle(g_device);
   }
 
   VkDescriptorSet ds = g_farNightDescSet;
@@ -4385,6 +4445,7 @@ static void updateFarNightDescriptorSetIfNeeded(
   g_farNightBoundCam = g_cameraUboBuffer;
   g_farNightBoundNearTlas = nearTlasHandle;
   g_farNightBoundAtlas = atlasView;
+  g_farNightBoundAtlasGeneration = g_voxyAtlasGeneration;
   g_farNightBoundAerial = aerialView;
 }
 
@@ -4457,10 +4518,13 @@ bool recordFarVoxelNightRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
                                       lodDepthView, boundNearTlas, boundAtlas,
                                       atlasSampler, boundAerial, effAerial);
 
+  const uint32_t taskRingIdx =
+      static_cast<uint32_t>(g_farNightLogCounter % kFarRingCount);
   uint32_t freshTasks = 0u;
   const uint32_t numTasks =
       (g_farNightLightCount > 0u)
-          ? buildBrickCacheUpdateTasks(effCamX, effCamZ, freshTasks)
+          ? buildBrickCacheUpdateTasks(effCamX, effCamZ, freshTasks,
+                                       g_brickTaskUploadMapped[taskRingIdx])
           : 0u;
 
   const int32_t camIntX = static_cast<int32_t>(std::floor(effCamX));
@@ -4544,6 +4608,35 @@ bool recordFarVoxelNightRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
   if(timed) g_nightTimer.stamp(cmd,2);
   // Pass 1 (M3): Async World-Space Brick Surface Radiance Cache Updater (3 shadow rays + 1 GI ray / task)
   if (numTasks > 0u) {
+    VkBufferMemoryBarrier preTaskCopy{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    preTaskCopy.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    preTaskCopy.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    preTaskCopy.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    preTaskCopy.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    preTaskCopy.buffer = g_brickTaskBuf;
+    preTaskCopy.offset = 0u;
+    preTaskCopy.size = kTaskEnd;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 1u,
+                         &preTaskCopy, 0u, nullptr);
+
+    VkBufferCopy taskCopy{0u, 0u,
+                          VkDeviceSize(numTasks) * sizeof(BrickCacheTaskGpu)};
+    vkCmdCopyBuffer(cmd, g_brickTaskUploadBuf[taskRingIdx], g_brickTaskBuf, 1u,
+                    &taskCopy);
+
+    VkBufferMemoryBarrier postTaskCopy{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    postTaskCopy.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    postTaskCopy.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    postTaskCopy.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    postTaskCopy.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    postTaskCopy.buffer = g_brickTaskBuf;
+    postTaskCopy.offset = 0u;
+    postTaskCopy.size = kTaskEnd;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr,
+                         1u, &postTaskCopy, 0u, nullptr);
+
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                       g_farBrickCacheUpdatePipeline);
     vkCmdDispatch(cmd, (numTasks + 63u) / 64u, 1u, 1u);

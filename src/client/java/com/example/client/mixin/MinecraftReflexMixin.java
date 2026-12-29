@@ -90,6 +90,10 @@ public abstract class MinecraftReflexMixin {
     ) {
         FrameBudget.tickHead();
 
+        if (!NativeVulkan.isLoaded()) {
+            return;
+        }
+
         final Minecraft self =
                 (Minecraft)(Object)this;
 

@@ -1362,8 +1362,10 @@ void pbrEncodeBc7Level(
             {
                 // 2026-10-31：BC7 编码是渲染线程上的阻塞工作，分片线程与它并行
                 // 时若同优先级抢核，最慢分片反而被拖长（整体耗时由最慢分片决定）。
+#if defined(_WIN32)
                 SetThreadPriority(
                     GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
 
                 pbrEncodeBc7BlockRows(
                     rgba, width, height, blocksX, dst, params, row0, row1, isSpecular);

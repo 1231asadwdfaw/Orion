@@ -317,7 +317,7 @@ public class VulkanBackendMixin {
         
 
 
-        if (NativeVulkan.isFGRequirementsReady()) {
+        if (NativeVulkan.isLoaded() && NativeVulkan.isFGRequirementsReady()) {
 
             String[] fgDeviceExtensions =
                     NativeVulkan.getFGDeviceExtensions();
@@ -555,6 +555,7 @@ public class VulkanBackendMixin {
 
 
         if (
+                NativeVulkan.isLoaded() &&
                 NativeVulkan.isFGRequirementsReady() &&
                         NativeVulkan.getFGOpticalFlowQueuesRequired() > 0
         ) {
@@ -588,7 +589,7 @@ public class VulkanBackendMixin {
                 false;
 
 
-        if (NativeVulkan.isFGRequirementsReady()) {
+        if (NativeVulkan.isLoaded() && NativeVulkan.isFGRequirementsReady()) {
 
             for (
                     String feature :
@@ -909,7 +910,7 @@ public class VulkanBackendMixin {
         );
 
 
-        if (!NativeVulkan.isFGRequirementsReady()) {
+        if (!NativeVulkan.isLoaded() || !NativeVulkan.isFGRequirementsReady()) {
 
             System.err.println(
                     "[FG-2.9 QUEUE]"

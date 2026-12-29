@@ -5212,12 +5212,21 @@ void createVolumetricCloudPipeline(uint32_t width, uint32_t height) {
 // ═══════════════════════════════════════════════════════════════════════════
 uint64_t cloudSpvStampOf(const char *relative) {
   const std::string path = ResolveRTXRuntimePath(relative);
+#if defined(_WIN32)
   WIN32_FILE_ATTRIBUTE_DATA data{};
   if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) {
     return 0ull;
   }
   return (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
          static_cast<uint64_t>(data.ftLastWriteTime.dwLowDateTime);
+#else
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) {
+    return 0ull;
+  }
+  return static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ull +
+         static_cast<uint64_t>(st.st_mtim.tv_nsec);
+#endif
 }
 uint64_t cloudSpvStampAll() {
   // 2026-11-15：加入体积雾 froxel 的三个 pass（密度 / 光照 / 合成）。

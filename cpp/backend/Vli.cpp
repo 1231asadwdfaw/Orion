@@ -883,6 +883,7 @@ void createRayTracingDescriptorPoolAndSet() {
   ensureSharcBuffers();
   updateSharcDescriptors();
 
+  publishVoxyLodAtlasDescriptors();
   updateFarVoxelRtMainRtDescriptors();
 }
 
