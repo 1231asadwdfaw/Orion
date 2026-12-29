@@ -5,10 +5,16 @@
 // 函数体保持逐字不变；共享声明见 OrionInternal.h。
 
 #include "OrionInternal.h"
+#ifndef _WIN32
+#include "../linux/fsr4/Fsr4Pass.h"
+#endif
 #include "LavaFlow.h"
 #include "TrackingHooks.h"
 #include "EndBelt.h"
 #include <filesystem>
+#ifndef _WIN32
+bool recordLinuxNrd(VkCommandBuffer, unsigned, unsigned, bool);
+#endif
 
 // 2026-11-14：卡死探针 —— 当前帧录制阶段（0=帧外 2=几何重建前 3=几何重建后）。
 // 定义放在文件作用域，绝不能插进 `extern "C"` 与 JNIEXPORT 之间（会把函数
@@ -2334,8 +2340,11 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     ablateUbo->perfAblationStage[0] = perfL10AblationStage();
     ablateUbo->perfAblationStage[1] = g_motionDebugView.load();
     ablateUbo->perfAblationStage[2] =
-        (g_denoiserMode.load() == DENOISER_MODE_NRD)
-            ? 1u
+        (g_denoiserMode.load() == DENOISER_MODE_NRD
+#ifndef _WIN32
+         || linuxFsr4Requested()
+#endif
+        ) ? 1u
             : g_motionVectorsEnabled.load();
     {
       static const auto cloudClockOrigin = std::chrono::steady_clock::now();
@@ -2840,6 +2849,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
   perfL10CpuPhaseAdvance(PERF_L10_CPU_P_SETUP);
 
+#ifdef _WIN32
   static bool rr31BuildProbePrinted = false;
 
   if (!rr31BuildProbePrinted) {
@@ -3638,6 +3648,26 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     rr51LastHeight = renderHeight;
   }
 
+#else
+  constexpr bool useSR = false;
+  const bool nrdFullscreenActive = g_denoiserMode.load() == DENOISER_MODE_NRD;
+  const bool rawNoDenoise = !nrdFullscreenActive;
+  // Optional Linux benchmark override. Percentage scaling rounds odd widths
+  // away, so use the requested dispatch extent directly when it fits.
+  static const VkExtent2D benchmark = [] {
+    const char *raw = std::getenv("ORION_RT_EXTENT");
+    unsigned w = 0, h = 0;
+    char extra;
+    if (raw && std::sscanf(raw, "%5ux%5u%c", &w, &h, &extra) == 2 &&
+        w >= 64 && h >= 64 && w <= 16384 && h <= 16384)
+      return VkExtent2D{w, h};
+    return VkExtent2D{};
+  }();
+  const auto fsrPlan = planLinuxFsr4(outputWidth, outputHeight,
+                                     g_customUpscalePercent.load(), benchmark);
+  uint32_t renderWidth = fsrPlan.width, renderHeight = fsrPlan.height;
+#endif
+
   if (g_rtOutputImage == VK_NULL_HANDLE || g_rtOutputWidth != renderWidth ||
       g_rtOutputHeight != renderHeight) {
     // Internal sizing can also change independently of the window (RR/SR).
@@ -3661,6 +3691,11 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
                            0, nullptr, 0, nullptr);
     }
     createRTOutputImage(renderWidth, renderHeight);
+    if (!g_rtOutputView || g_rtOutputWidth != renderWidth ||
+        g_rtOutputHeight != renderHeight) {
+      logFrameSkip("resize", "RT output allocation failed");
+      return;
+    }
   }
 
   if (g_rrDiffuseAlbedoImage == VK_NULL_HANDLE ||
@@ -3692,6 +3727,13 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   // rgen 描述符布局含 86/87，且关断走 giRayParams.y，资源很小可忽略。
   createGiTemporalImages(renderWidth, renderHeight);
 
+  // Glass and display initialization both publish depth descriptors.
+  // Retire the old depth first, while no consumer has bound it this frame.
+  if (g_dlssDepthImage == VK_NULL_HANDLE || g_dlssDepthWidth != renderWidth ||
+      g_dlssDepthHeight != renderHeight) {
+    createDLSSDepthImage(renderWidth, renderHeight);
+  }
+
   createGlassAlphaBlendImages(renderWidth, renderHeight);
 
   createVPTDirectHistoryBuffers(renderWidth, renderHeight);
@@ -3722,16 +3764,13 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   createDhLodRasterResources(renderWidth, renderHeight);
   createOrionLodResources(renderWidth, renderHeight);
 
-  if (g_dlssDepthImage == VK_NULL_HANDLE || g_dlssDepthWidth != renderWidth ||
-      g_dlssDepthHeight != renderHeight) {
-    createDLSSDepthImage(renderWidth, renderHeight);
-  }
-
+#ifdef _WIN32
   ensureNRDResources(renderWidth, renderHeight);
 
   if (nrdFullscreenActive) {
     ensureNRDFullscreenResources(renderWidth, renderHeight);
   }
+#endif
 
   if (g_dlssDepthLayout != VK_IMAGE_LAYOUT_GENERAL) {
     VkImageMemoryBarrier depthToGeneral{};
@@ -3888,7 +3927,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     return;
   }
 
-  VkImageMemoryBarrier rrGuideBarriers[8]{};
+  VkImageMemoryBarrier rrGuideBarriers[10]{};
 
   uint32_t rrGuideBarrierCount = 0;
 
@@ -3937,6 +3976,11 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   }
 
   prepareRRGuideForRayGen(g_rrStableRadianceImage, g_rrStableRadianceLayout);
+#ifndef _WIN32
+  // K2 writes both split signals even when the user selects RAW.
+  prepareRRGuideForRayGen(g_nrdDiffuseColorImage, g_nrdDiffuseColorLayout);
+  prepareRRGuideForRayGen(g_nrdSpecularColorImage, g_nrdSpecularColorLayout);
+#endif
 
   if (k2DirectIndirectSplitEnabled()) {
     prepareRRGuideForRayGen(g_k2DirectImage, g_k2DirectLayout);
@@ -3949,7 +3993,8 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
                          0, 0, nullptr, 0, nullptr, rrGuideBarrierCount, rrGuideBarriers);
     RTLog("[RT RESIZE] prepared " + std::to_string(renderWidth) + "x" +
           std::to_string(renderHeight) + " before K1, transitions=" +
-          std::to_string(rrGuideBarrierCount) + " history=" +
+          std::to_string(rrGuideBarrierCount) + " targetGen=" +
+          std::to_string(g_frameTargetGeneration) + " history=" +
           std::to_string(g_cameraUboHost.historyValid));
   }
 
@@ -4423,7 +4468,11 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
   writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_CLOUD);
 
+#ifdef _WIN32
   perfL10CpuPhaseAdvance(PERF_L10_CPU_P_DLSS);
+#else
+  perfL10CpuPhaseAdvance(PERF_L10_CPU_P_NRD);
+#endif
 
   // =====================================================
   // 2026-12-05 Q1-C：NRD 全屏降噪（REBLUR_DIFFUSE_SPECULAR）。
@@ -4431,12 +4480,24 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   // prepare 解调 → NRD dispatch → composite 重调回 g_rtOutputImage；
   // 随后 5251 起的 slInputBarriers 会把最终色交给下面的 blit。
   // =====================================================
-  if (nrdFullscreenActive && g_nrdFullscreenReady) {
+#ifdef _WIN32
+  const bool nrdApplied = nrdFullscreenActive && g_nrdFullscreenReady;
+  if (nrdApplied) {
     ScopedVkDebugLabel nrdFullscreenLabel(cmd, "NRD-FULLSCREEN");
     recordNRDFullscreenPrepare(cmd, renderWidth, renderHeight);
     recordNRDFullscreenDenoiser(cmd, renderWidth, renderHeight);
     recordNRDFullscreenComposite(cmd, renderWidth, renderHeight);
   }
+#else
+  const bool nrdApplied = recordLinuxNrd(cmd, renderWidth, renderHeight, nrdFullscreenActive);
+  // Keep the timestamp sequence complete on RAW, zero strength and fallback.
+  if (!nrdApplied) {
+    writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_NRD_PREP);
+    writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_NRD_FILTER);
+  }
+  writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_NRD_COMPOSITE);
+  perfL10CpuPhaseAdvance(PERF_L10_CPU_P_DLSS);
+#endif
 
   // 2026-12-10 RR 优化包: 消除 RR/Raw/NRD 路径上的双层冗余 slInputBarriers：
   //   · rawNoDenoise / nrdFullscreenActive 紧随其后的 rawBefore 已覆盖同步；
@@ -4618,109 +4679,122 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   // 是否要给未降噪档单独关抖动，见 NRD降噪器接入顾问咨询_2026-12-05.md。
   // =====================================================
   if (rawNoDenoise || nrdFullscreenActive) {
-    ScopedVkDebugLabel rawLabel(cmd, "RAW-NO-DENOISE");
+#ifdef _WIN32
+    const bool fsrApplied = false;
+#else
+    const bool fsrApplied = recordLinuxFsr4(cmd, fsrPlan, nrdApplied);
+    writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_FSR4);
+#endif
+    static bool wasFsr = false;
+    const bool switchedToBlit = wasFsr && !fsrApplied;
+    wasFsr = fsrApplied;
+    if (!fsrApplied) {
+      ScopedVkDebugLabel rawLabel(cmd, nrdApplied ? "NRD-BLIT" : "RAW-NO-DENOISE");
 
-    VkImageMemoryBarrier rawBefore[2]{};
-    for (uint32_t i = 0u; i < 2u; ++i) {
-      rawBefore[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-      rawBefore[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-      rawBefore[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-      rawBefore[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-      rawBefore[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-      rawBefore[i].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-      rawBefore[i].subresourceRange.baseMipLevel = 0u;
-      rawBefore[i].subresourceRange.levelCount = 1u;
-      rawBefore[i].subresourceRange.baseArrayLayer = 0u;
-      rawBefore[i].subresourceRange.layerCount = 1u;
+      VkImageMemoryBarrier rawBefore[2]{};
+      for (uint32_t i = 0u; i < 2u; ++i) {
+        rawBefore[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        rawBefore[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        rawBefore[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        rawBefore[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        rawBefore[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        rawBefore[i].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        rawBefore[i].subresourceRange.baseMipLevel = 0u;
+        rawBefore[i].subresourceRange.levelCount = 1u;
+        rawBefore[i].subresourceRange.baseArrayLayer = 0u;
+        rawBefore[i].subresourceRange.layerCount = 1u;
+      }
+
+      rawBefore[0].image = g_rtOutputImage;
+      rawBefore[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      rawBefore[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+      rawBefore[1].image = g_dlssOutputImage;
+      rawBefore[1].srcAccessMask =
+          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+      rawBefore[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+
+      vkCmdPipelineBarrier(cmd,
+                           VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                           nullptr, 2, rawBefore);
+
+      VkImageBlit rawBlit{};
+      rawBlit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      rawBlit.srcSubresource.mipLevel = 0u;
+      rawBlit.srcSubresource.baseArrayLayer = 0u;
+      rawBlit.srcSubresource.layerCount = 1u;
+      rawBlit.srcOffsets[0] = VkOffset3D{0, 0, 0};
+      rawBlit.srcOffsets[1] =
+          VkOffset3D{static_cast<int32_t>(g_rtOutputWidth),
+                     static_cast<int32_t>(g_rtOutputHeight), 1};
+      rawBlit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      rawBlit.dstSubresource.mipLevel = 0u;
+      rawBlit.dstSubresource.baseArrayLayer = 0u;
+      rawBlit.dstSubresource.layerCount = 1u;
+      rawBlit.dstOffsets[0] = VkOffset3D{0, 0, 0};
+      rawBlit.dstOffsets[1] =
+          VkOffset3D{static_cast<int32_t>(g_dlssOutputWidth),
+                     static_cast<int32_t>(g_dlssOutputHeight), 1};
+
+      vkCmdBlitImage(cmd, g_rtOutputImage, VK_IMAGE_LAYOUT_GENERAL,
+                     g_dlssOutputImage, VK_IMAGE_LAYOUT_GENERAL, 1, &rawBlit,
+                     VK_FILTER_LINEAR);
+
+      VkImageMemoryBarrier rawAfter[2]{};
+      for (uint32_t i = 0u; i < 2u; ++i) {
+        rawAfter[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        rawAfter[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        rawAfter[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        rawAfter[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        rawAfter[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        rawAfter[i].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        rawAfter[i].subresourceRange.baseMipLevel = 0u;
+        rawAfter[i].subresourceRange.levelCount = 1u;
+        rawAfter[i].subresourceRange.baseArrayLayer = 0u;
+        rawAfter[i].subresourceRange.layerCount = 1u;
+      }
+
+      rawAfter[0].image = g_rtOutputImage;
+      rawAfter[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      rawAfter[0].dstAccessMask =
+          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+
+      rawAfter[1].image = g_dlssOutputImage;
+      rawAfter[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      rawAfter[1].dstAccessMask =
+          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                               VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                           0, 0, nullptr, 0, nullptr, 2, rawAfter);
+
+      {
+        static uint32_t lastRawW = 0u;
+        static uint32_t lastRawH = 0u;
+        static bool lastNrd = false;
+        if (switchedToBlit || lastRawW != g_rtOutputWidth || lastRawH != g_rtOutputHeight || lastNrd != nrdApplied) {
+          lastNrd = nrdApplied;
+          lastRawW = g_rtOutputWidth;
+          lastRawH = g_rtOutputHeight;
+          RTLog(
+              (nrdApplied ? "[NRD-BLIT] blit render=" : "[RAW-NO-DENOISE] blit render=") + std::to_string(g_rtOutputWidth) +
+              "x" + std::to_string(g_rtOutputHeight) +
+              " -> output=" + std::to_string(g_dlssOutputWidth) + "x" +
+              std::to_string(g_dlssOutputHeight) + (nrdApplied ? " (LINEAR, REBLUR)" : " (LINEAR, 未降噪/未超分)"));
+        }
+      }
     }
-
-    rawBefore[0].image = g_rtOutputImage;
-    rawBefore[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    rawBefore[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-
-    rawBefore[1].image = g_dlssOutputImage;
-    rawBefore[1].srcAccessMask =
-        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    rawBefore[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-
-    vkCmdPipelineBarrier(cmd,
-                         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                         nullptr, 2, rawBefore);
-
-    VkImageBlit rawBlit{};
-    rawBlit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    rawBlit.srcSubresource.mipLevel = 0u;
-    rawBlit.srcSubresource.baseArrayLayer = 0u;
-    rawBlit.srcSubresource.layerCount = 1u;
-    rawBlit.srcOffsets[0] = VkOffset3D{0, 0, 0};
-    rawBlit.srcOffsets[1] =
-        VkOffset3D{static_cast<int32_t>(g_rtOutputWidth),
-                   static_cast<int32_t>(g_rtOutputHeight), 1};
-    rawBlit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    rawBlit.dstSubresource.mipLevel = 0u;
-    rawBlit.dstSubresource.baseArrayLayer = 0u;
-    rawBlit.dstSubresource.layerCount = 1u;
-    rawBlit.dstOffsets[0] = VkOffset3D{0, 0, 0};
-    rawBlit.dstOffsets[1] =
-        VkOffset3D{static_cast<int32_t>(g_dlssOutputWidth),
-                   static_cast<int32_t>(g_dlssOutputHeight), 1};
-
-    vkCmdBlitImage(cmd, g_rtOutputImage, VK_IMAGE_LAYOUT_GENERAL,
-                   g_dlssOutputImage, VK_IMAGE_LAYOUT_GENERAL, 1, &rawBlit,
-                   VK_FILTER_LINEAR);
-
-    VkImageMemoryBarrier rawAfter[2]{};
-    for (uint32_t i = 0u; i < 2u; ++i) {
-      rawAfter[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-      rawAfter[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-      rawAfter[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-      rawAfter[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-      rawAfter[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-      rawAfter[i].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-      rawAfter[i].subresourceRange.baseMipLevel = 0u;
-      rawAfter[i].subresourceRange.levelCount = 1u;
-      rawAfter[i].subresourceRange.baseArrayLayer = 0u;
-      rawAfter[i].subresourceRange.layerCount = 1u;
-    }
-
-    rawAfter[0].image = g_rtOutputImage;
-    rawAfter[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    rawAfter[0].dstAccessMask =
-        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-
-    rawAfter[1].image = g_dlssOutputImage;
-    rawAfter[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    rawAfter[1].dstAccessMask =
-        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                             VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-                         0, 0, nullptr, 0, nullptr, 2, rawAfter);
-
     g_dlssOutputLayout = VK_IMAGE_LAYOUT_GENERAL;
 
     // 帧生成吃 RR 输出；本档没有 ⇒ 本帧没有「新鲜 SL 输出」，且清空相机历史以便切回 RR 时强制 reset。
     g_slOutputFreshThisFrame.store(false, std::memory_order_relaxed);
     g_hasPrevCameraMatrices = false;
 
-    {
-      static uint32_t lastRawW = 0u;
-      static uint32_t lastRawH = 0u;
-      if (lastRawW != g_rtOutputWidth || lastRawH != g_rtOutputHeight) {
-        lastRawW = g_rtOutputWidth;
-        lastRawH = g_rtOutputHeight;
-        RTLog(
-            "[RAW-NO-DENOISE] blit render=" + std::to_string(g_rtOutputWidth) +
-            "x" + std::to_string(g_rtOutputHeight) +
-            " -> output=" + std::to_string(g_dlssOutputWidth) + "x" +
-            std::to_string(g_dlssOutputHeight) + " (LINEAR, 未降噪/未超分)");
-      }
-    }
-
     rtCheckpoint(cmd, "frame:post-raw");
+#ifdef _WIN32
   } else if (g_dlssRRReady || g_dlssReady) {
     if (!g_currentSLFrameValid || g_currentSLFrameToken == nullptr) {
       logFrameSkip(
@@ -5689,6 +5763,12 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     recordCloudFarBandComposite(cmd);
     if(dlssResult==sl::Result::eOk) recordEndNativeSky(cmd);
 
+#else
+    // Linux RAW/FSR output is ready for the same display chain.
+    recordCloudFarBandComposite(cmd);
+    recordEndNativeSky(cmd);
+#endif
+
     rtCheckpoint(cmd, "frame:cloud-farband");
 
     writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_DLSS);
@@ -5880,7 +5960,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       ScopedVkDebugLabel aeLabel(cmd, "AutoExposure");
       if (aeWillRunThisFrame) {
         // 深度/云 resolve 的视图可能在本帧刚重建（窗口缩放、云资源重建），
-        // 这里只在句柄变化时重写描述符。
+        // 即使驱动复用句柄，也要按资源代数重写描述符。
         updateAeHistogramMeteringBindings();
 
         const std::chrono::steady_clock::time_point aeNow =
@@ -6085,7 +6165,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
                              expBarrierCount > 0u ? &expPostBarrier : nullptr);
 
         // 深度/云 resolve 的视图可能在本帧刚重建（窗口缩放、云资源重建），
-        // 这里只在句柄变化时重写描述符。
+        // 即使驱动复用句柄，也要按资源代数重写描述符。
         VkDescriptorSet aeHistSet = currentAeHistogramSet();
         if (g_aeEnabled.load() && aeHistSet != VK_NULL_HANDLE &&
             g_dlssDepthView != VK_NULL_HANDLE &&
@@ -6451,6 +6531,9 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
         push.sharpness =
             fusedRcas ? std::clamp(postSharpenStrength, 0.0f, 1.0f) : 0.0f;
         push.flags = colorCapture ? 1 : 0;
+#ifndef _WIN32
+        if (targetIsMain && hdrPresentation) push.flags |= 2;
+#endif
         vkCmdPushConstants(cmd, g_displayPostPipelineLayout,
                            VK_SHADER_STAGE_COMPUTE_BIT, 0u,
                            static_cast<uint32_t>(sizeof(push)), &push);

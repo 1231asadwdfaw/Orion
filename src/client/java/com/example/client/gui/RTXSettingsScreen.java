@@ -3,6 +3,7 @@
 package com.example.client.gui;
 
 import com.example.vulkan.NativeVulkan;
+import com.example.vulkan.NrdBridge;
 
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.input.KeyEvent;
@@ -20,6 +21,7 @@ import net.minecraft.client.gui.components.Button;
 
 import net.minecraft.network.chat.Component;
 import com.example.client.config.RTXSettingsConfig;
+import com.example.client.config.NrdSettings;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.IntConsumer;
@@ -34,9 +36,11 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private int pendingReflexMode;
 
         private int pendingRRMode;
+        private int pendingFsr4Mode;
         private int pendingCustomUpscalePercent;
         // 2026-12-05：降噪器选择（0 = DLSS RR / 1 = NRD 实验 / 2 = 关闭未降噪）。
         private int pendingDenoiserMode;
+        private NrdSettings pendingDenoiserSettings;
 
         private int pendingGiBounces;
         private int pendingAoNearSamples;
@@ -491,8 +495,13 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingReflexMode = RTXSettingsConfig.getReflexMode();
 
                 this.pendingRRMode = RTXSettingsConfig.getRRMode();
+                this.pendingFsr4Mode = RTXSettingsConfig.getFsr4Mode();
                 this.pendingCustomUpscalePercent = RTXSettingsConfig.getCustomUpscalePercent();
-                this.pendingDenoiserMode = RTXSettingsConfig.getDenoiserMode();
+                this.pendingDenoiserSettings = RTXSettingsConfig.getNrdSettings();
+                this.pendingDenoiserMode = NativeVulkan.LINUX && NativeVulkan.isLoaded()
+                                ? NativeVulkan.getDenoiserMode() : RTXSettingsConfig.getDenoiserMode();
+                if (NativeVulkan.LINUX && pendingDenoiserMode == RTXSettingsConfig.DENOISER_MODE_DLSS_RR)
+                        pendingDenoiserMode = RTXSettingsConfig.DENOISER_MODE_OFF;
 
                 this.pendingGiBounces = RTXSettingsConfig.getPerformanceSettings().giBounces();
                 RTXSettingsConfig.PerformanceSettings performance = RTXSettingsConfig.getPerformanceSettings();
@@ -997,29 +1006,42 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 };
 
                 this.group("");
-                this.addOptionRow(rrQualityButton);
+                if (NativeVulkan.LINUX) {
+                        String[] modes = {"关闭", "原生 AA", "质量 75%", "质量", "平衡", "性能", "超性能"};
+                        this.addOptionRow(CycleButton.builder(
+                                (Integer value) -> Component.literal(modes[value]), this.pendingFsr4Mode)
+                                .withValues(0, 1, 2, 3, 4, 5, 6)
+                                .create(Component.literal("FSR 4.1.1 超分辨率"),
+                                        (button, value) -> this.pendingFsr4Mode = value));
+                } else {
+                        this.addOptionRow(rrQualityButton);
+                }
                 this.addOptionRow(customUpscaleSlider);
 
                 // 2026-12-05：降噪器选择。三档都不会退回原版光栅化：
-                //   DLSS RR = 现状；NRD = 实验（当前无全屏降噪输入，等价未降噪）；
+                //   Linux uses RTest REBLUR for NRD.
                 //   关闭 = 原始 1-spp RT 输出直接上屏（无降噪、无超分）。
                 CycleButton<Integer> denoiserButton = CycleButton.builder(
                                 value -> Component.literal(
                                                 value == RTXSettingsConfig.DENOISER_MODE_DLSS_RR
                                                                 ? "DLSS RR"
                                                                 : (value == RTXSettingsConfig.DENOISER_MODE_NRD
-                                                                                ? "NRD（实验，暂等同未降噪）"
+                                                                                ? (NativeVulkan.LINUX ? "NRD（REBLUR）" : "NRD（实验，暂等同未降噪）")
                                                                                 : "关闭（未降噪原始输出）")),
                                 this.pendingDenoiserMode)
-                                .withValues(
-                                                RTXSettingsConfig.DENOISER_MODE_DLSS_RR,
-                                                RTXSettingsConfig.DENOISER_MODE_NRD,
-                                                RTXSettingsConfig.DENOISER_MODE_OFF)
+                                .withValues(NativeVulkan.LINUX
+                                                ? List.of(RTXSettingsConfig.DENOISER_MODE_NRD,
+                                                                RTXSettingsConfig.DENOISER_MODE_OFF)
+                                                : List.of(RTXSettingsConfig.DENOISER_MODE_DLSS_RR,
+                                                                RTXSettingsConfig.DENOISER_MODE_NRD,
+                                                                RTXSettingsConfig.DENOISER_MODE_OFF))
                                 .create(
                                                 Component.literal("降噪器"),
                                                 (button, mode) -> this.pendingDenoiserMode = mode);
 
                 this.addOptionRow(denoiserButton);
+                if (NativeVulkan.LINUX && this.page == PAGE_UPSCALER)
+                        addNrdControls(NrdSettings.Group.MIX);
 
                 CycleButton<Integer> giBouncesButton = CycleButton.builder(
                                 value -> Component.literal(
@@ -1035,6 +1057,14 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 // 2026-11-21 精简批：采样/间隔类性能项收进「高级选项」折叠。
                 if (this.page == PAGE_ADV_UPSCALER) {
                         this.section = this.page;
+                        if (NativeVulkan.LINUX) {
+                                this.group("NRD · 空间滤波");
+                                addNrdControls(NrdSettings.Group.SPATIAL);
+                                this.group("NRD · 历史帧");
+                                addNrdControls(NrdSettings.Group.TEMPORAL);
+                                this.group("NRD · 边缘与遮挡");
+                                addNrdControls(NrdSettings.Group.REJECTION);
+                        }
                         this.group("光追采样");
                         this.addOptionRow(performanceButton("体积光 ReSTIR", pendingVolumetricRestir,
                                         List.of(0, 1), value -> pendingVolumetricRestir = value));
@@ -2434,7 +2464,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 enabled -> Component.literal(enabled ? "开" : "关"),
                                 this.pendingHDR)
                                 .withValues(false, true)
-                                .create(Component.literal("HDR"),
+                                .create(Component.literal(NativeVulkan.LINUX ? "HDR10 PQ（重启生效）" : "HDR"),
                                                 (button, enabled) -> this.pendingHDR = enabled);
 
                 this.addOptionRow(hdrButton);
@@ -2763,7 +2793,10 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 RTXSettingsConfig.setEntityArmorMetalEnabled(
                                 this.pendingArmorMetal);
 
-                if (!NativeVulkan.isLoaded() ||
+                if (NativeVulkan.LINUX) {
+                        RTXSettingsConfig.setFsr4Mode(this.pendingFsr4Mode);
+                        if (NativeVulkan.isLoaded()) NativeVulkan.setFsr4Mode(this.pendingFsr4Mode);
+                } else if (!NativeVulkan.isLoaded() ||
                                 NativeVulkan.setRRMode(
                                                 this.pendingRRMode)) {
                         RTXSettingsConfig.setRRMode(
@@ -2784,6 +2817,12 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                         allApplied = false;
                 }
 
+                if (NativeVulkan.LINUX) {
+                        if (!NativeVulkan.isLoaded() || NrdBridge.publish(pendingDenoiserSettings))
+                                RTXSettingsConfig.setNrdSettings(pendingDenoiserSettings);
+                        else
+                                allApplied = false;
+                }
                 // 2026-12-05：降噪器选择。native 不可用时只落配置（下次启动生效）。
                 if (!NativeVulkan.isLoaded() ||
                                 NativeVulkan.setDenoiserMode(
@@ -3878,7 +3917,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                 final boolean hdrChanged = RTXSettingsConfig.isHDREnabled() != this.pendingHDR;
 
-                if (NativeVulkan.isLoaded()) {
+                if (!NativeVulkan.LINUX && NativeVulkan.isLoaded()) {
                         NativeVulkan.setHDREnabledNative(
                                         this.pendingHDR);
 
@@ -5527,6 +5566,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                 if (status < 0) {
                         text = "HDR 状态: 原生未加载";
+                } else if (NativeVulkan.LINUX) {
+                        text = com.example.vulkan.LinuxHdr10.status();
                 } else if ((status & 32) != 0) {
                         text = "HDR10 输出中（PQ）";
                 } else if ((status & 16) == 0) {
@@ -5783,6 +5824,52 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 b -> openPage(target)).build());
         }
 
+        private void addNrdControls(NrdSettings.Group group) {
+                // Linked controls (fast history, repair and radius limits) must
+                // display the normalized values without rebuilding mid-drag.
+                List<Runnable> refresh = new ArrayList<>();
+                for (NrdSettings.Param p : NrdSettings.Param.values()) {
+                        if (p.group != group) continue;
+                        if (p.toggle()) {
+                                this.addOptionRow(CycleButton.builder(
+                                                enabled -> Component.literal(enabled ? "开" : "关"),
+                                                pendingDenoiserSettings.get(p) != 0)
+                                        .withValues(false, true)
+                                        .create(Component.literal("NRD " + p.label), (button, enabled) ->
+                                                pendingDenoiserSettings = pendingDenoiserSettings.with(p, enabled ? 1 : 0)));
+                                continue;
+                        }
+                        this.addOptionRow(new AbstractSliderButton(0, 0, 310, 20, Component.empty(), 0) {
+                                {
+                                        refresh.add(this::updateMessage);
+                                        updateMessage();
+                                }
+
+                                @Override protected void updateMessage() {
+                                        float current = pendingDenoiserSettings.get(p);
+                                        // Log distance gives near-field ranges enough slider travel.
+                                        double fraction = p == NrdSettings.Param.RANGE
+                                                        ? Math.log(current / p.min) / Math.log(p.max / p.min)
+                                                        : (current - p.min) / (p.max - p.min);
+                                        this.value = Math.clamp(fraction, 0.0, 1.0);
+                                        String shown = p == NrdSettings.Param.STRENGTH
+                                                        ? Math.round(current * 100) + "%"
+                                                        : String.format(java.util.Locale.ROOT, p.format(), current);
+                                        setMessage(Component.literal("NRD " + p.label + " " + shown));
+                                }
+
+                                @Override protected void applyValue() {
+                                        double raw = p == NrdSettings.Param.RANGE
+                                                        ? p.min * Math.pow(p.max / p.min, value)
+                                                        : p.min + value * (p.max - p.min);
+                                        pendingDenoiserSettings = pendingDenoiserSettings.with(p,
+                                                        Math.round(raw / p.step) * p.step);
+                                        refresh.forEach(Runnable::run);
+                                }
+                        });
+                }
+        }
+
         private AbstractSliderButton cloudSlider(
                         String label,
                         double minimum,
@@ -5936,7 +6023,15 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         }
 
         private void copyPageDefaults(RTXSettingsScreen defaults, int targetPage) {
+                // The strength slider and advanced filters live on different pages.
+                if (targetPage == PAGE_ADV_UPSCALER || targetPage == PAGE_UPSCALER) {
+                        var strength = NrdSettings.Param.STRENGTH;
+                        pendingDenoiserSettings = targetPage == PAGE_ADV_UPSCALER
+                                        ? defaults.pendingDenoiserSettings.with(strength, pendingDenoiserSettings.get(strength))
+                                        : pendingDenoiserSettings.with(strength, defaults.pendingDenoiserSettings.get(strength));
+                }
                 for (Field field : RTXSettingsScreen.class.getDeclaredFields()) {
+                        if (field.getName().equals("pendingDenoiserSettings")) continue;
                         final int modifiers = field.getModifiers();
                         final String name = field.getName();
                         if (!isSettingField(name) || !belongsToPage(name, targetPage)) {

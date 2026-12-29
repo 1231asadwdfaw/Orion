@@ -13,14 +13,17 @@ import com.mojang.renderpearl.backend.vulkan.init.FeatureSet;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkPhysicalDeviceAccelerationStructureFeaturesKHR;
 import com.example.vulkan.NativeVulkan;
+import com.example.vulkan.Fsr4Features;
 import com.example.client.config.RTXSettingsConfig;
 import org.lwjgl.vulkan.VkPhysicalDeviceRayTracingPipelineFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceRayQueryFeaturesKHR;
-import org.lwjgl.vulkan.VkPhysicalDevice16BitStorageFeatures;
+import org.lwjgl.vulkan.VkPhysicalDeviceVulkan11Features;
 
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
+import org.lwjgl.sdl.SDLVideo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import org.spongepowered.asm.mixin.Unique;
 
@@ -69,6 +72,17 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 
 @Mixin(VulkanBackend.class)
 public class VulkanBackendMixin {
+    // Ask the compositor before creating the first surface or RT targets.
+    @ModifyArg(method = "createWindow", index = 3, remap = false,
+            at = @At(value = "INVOKE", target = "Lorg/lwjgl/sdl/SDLVideo;SDL_CreateWindow(Ljava/lang/CharSequence;IIJ)J"))
+    private long orion$initialWindowFlags(long flags) {
+        if ("Linux".equals(System.getProperty("os.name")) && "1".equals(System.getenv("ORION_MAXIMIZED"))) {
+            System.out.println("[ORION-WINDOW] requested maximized on creation");
+            return flags | SDLVideo.SDL_WINDOW_MAXIMIZED;
+        }
+        return flags;
+    }
+
 
     @Unique
     private static final String RTX_CREATE_DEVICE_METHOD =
@@ -84,8 +98,9 @@ public class VulkanBackendMixin {
             new VulkanPNextStruct(VkPhysicalDeviceVulkan12Features.class);
 
     @Unique
+    // RenderPearl already uses Vulkan 1.1. Merge storageBuffer16BitAccess into that struct.
     private static final VulkanPNextStruct VK11_FEATURES_STRUCT =
-            new VulkanPNextStruct(VkPhysicalDevice16BitStorageFeatures.class);
+            new VulkanPNextStruct(VkPhysicalDeviceVulkan11Features.class);
 
     @Unique
     private static final VulkanPNextStruct VK10_FEATURES_STRUCT =
@@ -193,7 +208,7 @@ public class VulkanBackendMixin {
         final boolean supported =
                 accelerationStructure
                         && rayTracingPipeline
-                        && bufferDeviceAddress;
+                        && bufferDeviceAddress && NativeVulkan.isLoaded();
 
         RTX_RT_SUPPORT = supported ? 1 : 0;
 
@@ -626,6 +641,12 @@ public class VulkanBackendMixin {
                 )
         );
 
+        if (NativeVulkan.LINUX) {
+            // rg16f motion and rgb10_a2 normal/roughness storage images.
+            vulkanFeatures.add(new VulkanFeature(
+                    VK10_FEATURES_STRUCT, "shaderStorageImageExtendedFormats"));
+        }
+
         vulkanFeatures.add(
                 new VulkanFeature(
                         VK10_FEATURES_STRUCT,
@@ -826,6 +847,11 @@ public class VulkanBackendMixin {
                     features.add(new VulkanFeature(VK10_FEATURES_STRUCT, "drawIndirectFirstInstance"));
                 }
                 NativeVulkan.setOrionLodMultiDraw(mdi);
+                if (NativeVulkan.LINUX) {
+                    boolean fsr4 = Fsr4Features.supported(physicalDevice);
+                    if (fsr4) Fsr4Features.addFeatures(features);
+                    NativeVulkan.setFsr4Device(fsr4 ? physicalDevice.vkPhysicalDevice().address() : 0L);
+                }
             }
         }
         return features;
@@ -844,6 +870,8 @@ public class VulkanBackendMixin {
         VulkanPhysicalDevice physicalDevice = RTX_DEVICE.get();
         if (physicalDevice != null) {
             injectStreamlineExtensionsAndFeatures(extensions, physicalDevice, new HashSet<>(featureSet.features()));
+            if (NativeVulkan.rtActive && NativeVulkan.isLoaded() && Fsr4Features.supported(physicalDevice))
+                Fsr4Features.addExtensions(extensions);
         }
         return extensions;
     }
@@ -878,7 +906,7 @@ public class VulkanBackendMixin {
         );
 
 
-        if (!NativeVulkan.isFGRequirementsReady()) {
+        if (!NativeVulkan.isLoaded() || !NativeVulkan.isFGRequirementsReady()) {
 
             System.err.println(
                     "[FG-2.9 QUEUE]"

@@ -49,6 +49,9 @@ public class LevelRendererMixin {
     private static float rtx$partialTick;
 
     private static long rtx$memReportFrame;
+    private static final boolean RTX$TRACE_OVERLAY =
+            "1".equals(System.getenv("ORION_TRACE_OVERLAY"));
+    private static Boolean rtx$lastOverlayVisible;
 
     private static long rtx$nmtReportCount;
 
@@ -198,6 +201,14 @@ public class LevelRendererMixin {
         com.example.client.FrameBudget.beginCaptureHead();
         rtx$partialTick = Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(false);
         rtx$logJavaMemory();
+        if (RTX$TRACE_OVERLAY) {
+            boolean visible = Minecraft.getInstance().getDebugOverlay().showDebugScreen();
+            if (rtx$lastOverlayVisible == null || visible != rtx$lastOverlayVisible) {
+                rtx$lastOverlayVisible = visible;
+                System.err.println("[ORION-OVERLAY] levelFrame=" + rtx$memReportFrame
+                        + " visible=" + visible + " wallMs=" + System.currentTimeMillis());
+            }
+        }
         long rtx$tV0 = System.nanoTime();
         VoxyLodManager.tick();
         long rtx$t0 = System.nanoTime();

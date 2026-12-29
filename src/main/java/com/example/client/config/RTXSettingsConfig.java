@@ -99,8 +99,11 @@ public final class RTXSettingsConfig {
         private static int rrMode = RR_MODE_ULTRA_PERFORMANCE;
         private static int upscalerMode = UPSCALER_MODE_RR;
         private static int srMode = RR_MODE_QUALITY;
+        public static final int FSR4_QUALITY = 3;
+        private static int fsr4Mode = FSR4_QUALITY;
         private static int customUpscalePercent = CUSTOM_UPSCALE_OFF;
         private static int denoiserMode = DENOISER_MODE_DLSS_RR;
+        private static NrdSettings nrdSettings = new NrdSettings();
 
         private static float noDirectLightAmbient = 0.0032f;
 
@@ -2713,6 +2716,20 @@ public final class RTXSettingsConfig {
                 return rrMode;
         }
 
+        private static int validFsr4Mode(Integer value) {
+                return value != null && value >= 0 && value <= 6 ? value : FSR4_QUALITY;
+        }
+
+        public static synchronized int getFsr4Mode() { return fsr4Mode; }
+
+        public static synchronized void setFsr4Mode(int value) {
+                int next = validFsr4Mode(value);
+                if (fsr4Mode != next) {
+                        fsr4Mode = next;
+                        markDirty();
+                }
+        }
+
         public static synchronized int getCustomUpscalePercent() {
                 return customUpscalePercent;
         }
@@ -2732,6 +2749,17 @@ public final class RTXSettingsConfig {
         }
 
         // 2026-12-05：降噪器选择（0 = DLSS RR / 1 = NRD 实验 / 2 = 关闭未降噪）。
+        public static synchronized NrdSettings getNrdSettings() {
+                return nrdSettings;
+        }
+
+        public static synchronized void setNrdSettings(NrdSettings settings) {
+                if (!nrdSettings.equals(settings)) {
+                        nrdSettings = settings;
+                        markDirty();
+                }
+        }
+
         public static synchronized int getDenoiserMode() {
                 return denoiserMode;
         }
@@ -3735,8 +3763,10 @@ public final class RTXSettingsConfig {
                         rrMode = RR_MODE_ULTRA_PERFORMANCE;
                         upscalerMode = UPSCALER_MODE_RR;
                         srMode = RR_MODE_QUALITY;
+                        fsr4Mode = FSR4_QUALITY;
                         customUpscalePercent = CUSTOM_UPSCALE_OFF;
                         denoiserMode = DENOISER_MODE_DLSS_RR;
+                        nrdSettings = new NrdSettings();
 
                         noDirectLightAmbient = 0.0032f;
 
@@ -3799,8 +3829,10 @@ public final class RTXSettingsConfig {
                                 rrMode = RR_MODE_ULTRA_PERFORMANCE;
                                 upscalerMode = UPSCALER_MODE_RR;
                                 srMode = RR_MODE_QUALITY;
+                                fsr4Mode = FSR4_QUALITY;
                                 customUpscalePercent = CUSTOM_UPSCALE_OFF;
                                 denoiserMode = DENOISER_MODE_DLSS_RR;
+                                nrdSettings = new NrdSettings();
 
                                 noDirectLightAmbient = 0.0032f;
 
@@ -3978,11 +4010,13 @@ public final class RTXSettingsConfig {
                         srMode = data.srMode != null && data.srMode >= 0 && data.srMode <= 4
                                         ? data.srMode
                                         : RR_MODE_QUALITY;
+                        fsr4Mode = validFsr4Mode(data.fsr4Mode);
                         customUpscalePercent = (data.customUpscalePercent == null || data.customUpscalePercent <= 0)
                                         ? CUSTOM_UPSCALE_OFF
                                         : Math.max(CUSTOM_UPSCALE_MIN,
                                                         Math.min(CUSTOM_UPSCALE_MAX, data.customUpscalePercent));
                         // 2026-12-05：降噪器选择。缺字段/越界一律回落 DLSS RR（现状）。
+                        nrdSettings = NrdSettings.fromJson(data.nrd);
                         denoiserMode = (data.denoiserMode != null
                                         && data.denoiserMode >= DENOISER_MODE_DLSS_RR
                                         && data.denoiserMode <= DENOISER_MODE_OFF)
@@ -4877,8 +4911,10 @@ public final class RTXSettingsConfig {
                         rrMode = RR_MODE_ULTRA_PERFORMANCE;
                         upscalerMode = UPSCALER_MODE_RR;
                         srMode = RR_MODE_QUALITY;
+                        fsr4Mode = FSR4_QUALITY;
                         customUpscalePercent = CUSTOM_UPSCALE_OFF;
                         denoiserMode = DENOISER_MODE_DLSS_RR;
+                        nrdSettings = new NrdSettings();
 
                         noDirectLightAmbient = 0.0032f;
 
@@ -5111,8 +5147,10 @@ public final class RTXSettingsConfig {
                         data.rrMode = rrMode;
                         data.upscalerMode = upscalerMode;
                         data.srMode = srMode;
+                        data.fsr4Mode = fsr4Mode;
                         data.customUpscalePercent = customUpscalePercent;
                         data.denoiserMode = denoiserMode;
+                        data.nrd = nrdSettings.toJson();
 
                         data.noDirectLightAmbient = noDirectLightAmbient;
 
@@ -5560,9 +5598,11 @@ public final class RTXSettingsConfig {
                 int rrMode = RR_MODE_ULTRA_PERFORMANCE;
                 Integer upscalerMode;
                 Integer srMode;
+                Integer fsr4Mode;
                 Integer customUpscalePercent;
                 // 2026-12-05：降噪器选择（0 = DLSS RR / 1 = NRD 实验 / 2 = 关闭未降噪）。
                 Integer denoiserMode;
+                JsonElement nrd;
 
                 float noDirectLightAmbient = 0.0032f;
 

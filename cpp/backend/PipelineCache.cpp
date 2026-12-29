@@ -246,12 +246,12 @@ std::string GetPipelineCacheFilePath()
 
         if(key.empty())
         {
-            return directory + "\\rtx_pipeline_cache.bin";
+            return directory + "/rtx_pipeline_cache.bin";
         }
 
         return
             directory +
-            "\\rtx_pipeline_cache_" +
+            "/rtx_pipeline_cache_" +
             key +
             ".bin";
     }();
@@ -274,6 +274,7 @@ std::vector<std::string> FindNewestOtherPipelineCaches(
         return out;
     }
 
+#ifdef _WIN32
     const std::string pattern =
         directory + "\\rtx_pipeline_cache*.bin";
 
@@ -359,6 +360,7 @@ std::vector<std::string> FindNewestOtherPipelineCaches(
         out.push_back(candidate.path);
     }
 
+#endif
     return out;
 }
 
@@ -418,6 +420,7 @@ void DeleteStalePipelineCaches()
         return;
     }
 
+#ifdef _WIN32
     const std::string pattern =
         directory + "\\rtx_pipeline_cache*.bin";
 
@@ -501,6 +504,7 @@ void DeleteStalePipelineCaches()
             std::to_string(removedBytes)
         );
     }
+#endif
 }
 VkPipelineCache getSharedPipelineCache()
 {
@@ -598,7 +602,7 @@ VkPipelineCache getSharedPipelineCache()
 
         initialData.clear();
 
-        DeleteFileA(path.c_str());
+        std::remove(path.c_str());
     }
 
     VkPipelineCacheCreateInfo createInfo{

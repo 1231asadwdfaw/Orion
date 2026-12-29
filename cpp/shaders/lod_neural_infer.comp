@@ -20,6 +20,10 @@ layout(set = 0, binding = 0) uniform CameraProperties
 } cam;
 
 layout(rgba16f, set = 0, binding = 1) uniform image2D rtOutputImage;
+#ifdef ORION_PRIME_NRD
+#include "prime_nrd_hit.glsl"
+layout(rgba16f, set = 0, binding = 24) uniform image2D nrdLodDiffuse;
+#endif
 layout(r32f,    set = 0, binding = 2) uniform readonly image2D depthImage;
 layout(rgba16f, set = 0, binding = 3) uniform image2D diffuseAlbedoImage;
 layout(rgba16f, set = 0, binding = 4) uniform image2D normalRoughnessImage;
@@ -1062,6 +1066,22 @@ void main()
 
     vec3 L_indirect_cur = L_lod_ind_old;
     vec3 L_direct_cur = L_direct_est;
+#ifdef ORION_PRIME_NRD
+    // Keep K1's diffuse share of the estimated direct term. This uses the
+    // same analytic indirect baseline as the neural model. An empty direct
+    // term stays empty unless the shadow pass explicitly restores sunlight.
+    vec4 k1Diffuse = imageLoad(nrdLodDiffuse, pixel);
+    bool lodSplit = k1Diffuse.a == PRIME_LOD_DIFFUSE;
+    // For terrain and foliage the night cache is additive. Keep the base
+    // valid even when the cache is empty or the night dispatch is skipped.
+    if (lodSplit && (!primeLodMaterial(lodMatClass) || !(apT >= 0.05))) {
+        imageStore(nrdLodDiffuse, pixel, vec4(0,0,0,PRIME_LOD_BYPASS));
+        lodSplit = false;
+    }
+    vec3 lodDirectShare = clamp((k1Diffuse.rgb / max(apT, 0.05) - L_lod_ind_old)
+                                / max(L_direct_est, vec3(1e-5)), 0.0, 1.0);
+    vec3 lodSheen = vec3(0);
+#endif
 
     float effPbrGain = 1.0;
     float blend = 0.0;
@@ -1173,6 +1193,9 @@ void main()
             if(smCov > 0.5 && smVis > 0.05 && directCurLuma < 0.02 * directUnoccLuma)
             {
                 L_direct_cur = directUnocc * (smVis * mix(0.88, 1.0, lodSkyAo));
+#ifdef ORION_PRIME_NRD
+                lodDirectShare = vec3(1);
+#endif
                 ssSunVis = smVis;
             }
             else if(directCurLuma > 1.0e-4)
@@ -1318,6 +1341,9 @@ void main()
             vec3 sheenTint = mix(lodAlbedo, vec3(dot(lodAlbedo, lumaW)) + vec3(0.08), 0.35);
             vec3 sheenAdd = sunRad * sheenTint * (sunVisFinal * sunLitFactor * sunNdotL * (0.04 + 0.06 * grazing));
             L_direct_cur += broadSpec + sheenAdd;
+#ifdef ORION_PRIME_NRD
+            lodSheen = broadSpec + sheenAdd;
+#endif
         }
         else if(lodMatClass == 3)
         {
@@ -1450,12 +1476,18 @@ void main()
 #endif
 
     // 3c) Sparse-to-Dense DLSS-RR Calibration (preserves night city lights untouched)
+#ifdef ORION_PRIME_NRD
+    vec3 neuralDiffuse = L_indirect_cur + max(L_direct_cur - lodSheen, vec3(0)) * lodDirectShare;
+#endif
     float spRate = clamp(cam.sparseParams.y, 0.0, 100.0) * 0.01;
     if(spRate > 0.01 && spRate < 0.99)
     {
         float rawSparseLift = pow(1.0 / max(spRate, 0.20), 0.36);
         float sparseLift = mix(1.08, rawSparseLift, realDayFactor);
         L_surf_base *= sparseLift;
+#ifdef ORION_PRIME_NRD
+        neuralDiffuse *= sparseLift;
+#endif
         modified = true;
     }
 
@@ -1491,6 +1523,9 @@ void main()
     if(modified || horFade > 0.002 || addNightHaze || dayBlueFade > 0.005)
     {
         vec3 L_out_new = modified ? (L_surf * apT + apInscatter) : L_out.rgb;
+#ifdef ORION_PRIME_NRD
+        vec3 newDiffuse = modified ? neuralDiffuse * apT : k1Diffuse.rgb;
+#endif
         if(dayBlueFade > 0.005)
         {
             // Crisp alpine Rayleigh blue aerial depth: separates near/mid/far ridges with clean sky scattering
@@ -1506,6 +1541,9 @@ void main()
             float blueHaze = (1.0 - exp(-max(lodDist - 260.0, 0.0) * (0.00028 * mix(0.55, 1.15, altDecay))))
                            * 0.56 * dayBlueFade;
             L_out_new = mix(L_out_new, alpineScatter, clamp(blueHaze, 0.0, 0.62));
+#ifdef ORION_PRIME_NRD
+            newDiffuse *= 1.0 - clamp(blueHaze, 0.0, 0.62);
+#endif
         }
         if(addNightHaze)
         {
@@ -1525,11 +1563,18 @@ void main()
                         * (urbanDensity * nightFactor * exp(-max(rayDir.y, 0.0) * 11.5));
             }
             L_out_new = mix(L_out_new, horSky, horFade);
+#ifdef ORION_PRIME_NRD
+            newDiffuse *= 1.0 - horFade;
+#endif
         }
         if(!any(isnan(L_out_new)) && !any(isinf(L_out_new)))
         {
             imageStore(rtOutputImage, pixel, vec4(L_out_new, L_out.a));
             finalOutRgb = L_out_new;
+#ifdef ORION_PRIME_NRD
+            if (lodSplit)
+                imageStore(nrdLodDiffuse, pixel, primeLodSignal(newDiffuse, L_out_new));
+#endif
         }
     }
 

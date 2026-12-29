@@ -13,12 +13,16 @@
 // ---------------------------------------------------------------------
 
 #define VK_ENABLE_BETA_EXTENSIONS
+#ifdef _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
+#endif
 
 #include <jni.h>
 #include <vulkan/vulkan.h>
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#endif
 #include <atomic>
 #include <array>
 #include <deque>
@@ -28,6 +32,7 @@
 #include <cstring>
 #include <cmath>
 #include <mutex>
+#ifdef _WIN32
 #include <sl.h>
 #include <sl_helpers_vk.h>
 #include <sl_matrix_helpers.h>
@@ -38,6 +43,14 @@
 #include "sl_dlss.h"
 #include "sl_dlss_d.h"
 #include "sl_dlss_g.h"
+
+#else
+#include <stdexcept>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <unistd.h>
+#endif
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -56,7 +69,9 @@
 #include <condition_variable>
 #include <iomanip>
 
+#ifdef _WIN32
 #include "NRD.h"
+#endif
 #ifndef NRD_USE_REAL_MOTION_VECTORS
 #define NRD_USE_REAL_MOTION_VECTORS 1
 #endif
@@ -181,7 +196,6 @@ static constexpr const char*
     VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME =
         "VK_EXT_ray_tracing_invocation_reorder";
 #endif
-#include <sl_core_types.h>
 
 #include <exception>
 inline constexpr int RTX_PHASE_RING = 16;
@@ -256,6 +270,12 @@ enum PerfL10GpuBoundary : uint32_t
     PERF_L10_GPU_B_CLOUD_RESOLVE,
     PERF_L10_GPU_B_CLOUD_COMPOSITE,
     PERF_L10_GPU_B_CLOUD,
+#ifndef _WIN32
+    PERF_L10_GPU_B_NRD_PREP,
+    PERF_L10_GPU_B_NRD_FILTER,
+    PERF_L10_GPU_B_NRD_COMPOSITE,
+    PERF_L10_GPU_B_FSR4,
+#endif
     PERF_L10_GPU_B_DLSS,
     PERF_L10_GPU_B_SDR,
     PERF_L10_GPU_B_BLIT,
@@ -294,6 +314,12 @@ inline constexpr const char* PERF_L10_GPU_SCOPE_NAMES[PERF_L10_GPU_SCOPE_COUNT] 
     "cresolve",
     "ccomposite",
     "foglight",
+#ifndef _WIN32
+    "nrdPrep",
+    "nrdFilter",
+    "nrdComposite",
+    "fsr4",
+#endif
     "dlss",
     "sdr",
     "blit",
@@ -399,6 +425,9 @@ enum PerfL10CpuPhase : uint32_t
     PERF_L10_CPU_P_WATER,
     PERF_L10_CPU_P_RT,
     PERF_L10_CPU_P_CLOUD,
+#ifndef _WIN32
+    PERF_L10_CPU_P_NRD,
+#endif
     PERF_L10_CPU_P_DLSS,
     PERF_L10_CPU_P_POST,
     PERF_L10_CPU_PHASE_COUNT
@@ -413,6 +442,9 @@ inline constexpr const char* PERF_L10_CPU_PHASE_NAMES[PERF_L10_CPU_PHASE_COUNT] 
     "water",
     "rt",
     "cloud",
+#ifndef _WIN32
+    "nrd",
+#endif
     "dlss",
     "post"
 };
@@ -1504,6 +1536,7 @@ static_assert(
 inline constexpr bool kRequestDlssSrFeature = false;
 
 
+#ifdef _WIN32
 typedef sl::Result (*PFN_slDLSSGSetOptions)(
     const sl::ViewportHandle&,
     const sl::DLSSGOptions&
@@ -1513,6 +1546,7 @@ typedef sl::Result (*PFN_slDLSSGGetState)(
     sl::DLSSGState&,
     const sl::DLSSGOptions*
 );
+#endif
 inline constexpr int UE_CLOUD_PARAM_COUNT = 8;
 
 // =====================================================
@@ -1547,6 +1581,7 @@ struct CloudCompositePush
     float neuralSrStrength;
     float srHistoryValid;
 };
+#ifdef _WIN32
 typedef sl::Result (*PFN_slInit)(const sl::Preferences&,uint64_t);
 typedef sl::Result (*PFN_slGetFeatureFunction)(
     sl::Feature,
@@ -1637,6 +1672,7 @@ typedef sl::Result (*PFN_slDLSSDGetState)(
     const sl::ViewportHandle&,
     sl::DLSSDState&
 );
+#endif
 struct RtxMemLiveRecord
 {
     uint64_t size = 0u;
@@ -2726,6 +2762,7 @@ inline constexpr bool CPUPERF_GOV_TRIM_ON_ENTER_ONLY = true;
 
 struct ScopedLockHolderPriorityBoost
 {
+#ifdef _WIN32
     int previousPriority = THREAD_PRIORITY_ERROR_RETURN;
     bool raised = false;
 
@@ -2756,6 +2793,7 @@ struct ScopedLockHolderPriorityBoost
             SetThreadPriority(GetCurrentThread(), previousPriority);
         }
     }
+#endif
 };
 // =====================================================
 
@@ -3198,7 +3236,9 @@ void RTXMarkPhase(const char* name);
 std::string RTXHex(uint64_t value);
 std::string RTXModuleOfPc(uintptr_t pc);
 void RTXDumpCrashContext(const std::string& header);
+#ifdef _WIN32
 LONG WINAPI RTXUnhandledExceptionFilter(EXCEPTION_POINTERS* info);
+#endif
 std::string ComputeRTPipelineCacheKey();
 std::string GetPipelineCacheFilePath();
 std::vector<std::string> FindNewestOtherPipelineCaches(
@@ -3401,13 +3441,17 @@ void ensurePbrAtlasSampler();
 bool dhFarFieldMatrixAvailable();
 bool dhTexturesAvailable();
 VkSampler getLinearSampler();
+#ifdef _WIN32
 void StreamlineLogCallback(sl::LogType type,const char* msg);
+#endif
 uint32_t findMemoryType(VkPhysicalDevice pd,uint32_t filter,VkMemoryPropertyFlags props);
 uint32_t findHostUploadMemoryType(VkPhysicalDevice pd,uint32_t filter,VkMemoryPropertyFlags props);
 void check(VkResult r,const char* s);
+#ifdef _WIN32
 sl::float4x4 JOMLColumnMajorToSLRowMajor(
     const float m[16]
 );
+#endif
 void createRTCommandPool();
 bool rtxMemTypeIsDeviceLocal(uint32_t memoryTypeIndex);
 bool rtxMemPriorityEnabled();
@@ -4155,7 +4199,9 @@ void appendVliUpload(
     uint32_t pageIndex,
     const std::vector<uint32_t>& words);
 void recordVLIUpdates(VkCommandBuffer cmd, bool deferComputeSolve = false);
+#ifdef _WIN32
 VkFormat nrdFormatToVkFormat(nrd::Format format);
+#endif
 void nrdDestroyImage(
     VkImage& image,
     VkDeviceMemory& memory,
@@ -4190,6 +4236,7 @@ void recordNRDFullscreenDenoiser(VkCommandBuffer cmd, uint32_t width, uint32_t h
 void recordNRDFullscreenComposite(VkCommandBuffer cmd, uint32_t width, uint32_t height);
 void createNRDCompositePipeline();
 void destroyNRDCompositePipeline();
+#ifdef _WIN32
 void nrdFillColumnMajor(const sl::float4x4& m, float out[16]);
 void nrdBuildCommonSettings(
     nrd::CommonSettings& settings,
@@ -4197,11 +4244,14 @@ void nrdBuildCommonSettings(
     uint32_t height);
 void nrdBuildReblurSettings(nrd::ReblurSettings& settings);
 void nrdBuildRelaxSettings(nrd::RelaxSettings& settings);
+#endif
 bool createDiConfidenceResources(uint32_t width, uint32_t height);
 bool createDiConfidencePipeline();
 void updateDiConfidenceDescriptors();
 VkImageView recordDiConfidence(VkCommandBuffer cmd, uint32_t width, uint32_t height);
+#ifdef _WIN32
 VkImageView nrdResolveResourceView(const nrd::ResourceDesc& resource);
+#endif
 void nrdImageBarrier(
     VkCommandBuffer cmd,
     VkImage image,
@@ -4489,8 +4539,10 @@ uint32_t ResolveFgBaseFrameLimitHz();
 bool ApplyReflexMode(
     int mode);
 void RefreshFgBaseFrameLimit();
+#ifdef _WIN32
 bool SetCurrentPCLMarker(
     sl::PCLMarker marker);
+#endif
 bool MarkRenderSubmitStart();
 bool MarkRenderSubmitEnd();
 void SampleSlEstimatedVram();
@@ -4642,7 +4694,9 @@ void GetDLSSFrameJitter(
 
 
 
+#ifdef _WIN32
 extern "C" IMAGE_DOS_HEADER __ImageBase;
+#endif
 
 
 extern std::ofstream rtLogFile;
@@ -4657,7 +4711,9 @@ extern std::atomic<uint64_t> g_rtxLastFrameSerial;
 extern std::atomic<uint64_t> g_rtxDetailSectionKey;
 extern std::atomic<uint64_t> g_rtxDetailSectionVerts;
 extern std::atomic<uint64_t> g_rtxDetailInstances;
+#ifdef _WIN32
 extern LPTOP_LEVEL_EXCEPTION_FILTER g_rtxPreviousExceptionFilter;
+#endif
 extern bool g_isInWorld;
 inline constexpr const uint32_t MAX_TEXTURES = 4096;
 extern uint32_t g_currentAlbedoIndex;
@@ -4845,8 +4901,10 @@ extern VkBuffer g_cameraUboBuffer;
 extern VkDeviceMemory g_cameraUboMemory;
 extern void* g_cameraUboMapped;
 extern CameraUBO g_cameraUboHost;
+#ifdef _WIN32
 extern sl::float4x4 g_prevCameraViewToWorld;
 extern sl::float4x4 g_prevCameraViewToClip;
+#endif
 extern bool g_hasPrevCameraMatrices;
 extern VkDeviceMemory g_sbtMemory;
 extern VkDeviceSize g_sbtSize;
@@ -5198,6 +5256,10 @@ extern uint64_t g_fogFroxelFrameSerial;
 extern VkImageView g_rrGuideRelaxCachedPrimaryMotion;
 extern VkImageView g_rrGuideRelaxCachedSpecularMotion;
 extern VkBuffer g_rrGuideRelaxCachedCamera;
+// Render-thread identity for cached descriptors. Vulkan may recycle an image
+// view handle immediately after destruction. A new target invalidates even
+// dormant passes that missed intervening changes back to the same extent.
+extern uint64_t g_frameTargetGeneration;
 extern uint32_t g_rrGuideViewGeneration;
 extern uint32_t g_rrGuideRelaxCachedGeneration;
 extern std::atomic<float> g_rrFarCloudDistance;
@@ -5371,12 +5433,16 @@ extern VkDescriptorSetLayout g_rayTracingDescriptorSetLayout;
 extern VkPipelineLayout g_rayTracingPipelineLayout;
 extern VkPipeline g_rayTracingPipeline;
 extern bool g_nrdReady;
+#ifdef _WIN32
 extern nrd::Instance* g_nrdInstance;
+#endif
 extern uint32_t g_nrdWidth;
 extern uint32_t g_nrdHeight;
 extern uint32_t g_nrdIdentifier;
+#ifdef _WIN32
 extern nrd::LibraryDesc g_nrdLibraryDesc;
 extern nrd::InstanceDesc g_nrdInstanceDesc;
+#endif
 extern VkBuffer g_nrdConstantBuffer;
 extern VkDeviceMemory g_nrdConstantBufferMemory;
 extern VkDeviceSize g_nrdConstantBufferStride;
@@ -5393,12 +5459,16 @@ extern std::vector<VkImage> g_nrdPermanentImages;
 extern std::vector<VkDeviceMemory> g_nrdPermanentMemories;
 extern std::vector<VkImageView> g_nrdPermanentViews;
 extern std::vector<VkImageLayout> g_nrdPermanentLayouts;
+#ifdef _WIN32
 extern std::vector<nrd::TextureDesc> g_nrdPermanentDescs;
+#endif
 extern std::vector<VkImage> g_nrdTransientImages;
 extern std::vector<VkDeviceMemory> g_nrdTransientMemories;
 extern std::vector<VkImageView> g_nrdTransientViews;
 extern std::vector<VkImageLayout> g_nrdTransientLayouts;
+#ifdef _WIN32
 extern std::vector<nrd::TextureDesc> g_nrdTransientDescs;
+#endif
 extern VkImage g_nrdViewZImage;
 extern VkDeviceMemory g_nrdViewZMemory;
 extern VkImageView g_nrdViewZView;
@@ -5550,7 +5620,9 @@ extern VkDeviceMemory g_dlssDepthMemory;
 extern VkImageView g_dlssDepthView;
 extern VkDeviceMemory g_dlssOutputMemory;
 extern VkImageView g_dlssOutputView;
+#ifdef _WIN32
 extern sl::ViewportHandle g_dlssViewport;
+#endif
 extern VkImage g_motionImage;
 extern VkDeviceMemory g_motionMemory;
 extern VkImageView g_motionView;
@@ -5717,7 +5789,9 @@ extern VkImageLayout g_hitOffsetLayout;
 
 
 extern bool g_asBuilt;
+#ifdef _WIN32
 extern HMODULE g_slModule;
+#endif
 extern bool g_slDevPluginsRequested;
 extern std::string g_slActivePluginDir;
 extern VkFormat
@@ -5792,8 +5866,10 @@ extern PFN_vkGetDeviceProcAddr
     g_slVkGetDeviceProcAddrProxy;
 
 
+#ifdef _WIN32
 extern PFN_vkCreateWin32SurfaceKHR
     g_slVkCreateWin32SurfaceKHRProxy;
+#endif
 extern PFN_vkDestroySurfaceKHR
     g_slVkDestroySurfaceKHRProxy;
 
@@ -5823,7 +5899,9 @@ extern bool g_fgTagsValid;
 extern std::atomic<uint32_t> g_fgForceOffFrames;
 extern bool g_fgSnapshotsReleased;
 extern bool g_dlssGFeatureInitialized;
+#ifdef _WIN32
 extern sl::Result g_dlssGLoadResult;
+#endif
 extern bool g_fgFrameSyncEnabled;
 extern std::atomic<int> g_fgMultiplierRequested;
 extern std::atomic<uint32_t> g_fgGeneratedMaxSeen;
@@ -5877,10 +5955,12 @@ extern bool
     g_slUseNativeOpticalFlow;
 
 
+#ifdef _WIN32
 extern PFN_slDLSSGSetOptions
     g_slDLSSGSetOptions;
 extern PFN_slDLSSGGetState
     g_slDLSSGGetState;
+#endif
 extern std::atomic<int> g_rrMode;
 extern std::atomic<int> g_upscalerMode;
 extern std::atomic<int> g_srMode;
@@ -6290,8 +6370,10 @@ extern std::mutex g_reflexMutex;
 
 
 
+#ifdef _WIN32
 extern sl::FrameToken*
     g_currentSLFrameToken;
+#endif
 extern uint32_t
     g_currentSLFrameIndex;
 extern uint32_t
@@ -6309,6 +6391,7 @@ extern uint32_t
 
 
 extern bool g_slInitialized;
+#ifdef _WIN32
 extern PFN_slGetFeatureFunction g_slGetFeatureFunction;
 extern PFN_slGetFeatureRequirements
     g_slGetFeatureRequirements;
@@ -6345,6 +6428,7 @@ extern PFN_slSetTagForFrame
 extern PFN_slFreeResources g_slFreeResources;
 extern PFN_slDLSSGetState g_slDLSSGetState;
 extern PFN_slDLSSDGetState g_slDLSSDGetState;
+#endif
 extern std::atomic<uint64_t> g_slSessionEpoch;
 extern std::atomic<uint64_t> g_fgOptionsEpoch;
 extern bool g_slDlssSrRequested;

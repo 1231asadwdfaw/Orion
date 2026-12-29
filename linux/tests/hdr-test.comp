@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "orion_pq.glsl"
+#include "orion_ui_color.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=24,rgba16f) uniform image2D frame;
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,imageSize(frame)))) return;
+    // PQ scene values and synthetic vanilla UI composited in extended sRGB.
+    float level=1000.0*p.x/float(imageSize(frame).x-1);
+    vec3 c=orionPqToUi(encodePQ(vec3(level)),306.0);
+    if (p.y==0) c=vec3(1);
+    if (p.y==1) c=vec3(1,0,0);
+    if (p.y==2) c=vec3(0.5);
+    if (p.y==3) c=vec3(0);
+    imageStore(frame,p,vec4(c,1.0));
+}

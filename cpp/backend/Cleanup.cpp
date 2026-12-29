@@ -5,6 +5,9 @@
 // 函数体保持逐字不变；共享声明见 OrionInternal.h。
 
 #include "OrionInternal.h"
+#ifndef _WIN32
+#include "../linux/fsr4/Fsr4Pass.h"
+#endif
 #include "LavaFlow.h"
 #include "TrackingHooks.h"
 
@@ -20,6 +23,14 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_cleanup(JNIEnv*,jcla
     if(g_device){
         FGDeviceWaitIdle(g_device);
         rtReleaseHangMarkers();
+#ifndef _WIN32
+        destroyLinuxFsr4();
+        destroyNRDResources();
+        destroyHistoryImage(g_nrdDiffuseColorImage, g_nrdDiffuseColorMemory,
+                            g_nrdDiffuseColorView, g_nrdDiffuseColorLayout);
+        destroyHistoryImage(g_nrdSpecularColorImage, g_nrdSpecularColorMemory,
+                            g_nrdSpecularColorView, g_nrdSpecularColorLayout);
+#endif
         destroySSHybridResources();
         destroyDhLodRasterResources();
         destroyOrionLodResources();
@@ -510,7 +521,9 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_cleanup(JNIEnv*,jcla
         if(g_sbtBuffer)vkDestroyBuffer(g_device,g_sbtBuffer,nullptr);
 destroySharcUpdatePipeline();
         if(g_sbtMemory)vkFreeMemory(g_device,g_sbtMemory,nullptr);
+#ifdef _WIN32
         destroyNRDResources();
+#endif
         if(g_rayTracingPipeline)vkDestroyPipeline(g_device,g_rayTracingPipeline,nullptr);
         if(g_rayTracingPipelineLayout)vkDestroyPipelineLayout(g_device,g_rayTracingPipelineLayout,nullptr);
         if(g_rayTracingDescriptorSetLayout)vkDestroyDescriptorSetLayout(g_device,g_rayTracingDescriptorSetLayout,nullptr);
@@ -1008,6 +1021,7 @@ destroySharcUpdatePipeline();
     g_dlssGSupported = false;
     g_dlssGReady = false;
     g_dlssGFeatureInitialized = false;
+#ifdef _WIN32
     g_dlssGLoadResult = sl::Result::eErrorFeatureNotSupported;
     g_slDLSSGSetOptions = nullptr;
     g_slDLSSGGetState = nullptr;
@@ -1082,6 +1096,7 @@ destroySharcUpdatePipeline();
     nullptr;
     g_slPCLSetMarker =
     nullptr;
+#endif
 
     g_slDlssSrRequested =
         false;
@@ -1096,8 +1111,10 @@ destroySharcUpdatePipeline();
     g_fgOptionsEpoch.fetch_add(1u, std::memory_order_relaxed);
 
 
+#ifdef _WIN32
     g_currentSLFrameToken =
         nullptr;
+#endif
 
     g_currentSLFrameIndex =
         0;
@@ -1135,6 +1152,7 @@ destroySharcUpdatePipeline();
         false;
 
 
+#ifdef _WIN32
     if(g_slModule)
     {
         FreeLibrary(g_slModule);
@@ -1142,6 +1160,7 @@ destroySharcUpdatePipeline();
         g_slModule =
             NULL;
     }
+#endif
     g_slDeviceConfigured =
     false;
 
@@ -1153,8 +1172,10 @@ destroySharcUpdatePipeline();
         nullptr;
 
 
+#ifdef _WIN32
     g_slVkCreateWin32SurfaceKHRProxy =
         nullptr;
+#endif
 
     g_slVkDestroySurfaceKHRProxy =
         nullptr;

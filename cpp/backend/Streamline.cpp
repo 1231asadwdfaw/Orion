@@ -5,10 +5,14 @@
 // 函数体保持逐字不变；共享声明见 OrionInternal.h。
 
 #include "OrionInternal.h"
+#ifndef _WIN32
+#include "../linux/fsr4/Fsr4Pass.h"
+#endif
 #include "TrackingHooks.h"
 
 
 
+#ifdef _WIN32
 bool ResolveSLVulkanProxies()
 {
     if(
@@ -603,6 +607,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_setStreamlineQueuePl
     fflush(stderr);
 }
 
+#endif
 extern "C"
 JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_clearWorldGeometry(JNIEnv* env, jclass clazz)
 {
@@ -668,6 +673,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_clearWorldGeometry(J
         "[C++] Global World Geometry + RT Local Lights + VLI Cleared."
     );
 }
+#ifdef _WIN32
 // =====================================================
 // Frame generation base frame-rate cap
 // =====================================================
@@ -3737,6 +3743,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setFGFrameSync(
     return JNI_TRUE;
 }
 
+#endif
 extern "C"
 JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_setMotionVectorScaleMode(
     JNIEnv*, jclass, jint mode)
@@ -3757,6 +3764,7 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getMotionVectorScale
     return static_cast<jint>(g_mvScaleMode.load());
 }
 
+#ifdef _WIN32
 extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setFGRefreshCapEnabled(
     JNIEnv*, jclass, jboolean enabled)
@@ -6394,6 +6402,7 @@ else if(
     }
 
 }
+#endif
 float DLSSHaltonValue(
     uint32_t index,
     uint32_t base
@@ -6465,7 +6474,11 @@ void GetDLSSFrameJitter(
     const bool noJitter = runtimeNoJitter;
 #endif
 
-    if(noJitter || g_denoiserMode.load(std::memory_order_relaxed) == DENOISER_MODE_OFF)
+    if(noJitter || (g_denoiserMode.load(std::memory_order_relaxed) == DENOISER_MODE_OFF
+#ifndef _WIN32
+                    && !linuxFsr4Requested()
+#endif
+                    ))
     {
         outX = 0.0f;
         outY = 0.0f;

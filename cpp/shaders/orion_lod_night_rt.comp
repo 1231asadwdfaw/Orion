@@ -91,6 +91,12 @@ layout(r32f,    set = 0, binding = 18) uniform readonly image2D orionLodDepthIma
 layout(r32f,    set = 0, binding = 19) uniform writeonly image2D specularHitDistanceImage;
 layout(r32ui,   set = 0, binding = 23) uniform readonly uimage2D orionLodHitInfoImage;
 
+#ifdef ORION_PRIME_NRD
+#include "prime_nrd_hit.glsl"
+#include "prime_nrd_night.glsl"
+layout(rgba16f, set = 0, binding = 24) uniform image2D nrdLodDiffuse;
+#endif
+
 layout(set = 0, binding = 21) uniform sampler2D lodBlockAtlas;
 layout(set = 0, binding = 22) uniform sampler3D skyAerialPerspectiveTex;
 
@@ -507,6 +513,9 @@ void main()
     // 2) M3 World-Space Brick Surface Radiance Cache Read (0 rays, 0 flicker!)
     // =========================================================================
     vec3 cacheAdd = vec3(0.0);
+#ifdef ORION_PRIME_NRD
+    vec3 cacheDiffuse = vec3(0.0);
+#endif
     if (lodMatClass != 1 && pc.lightCount > 0u && lodDist < 2600.0)
     {
         // Nudge strictly inside the hit voxel so brick faces on exact 8*sVox boundaries NEVER wrap fract()!
@@ -530,6 +539,9 @@ void main()
             ? (E_sub * max(lodLinAlb, vec3(0.15)) * (alphaPf * 0.18 * farBleedFade * nightFactor))
             : vec3(0.0);
         cacheAdd = min(L_diff + E_bleed, vec3(2.2));
+#ifdef ORION_PRIME_NRD
+        cacheDiffuse = primeNightDiffuse(cacheAdd, E_bleed, apT);
+#endif
     }
 
     // =========================================================================
@@ -596,6 +608,15 @@ void main()
         if (!any(isnan(newRgb)) && !any(isinf(newRgb)))
         {
             imageStore(rtOutputImage, pixel, vec4(newRgb, L_out.a));
+#ifdef ORION_PRIME_NRD
+            // Update only after committing exactly this pixel's lighting.
+            if (primeLodMaterial(lodMatClass) && any(greaterThan(cacheDiffuse, vec3(0))) &&
+                primeLodFresh(pixel, cam.frameCount, cam.rtSampleParams.x)) {
+                vec4 base = imageLoad(nrdLodDiffuse, pixel);
+                if (base.a == PRIME_LOD_DIFFUSE)
+                    imageStore(nrdLodDiffuse, pixel, primeNightSignal(base, cacheDiffuse, newRgb));
+            }
+#endif
 
             if (lodMatClass != 1)
             {

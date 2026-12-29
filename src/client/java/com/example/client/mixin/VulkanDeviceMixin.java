@@ -33,6 +33,7 @@ public abstract class VulkanDeviceMixin {
     @Inject(method = "close()V", at = @At("HEAD"))
     private void orion$beforeDeviceClose(CallbackInfo ci) {
         if (vkDevice.address() != NativeVulkan.pendingDeviceHandle) return;
+        if (NativeVulkan.LINUX) com.example.vulkan.LinuxHdr10.close(vkDevice.address());
         NativeVulkan.handlesPending = false;
         NativeVulkan.pendingDeviceHandle = 0L;
         if (NativeVulkan.isLoaded()) NativeVulkan.cleanup();

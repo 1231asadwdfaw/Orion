@@ -765,6 +765,7 @@ void updateGlassAlphaBlendRayDescriptors()
 }
 
 // 新 pass 自己的 set（8 张 storage image，独立于 RT 主 set）。
+static uint64_t glassBoundTargets = 0;
 void updateGlassAlphaBlendPassDescriptors()
 {
     if(g_glassAlphaBlendSet == VK_NULL_HANDLE ||
@@ -916,6 +917,7 @@ void updateGlassAlphaBlendPassDescriptors()
 
     vkUpdateDescriptorSets(g_device, 16u, writes, 0u, nullptr);
 
+    glassBoundTargets = g_frameTargetGeneration;
     g_glassAlphaBlendBoundColor = g_rtOutputView;
     g_glassAlphaBlendBoundGbuffer = g_alphaBlendGbufferView;
     g_glassAlphaBlendBoundMeta = g_alphaBlendMetaView;
@@ -1425,7 +1427,8 @@ void recordGlassAlphaBlend(
         return;
     }
 
-    if(g_glassAlphaBlendBoundColor != g_rtOutputView ||
+    if(glassBoundTargets != g_frameTargetGeneration ||
+       g_glassAlphaBlendBoundColor != g_rtOutputView ||
        g_glassAlphaBlendBoundGbuffer != g_alphaBlendGbufferView ||
        g_glassAlphaBlendBoundMeta != g_alphaBlendMetaView ||
        g_glassAlphaBlendBoundLight != g_alphaBlendLightView ||

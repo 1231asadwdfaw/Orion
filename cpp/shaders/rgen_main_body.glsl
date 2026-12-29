@@ -407,6 +407,12 @@ void main() {
         vec3(0.0);
     // 2026-12-05 Q1-C：该像素是否真的可拆（K2-I 不透明主体 = true；
     // 水 / 玻璃 / DH 远场 / 调试覆盖 = false ⇒ prepare 整像素旁路）。
+#ifdef ORION_PRIME_NRD
+    float primeDiffuseTag = 1.0;
+    vec4 primeLod = vec4(0);
+    float primeHitSum = 0.0;
+    uint primeHitCount = 0u;
+#endif
     bool nrdPixelSplittable =
         true;
     float nrdAerialTransmittance =
@@ -7449,6 +7455,9 @@ uint currentMediumPriority =
 const vec3 GI_WATER_ABSORPTION =
     waterAbsorptionColor();
 
+#ifdef ORION_PRIME_NRD
+bool primeFirstSegment = true;
+#endif
 int diffuseBounceCount =
     0;
 
@@ -8035,6 +8044,15 @@ while(
 #endif
                     }
 
+#ifdef ORION_PRIME_NRD
+// First traced segment per sample, including a miss. Do not substitute
+// a later bounce or the primary camera distance for a missing GI hit.
+if (primeFirstSegment && payload.hitDistance > 0.0 && !isinf(payload.hitDistance)) {
+    primeHitSum += payload.hitDistance;
+    ++primeHitCount;
+}
+primeFirstSegment = false;
+#endif
 if (payload.hitDistance < 0.0) {
     // [5] GI 未命中（打空 = 优先查远景体素光追，再退回天空项）
     perfRayStatAdd(5u, 1u);
@@ -9798,6 +9816,12 @@ currentDir =
 #else
 vec4 rawTrace=vec4(0.0);
 if(runDiffuseGI) rawTrace=imageLoad(k2GiTraceImage,pixelCoord);
+#ifdef ORION_PRIME_NRD
+if (primeHasHit(rawTrace.a)) {
+    primeDiffuseTag = rawTrace.a;
+    rawTrace.a = 1.0;
+}
+#endif
 guideDebugTag = rawTrace.a;
 #if ORION_APERTURE_HISTORY && ORION_APERTURE_MIS
 if(SAMPLES_PER_FRAME==1 && !giTemporalEnabled() && rtLodDistance<32.0 &&
@@ -10594,6 +10618,10 @@ nrdDiffuseLit += ambientLight;
 #ifdef ORION_K2_INDIRECT_TRACE_ONLY
     if(k2iGiTraceAny)
     {
+#ifdef ORION_PRIME_NRD
+        if (apertureTraceTag == 1.0 && primeHitCount != 0u)
+            apertureTraceTag = primeHitTag(primeHitSum / float(primeHitCount));
+#endif
         imageStore(
             k2GiTraceImage,
             pixelCoord,
@@ -11092,6 +11120,13 @@ if (dhFarModeRequested == 16 && dhFarFieldOurs > 0.5) {
         vec3 lodAmbient = lodAlbedo * getSurfaceAmbientRadiance(lodN) * mix(0.85, 1.0, lodSkyAo);
         vec3 lodViewDir = normalize(-lodRayDir);
         vec3 lodLit = vec3(0.0);
+#ifdef ORION_PRIME_NRD
+        // Only split ordinary terrain and foliage. Preserve emission, glass,
+        // water, specular highlights and atmospheric in-scattering as-is.
+        primeLod.a = PRIME_LOD_BYPASS;
+        vec3 lodDiffuseLight = vec3(0);
+        float lodTransmittance = 1.0;
+#endif
         vec3 lodGuideNormal = lodN;
         float lodGuideRoughness = 0.95;
         vec3 lodGuideSpec = vec3(0.0);
@@ -11358,6 +11393,10 @@ if (dhFarModeRequested == 16 && dhFarFieldOurs > 0.5) {
             float lodGiScale = lodIsOverworld ? 1.8 : 1.0;
             vec3 lodIndirect = lodAlbedo * (vec3(1.0) - f0) * lodSkyGi * lodGiScale * mix(0.65, 1.0, lodSkyAo) * hemiLift;
             lodLit = lodDirect + lodIndirect + lodAmbient;
+#ifdef ORION_PRIME_NRD
+            vec3 lodSunSpec = lodSunRadiance * lodSunVis * lodDirectAo * lodBsdf.specular * lodNdotL;
+            lodDiffuseLight = max(lodDirect - lodSunSpec, vec3(0)) + lodIndirect + lodAmbient;
+#endif
             if (lodAux > 0.05) {
                 float cityLight = pow(lodAux, 2.8);
                 vec3 warmCity = vec3(1.0, 0.38, 0.08);
@@ -11388,7 +11427,11 @@ if (dhFarModeRequested == 16 && dhFarFieldOurs > 0.5) {
         }
 
         if (lodIsOverworld && cam.waterSimState.w == 0u) {
+#ifdef ORION_PRIME_NRD
+            lodLit = applyClearSkyAerialPerspective(lodLit, lodCamPos, lodRayDir, lodDist, lodTransmittance);
+#else
             lodLit = applyClearSkyAerialPerspective(lodLit, lodCamPos, lodRayDir, lodDist);
+#endif
         } else if (lodIsNether) {
             lodLit = mix(lodLit, vec3(0.14, 0.035, 0.02), 1.0 - exp(-lodDist * 0.0022));
         }
@@ -11411,6 +11454,13 @@ if (dhFarModeRequested == 16 && dhFarFieldOurs > 0.5) {
                 if (dhFarFinite(lodMotion.x) && dhFarFinite(lodMotion.y)) {
                     imageStore(dlssMotionImage, pixelCoord, vec4(lodMotion, 0.0, 1.0));
                     rtDebugPrimaryMotion = lodMotion;
+#ifdef ORION_PRIME_NRD
+                    // The neural pass may subsequently replace this lighting.
+                    if (primeLodMaterial(lodMatClass) && lodIsOverworld && cam.waterSimState.w == 0u &&
+                        !perfL10DisableG2bLocalGuide() && cam.perfAblationStage.y == 0u &&
+                        lodCurClip.w > 0.0 && lodPrevClip.w > 0.0 && lodTransmittance >= 0.05)
+                        primeLod = primeLodSignal(lodDiffuseLight * lodTransmittance, lodLit);
+#endif
                 }
             }
         }
@@ -12395,6 +12445,11 @@ if(sparseWriteImage)
     // 2026-12-05 Q1-C：NRD diffuse / specular 分量（已与 sampleColor 同口径
     // 累积并乘过大气候透过率）。a = 1 ⇒ 该像素可拆分；K1 的互斥像素集在下面
     // 的 #else 写 a = 0 = 整像素旁路（天空 / 水 / 玻璃 / DH 远场）。
+#ifdef ORION_PRIME_NRD
+    // Fused K2 has no intermediate trace image.
+    if (primeHitCount != 0u)
+        primeDiffuseTag = primeHitTag(primeHitSum / float(primeHitCount));
+#endif
     const float nrdSplitMask =
         nrdPixelSplittable ? 1.0 : 0.0;
     imageStore(
@@ -12404,7 +12459,11 @@ if(sparseWriteImage)
             nrdSplitMask > 0.5
                 ? max(nrdDiffuseAccum / float(SAMPLES_PER_FRAME), vec3(0.0))
                 : vec3(0.0),
+#ifdef ORION_PRIME_NRD
+            nrdSplitMask * primeDiffuseTag
+#else
             nrdSplitMask
+#endif
         )
     );
     imageStore(
@@ -12421,7 +12480,11 @@ if(sparseWriteImage)
     imageStore(
         nrdDiffuseColorImage,
         pixelCoord,
+#ifdef ORION_PRIME_NRD
+        primeLod
+#else
         vec4(0.0)
+#endif
     );
     imageStore(
         nrdSpecularColorImage,

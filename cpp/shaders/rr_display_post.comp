@@ -19,6 +19,18 @@
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 #include "post_display_common.glsl"
+#ifdef ORION_HDR_UI
+#include "orion_ui_color.glsl"
+#endif
+// Leave the original PQ grading, RCAS and dither intact. Only the main
+// attachment needs a reversible intermediate for Minecraft's SDR UI.
+vec3 postTargetColor(vec3 code) {
+#ifdef ORION_HDR_UI
+    if (postIsHdr() && (display.flags & 2) != 0)
+        return orionPqToUi(code, post.outputParams.x);
+#endif
+    return code;
+}
 
 layout(binding = 4, set = 0, rgba16f)
 uniform writeonly image2D rrPostWriteImage;
@@ -118,7 +130,7 @@ void main()
         const vec3 beforeClamp = outRgb;
         outRgb = clamp(outRgb + postOutputDither(uvec2(p), outRgb), vec3(0.0), vec3(1.0));
         colorProbeSample(sceneWithBloom, beforeClamp, outRgb, p);
-        imageStore(rrPostWriteImage, p, vec4(outRgb, scene.a));
+        imageStore(rrPostWriteImage, p, vec4(postTargetColor(outRgb), scene.a));
         return;
     }
 
@@ -175,5 +187,5 @@ void main()
     outRgb = clamp(outRgb + postOutputDither(uvec2(p), outRgb), vec3(0.0), vec3(1.0));
     if((display.flags & 1) != 0)
         colorProbeSample(postAddFusedBloom(imageLoad(rrSceneImage, p).rgb, p, size), beforeClamp, outRgb, p);
-    imageStore(rrPostWriteImage, p, vec4(outRgb, center.a));
+    imageStore(rrPostWriteImage, p, vec4(postTargetColor(outRgb), center.a));
 }

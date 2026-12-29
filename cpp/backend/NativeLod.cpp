@@ -3545,7 +3545,9 @@ void recordOrionLodPass(VkCommandBuffer cmd) {
       const float camMoveDist = std::sqrt(mdx * mdx + mdy * mdy + mdz * mdz);
 
       if (camMoveDist <= 1.5f) {
-        if (g_orionLodHiZBoundDepthView != g_dlssDepthView ||
+        static uint64_t boundTargets = 0;
+        if (boundTargets != g_frameTargetGeneration ||
+            g_orionLodHiZBoundDepthView != g_dlssDepthView ||
             g_orionLodHiZBoundPyramidView != g_orionLodHiZFullView ||
             g_orionLodHiZBoundCamBuffer != g_cameraUboBuffer ||
             g_orionLodHiZBoundSliceBuf != g_orionLodSliceTableBuffer[0]) {
@@ -3653,6 +3655,7 @@ void recordOrionLodPass(VkCommandBuffer cmd) {
           }
           vkUpdateDescriptorSets(g_device, cw, cullWrites, 0u, nullptr);
 
+          boundTargets = g_frameTargetGeneration;
           g_orionLodHiZBoundDepthView = g_dlssDepthView;
           g_orionLodHiZBoundPyramidView = g_orionLodHiZFullView;
           g_orionLodHiZBoundCamBuffer = g_cameraUboBuffer;
@@ -4292,6 +4295,14 @@ VkImage g_lodNnDummyR8uiImage = VK_NULL_HANDLE;
 VkDeviceMemory g_lodNnDummyR8uiMemory = VK_NULL_HANDLE;
 VkImageView g_lodNnDummyR8uiView = VK_NULL_HANDLE;
 
+#ifndef _WIN32
+// K1 writes a diffuse-only LOD signal. Keep it synchronized with the
+// neural replacement before the Linux REBLUR pass consumes it.
+constexpr uint32_t kLodSignalImages = 1;
+VkImageView g_lodNnBoundNrdDiffuse = VK_NULL_HANDLE;
+#else
+constexpr uint32_t kLodSignalImages = 0;
+#endif
 VkImageView g_lodNnBoundRtOut = VK_NULL_HANDLE;
 VkImageView g_lodNnBoundDepth = VK_NULL_HANDLE;
 VkImageView g_lodNnBoundDiffAlb = VK_NULL_HANDLE;
@@ -4370,6 +4381,9 @@ void destroyOrionLodNeuralResources() {
   g_lodNnLogCounter = 0u;
   g_lodNnLastTrainStep = 0u;
   g_lodNnBoundRtOut = VK_NULL_HANDLE;
+#ifndef _WIN32
+  g_lodNnBoundNrdDiffuse = VK_NULL_HANDLE;
+#endif
   g_lodNnBoundDepth = VK_NULL_HANDLE;
   g_lodNnBoundDiffAlb = VK_NULL_HANDLE;
   g_lodNnBoundNormRough = VK_NULL_HANDLE;
@@ -4405,7 +4419,7 @@ bool ensureOrionLodNeuralResources() {
   }
 
   if (g_lodNnSetLayout == VK_NULL_HANDLE) {
-    std::array<VkDescriptorSetLayoutBinding, 24> bindings{};
+    std::array<VkDescriptorSetLayoutBinding, 24 + kLodSignalImages> bindings{};
     bindings[0] = {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u,
                    VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     for (uint32_t i = 1u; i <= 7u; ++i) {
@@ -4434,6 +4448,10 @@ bool ensureOrionLodNeuralResources() {
                     VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     bindings[23] = {23u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
                     VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+#ifndef _WIN32
+    bindings[24] = {24u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
+                    VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+#endif
     VkDescriptorSetLayoutCreateInfo li{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     li.bindingCount = static_cast<uint32_t>(bindings.size());
@@ -4446,7 +4464,7 @@ bool ensureOrionLodNeuralResources() {
   if (g_lodNnDescPool == VK_NULL_HANDLE) {
     VkDescriptorPoolSize poolSizes[4]{
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 11u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 11u + kLodSignalImages},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6u},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6u}};
     VkDescriptorPoolCreateInfo pi{
@@ -4654,6 +4672,10 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
   if (g_lodLastRenderedSlices == 0u || cmd == VK_NULL_HANDLE ||
       !orionBuiltinLodActive() || renderWidth == 0u ||
       renderHeight == 0u || g_cameraUboBuffer == VK_NULL_HANDLE ||
+#ifndef _WIN32
+      !g_nrdDiffuseColorView || !g_nrdDiffuseColorImage ||
+      g_nrdDiffuseColorLayout != VK_IMAGE_LAYOUT_GENERAL ||
+#endif
       g_rtOutputView == VK_NULL_HANDLE || g_rtOutputImage == VK_NULL_HANDLE ||
       g_dlssDepthView == VK_NULL_HANDLE || g_dlssDepthImage == VK_NULL_HANDLE ||
       g_rrDiffuseAlbedoView == VK_NULL_HANDLE ||
@@ -4737,7 +4759,12 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
   const VkImageView cloudDomeBoundView =
       hasCloudReflDome ? cloudDomeView : g_orionLodFallbackAtlasView;
 
-  if (g_lodNnBoundCamUbo != g_cameraUboBuffer ||
+  static uint64_t boundTargets = 0;
+  if (boundTargets != g_frameTargetGeneration ||
+      g_lodNnBoundCamUbo != g_cameraUboBuffer ||
+#ifndef _WIN32
+      g_lodNnBoundNrdDiffuse != g_nrdDiffuseColorView ||
+#endif
       g_lodNnBoundRtOut != g_rtOutputView ||
       g_lodNnBoundDepth != g_dlssDepthView ||
       g_lodNnBoundDiffAlb != g_rrDiffuseAlbedoView ||
@@ -4803,7 +4830,7 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
                           : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkDescriptorBufferInfo landingInfo{k1LandingBuf, 0u, VK_WHOLE_SIZE};
 
-    std::array<VkWriteDescriptorSet, 24> writes{};
+    std::array<VkWriteDescriptorSet, 24 + kLodSignalImages> writes{};
     writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                  nullptr,
                  g_lodNnDescSet,
@@ -4920,10 +4947,19 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
                   &extraSampInfos[1],
                   nullptr,
                   nullptr};
+#ifndef _WIN32
+    VkDescriptorImageInfo lodSignal{VK_NULL_HANDLE, g_nrdDiffuseColorView,
+                                    VK_IMAGE_LAYOUT_GENERAL};
+    writes[24] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                  g_lodNnDescSet, 24u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                  &lodSignal, nullptr, nullptr};
+    g_lodNnBoundNrdDiffuse = g_nrdDiffuseColorView;
+#endif
     vkUpdateDescriptorSets(g_device, static_cast<uint32_t>(writes.size()),
                            writes.data(), 0u, nullptr);
 
     g_lodNnBoundCamUbo = g_cameraUboBuffer;
+    boundTargets = g_frameTargetGeneration;
     g_lodNnBoundRtOut = g_rtOutputView;
     g_lodNnBoundDepth = g_dlssDepthView;
     g_lodNnBoundDiffAlb = g_rrDiffuseAlbedoView;
@@ -4964,7 +5000,7 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
                          &transferBar, 0u, nullptr, 0u, nullptr);
   }
 
-  VkImageMemoryBarrier preBarriers[5]{};
+  VkImageMemoryBarrier preBarriers[5 + kLodSignalImages]{};
   auto setPre = [](VkImageMemoryBarrier &b, VkImage img, VkAccessFlags dst) {
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -4985,6 +5021,10 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
   setPre(preBarriers[4], g_rrSpecularHitDistanceImage,
          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+#ifndef _WIN32
+  setPre(preBarriers[5], g_nrdDiffuseColorImage,
+         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+#endif
   VkMemoryBarrier memPreBar{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   memPreBar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   memPreBar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -4992,7 +5032,7 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
                        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &memPreBar,
-                       0u, nullptr, 5u, preBarriers);
+                       0u, nullptr, std::size(preBarriers), preBarriers);
 
   uint32_t frameCount = 0u;
   float jx = 0.0f;
@@ -5075,8 +5115,8 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lodNnInferPipeline);
   vkCmdDispatch(cmd, (renderWidth + 7u) / 8u, (renderHeight + 7u) / 8u, 1u);
 
-  VkImageMemoryBarrier postRtBarriers[4]{};
-  for (uint32_t i = 0u; i < 4u; ++i) {
+  VkImageMemoryBarrier postRtBarriers[4 + kLodSignalImages]{};
+  for (uint32_t i = 0u; i < std::size(postRtBarriers); ++i) {
     postRtBarriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     postRtBarriers[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     postRtBarriers[i].dstAccessMask =
@@ -5092,10 +5132,13 @@ void recordOrionLodNeuralRadiance(VkCommandBuffer cmd, uint32_t renderWidth,
   postRtBarriers[1].image = g_rrDiffuseAlbedoImage;
   postRtBarriers[2].image = g_rrNormalRoughnessImage;
   postRtBarriers[3].image = g_rrSpecularHitDistanceImage;
+#ifndef _WIN32
+  postRtBarriers[4].image = g_nrdDiffuseColorImage;
+#endif
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                            VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       0u, 0u, nullptr, 0u, nullptr, 4u, postRtBarriers);
+                       0u, 0u, nullptr, 0u, nullptr, std::size(postRtBarriers), postRtBarriers);
 
   // Pass 4 (Nighttime only, 0.000 ms in daytime): True Far-Field Night Ray Tracing
   // (ReSTIR DI over real extracted 3D lights + hardware shadow rays + true RT reflections)

@@ -1,0 +1,26 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "prime_nrd_hit.glsl"
+#include "prime_nrd_night.glsl"
+
+// Exercise the production split on synthetic lighting before REBLUR.
+// Base = noise / 4, cache diffuse = noise / 2. Raw detail stays in the scene.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 24) uniform image2D signalImage;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, imageSize(signalImage)))) return;
+    vec4 base = imageLoad(signalImage, p);
+    if (base.a != PRIME_LOD_DIFFUSE) return;
+    // One channel saturates, another has only emission and the third is linear.
+    vec3 capped = primeNightDiffuse(vec3(2.2, 2.2, 1), vec3(1.7, 3, .25), .5);
+    bool valid = all(lessThan(abs(capped - vec3(.25, 0, .375)), vec3(1e-5))) &&
+        primeLodMaterial(0) && primeLodMaterial(2) && !primeLodMaterial(1) &&
+        !primeLodMaterial(3) && !primeLodMaterial(4) &&
+        primeNightSignal(base, vec3(uintBitsToFloat(0x7fc00000u)), vec3(1)).a == PRIME_LOD_BYPASS;
+    vec3 emission = vec3(.25);
+    vec3 cache = base.rgb * 4.0 + emission;
+    vec3 added = primeNightDiffuse(cache, emission, .5);
+    vec4 result = primeNightSignal(base, added, base.rgb + cache * .5 + vec3(.125));
+    imageStore(signalImage, p, valid ? result : vec4(0));
+}

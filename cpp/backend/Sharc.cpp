@@ -215,8 +215,8 @@ uint32_t sharcModeLane()
             g_sharcAbLoggedArm = sharcArm;
 
             char line[200];
-            _snprintf_s(
-                line, sizeof(line), _TRUNCATE,
+            std::snprintf(
+                line, sizeof(line),
                 "[SHARC AB] arm=%s mode=%u frame=%llu"
                 "（A = query 开 / B = query 关，update 两臂都在跑）",
                 sharcArm == 0u ? "A" : "B",
@@ -1538,10 +1538,9 @@ void sharcProbeReadBackAndReport()
     }
 
     char line[460];
-    _snprintf_s(
+    std::snprintf(
         line,
         sizeof(line),
-        _TRUNCATE,
         "[SHARC PROBE] lock0=%08X hashLo=%08X hashHi=%08X accumX=%08X "
         "resolvedSample=%08X resolvedSampleExt=%08X capacity=%u "
         "| expected %08X %08X %08X %08X %08X %08X %u "
@@ -4260,6 +4259,7 @@ constexpr VkDeviceSize TC_LIGHT_LIST_ALLOC_BYTES =
 
 struct TcDescSignature
 {
+    uint64_t targets = g_frameTargetGeneration;
     VkAccelerationStructureKHR tlas = VK_NULL_HANDLE;
     VkBuffer cam = VK_NULL_HANDLE;
     VkBuffer vert = VK_NULL_HANDLE;
@@ -4284,7 +4284,7 @@ struct TcDescSignature
 
     bool operator==(const TcDescSignature& o) const
     {
-        return tlas == o.tlas && cam == o.cam && vert == o.vert &&
+        return targets == o.targets && tlas == o.tlas && cam == o.cam && vert == o.vert &&
                blockView == o.blockView && blockSampler == o.blockSampler &&
                normView == o.normView && normSampler == o.normSampler &&
                matReuse == o.matReuse && accum == o.accum &&
@@ -8581,10 +8581,9 @@ void sharcStatsTick()
         : 0.0;
 
     char line[1400];
-    _snprintf_s(
+    std::snprintf(
         line,
         sizeof(line),
-        _TRUNCATE,
         "[SHARC STATS] frames=%u | GI跳数=%u | block=%ux%u | update=%.0f/frame fails=%.0f/frame | "
         "queryHits=%.0f/frame | queryEligible=%.0f/frame | query到达=%.0f/frame | "
         "hitRateRaw=%.1f%% hitRateElig=%.1f%% | lock0=%08X",

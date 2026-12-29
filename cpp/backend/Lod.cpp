@@ -705,8 +705,15 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_clearDhLodSections(
 // the descriptor-set identity make repeat sends free unless something was
 // actually torn down and rebuilt underneath.
 // =====================================================
+// Every live RT set gets binding 45 at upload. Remember that complete set of
+// destinations, so rotating the active slot cannot retire a still valid atlas.
+static VkDescriptorSet atlasBoundRing[RT_DESCRIPTOR_RING_SIZE]{};
+static int atlasMipLevels = 0;
+
 void destroyVoxyLodAtlasResources()
 {
+    std::fill_n(atlasBoundRing, RT_DESCRIPTOR_RING_SIZE, VK_NULL_HANDLE);
+    atlasMipLevels = 0;
     if(g_voxyAtlasSampler) { vkDestroySampler(g_device, g_voxyAtlasSampler, nullptr); }
     if(g_voxyAtlasView) { vkDestroyImageView(g_device, g_voxyAtlasView, nullptr); }
     if(g_voxyAtlasImage) { vkDestroyImage(g_device, g_voxyAtlasImage, nullptr); }
@@ -760,10 +767,25 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_uploadVoxyLodAtl
         contentHash ^= value;
         contentHash *= 1099511628211ull;
     }
+    if (const auto* trace = std::getenv("ORION_TRACE_OVERLAY"); trace && *trace == '1') {
+        std::fprintf(stderr, "[ORION-LOD-ATLAS] priorFrame=%llu image=%d sameSet=%d sameContent=%d ringSlot=%u\n",
+                     static_cast<unsigned long long>(g_rtxLastFrameSerial.load(std::memory_order_relaxed)),
+                     int(g_voxyAtlasImage != VK_NULL_HANDLE), int(g_voxyAtlasDescriptorSet == g_rayTracingDescriptorSet),
+                     int(contentHash == g_voxyAtlasContentHash), g_rtDescriptorRingLiveIndex);
+    }
     if(g_voxyAtlasImage != VK_NULL_HANDLE &&
-       g_voxyAtlasDescriptorSet == g_rayTracingDescriptorSet &&
-       contentHash == g_voxyAtlasContentHash)
+       contentHash == g_voxyAtlasContentHash &&
+       extent == g_voxyAtlasSize && mipLevels == atlasMipLevels &&
+       g_rayTracingDescriptorSet != VK_NULL_HANDLE &&
+       (g_rtDescriptorRingReady
+          ? (g_rtDescriptorRingLiveIndex < RT_DESCRIPTOR_RING_SIZE &&
+             atlasBoundRing[g_rtDescriptorRingLiveIndex] == g_rayTracingDescriptorSet &&
+             std::equal(atlasBoundRing, atlasBoundRing + RT_DESCRIPTOR_RING_SIZE,
+                        g_rtDescriptorRingSets))
+          : g_voxyAtlasDescriptorSet == g_rayTracingDescriptorSet))
     {
+        if (const auto* trace = std::getenv("ORION_TRACE_OVERLAY"); trace && *trace == '1')
+            std::fprintf(stderr, "[ORION-LOD-REUSE] slot=%u\n", g_rtDescriptorRingLiveIndex);
         return JNI_TRUE;
     }
 
@@ -893,8 +915,10 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_uploadVoxyLodAtl
             write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             write.pImageInfo = &info;
             vkUpdateDescriptorSets(g_device, 1, &write, 0, nullptr);
+            if (g_rtDescriptorRingReady) atlasBoundRing[r] = dstSet;
         }
     }
+    atlasMipLevels = mipLevels;
     g_voxyAtlasContentHash = contentHash;
     g_voxyAtlasDescriptorSet = g_rayTracingDescriptorSet;
     return JNI_TRUE;

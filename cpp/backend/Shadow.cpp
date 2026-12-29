@@ -263,7 +263,7 @@ bool sunShadowSignatureChanged(
             const float probeSunHeight =
                 solarLatitudeCos() * std::sin(probeWrapped * 6.28318530718f);
             char sunElev[256];
-            _snprintf_s(sunElev, sizeof(sunElev), _TRUNCATE,
+            std::snprintf(sunElev, sizeof(sunElev),
                 "[SUN ELEV] phase=%.5f sunHeight=%.4f farFlag=%.1f "
                 "farExtent=%.1f forceAlways=%d",
                 probePhase, probeSunHeight,

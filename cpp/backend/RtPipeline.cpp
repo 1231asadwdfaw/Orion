@@ -459,7 +459,8 @@ VkDescriptorSetLayout createRTDescriptorSetLayout(){
     b[42].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     b[42].descriptorCount = 1;
     b[42].stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR |
-                       VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+                       VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
+                       VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
 
     b[43].binding = 46;
     b[43].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1600,6 +1601,7 @@ RtSpvFileStamp readRtSpvFileStamp(const std::string& fullPath)
 {
     RtSpvFileStamp stamp{};
 
+#ifdef _WIN32
     WIN32_FILE_ATTRIBUTE_DATA data{};
 
     if(GetFileAttributesExA(fullPath.c_str(), GetFileExInfoStandard, &data))
@@ -1611,6 +1613,16 @@ RtSpvFileStamp readRtSpvFileStamp(const std::string& fullPath)
             (static_cast<uint64_t>(data.nFileSizeHigh) << 32) |
             static_cast<uint64_t>(data.nFileSizeLow);
     }
+
+#else
+    std::error_code ec;
+    auto time = std::filesystem::last_write_time(fullPath, ec);
+    if (!ec) {
+        stamp.writeTime = static_cast<uint64_t>(time.time_since_epoch().count());
+        stamp.size = std::filesystem::file_size(fullPath, ec);
+        if (ec) return {};
+    }
+#endif
 
     return stamp;
 }

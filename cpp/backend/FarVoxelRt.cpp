@@ -607,6 +607,13 @@ static VkPipeline g_farBrickCacheUpdatePipeline = VK_NULL_HANDLE;
 static VkPipeline g_farNightPipeline = VK_NULL_HANDLE;
 static VkDescriptorSet g_farNightDescSet = VK_NULL_HANDLE;
 
+#ifndef _WIN32
+// Reuse the K1 / neural diffuse image and the existing REBLUR history.
+static constexpr uint32_t kNightSignalImages = 1;
+static VkImageView g_farNightBoundNrdDiffuse = VK_NULL_HANDLE;
+#else
+static constexpr uint32_t kNightSignalImages = 0;
+#endif
 static VkImageView g_farNightBoundRtOut = VK_NULL_HANDLE;
 static VkImageView g_farNightBoundDepth = VK_NULL_HANDLE;
 static VkImageView g_farNightBoundDiffAlb = VK_NULL_HANDLE;
@@ -2495,7 +2502,9 @@ static void updateTraceDescriptorSetIfNeeded(
     uint32_t ringIdx, VkImageView lodColorView, VkImageView lodNormalMatView,
     VkImageView lodDepthView, VkAccelerationStructureKHR nearTlasHandle,
     VkImageView atlasView, VkSampler atlasSampler) {
-  if (g_farBoundCol[ringIdx] == lodColorView &&
+  static std::array<uint64_t, kFarRingCount> boundTargets{};
+  if (boundTargets[ringIdx] == g_frameTargetGeneration &&
+      g_farBoundCol[ringIdx] == lodColorView &&
       g_farBoundNorm[ringIdx] == lodNormalMatView &&
       g_farBoundDepth[ringIdx] == lodDepthView &&
       g_farBoundShad[ringIdx] == g_farRtShadowView &&
@@ -2574,6 +2583,7 @@ static void updateTraceDescriptorSetIfNeeded(
   vkUpdateDescriptorSets(g_device, static_cast<uint32_t>(writes.size()),
                          writes.data(), 0u, nullptr);
 
+  boundTargets[ringIdx] = g_frameTargetGeneration;
   g_farBoundCol[ringIdx] = lodColorView;
   g_farBoundNorm[ringIdx] = lodNormalMatView;
   g_farBoundDepth[ringIdx] = lodDepthView;
@@ -2849,6 +2859,9 @@ static void destroyFarNightRtResources() {
     destroyFarBuffer(g_farLightGridL0Buf, g_farLightGridL0Mem);
     destroyFarBuffer(g_farNightLightBuf, g_farNightLightMem);
   }
+#ifndef _WIN32
+  g_farNightBoundNrdDiffuse = VK_NULL_HANDLE;
+#endif
   g_farNightBoundRtOut = VK_NULL_HANDLE;
   g_farNightBoundDepth = VK_NULL_HANDLE;
   g_farNightBoundDiffAlb = VK_NULL_HANDLE;
@@ -3320,7 +3333,7 @@ static bool ensureFarNightRtResources() {
   std::memset(g_brickTaskMapped, 0, taskBufBytes);
 
   // 24 shared bindings for orion_lod_brick_cache_update + orion_lod_night_rt
-  std::array<VkDescriptorSetLayoutBinding, 24> bindings{};
+  std::array<VkDescriptorSetLayoutBinding, 24 + kNightSignalImages> bindings{};
   bindings[0] = {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u,
                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   bindings[1] = {1u, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1u,
@@ -3339,8 +3352,10 @@ static bool ensureFarNightRtResources() {
                   VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   bindings[22] = {22u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
                   VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-  bindings[23] = {23u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
-                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  for (uint32_t b = 23u; b < bindings.size(); ++b) {
+    bindings[b] = {b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
+                   VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  }
 
   VkDescriptorSetLayoutCreateInfo dslci{
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -3356,7 +3371,7 @@ static bool ensureFarNightRtResources() {
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u},
       {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 2u},
       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10u},
-      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 9u},
+      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 9u + kNightSignalImages},
       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u}};
   VkDescriptorPoolCreateInfo dpci{
       VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -3748,7 +3763,12 @@ static void updateFarNightDescriptorSetIfNeeded(
     VkImageView lodDepthView, VkAccelerationStructureKHR nearTlasHandle,
     VkImageView atlasView, VkSampler atlasSampler, VkImageView aerialView,
     bool hasAerial) {
-  if (g_farNightBoundRtOut == g_rtOutputView &&
+  static uint64_t boundTargets = 0;
+  if (boundTargets == g_frameTargetGeneration &&
+#ifndef _WIN32
+      g_farNightBoundNrdDiffuse == g_nrdDiffuseColorView &&
+#endif
+      g_farNightBoundRtOut == g_rtOutputView &&
       g_farNightBoundDepth == g_dlssDepthView &&
       g_farNightBoundDiffAlb == g_rrDiffuseAlbedoView &&
       g_farNightBoundNormRough == g_rrNormalRoughnessView &&
@@ -3807,7 +3827,7 @@ static void updateFarNightDescriptorSetIfNeeded(
   VkDescriptorImageInfo hitInfoImg{VK_NULL_HANDLE, g_farHitInfoView,
                                    VK_IMAGE_LAYOUT_GENERAL};
 
-  std::array<VkWriteDescriptorSet, 24> writes{};
+  std::array<VkWriteDescriptorSet, 24 + kNightSignalImages> writes{};
   writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                nullptr, ds, 0u, 0u, 1u,
                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &camInfo, nullptr};
@@ -3843,9 +3863,18 @@ static void updateFarNightDescriptorSetIfNeeded(
                 nullptr, ds, 23u, 0u, 1u,
                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hitInfoImg, nullptr,
                 nullptr};
+#ifndef _WIN32
+  VkDescriptorImageInfo signal{VK_NULL_HANDLE, g_nrdDiffuseColorView,
+                               VK_IMAGE_LAYOUT_GENERAL};
+  writes[24] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                nullptr, ds, 24u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                &signal, nullptr, nullptr};
+  g_farNightBoundNrdDiffuse = g_nrdDiffuseColorView;
+#endif
   vkUpdateDescriptorSets(g_device, static_cast<uint32_t>(writes.size()),
                          writes.data(), 0u, nullptr);
 
+  boundTargets = g_frameTargetGeneration;
   g_farNightBoundRtOut = g_rtOutputView;
   g_farNightBoundDepth = g_dlssDepthView;
   g_farNightBoundDiffAlb = g_rrDiffuseAlbedoView;
@@ -3878,6 +3907,10 @@ bool recordFarVoxelNightRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
                                VkImageView skyAerialView, bool hasSkyAerial) {
   const float nightFactor = computeCurrentRealNightFactor();
   if (nightFactor <= 0.01f || !g_farRenderedThisFrame ||
+#ifndef _WIN32
+      !g_nrdDiffuseColorImage || !g_nrdDiffuseColorView ||
+      g_nrdDiffuseColorLayout != VK_IMAGE_LAYOUT_GENERAL ||
+#endif
       !g_farSingleTlasBuiltOnce || g_cachedTlasInstances.empty() ||
       cmd == VK_NULL_HANDLE || renderWidth == 0u || renderHeight == 0u ||
       g_cameraUboMapped == nullptr || g_rtOutputView == VK_NULL_HANDLE ||
@@ -3983,11 +4016,15 @@ bool recordFarVoxelNightRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_farNightPipeline);
   vkCmdDispatch(cmd, (renderWidth + 7u) / 8u, (renderHeight + 7u) / 8u, 1u);
 
-  VkImageMemoryBarrier postImgs[4]{};
-  VkImage postTargets[4] = {g_rtOutputImage, g_rrDiffuseAlbedoImage,
-                            g_rrNormalRoughnessImage,
-                            g_rrSpecularHitDistanceImage};
-  for (uint32_t i = 0u; i < 4u; ++i) {
+  VkImage postTargets[] = {
+      g_rtOutputImage, g_rrDiffuseAlbedoImage, g_rrNormalRoughnessImage,
+      g_rrSpecularHitDistanceImage,
+#ifndef _WIN32
+      g_nrdDiffuseColorImage,
+#endif
+  };
+  VkImageMemoryBarrier postImgs[std::size(postTargets)]{};
+  for (uint32_t i = 0u; i < std::size(postTargets); ++i) {
     postImgs[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     postImgs[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     postImgs[i].dstAccessMask =
@@ -4002,7 +4039,7 @@ bool recordFarVoxelNightRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                            VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       0u, 0u, nullptr, 0u, nullptr, 4u, postImgs);
+                       0u, 0u, nullptr, 0u, nullptr, std::size(postImgs), postImgs);
 
   ++g_farNightLogCounter;
   if (g_farNightLogCounter == 45u || (g_farNightLogCounter % 300u) == 0u) {

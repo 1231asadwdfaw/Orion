@@ -49,13 +49,20 @@ static void recordWaterFoam(VkCommandBuffer cmd);
 static void destroyWaterFoamResources();
 static void updateWaterFoamRayDescriptor();
 #endif
+#ifndef _WIN32
+bool linuxHdr10Committed();
+#endif
 bool hdrOutputActive() {
+#ifndef _WIN32
+  return g_hdrRequested.load() && g_hdrSurfaceSupported.load() && linuxHdr10Committed();
+#else
   return g_hdrRequested.load() && g_hdrSurfaceSupported.load() &&
          // 2026-11-23：再加一道系统侧门控 —— Windows「使用 HDR」没开时驱动仍会
          // 报告 ST2084 支持，若照样输出 HDR10/PQ，系统只能按 SDR 桌面合成 ⇒
          // 画面发灰。查询失败时 windowsHdrAllowsHdrOutput() 返回
          // true（保持旧行为）。
          windowsHdrAllowsHdrOutput();
+#endif
 }
 bool glassAlphaBlendEnvFlag(const char *name) {
   const char *raw = std::getenv(name);

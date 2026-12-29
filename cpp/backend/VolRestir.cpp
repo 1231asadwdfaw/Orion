@@ -1964,7 +1964,9 @@ static void refreshVolRestirCompositeViews()
         return;
     }
 
-    if(g_volCompBoundDepthView == g_dlssDepthView &&
+    static uint64_t boundTargets = 0;
+    if(boundTargets == g_frameTargetGeneration &&
+       g_volCompBoundDepthView == g_dlssDepthView &&
        g_volCompBoundRadianceView == g_volRadianceView[0] &&
        g_volCompBoundOutputView == g_godRayTargetView)
     {
@@ -2014,6 +2016,7 @@ static void refreshVolRestirCompositeViews()
 
     vkUpdateDescriptorSets(g_device, 3u, writes, 0u, nullptr);
 
+    boundTargets = g_frameTargetGeneration;
     g_volCompBoundDepthView = g_dlssDepthView;
     g_volCompBoundRadianceView = g_volRadianceView[0];
     g_volCompBoundOutputView = g_godRayTargetView;

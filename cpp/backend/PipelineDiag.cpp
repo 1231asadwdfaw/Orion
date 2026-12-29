@@ -594,6 +594,7 @@ VkResult OrionCreateRayTracingPipelineTimed(
     // 2026-11-22 批A：编译前打 commit 水位。RT 冷编的 OOM（result=-3）前兆
     // 就是 commit 逼近上限（2026-11-21 夜实测：空闲 4GB 时磨 45 分钟后 -3；
     // 空闲 28GB 时 3.5 分钟完成 k1）。>=90% 附提示，照现有 hint 风格。
+#ifdef _WIN32
     {
         MEMORYSTATUSEX commitMem{};
         commitMem.dwLength = sizeof(commitMem);
@@ -613,6 +614,7 @@ VkResult OrionCreateRayTracingPipelineTimed(
             RTLogFlushed(commitBuf);
         }
     }
+#endif
 
     // 2026-11-11 并行冷编尝试：deferred op + N 线程 join；任何失败回退同步。
     OrionParcompResult par;

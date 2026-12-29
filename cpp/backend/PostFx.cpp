@@ -1132,7 +1132,12 @@ VkImage recordLocalToneMap(VkCommandBuffer cmd, VkImageView srcView,
           ? g_volumetricCloudSampler
           : g_localTmSampler;
 
-  if (g_localTmBoundSrc != srcView || g_localTmBoundAe != g_aeStateBuffer ||
+  static uint64_t boundTargets = 0;
+  // The cloud sampler used for depth can also be replaced independently.
+  static uint32_t boundGuides = 0;
+  if (boundTargets != g_frameTargetGeneration ||
+      boundGuides != g_rrGuideViewGeneration ||
+      g_localTmBoundSrc != srcView || g_localTmBoundAe != g_aeStateBuffer ||
       g_localTmBoundDepth != depthView ||
       g_localTmBoundUbo != g_postDisplayUboBuffer) {
     VkDescriptorImageInfo srcInfo{VK_NULL_HANDLE, srcView,
@@ -1198,6 +1203,8 @@ VkImage recordLocalToneMap(VkCommandBuffer cmd, VkImageView srcView,
             nullptr};
     vkUpdateDescriptorSets(g_device, 5u, w, 0u, nullptr);
 
+    boundTargets = g_frameTargetGeneration;
+    boundGuides = g_rrGuideViewGeneration;
     g_localTmBoundSrc = srcView;
     g_localTmBoundAe = g_aeStateBuffer;
     g_localTmBoundDepth = depthView;
@@ -1457,7 +1464,8 @@ static VkDescriptorSet s_boundDisplayPostSourceSet = VK_NULL_HANDLE;
 static VkImageView s_boundDisplayPostSourceView = VK_NULL_HANDLE;
 
 // 2026-12-06 原版视觉效果：binding 7 = 场景深度。g_dlssDepthView 随分辨率重建，
-// 照 updateAeHistogramMeteringBindings 的做法按句柄跟踪，变了才重写。
+// A recycled handle does not make the old descriptor valid.
+static uint64_t s_displayDepthGeneration = 0;
 static VkDescriptorSet s_boundDisplayPostDepthSet = VK_NULL_HANDLE;
 static VkImageView s_boundDisplayPostDepthView = VK_NULL_HANDLE;
 // 2026-12-11 Perf Round 3 #3: binding 2 融合 Bloom 跟踪与 AE Ping-Pong Alt 描述符集。
@@ -1481,8 +1489,7 @@ void refreshDisplayPostDepthBinding() {
       g_dlssDepthView == VK_NULL_HANDLE) {
     return;
   }
-  if (s_boundDisplayPostDepthSet == g_displayPostDescriptorSet &&
-      s_boundDisplayPostDepthView == g_dlssDepthView) {
+  if (displayPostDepthBound()) {
     return;
   }
 
@@ -1499,12 +1506,16 @@ void refreshDisplayPostDepthBinding() {
   write.pImageInfo = &depthInfo;
   vkUpdateDescriptorSets(g_device, 1u, &write, 0u, nullptr);
 
+  if (s_displayDepthGeneration != g_frameTargetGeneration)
+    RTLog("[RT REBIND] display depth targetGen=" + std::to_string(g_frameTargetGeneration));
+  s_displayDepthGeneration = g_frameTargetGeneration;
   s_boundDisplayPostDepthSet = g_displayPostDescriptorSet;
   s_boundDisplayPostDepthView = g_dlssDepthView;
 }
 
 bool displayPostDepthBound() {
-  return s_boundDisplayPostDepthSet == g_displayPostDescriptorSet &&
+  return s_displayDepthGeneration == g_frameTargetGeneration &&
+         s_boundDisplayPostDepthSet == g_displayPostDescriptorSet &&
          s_boundDisplayPostDepthSet != VK_NULL_HANDLE &&
          s_boundDisplayPostDepthView == g_dlssDepthView;
 }
@@ -1673,6 +1684,8 @@ void updateAeHistogramMeteringBindings() {
   }
 
   static VkDescriptorSet lastSet = VK_NULL_HANDLE;
+  static uint64_t lastTargets = 0;
+  static uint32_t lastGuides = 0;
   static VkImageView lastDepthView = VK_NULL_HANDLE;
   static VkImageView lastCloudView0 = VK_NULL_HANDLE;
   static VkImageView lastCloudView1 = VK_NULL_HANDLE;
@@ -1682,7 +1695,8 @@ void updateAeHistogramMeteringBindings() {
           ? g_volumetricCloudHistoryView
           : g_volumetricCloudResolvedView;
 
-  if (g_aeHistogramSet == lastSet && g_dlssDepthView == lastDepthView &&
+  if (lastTargets == g_frameTargetGeneration && lastGuides == g_rrGuideViewGeneration &&
+      g_aeHistogramSet == lastSet && g_dlssDepthView == lastDepthView &&
       g_volumetricCloudResolvedView == lastCloudView0 &&
       cloudView1 == lastCloudView1) {
     return;
@@ -1739,6 +1753,10 @@ void updateAeHistogramMeteringBindings() {
 
   vkUpdateDescriptorSets(g_device, wCnt, writes, 0u, nullptr);
 
+  if (lastTargets != g_frameTargetGeneration)
+    RTLog("[RT REBIND] exposure depth targetGen=" + std::to_string(g_frameTargetGeneration));
+  lastTargets = g_frameTargetGeneration;
+  lastGuides = g_rrGuideViewGeneration;
   lastSet = g_aeHistogramSet;
   lastDepthView = g_dlssDepthView;
   lastCloudView0 = g_volumetricCloudResolvedView;
@@ -2921,6 +2939,7 @@ void createRTOutputImage(uint32_t width, uint32_t height) {
   vi.subresourceRange.layerCount = 1;
   check(vkCreateImageView(g_device, &vi, nullptr, &g_rtOutputView),
         "Failed to create RT output view");
+  ++g_frameTargetGeneration;
 
   // 2026-12-05 Q1-C：NRD 分量图（K2 腿写 binding 107/108，prepare 解调用）。
   {
@@ -3058,6 +3077,7 @@ void createDLSSDepthImage(uint32_t width, uint32_t height) {
 
   check(vkCreateImageView(g_device, &vi, nullptr, &g_dlssDepthView),
         "create depth view failed");
+  ++g_frameTargetGeneration;
 
   VkDescriptorImageInfo depthDescriptorInfo{};
 
@@ -4424,7 +4444,9 @@ static void refreshCameraFxDescriptors() {
       g_cameraFxLinearSampler == VK_NULL_HANDLE) {
     return;
   }
-  if (g_cameraFxBoundSrc == g_dlssOutputView &&
+  static uint64_t boundTargets = 0;
+  if (boundTargets == g_frameTargetGeneration &&
+      g_cameraFxBoundSrc == g_dlssOutputView &&
       g_cameraFxBoundDepth == g_dlssDepthView) {
     return;
   }
@@ -4475,6 +4497,7 @@ static void refreshCameraFxDescriptors() {
   writes[5].pImageInfo = &lensInfo;
   vkUpdateDescriptorSets(g_device, 6u, writes, 0u, nullptr);
 
+  boundTargets = g_frameTargetGeneration;
   g_cameraFxBoundSrc = g_dlssOutputView;
   g_cameraFxBoundDepth = g_dlssDepthView;
 }
@@ -4645,6 +4668,7 @@ void createDLSSOutputImage(uint32_t width, uint32_t height) {
 
   check(vkCreateImageView(g_device, &vi, nullptr, &g_dlssOutputView),
         "create DLSS output view failed");
+  ++g_frameTargetGeneration;
   updateDisplayPostDescriptor();
   destroyRcasResources();
 

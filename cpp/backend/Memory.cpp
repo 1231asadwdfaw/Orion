@@ -121,6 +121,7 @@ uint32_t findHostUploadMemoryType(VkPhysicalDevice pd,uint32_t filter,VkMemoryPr
     return findMemoryType(pd,filter,props);
 }
 void check(VkResult r,const char* s){ if(r != VK_SUCCESS) { const std::string msg = std::string("[CHECK FAILED] ") + s + " VkResult=" + std::to_string((int)r); RTLogFlushed(msg); throw std::runtime_error(msg); } }
+#ifdef _WIN32
 sl::float4x4 JOMLColumnMajorToSLRowMajor(
     const float m[16]
 )
@@ -157,6 +158,7 @@ sl::float4x4 JOMLColumnMajorToSLRowMajor(
 
     return out;
 }
+#endif
 void createRTCommandPool()
 {
     VkCommandPoolCreateInfo ci{

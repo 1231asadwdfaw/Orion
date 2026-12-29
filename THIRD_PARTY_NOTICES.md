@@ -275,3 +275,14 @@ portions derived from NVIDIA RTX Remix — including the base material in
 Copyright (c) 2023-2024 NVIDIA CORPORATION. Full license text is preserved
 in `licenses/RTX-Remix-MIT.txt` (bundled in the JAR) and in the file header of
 `rgen_main_body.glsl`.
+
+## Experimental Linux port
+
+`cpp/shaders/prime_nrd_common.glsl` adapts material factors and signal
+normalization from RTest's `src/main/resources/prime/shaders/nrd_motion.comp`.
+See the file header and [RTest GPL v3 text](licenses/RTest-GPL-3.0.txt).
+
+The Linux build consumes an external RTest NRD bridge and can optionally
+consume a local FSR 4.1.1 Vulkan port. These runtime packages and model
+assets are not included in this contribution. See [Linux build notes](linux/README.md)
+for local dependencies and packaging limitations.

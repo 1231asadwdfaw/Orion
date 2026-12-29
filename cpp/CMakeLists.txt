@@ -25,6 +25,7 @@ include_directories(
 # flags.  The library makes NO graphics API calls: it only hands back
 # descriptor/SPIR-V/pool descriptions that VulkanCore.cpp turns into real
 # objects.
+if(WIN32)
 set(NRD_LIB "${CMAKE_CURRENT_SOURCE_DIR}/deps/NRD/_Bin/Release/NRD.lib")
 if(NOT EXISTS "${NRD_LIB}")
     message(FATAL_ERROR "NRD.lib not found at ${NRD_LIB}. Build cpp/deps/NRD first (NRD_STATIC_LIBRARY=ON, NRD_NRI=OFF, NRD_SUPPORTS_QUAD_INTRINSICS=OFF).")
@@ -40,6 +41,7 @@ if(NOT EXISTS "${NRD_SHADERMAKE_BLOB_LIB}")
     message(FATAL_ERROR "ShaderMakeBlob.lib not found at ${NRD_SHADERMAKE_BLOB_LIB}. It is produced by the NRD build.")
 endif()
 
+endif()
 # 源文件
 # 2026-11-01 规范化拆分：原单文件 VulkanCore.cpp（约 7.1 万行）拆为 backend/ 下
 # 按领域划分的编译单元；共享声明在 backend/OrionInternal.h，全局变量定义集中在
@@ -95,6 +97,24 @@ set(SOURCES
         external/bc7enc/bc7enc.cpp
 )
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(REMOVE_ITEM SOURCES backend/DisplayHdr.cpp backend/Platform.cpp backend/Nrd.cpp)
+    add_library(rtx_backend SHARED ${SOURCES} linux/Linux.cpp linux/hdr/HdrPresent.cpp linux/nrd/NrdPass.cpp linux/fsr4/Fsr4Pass.cpp)
+    if(FSR411_SOURCE)
+        set(FSR411_IMPL "${FSR411_SOURCE}/src/fsr411.cpp")
+        target_sources(rtx_backend PRIVATE "${FSR411_IMPL}")
+        set_source_files_properties("${FSR411_IMPL}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+        set_source_files_properties(linux/fsr4/Fsr4Pass.cpp PROPERTIES
+            COMPILE_DEFINITIONS ORION_FSR411 INCLUDE_DIRECTORIES "${FSR411_SOURCE}/src")
+    endif()
+    target_include_directories(rtx_backend PRIVATE backend)
+    target_link_libraries(rtx_backend PRIVATE Vulkan::Vulkan ${CMAKE_DL_LIBS})
+    target_link_options(rtx_backend PRIVATE -Wl,--no-undefined)
+    target_compile_options(rtx_backend PRIVATE -O2 -fmax-errors=12)
+    set_source_files_properties(external/bc7enc/bc7enc.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    target_precompile_headers(rtx_backend PRIVATE backend/OrionInternal.h)
+    return()
+endif()
 # 生成动态链接库
 add_library(rtx_backend SHARED ${SOURCES})
 
@@ -198,6 +218,7 @@ target_compile_definitions(rtx_backend PRIVATE
 if(MSVC)
     target_compile_options(rtx_backend PRIVATE /utf-8 /MP)
 
+    set_source_files_properties(external/bc7enc/bc7enc.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
     target_precompile_headers(rtx_backend PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/backend/OrionInternal.h)
 
@@ -242,6 +263,7 @@ target_compile_definitions(orion_precache PRIVATE
 if(MSVC)
     target_compile_options(orion_precache PRIVATE /utf-8 /MP)
 
+    set_source_files_properties(external/bc7enc/bc7enc.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
     target_precompile_headers(orion_precache PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/backend/OrionInternal.h)
 

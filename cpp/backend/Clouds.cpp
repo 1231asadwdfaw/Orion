@@ -2519,6 +2519,8 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
   RTLogFlushed("[VOLCLOUD] passed check at L39708");
 
   viewInfo.image = g_volumetricCloudHistoryDepthImage;
+  // Fog distance uses RG16F. Cloud history must match its own RG32F image.
+  viewInfo.format = imageInfo.format;
   check(vkCreateImageView(g_device, &viewInfo, nullptr,
                           &g_volumetricCloudHistoryDepthView),
         "volumetric cloud history depth image view create failed");
@@ -4703,12 +4705,19 @@ void createVolumetricCloudPipeline(uint32_t width, uint32_t height) {
 // ═══════════════════════════════════════════════════════════════════════════
 uint64_t cloudSpvStampOf(const char *relative) {
   const std::string path = ResolveRTXRuntimePath(relative);
+#ifdef _WIN32
   WIN32_FILE_ATTRIBUTE_DATA data{};
   if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) {
     return 0ull;
   }
   return (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
          static_cast<uint64_t>(data.ftLastWriteTime.dwLowDateTime);
+
+#else
+  std::error_code ec;
+  auto stamp = std::filesystem::last_write_time(path, ec);
+  return ec ? 0 : static_cast<uint64_t>(stamp.time_since_epoch().count());
+#endif
 }
 uint64_t cloudSpvStampAll() {
   // 2026-11-15：加入体积雾 froxel 的三个 pass（密度 / 光照 / 合成）。
@@ -6191,7 +6200,9 @@ void refreshCloudCompositeTargets() {
     return;
   }
 
-  if (g_cloudCompositeBoundNear == g_rtOutputView &&
+  static uint64_t boundTargets = 0;
+  if (boundTargets == g_frameTargetGeneration &&
+      g_cloudCompositeBoundNear == g_rtOutputView &&
       g_cloudCompositeBoundFar == g_dlssOutputView) {
     return;
   }
@@ -6241,6 +6252,7 @@ void refreshCloudCompositeTargets() {
     vkUpdateDescriptorSets(g_device, writeCount, writes, 0u, nullptr);
   }
 
+  boundTargets = g_frameTargetGeneration;
   g_cloudCompositeBoundNear = g_rtOutputView;
   g_cloudCompositeBoundFar = g_dlssOutputView;
 }

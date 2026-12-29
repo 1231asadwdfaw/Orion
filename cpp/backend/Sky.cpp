@@ -1132,7 +1132,9 @@ void recordEndNativeSky(VkCommandBuffer cmd) {
             return;
         }
     }
-    if(p.target!=g_dlssOutputView || p.marker!=g_hitOffsetView ||
+    static uint64_t boundTargets = 0;
+    if(boundTargets != g_frameTargetGeneration ||
+       p.target!=g_dlssOutputView || p.marker!=g_hitOffsetView ||
        p.atlas!=g_endSkyAtlasView || p.sampler!=g_endSkyAtlasSampler || p.camera!=g_cameraUboBuffer) {
         // Only on resource replacement. Never rewrite a live set each frame.
         if(p.target) check(vkDeviceWaitIdle(g_device),"End sky descriptor refresh");
@@ -1154,6 +1156,7 @@ void recordEndNativeSky(VkCommandBuffer cmd) {
             else w.pImageInfo=&images[i-1];
         }
         vkUpdateDescriptorSets(g_device,4,writes,0,nullptr);
+        boundTargets = g_frameTargetGeneration;
         p.target=g_dlssOutputView;
         p.marker=g_hitOffsetView;
         p.atlas=g_endSkyAtlasView;

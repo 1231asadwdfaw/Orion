@@ -143,6 +143,7 @@ public abstract class VulkanInstanceMixin {
     )
     private void onInstanceCreatePre(int debugVerbosity, boolean wantsDebugLabels, boolean validation, CallbackInfo ci) {
         if (this.enabledExtensions != null) {
+            if (NativeVulkan.LINUX) com.example.vulkan.LinuxHdr10.extensions(this.enabledExtensions);
             this.enabledExtensions.add("VK_KHR_external_semaphore_capabilities");
             this.enabledExtensions.add("VK_KHR_get_physical_device_properties2");
             this.enabledExtensions.add("VK_KHR_external_memory_capabilities");

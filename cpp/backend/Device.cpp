@@ -109,7 +109,11 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_initDeviceHandlesNat
             RTLog(log.str());
         }
 
+#ifdef _WIN32
         RTLog("[BUILD] orion-rt tag=2026-10-05-cutout-offset-cull dh=local-light-classic-031-only+nrd-chain-disabled+mv-doc-shielded");
+#else
+        RTLog("[BUILD] Linux SDR, optional RTest NRD 4.17.3 (ABI 8)");
+#endif
 
         if(deviceInitMilestone("5-before-pipeline-build"))
         {

@@ -1193,6 +1193,9 @@ public final class NativeVulkan {
     public static native void clearDhLodSections();
 
     /** 仅在设备创建时同步已请求的间接绘制特性。 */
+    public static native void setFsr4Device(long physical);
+    public static native void setFsr4Mode(int mode);
+
     public static native void setOrionLodMultiDraw(boolean enabled);
 
     /** 配置内置自研远景 LOD（不依赖 DH/Voxy）。 */
@@ -1290,7 +1293,8 @@ public final class NativeVulkan {
     private static final String MOD_ID =
             "orion";
 
-    private static final String NATIVE_RESOURCE_DIR =
+    public static final boolean LINUX = System.getProperty("os.name", "").equals("Linux");
+    private static final String NATIVE_RESOURCE_DIR = LINUX ? "natives/linux-x86_64" :
             "natives/windows";
 
 
@@ -1439,7 +1443,7 @@ public final class NativeVulkan {
                                                         .getFileName()
                                                         .toString()
                                                         .toLowerCase(Locale.ROOT)
-                                                        .endsWith(".dll")
+                                                        .endsWith(LINUX ? ".so" : ".dll")
                                 )
                                 .toList();
 
@@ -1596,7 +1600,7 @@ public final class NativeVulkan {
 
             final Path backendPath =
                     gameDir.resolve(
-                            "rtx_backend.dll"
+                            LINUX ? "librtx_backend.so" : "rtx_backend.dll"
                     );
 
 
@@ -1790,6 +1794,9 @@ public final class NativeVulkan {
 
 
     public static native void testFrame();
+    public static native boolean prepareHdr10(long physical, long device, int width, int height);
+    public static native void commitHdr10(long device, boolean active);
+    public static native long encodeHdr10(long cmd, long source, long region, int filter);
     public static native boolean probeHDRSurface(
             long surfaceHandle
     );
@@ -1997,6 +2004,8 @@ public final class NativeVulkan {
             );
         }
 
+        if (LINUX) setFsr4Mode(RTXSettingsConfig.getFsr4Mode());
+
         final int savedCustomUpscalePercent =
                 RTXSettingsConfig.getCustomUpscalePercent();
         try {
@@ -2010,8 +2019,13 @@ public final class NativeVulkan {
         }
 
         // 2026-12-05：降噪器选择（0 = DLSS RR / 1 = NRD 实验 / 2 = 关闭未降噪）。
+        // The isolated Linux test can select NRD for this launch without
+        // editing the saved settings. The in-game switch remains live.
+        if (LINUX) NrdBridge.publish(RTXSettingsConfig.getNrdSettings());
         final int savedDenoiserMode =
-                RTXSettingsConfig.getDenoiserMode();
+                LINUX && "nrd".equals(System.getenv("ORION_DENOISER"))
+                        ? RTXSettingsConfig.DENOISER_MODE_NRD
+                        : RTXSettingsConfig.getDenoiserMode();
         try {
             if (setDenoiserMode(savedDenoiserMode)) {
                 System.out.println(

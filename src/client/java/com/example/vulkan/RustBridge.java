@@ -37,7 +37,7 @@ import java.nio.file.StandardCopyOption;
  */
 public final class RustBridge {
     public static final int EXPECTED_ABI = 3;
-    private static final String RESOURCE_PATH = "/natives/windows/orion_farfield.dll";
+    private static final String RESOURCE_PATH = System.getProperty("os.name").equals("Linux") ? "/natives/linux-x86_64/liborion_farfield.so" : "/natives/windows/orion_farfield.dll";
     private static final int WEATHER_PLAN_CELL_WORDS = 7;
 
     private static volatile boolean initTried;
@@ -131,8 +131,7 @@ public final class RustBridge {
         if (override != null && !override.isBlank()) {
             return Path.of(override);
         }
-        final Path target = Path.of(System.getProperty("java.io.tmpdir"),
-                "orion_farfield_v" + EXPECTED_ABI + ".dll");
+        final Path target = Files.createTempFile("orion_farfield_v" + EXPECTED_ABI, RESOURCE_PATH.endsWith(".so") ? ".so" : ".dll");
         try (InputStream in = RustBridge.class.getResourceAsStream(RESOURCE_PATH)) {
             if (in == null) {
                 throw new IllegalStateException("resource missing: " + RESOURCE_PATH);

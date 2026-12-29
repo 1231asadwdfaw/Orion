@@ -3085,6 +3085,9 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setDe
         return JNI_FALSE;
     }
 
+#ifndef _WIN32
+    if (requested == DENOISER_MODE_DLSS_RR) return JNI_FALSE;
+#endif
     const int oldVal = g_denoiserMode.exchange(requested);
     if(oldVal != requested)
     {

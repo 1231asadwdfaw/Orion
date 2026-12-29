@@ -1010,7 +1010,7 @@ void logPerfL10GpuPassWindow(
         << " giMax=" << g_perfL10GpuPassWindow.giMaxDistance
         << " pom=" << g_perfL10GpuPassWindow.pomDepth
         << " dispatch=" << renderWidth << "x" << renderHeight
-        << " avgMs frame=" << std::fixed << std::setprecision(2)
+        << " avgMs frame=" << std::fixed << std::setprecision(4)
         << (g_perfL10GpuPassWindow.sumFrameMs / sampleCount);
 
     maxima
@@ -1038,7 +1038,7 @@ void logPerfL10GpuPassWindow(
         }
         averages
             << " " << PERF_L10_GPU_SCOPE_NAMES[scope] << "="
-            << std::setprecision(2)
+            << std::setprecision(4)
             << (g_perfL10GpuPassWindow.sumScopeMs[scope] / sampleCount);
 
         maxima
@@ -1538,7 +1538,7 @@ void logPerfL10CpuPhaseWindow()
         << "[PERF L10 CPUPHASE]"
         << " frame=" << g_perfL10FrameSerial
         << " win=" << g_perfL10CpuPhaseWindow.samples
-        << " avgMs total=" << std::fixed << std::setprecision(2)
+        << " avgMs total=" << std::fixed << std::setprecision(4)
         << (g_perfL10CpuPhaseWindow.sumFrameMs / sampleCount);
 
     maxima

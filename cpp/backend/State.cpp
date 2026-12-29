@@ -14,7 +14,9 @@
 
 
 
+#ifdef _WIN32
 extern "C" IMAGE_DOS_HEADER __ImageBase;
+#endif
 
 
 std::ofstream rtLogFile(
@@ -64,6 +66,7 @@ std::atomic<uint64_t> g_rtxLastFrameSerial{0};
 std::atomic<uint64_t> g_rtxDetailSectionKey{0};
 std::atomic<uint64_t> g_rtxDetailSectionVerts{0};
 std::atomic<uint64_t> g_rtxDetailInstances{0};
+#ifdef _WIN32
 LPTOP_LEVEL_EXCEPTION_FILTER g_rtxPreviousExceptionFilter = nullptr;
 
 namespace
@@ -80,6 +83,7 @@ struct RTXCrashFilterInstaller
 };
 const RTXCrashFilterInstaller g_rtxCrashFilterInstaller{};
 }
+#endif
 bool g_isInWorld = false;
 uint32_t g_currentAlbedoIndex = 0;
 uint32_t g_currentNormalIndex = 0;
@@ -159,8 +163,10 @@ VkBuffer g_cameraUboBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_cameraUboMemory = VK_NULL_HANDLE;
 void* g_cameraUboMapped = nullptr;
 CameraUBO g_cameraUboHost;
+#ifdef _WIN32
 sl::float4x4 g_prevCameraViewToWorld{};
 sl::float4x4 g_prevCameraViewToClip{};
+#endif
 bool g_hasPrevCameraMatrices = false;
 VkDeviceMemory g_sbtMemory=VK_NULL_HANDLE;
 VkDeviceSize g_sbtSize=0;
@@ -505,6 +511,7 @@ uint64_t g_fogFroxelFrameSerial = ~0ull;
 VkImageView g_rrGuideRelaxCachedPrimaryMotion = VK_NULL_HANDLE;
 VkImageView g_rrGuideRelaxCachedSpecularMotion = VK_NULL_HANDLE;
 VkBuffer g_rrGuideRelaxCachedCamera = VK_NULL_HANDLE;
+uint64_t g_frameTargetGeneration = 0;
 uint32_t g_rrGuideViewGeneration = 0u;
 uint32_t g_rrGuideRelaxCachedGeneration = 0u;
 std::atomic<float> g_rrFarCloudDistance{0.0f};
@@ -652,12 +659,16 @@ VkPipeline g_rayTracingPipeline=VK_NULL_HANDLE;
 // 失败=整局 RT 关闭；懒编=K1/K2 独立管线照常跑，仅 fallback 路径不可用。
 std::atomic<bool> g_rtMainPipelineLazy{false};
 bool g_nrdReady = false;
+#ifdef _WIN32
 nrd::Instance* g_nrdInstance = nullptr;
+#endif
 uint32_t g_nrdWidth = 0u;
 uint32_t g_nrdHeight = 0u;
 uint32_t g_nrdIdentifier = 1u;
+#ifdef _WIN32
 nrd::LibraryDesc g_nrdLibraryDesc{};
 nrd::InstanceDesc g_nrdInstanceDesc{};
+#endif
 VkBuffer g_nrdConstantBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_nrdConstantBufferMemory = VK_NULL_HANDLE;
 VkDeviceSize g_nrdConstantBufferStride = 0;
@@ -674,12 +685,16 @@ std::vector<VkImage> g_nrdPermanentImages;
 std::vector<VkDeviceMemory> g_nrdPermanentMemories;
 std::vector<VkImageView> g_nrdPermanentViews;
 std::vector<VkImageLayout> g_nrdPermanentLayouts;
+#ifdef _WIN32
 std::vector<nrd::TextureDesc> g_nrdPermanentDescs;
+#endif
 std::vector<VkImage> g_nrdTransientImages;
 std::vector<VkDeviceMemory> g_nrdTransientMemories;
 std::vector<VkImageView> g_nrdTransientViews;
 std::vector<VkImageLayout> g_nrdTransientLayouts;
+#ifdef _WIN32
 std::vector<nrd::TextureDesc> g_nrdTransientDescs;
+#endif
 VkImage g_nrdViewZImage = VK_NULL_HANDLE;
 VkDeviceMemory g_nrdViewZMemory = VK_NULL_HANDLE;
 VkImageView g_nrdViewZView = VK_NULL_HANDLE;
@@ -1125,7 +1140,9 @@ VkDeviceMemory g_dlssDepthMemory;
 VkImageView g_dlssDepthView;
 VkDeviceMemory g_dlssOutputMemory = VK_NULL_HANDLE;
 VkImageView g_dlssOutputView = VK_NULL_HANDLE;
+#ifdef _WIN32
 sl::ViewportHandle g_dlssViewport(0);
+#endif
 VkImage g_motionImage = VK_NULL_HANDLE;
 VkDeviceMemory g_motionMemory = VK_NULL_HANDLE;
 VkImageView g_motionView = VK_NULL_HANDLE;
@@ -1311,7 +1328,9 @@ VkImageLayout g_motionLayout =
 
 
 bool g_asBuilt=false;
+#ifdef _WIN32
 HMODULE g_slModule=NULL;
+#endif
 bool g_slDevPluginsRequested = false;
 std::string g_slActivePluginDir;
 VkFormat
@@ -1410,8 +1429,10 @@ PFN_vkGetDeviceProcAddr
     g_slVkGetDeviceProcAddrProxy = nullptr;
 
 
+#ifdef _WIN32
 PFN_vkCreateWin32SurfaceKHR
     g_slVkCreateWin32SurfaceKHRProxy = nullptr;
+#endif
 PFN_vkDestroySurfaceKHR
     g_slVkDestroySurfaceKHRProxy = nullptr;
 
@@ -1441,7 +1462,9 @@ bool g_fgTagsValid = false;
 std::atomic<uint32_t> g_fgForceOffFrames{0};
 bool g_fgSnapshotsReleased = false;
 bool g_dlssGFeatureInitialized = false;
+#ifdef _WIN32
 sl::Result g_dlssGLoadResult = sl::Result::eErrorFeatureNotSupported;
+#endif
 bool g_fgFrameSyncEnabled = false;
 std::atomic<int> g_fgMultiplierRequested{0};
 std::atomic<uint32_t> g_fgGeneratedMaxSeen{1};
@@ -1495,10 +1518,12 @@ bool
     g_slUseNativeOpticalFlow = false;
 
 
+#ifdef _WIN32
 PFN_slDLSSGSetOptions
     g_slDLSSGSetOptions = nullptr;
 PFN_slDLSSGGetState
     g_slDLSSGGetState = nullptr;
+#endif
 std::atomic<int> g_rrMode{4};
 std::atomic<int> g_upscalerMode{0};
 std::atomic<int> g_srMode{2};
@@ -1888,8 +1913,10 @@ std::mutex g_reflexMutex;
 
 
 
+#ifdef _WIN32
 sl::FrameToken*
     g_currentSLFrameToken = nullptr;
+#endif
 uint32_t
     g_currentSLFrameIndex = 0;
 uint32_t
@@ -1907,6 +1934,7 @@ uint32_t
 
 
 bool g_slInitialized = false;
+#ifdef _WIN32
 PFN_slGetFeatureFunction g_slGetFeatureFunction=nullptr;
 PFN_slGetFeatureRequirements
     g_slGetFeatureRequirements = nullptr;
@@ -1943,6 +1971,7 @@ PFN_slSetTagForFrame
 PFN_slFreeResources g_slFreeResources = nullptr;
 PFN_slDLSSGetState g_slDLSSGetState = nullptr;
 PFN_slDLSSDGetState g_slDLSSDGetState = nullptr;
+#endif
 std::atomic<uint64_t> g_slSessionEpoch{1};
 std::atomic<uint64_t> g_fgOptionsEpoch{1};
 bool g_slDlssSrRequested = false;

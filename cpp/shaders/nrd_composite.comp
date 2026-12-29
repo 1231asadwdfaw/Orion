@@ -29,6 +29,11 @@ layout(binding = 5, rgba16f) readonly uniform image2D nrdOutSpecRadianceHitDistI
 layout(binding = 6, rgba16f) readonly uniform image2D diffuseAlbedoImage;
 layout(binding = 7, rgba16f) readonly uniform image2D specularAlbedoImage;
 
+#ifdef ORION_PRIME_NRD
+#include "prime_nrd_common.glsl"
+layout(binding = 8, rgba16f) readonly uniform image2D normalRoughnessImage;
+#endif
+
 layout(push_constant) uniform NrdCompositePush
 {
     float denoisingRange;
@@ -74,7 +79,12 @@ void main()
     float viewZ = imageLoad(nrdInViewZImage, pixel).r;
     bool finiteViewZ = !isnan(viewZ) && !isinf(viewZ);
 
-    if(residual.a > 0.5 && finiteViewZ && abs(viewZ) <= pc.denoisingRange)
+    // Binary split mask on Windows, fractional NRD blend weight on Linux.
+#ifdef ORION_PRIME_NRD
+    if(residual.a != 0.0 && finiteViewZ && abs(viewZ) < pc.denoisingRange)
+#else
+    if(residual.a > 0.0 && finiteViewZ && abs(viewZ) <= pc.denoisingRange)
+#endif
     {
         vec4 nrdDiffData = pc.denoiseValid > 0.5
             ? imageLoad(nrdOutDiffRadianceHitDistImage, pixel)
@@ -95,13 +105,21 @@ void main()
             specOut = nrdYCoCgToLinear(imageLoad(nrdInSpecRadianceHitDistImage, pixel).xyz);
         }
 
+#ifdef ORION_PRIME_NRD
+        vec3 diffAlbedo, specAlbedo;
+        primeFactors(nrdSanitize(imageLoad(diffuseAlbedoImage, pixel).rgb),
+                     nrdSanitize(imageLoad(specularAlbedoImage, pixel).rgb),
+                     imageLoad(normalRoughnessImage, pixel).w, diffAlbedo, specAlbedo);
+#else
         const vec3 kMinAlbedo = vec3(0.04);
         vec3 diffAlbedo = max(nrdSanitize(imageLoad(diffuseAlbedoImage, pixel).rgb), kMinAlbedo);
         vec3 specAlbedo = max(nrdSanitize(imageLoad(specularAlbedoImage, pixel).rgb), kMinAlbedo);
+#endif
 
-        outColor += residual.a * (
-            diffOut * diffAlbedo +
-            specOut * specAlbedo);
+        // LOD has no corresponding specular guide. Never add a glossy
+        // neighbor's filtered value to an already complete raw highlight.
+        outColor += abs(residual.a) * (diffOut * diffAlbedo +
+            (residual.a > 0.0 ? specOut * specAlbedo : vec3(0)));
     }
 
     imageStore(residualImage, pixel, vec4(max(outColor, vec3(0.0)), 1.0));

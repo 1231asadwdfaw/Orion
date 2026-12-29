@@ -1,0 +1,13 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "orion_pq.glsl"
+#include "orion_ui_color.glsl"
+layout(local_size_x=16,local_size_y=16) in;
+layout(set=0,binding=0,rgba16f) uniform image2D surface;
+layout(push_constant) uniform Params { float white; } p;
+void main() {
+    ivec2 xy=ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(xy,imageSize(surface)))) return;
+    vec3 ui=imageLoad(surface,xy).rgb;
+    imageStore(surface,xy,vec4(orionUiToPq(ui,p.white),1.0));
+}

@@ -50,17 +50,37 @@ layout(binding = 7, rgb10_a2) uniform image2D nrdInNormalRoughnessImage;
 layout(binding = 8, rgba16f) uniform image2D nrdInDiffRadianceHitDistImage;
 layout(binding = 9, rgba16f) uniform image2D nrdInSpecRadianceHitDistImage;
 
-// Q1-C 拆分分量（a = 1 表示本像素可拆分；0 = 整像素旁路）。
+// Linux 拆分分量使用 a > 0.5，距离和 LOD 标记见 prime_nrd_hit.glsl。
 layout(binding = 10, rgba16f) readonly uniform image2D nrdDiffuseColorImage;
 layout(binding = 11, rgba16f) readonly uniform image2D nrdSpecularColorImage;
+
+#ifdef ORION_PRIME_NRD
+#include "prime_nrd_common.glsl"
+#include "prime_nrd_hit.glsl"
+layout(binding = 15, rgba16f) readonly uniform image2D hitOffsetImage;
+#ifdef PRIME_COVERAGE
+const uint PRIME_BIN_COUNT = 11u;
+layout(binding = 16, std430) buffer Coverage { uint counts[PRIME_BIN_COUNT]; };
+shared uint bins[PRIME_BIN_COUNT];
+#endif
+layout(binding = 12, rg16f) readonly uniform image2D motionImage;
+layout(binding = 13, rgba16f) writeonly uniform image2D nrdMotionImage;
+layout(binding = 14, r32f) readonly uniform image2D specHitImage;
+#endif
 
 layout(push_constant) uniform NrdPreparePush
 {
     // 与 C++ NRD_FULLSCREEN_DENOISING_RANGE 同值；超出该距离的像素整像素旁路。
     float denoisingRange;
+#ifdef ORION_PRIME_NRD
+    uint flags; // bit 0 = sample counters, bit 1 = restart history, bit 2 = LOD
+    float debugView;
+    float strength;
+#else
     float normDiffHitDist;
     float maxInputLuma;
     float normSpecHitDist;
+#endif
 } pc;
 
 // NRD 4.18 NRD.hlsli::_NRD_LinearToYCoCg（REBLUR 的 IN/OUT 都是 YCoCg）。
@@ -109,7 +129,7 @@ vec3 nrdClampLuma(vec3 v, float maxLuma)
     return v;
 }
 
-void main()
+void preparePixel()
 {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     ivec2 extent = imageSize(residualImage);
@@ -127,7 +147,11 @@ void main()
     vec4 specularSrc = imageLoad(nrdSpecularColorImage, pixel);
 
     // Q4：通用 depth -> viewZ。
+#ifdef ORION_PRIME_NRD
+    mat4 proj = cam.projectionMatrix;
+#else
     mat4 proj = inverse(cam.projInverse);
+#endif
     float projSign = (proj[2][3] < 0.0) ? -1.0 : 1.0;
 
     float viewZ = projSign * 65504.0;
@@ -141,9 +165,24 @@ void main()
     }
 
     bool finiteViewZ = !isnan(viewZ) && !isinf(viewZ);
+#ifdef ORION_PRIME_NRD
+    bool bypass = !finiteViewZ || abs(viewZ) >= pc.denoisingRange;
+#else
     bool bypass = !finiteViewZ || abs(viewZ) > pc.denoisingRange;
+#endif
     bool splittable = diffuseSrc.a > 0.5 && specularSrc.a > 0.5;
 
+#ifdef ORION_PRIME_NRD
+    bool nightCache = diffuseSrc.a == PRIME_LOD_NIGHT_CACHE;
+    bool lodSignal = diffuseSrc.a == PRIME_LOD_DIFFUSE || nightCache;
+    bool lodPixel = lodSignal || diffuseSrc.a == PRIME_LOD_BYPASS;
+    if (lodSignal) {
+        // K1 leaves the opposite checkerboard phase untouched. Never
+        // accumulate its previous LOD sample as a new observation.
+        bool fresh = primeLodFresh(pixel, cam.frameCount, cam.rtSampleParams.x);
+        splittable = (pc.flags & 4u) != 0u && fresh && specularSrc.a == 0.0;
+    }
+#endif
     vec3 color = nrdSanitize(src.rgb);
 
     // 法线无效时给一个确定的向上法线，避免 normalize(0) 产生 NaN。
@@ -152,7 +191,48 @@ void main()
     n = nLen2 > 1.0e-12 ? n * inversesqrt(nLen2) : vec3(0.0, 1.0, 0.0);
     float roughness = clamp(normalRoughness.w, 0.0, 1.0);
 
+#ifdef ORION_PRIME_NRD
+    // REBLUR excludes the upper bound. Keep the bypass reason separate
+    // from the actual blend weight so the debug view can label raw pixels.
+    bool invalidGuide = !(nLen2 > 1e-12) || isinf(nLen2) ||
+                        isnan(normalRoughness.w) || isinf(normalRoughness.w);
+    if (invalidGuide) { n = vec3(0,1,0); roughness = 1.0; }
+    float z = abs(viewZ);
+    vec3 motion = vec3(0);
+    bool moving = false;
+    if (!bypass && splittable && !invalidGuide && cam.historyValid != 0u && (pc.flags & 2u) == 0u) {
+        vec2 uv = (vec2(pixel) + 0.5) / vec2(extent);
+        vec4 view = cam.projInverse * vec4(uv * vec2(2,-2) + vec2(-1,1), depth, 1);
+        vec4 world = cam.viewInverse * view;
+        // Same prev-current displacement as K1. This aliased slot also
+        // carries reflected sun (2) and an End marker (-1), never offsets.
+        vec4 offset = imageLoad(hitOffsetImage, pixel);
+        if (!lodSignal && offset.a == 1.0) {
+            world.xyz += offset.xyz * world.w;
+            moving = any(notEqual(offset.xyz, vec3(0)));
+        }
+        vec4 prev = cam.prevViewProj * world;
+        float previousZ = abs(view.w) > 1e-7 ? prev.w / view.w : -1.0;
+        motion = vec3(imageLoad(motionImage, pixel).xy, previousZ - z);
+        invalidGuide = !(previousZ > 0.0) || any(isnan(motion)) || any(isinf(motion))
+                    || any(greaterThan(abs(motion.xy), vec2(1.0))) || abs(motion.z) > 65504.0;
+    }
+    int reason = bypass ? 1 : !splittable ? 2 : invalidGuide ? 3 : 0;
+    if (lodPixel && reason != 0) reason = 8;
+    bypass = reason != 0;
+    imageStore(nrdMotionImage, pixel, vec4(bypass ? vec3(0) : motion, 0));
+    imageStore(nrdInViewZImage, pixel, vec4(bypass ? 65504.0 : z,0,0,0));
+    bool hasHit = primeHasHit(diffuseSrc.a);
+    float diffHit = hasHit ? primeNormHit(primeHitDistance(diffuseSrc.a), z, 1.0) : 1.0;
+    float specHit = lodSignal ? 1.0 : primeNormHit(abs(imageLoad(specHitImage, pixel).x), z, roughness);
+#ifdef PRIME_COVERAGE
+    if ((pc.flags & 1u) != 0u) atomicAdd(bins[reason], 1u);
+#endif
+#else
+    float diffHit = pc.normDiffHitDist;
+    float specHit = pc.normSpecHitDist;
     imageStore(nrdInViewZImage, pixel, vec4(finiteViewZ ? viewZ : projSign * 65504.0, 0.0, 0.0, 0.0));
+#endif
     imageStore(nrdInNormalRoughnessImage, pixel,
         vec4(nrdEncodeNormalRoughness101010(n, roughness), 0.0));
 
@@ -161,28 +241,94 @@ void main()
         // 天空 / 超出降噪距离 / 水·玻璃·远场等整像素旁路：不进 NRD，颜色原样。
         imageStore(nrdInDiffRadianceHitDistImage, pixel, vec4(0.0));
         imageStore(nrdInSpecRadianceHitDistImage, pixel, vec4(0.0));
+#ifdef ORION_PRIME_NRD
+        if (pc.debugView > 0.0)
+            color = pc.debugView != 1.0 ? vec3(0) :
+                reason == 8 ? vec3(0,1,1) : reason == 1 ? vec3(0.02,0.12,1) : reason == 2 ? vec3(1,0.28,0) : vec3(1,0,1);
+#endif
         imageStore(residualImage, pixel, vec4(color, 0.0));
         return;
     }
 
     vec3 diffRadiance = nrdSanitize(diffuseSrc.rgb);
     vec3 specRadiance = nrdSanitize(specularSrc.rgb);
+#ifdef ORION_PRIME_NRD
+    if (lodSignal) {
+        // Cloud composition can further attenuate K1/NN lighting.
+        diffRadiance = min(diffRadiance, color);
+        specRadiance = vec3(0);
+    }
+#endif
 
     // 残差 = 最终色 - 两路已调制辐射（都含同一份大气候透过率，逐像素守恒）。
     vec3 residual = nrdSanitize(color - diffRadiance - specRadiance);
 
     // Q6：解调用的下限与 composite 重调必须完全同一个表达式。
+#ifdef ORION_PRIME_NRD
+    vec3 diffAlbedo, specAlbedo;
+    primeFactors(diffuseAlbedo, specularAlbedo, roughness, diffAlbedo, specAlbedo);
+    vec3 diffRaw = diffRadiance / diffAlbedo;
+    vec3 specRaw = specRadiance / specAlbedo;
+    vec3 diffIrradiance = primeSoftLimit(diffRaw);
+    vec3 specIrradiance = primeSoftLimit(specRaw);
+    float residualShare = primeLuma(residual) / max(primeLuma(color), 1e-6);
+#ifdef PRIME_COVERAGE
+    if ((pc.flags & 1u) != 0u) {
+        if (lodSignal) atomicAdd(bins[9], 1u);
+        if (nightCache) atomicAdd(bins[10], 1u);
+        if (hasHit) atomicAdd(bins[4], 1u);
+        if (moving) atomicAdd(bins[5], 1u);
+        if (residualShare >= 0.1) atomicAdd(bins[6], 1u);
+        if (max(primeLuma(diffRaw), primeLuma(specRaw)) > 256.0) atomicAdd(bins[7], 1u);
+    }
+#endif
+#else
     const vec3 kMinAlbedo = vec3(0.04);
     vec3 diffAlbedo = max(diffuseAlbedo, kMinAlbedo);
     vec3 specAlbedo = max(specularAlbedo, kMinAlbedo);
 
     vec3 diffIrradiance = nrdClampLuma(diffRadiance / diffAlbedo, pc.maxInputLuma);
     vec3 specIrradiance = nrdClampLuma(specRadiance / specAlbedo, pc.maxInputLuma);
+#endif
 
     imageStore(nrdInDiffRadianceHitDistImage, pixel,
-        vec4(nrdLinearToYCoCg(diffIrradiance), clamp(pc.normDiffHitDist, 0.0, 1.0)));
+        vec4(nrdLinearToYCoCg(diffIrradiance), clamp(diffHit, 0.0, 1.0)));
     imageStore(nrdInSpecRadianceHitDistImage, pixel,
-        vec4(nrdLinearToYCoCg(specIrradiance), clamp(pc.normSpecHitDist, 0.0, 1.0)));
+        vec4(nrdLinearToYCoCg(specIrradiance), clamp(specHit, 0.0, 1.0)));
 
+#ifdef ORION_PRIME_NRD
+    if (pc.debugView > 0.0) {
+        vec3 debugColor = lodSignal ? vec3(0.6,1,0) : vec3(0.02,1,0.06);
+        if (pc.debugView == 2.0) debugColor = vec3(residualShare);
+        if (pc.debugView == 3.0) debugColor = hasHit ? vec3(diffHit,1.0-diffHit,0) : vec3(0,0,1);
+        if (pc.debugView == 4.0) debugColor = vec3(max(motion.z,0),float(moving),max(-motion.z,0));
+        imageStore(residualImage, pixel, vec4(debugColor, 0));
+        return;
+    }
+    // The compositor adds strength * filtered lighting. Preserve raw lighting
+    // at the complementary weight and keep emissive/fog at full intensity.
+    // Signed blend weight identifies diffuse-only LOD in the composite.
+    imageStore(residualImage, pixel, vec4(mix(color, residual, pc.strength),
+                                          lodSignal ? -pc.strength : pc.strength));
+#else
     imageStore(residualImage, pixel, vec4(residual, 1.0));
+#endif
+}
+
+void main() {
+#ifdef PRIME_COVERAGE
+    // All lanes, including padding at odd extents, participate in barriers.
+    uint lane = gl_LocalInvocationIndex;
+    if ((pc.flags & 1u) != 0u) {
+        if (lane < PRIME_BIN_COUNT) bins[lane] = 0u;
+        barrier();
+    }
+#endif
+    preparePixel();
+#ifdef PRIME_COVERAGE
+    if ((pc.flags & 1u) != 0u) {
+        barrier();
+        if (lane < PRIME_BIN_COUNT && bins[lane] != 0u) atomicAdd(counts[lane], bins[lane]);
+    }
+#endif
 }

@@ -1997,6 +1997,7 @@ void geometryCaptureWorkerLoop()
     // Sodium 几何上传、渲染线程抢核。降到 BELOW_NORMAL 后它不再和渲染线程
     // 抢同一档时间片（C2ME 的对应做法：worker 用 THREAD_PRIORITY_LOWEST +
     // power throttling，见 c2me-base/common/threadpriority/ThreadPriorityPresets）。
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 
     fprintf(
@@ -2005,6 +2006,10 @@ void geometryCaptureWorkerLoop()
         static_cast<unsigned long>(GetCurrentThreadId())
     );
     fflush(stderr);
+
+#else
+    (void)nice(1);
+#endif
 
     // 2026-10-31：pendingPack 提到循环外复用。捕获频率已经按"有活立刻续跑"
     // 提高（一秒几百轮），每轮重新分配一个 vector 就成了噪音；容量保留，
@@ -2272,15 +2277,25 @@ void geometryCaptureWorkerLoop()
                     update.split = std::move(pooledSplit);
                     const auto sectionCaptureStart =
                         std::chrono::steady_clock::now();
+#ifdef _WIN32
                     ULONG64 sectionCaptureCyclesStart = 0ull;
                     QueryThreadCycleTime(
                         GetCurrentThread(),
                         &sectionCaptureCyclesStart);
+
+#else
+                    constexpr uint64_t sectionCaptureCyclesStart = 0;
+#endif
                     geometryCaptureSectionLocked(spatialKey, update.split);
+#ifdef _WIN32
                     ULONG64 sectionCaptureCyclesEnd = 0ull;
                     QueryThreadCycleTime(
                         GetCurrentThread(),
                         &sectionCaptureCyclesEnd);
+
+#else
+                    constexpr uint64_t sectionCaptureCyclesEnd = 0;
+#endif
                     const double sectionCaptureMs =
                         std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() -

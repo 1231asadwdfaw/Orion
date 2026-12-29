@@ -4,6 +4,10 @@ package com.example.client.mixin;
 
 import com.example.client.config.RTXSettingsConfig;
 import com.example.vulkan.NativeVulkan;
+import com.example.vulkan.LinuxHdr10;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
+import org.spongepowered.asm.mixin.Unique;
+import org.lwjgl.vulkan.VkImageBlit;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuSurface;
 import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
@@ -245,7 +249,7 @@ public abstract class VulkanGpuSurfaceMixin {
             }
 
 
-            if (NativeVulkan.hdrSwapchainDirty) {
+            if (NativeVulkan.hdrSwapchainDirty || (NativeVulkan.LINUX && LinuxHdr10.displayChanged())) {
                 NativeVulkan.hdrSwapchainDirty = false;
 
                 swapchainSuboptimalField.setBoolean(surface, true);
@@ -253,7 +257,7 @@ public abstract class VulkanGpuSurfaceMixin {
                 System.out.println("[HDR-2.3] requested swapchain rebuild");
             }
 
-            if(!hdrNativeProbeDone) {
+            if(!NativeVulkan.LINUX && !hdrNativeProbeDone) {
                 try {
                     long surfaceHandle = surfaceHandleField.getLong(surface);
                     if(surfaceHandle != 0L) {
@@ -349,6 +353,22 @@ public abstract class VulkanGpuSurfaceMixin {
         }
     }
 
+    @Unique private boolean orion$hdrOffered;
+
+    // Keep the vanilla instance's SDR format as a fallback. The Linux
+    // configure redirect negotiates BOTH fields on each actual creation.
+    @ModifyArg(method="blitFromTexture", at=@At(value="INVOKE",
+            target="Lorg/lwjgl/vulkan/VK12;vkCmdBlitImage(Lorg/lwjgl/vulkan/VkCommandBuffer;JIJILorg/lwjgl/vulkan/VkImageBlit$Buffer;I)V"),
+            index=1, remap=false)
+    private long orion$encodeMain(VkCommandBuffer cmd, long src, int srcLayout, long dst,
+                                  int dstLayout, VkImageBlit.Buffer regions, int filter) {
+        if (!NativeVulkan.LINUX || !LinuxHdr10.active()) return src;
+        // RenderPearl 26.3 uses one region with a GENERAL source.
+        if (srcLayout != org.lwjgl.vulkan.VK10.VK_IMAGE_LAYOUT_GENERAL || regions.remaining()!=1)
+            throw new IllegalStateException("Unexpected RenderPearl HDR blit");
+        return NativeVulkan.encodeHdr10(cmd.address(),src,regions.address(),filter);
+    }
+
     private static final int HDR10_PACK32_FORMAT = 64;
     private static final int HDR10_ST2084_COLOR_SPACE = 1000104008;
 
@@ -362,9 +382,10 @@ public abstract class VulkanGpuSurfaceMixin {
             CallbackInfoReturnable<VkSurfaceFormatKHR> cir
     ) {
         hdrSurfaceFormatPickCount++;
+        if (NativeVulkan.LINUX) orion$hdrOffered = LinuxHdr10.offered(formats);
 
 
-        if(NativeVulkan.isLoaded()) {
+        if(!NativeVulkan.LINUX && NativeVulkan.isLoaded()) {
             NativeVulkan.setHDREnabledNative(
                     RTXSettingsConfig.isHDREnabled()
             );
@@ -408,7 +429,7 @@ public abstract class VulkanGpuSurfaceMixin {
         }
 
 
-        if(NativeVulkan.isLoaded()) {
+        if(!NativeVulkan.LINUX && NativeVulkan.isLoaded()) {
             NativeVulkan.setHDRSurfaceSupportedNative(
                     hdr10Available
             );
@@ -450,7 +471,8 @@ public abstract class VulkanGpuSurfaceMixin {
             long windowHandle,
             CallbackInfo ci
     ) {
-        NativeVulkan.setFGBackbufferFormat(
+        if (NativeVulkan.LINUX) LinuxHdr10.surface(windowHandle,device.vkDevice(),orion$hdrOffered);
+        if (!NativeVulkan.LINUX && NativeVulkan.isLoaded()) NativeVulkan.setFGBackbufferFormat(
                 this.swapchainImageFormat
         );
     }
@@ -476,6 +498,14 @@ public abstract class VulkanGpuSurfaceMixin {
             VkAllocationCallbacks allocator,
             LongBuffer surfaceOut
     ) {
+        if (NativeVulkan.LINUX || !NativeVulkan.isLoaded()) {
+            if (NativeVulkan.LINUX && "1".equals(System.getenv("ORION_MAXIMIZED"))) {
+                long flags = SDLVideo.SDL_GetWindowFlags(windowHandle);
+                System.out.println("[ORION-WINDOW] surface maximized=" +
+                        ((flags & SDLVideo.SDL_WINDOW_MAXIMIZED) != 0));
+            }
+            return org.lwjgl.sdl.SDLVulkan.SDL_Vulkan_CreateSurface(windowHandle, instance, allocator, surfaceOut);
+        }
         boolean prepared =
                 NativeVulkan.prepareStreamlineVulkan(
                         instance.address(),
@@ -562,6 +592,10 @@ public abstract class VulkanGpuSurfaceMixin {
             VkAllocationCallbacks allocator,
             LongBuffer swapchainOut
     ) {
+        if (NativeVulkan.LINUX || !NativeVulkan.isLoaded()) {
+            return NativeVulkan.LINUX ? LinuxHdr10.create(device,createInfo,allocator,swapchainOut)
+                    : KHRSwapchain.vkCreateSwapchainKHR(device,createInfo,allocator,swapchainOut);
+        }
         return NativeVulkan.slCreateSwapchain(
                 device.address(),
                 createInfo.address(),
@@ -593,6 +627,9 @@ public abstract class VulkanGpuSurfaceMixin {
             IntBuffer count,
             LongBuffer images
     ) {
+        if (NativeVulkan.LINUX || !NativeVulkan.isLoaded()) {
+            return org.lwjgl.vulkan.KHRSwapchain.vkGetSwapchainImagesKHR(device, swapchain, count, images);
+        }
         return NativeVulkan.slGetSwapchainImages(
                 device.address(),
                 swapchain,
@@ -635,6 +672,9 @@ public abstract class VulkanGpuSurfaceMixin {
             long fence,
             IntBuffer imageIndex
     ) {
+        if (NativeVulkan.LINUX || !NativeVulkan.isLoaded()) {
+            return org.lwjgl.vulkan.KHRSwapchain.vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, imageIndex);
+        }
         return NativeVulkan.slAcquireNextImage(
                 device.address(),
                 swapchain,
@@ -667,6 +707,9 @@ public abstract class VulkanGpuSurfaceMixin {
             long swapchain,
             VkAllocationCallbacks allocator
     ) {
+        if (NativeVulkan.LINUX || !NativeVulkan.isLoaded()) {
+            org.lwjgl.vulkan.KHRSwapchain.vkDestroySwapchainKHR(device, swapchain, allocator); return;
+        }
         NativeVulkan.slDestroySwapchain(
                 device.address(),
                 swapchain
@@ -693,6 +736,9 @@ public abstract class VulkanGpuSurfaceMixin {
             long surface,
             VkAllocationCallbacks allocator
     ) {
+        if (NativeVulkan.LINUX || !NativeVulkan.isLoaded()) {
+            org.lwjgl.vulkan.KHRSurface.vkDestroySurfaceKHR(instance, surface, allocator); return;
+        }
         NativeVulkan.slDestroySurface(
                 instance.address(),
                 surface
@@ -717,6 +763,9 @@ public abstract class VulkanGpuSurfaceMixin {
             VkQueue queue,
             VkPresentInfoKHR presentInfo
     ) {
+        if (NativeVulkan.LINUX || !NativeVulkan.isLoaded()) {
+            return org.lwjgl.vulkan.KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
+        }
         NativeVulkan.markPresentStart();
 
         try {
