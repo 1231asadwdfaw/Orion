@@ -540,6 +540,21 @@ struct RtBootCompileState
     // shader module 句柄从调用方栈上拷进来：调用方（initDeviceHandlesNative）
     // 启动线程后立刻返回，栈帧作废，线程必须拥有自己的副本。
     VkShaderModule mods[6] = {};
+
+    ~RtBootCompileState()
+    {
+        if(thread.joinable())
+        {
+            if(!inFlight.load(std::memory_order_acquire))
+            {
+                thread.join();
+            }
+            else
+            {
+                thread.detach();
+            }
+        }
+    }
 };
 
 RtBootCompileState g_rtBootCompile;

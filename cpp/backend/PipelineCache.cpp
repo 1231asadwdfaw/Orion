@@ -8,6 +8,7 @@
 #include "TrackingHooks.h"
 
 #include <atomic>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 
@@ -244,6 +245,7 @@ std::string GetPipelineCacheFilePath()
         const std::string key =
             ComputeRTPipelineCacheKey();
 
+#if defined(_WIN32)
         if(key.empty())
         {
             return directory + "\\rtx_pipeline_cache.bin";
@@ -254,6 +256,18 @@ std::string GetPipelineCacheFilePath()
             "\\rtx_pipeline_cache_" +
             key +
             ".bin";
+#else
+        if(key.empty())
+        {
+            return directory + "/rtx_pipeline_cache.bin";
+        }
+
+        return
+            directory +
+            "/rtx_pipeline_cache_" +
+            key +
+            ".bin";
+#endif
     }();
 
     return cachedPath;
@@ -274,6 +288,16 @@ std::vector<std::string> FindNewestOtherPipelineCaches(
         return out;
     }
 
+    struct Candidate
+    {
+        uint64_t writeTime = 0u;
+        size_t size = 0u;
+        std::string path;
+    };
+
+    std::vector<Candidate> candidates;
+
+#if defined(_WIN32)
     const std::string pattern =
         directory + "\\rtx_pipeline_cache*.bin";
 
@@ -285,15 +309,6 @@ std::vector<std::string> FindNewestOtherPipelineCaches(
     {
         return out;
     }
-
-    struct Candidate
-    {
-        uint64_t writeTime = 0u;
-        size_t size = 0u;
-        std::string path;
-    };
-
-    std::vector<Candidate> candidates;
 
     do
     {
@@ -331,6 +346,43 @@ std::vector<std::string> FindNewestOtherPipelineCaches(
     while(FindNextFileA(search, &entry));
 
     FindClose(search);
+#else
+    std::error_code ec;
+    for(const auto& dirEntry : std::filesystem::directory_iterator(directory, ec))
+    {
+        if(ec || !dirEntry.is_regular_file(ec))
+        {
+            continue;
+        }
+
+        const std::string fname = dirEntry.path().filename().string();
+        if(fname.rfind("rtx_pipeline_cache", 0) != 0 ||
+           fname.size() < 4u ||
+           fname.compare(fname.size() - 4u, 4u, ".bin") != 0)
+        {
+            continue;
+        }
+
+        const std::string candidatePath = dirEntry.path().string();
+        if(candidatePath == keepPath)
+        {
+            continue;
+        }
+
+        const auto fileSize = dirEntry.file_size(ec);
+        if(ec || fileSize == 0u)
+        {
+            continue;
+        }
+
+        const auto ftime = dirEntry.last_write_time(ec);
+        Candidate candidate;
+        candidate.writeTime = ec ? 0u : static_cast<uint64_t>(ftime.time_since_epoch().count());
+        candidate.size = static_cast<size_t>(fileSize);
+        candidate.path = candidatePath;
+        candidates.push_back(std::move(candidate));
+    }
+#endif
 
     std::sort(
         candidates.begin(),
@@ -418,6 +470,13 @@ void DeleteStalePipelineCaches()
         return;
     }
 
+    size_t removedCount = 0;
+    size_t removedBytes = 0;
+
+    const std::vector<std::string> seedKeepPaths =
+        FindNewestOtherPipelineCaches(keepPath, PIPELINE_CACHE_KEEP_SEEDS);
+
+#if defined(_WIN32)
     const std::string pattern =
         directory + "\\rtx_pipeline_cache*.bin";
 
@@ -430,12 +489,6 @@ void DeleteStalePipelineCaches()
     {
         return;
     }
-
-    size_t removedCount = 0;
-    size_t removedBytes = 0;
-
-    const std::vector<std::string> seedKeepPaths =
-        FindNewestOtherPipelineCaches(keepPath, PIPELINE_CACHE_KEEP_SEEDS);
 
     do
     {
@@ -481,6 +534,51 @@ void DeleteStalePipelineCaches()
     while(FindNextFileA(search, &entry));
 
     FindClose(search);
+#else
+    std::error_code ec;
+    for(const auto& dirEntry : std::filesystem::directory_iterator(directory, ec))
+    {
+        if(ec || !dirEntry.is_regular_file(ec))
+        {
+            continue;
+        }
+
+        const std::string fname = dirEntry.path().filename().string();
+        if(fname.rfind("rtx_pipeline_cache", 0) != 0 ||
+           fname.size() < 4u ||
+           fname.compare(fname.size() - 4u, 4u, ".bin") != 0)
+        {
+            continue;
+        }
+
+        const std::string candidate = dirEntry.path().string();
+        if(candidate == keepPath)
+        {
+            continue;
+        }
+
+        bool keepAsSeed = false;
+        for(const std::string& seedPath : seedKeepPaths)
+        {
+            if(candidate == seedPath)
+            {
+                keepAsSeed = true;
+                break;
+            }
+        }
+        if(keepAsSeed)
+        {
+            continue;
+        }
+
+        const auto size = dirEntry.file_size(ec);
+        if(std::remove(candidate.c_str()) == 0)
+        {
+            ++removedCount;
+            removedBytes += ec ? 0u : static_cast<size_t>(size);
+        }
+    }
+#endif
 
     if(removedCount > 0)
     {
@@ -598,7 +696,11 @@ VkPipelineCache getSharedPipelineCache()
 
         initialData.clear();
 
+#if defined(_WIN32)
         DeleteFileA(path.c_str());
+#else
+        std::remove(path.c_str());
+#endif
     }
 
     VkPipelineCacheCreateInfo createInfo{

@@ -13,12 +13,38 @@
 // ---------------------------------------------------------------------
 
 #define VK_ENABLE_BETA_EXTENSIONS
+#if defined(_WIN32)
 #define VK_USE_PLATFORM_WIN32_KHR
+#endif
 
 #include <jni.h>
 #include <vulkan/vulkan.h>
+#if defined(_WIN32)
 #include <windows.h>
 #include <psapi.h>
+#else
+#include <cstdarg>
+#include <cstdio>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysinfo.h>
+#include <unistd.h>
+#ifndef _TRUNCATE
+#define _TRUNCATE (static_cast<size_t>(-1))
+#endif
+inline int _snprintf_s(char *buf, size_t bufSize, size_t, const char *fmt, ...) {
+  if (!buf || bufSize == 0u) return -1;
+  va_list ap;
+  va_start(ap, fmt);
+  const int n = std::vsnprintf(buf, bufSize, fmt, ap);
+  va_end(ap);
+  buf[bufSize - 1u] = '\0';
+  return n;
+}
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -2645,7 +2671,16 @@ inline constexpr bool CPUPERF_VLI_PREBUILD_OUTSIDE_LOCK = true;
 //    的既有策略不动。）
 inline constexpr bool CPUPERF_GOV_TRIM_ON_ENTER_ONLY = true;
 
+inline uint32_t orionCurrentThreadId() {
+#if defined(_WIN32)
+  return static_cast<uint32_t>(GetCurrentThreadId());
+#else
+  return static_cast<uint32_t>(::syscall(SYS_gettid));
+#endif
+}
+
 struct ScopedLockHolderPriorityBoost {
+#if defined(_WIN32)
   int previousPriority = THREAD_PRIORITY_ERROR_RETURN;
   bool raised = false;
 
@@ -2672,6 +2707,13 @@ struct ScopedLockHolderPriorityBoost {
       SetThreadPriority(GetCurrentThread(), previousPriority);
     }
   }
+#else
+  ScopedLockHolderPriorityBoost() = default;
+  ScopedLockHolderPriorityBoost(const ScopedLockHolderPriorityBoost &) = delete;
+  ScopedLockHolderPriorityBoost &
+  operator=(const ScopedLockHolderPriorityBoost &) = delete;
+  ~ScopedLockHolderPriorityBoost() = default;
+#endif
 };
 // =====================================================
 
@@ -3063,7 +3105,13 @@ void RTXMarkPhase(const char *name);
 std::string RTXHex(uint64_t value);
 std::string RTXModuleOfPc(uintptr_t pc);
 void RTXDumpCrashContext(const std::string &header);
+#if defined(_WIN32)
 LONG WINAPI RTXUnhandledExceptionFilter(EXCEPTION_POINTERS *info);
+#else
+void initLinuxNgxEarly();
+void initLinuxNgxInternal();
+void shutdownLinuxNgx();
+#endif
 std::string ComputeRTPipelineCacheKey();
 std::string GetPipelineCacheFilePath();
 std::vector<std::string>
@@ -4198,6 +4246,7 @@ void appendDhLodQuads(const std::vector<uint8_t> &input, int originX,
                       std::vector<Vertex> &opaque, std::vector<Vertex> &alpha);
 void clearDhLodSpatialTablesLocked();
 void destroyVoxyLodAtlasResources();
+void publishVoxyLodAtlasDescriptors();
 void ensureDhTextureDescriptors();
 void ensureSunShadowFarDescriptor();
 void ensureSunShadowNearDescriptor();
@@ -4224,7 +4273,9 @@ void GetDLSSFrameJitter(uint32_t frameIndex, float &outX, float &outY);
 
 // --------------------- 全局变量 extern 声明 ---------------------
 
+#if defined(_WIN32)
 extern "C" IMAGE_DOS_HEADER __ImageBase;
+#endif
 
 extern std::ofstream rtLogFile;
 
@@ -4237,7 +4288,9 @@ extern std::atomic<uint64_t> g_rtxLastFrameSerial;
 extern std::atomic<uint64_t> g_rtxDetailSectionKey;
 extern std::atomic<uint64_t> g_rtxDetailSectionVerts;
 extern std::atomic<uint64_t> g_rtxDetailInstances;
+#if defined(_WIN32)
 extern LPTOP_LEVEL_EXCEPTION_FILTER g_rtxPreviousExceptionFilter;
+#endif
 extern bool g_isInWorld;
 inline constexpr const uint32_t MAX_TEXTURES = 4096;
 extern uint32_t g_currentAlbedoIndex;
@@ -5229,7 +5282,9 @@ extern VkImageLayout g_motionLayout;
 extern VkImageLayout g_hitOffsetLayout;
 
 extern bool g_asBuilt;
+#if defined(_WIN32)
 extern HMODULE g_slModule;
+#endif
 extern bool g_slDevPluginsRequested;
 extern std::string g_slActivePluginDir;
 extern VkFormat g_fgBackbufferFormat;
@@ -5268,7 +5323,9 @@ extern bool g_slDeviceConfigured;
 extern PFN_vkGetInstanceProcAddr g_slVkGetInstanceProcAddrProxy;
 extern PFN_vkGetDeviceProcAddr g_slVkGetDeviceProcAddrProxy;
 
+#if defined(_WIN32)
 extern PFN_vkCreateWin32SurfaceKHR g_slVkCreateWin32SurfaceKHRProxy;
+#endif
 extern PFN_vkDestroySurfaceKHR g_slVkDestroySurfaceKHRProxy;
 
 extern PFN_vkCreateSwapchainKHR g_slVkCreateSwapchainKHRProxy;
@@ -6097,7 +6154,7 @@ extern VkDeviceMemory g_voxyAtlasMemory;
 extern VkImageView g_voxyAtlasView;
 extern VkSampler g_voxyAtlasSampler;
 extern uint64_t g_voxyAtlasContentHash;
-extern VkDescriptorSet g_voxyAtlasDescriptorSet;
+extern uint64_t g_voxyAtlasGeneration;
 extern uint32_t g_voxyAtlasSize;
 extern bool g_particleDebugEpisodeActive;
 extern uint64_t g_particleDebugEpisodeSerial;

@@ -227,38 +227,38 @@ jar {
 
 def bundledNativeDir =
 		layout.projectDirectory.dir("src/main/resources/natives/windows")
+def bundledLinuxNativeDir =
+		layout.projectDirectory.dir("src/main/resources/natives/linux")
 
 tasks.register("verifyBundledNatives") {
-	inputs.dir(bundledNativeDir)
+	inputs.dir(bundledNativeDir).optional()
+	inputs.dir(bundledLinuxNativeDir).optional()
 
 	doLast {
-		def nativeDir = bundledNativeDir.asFile
+		def winDir = bundledNativeDir.asFile
+		def linuxDir = bundledLinuxNativeDir.asFile
 
-		if (!nativeDir.isDirectory()) {
+		def hasWin = winDir.isDirectory() && new File(winDir, "rtx_backend.dll").isFile()
+		def hasLinux = linuxDir.isDirectory() && new File(linuxDir, "librtx_backend.so").isFile()
+
+		if (!hasWin && !hasLinux) {
 			throw new GradleException(
-					"Missing bundled native directory: ${nativeDir}"
+					"Missing bundled native backend: neither ${winDir}/rtx_backend.dll nor ${linuxDir}/librtx_backend.so exists"
 			)
 		}
 
-		def bundledDlls = fileTree(nativeDir) {
-			include "**/*.dll"
-		}.files
-
-		if (bundledDlls.isEmpty()) {
-			throw new GradleException(
-					"No DLL files found under: ${nativeDir}"
-			)
+		if (hasWin) {
+			def bundledDlls = fileTree(winDir) { include "**/*.dll" }.files
+			println "[RTX natives] Bundling ${bundledDlls.size()} Windows DLL(s) from ${winDir}"
 		}
 
-		def backendDll = new File(nativeDir, "rtx_backend.dll")
-
-		if (!backendDll.isFile()) {
-			throw new GradleException(
-					"Missing required native: ${backendDll}"
-			)
+		if (hasLinux) {
+			def bundledSos = fileTree(linuxDir) {
+				include "**/*.so"
+				include "**/*.so.*"
+			}.files
+			println "[RTX natives] Bundling ${bundledSos.size()} Linux shared library file(s) from ${linuxDir}"
 		}
-
-		println "[RTX natives] Bundling ${bundledDlls.size()} DLL(s) from ${nativeDir}"
 	}
 }
 

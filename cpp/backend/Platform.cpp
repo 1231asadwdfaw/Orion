@@ -14,10 +14,15 @@
 #include <deque>
 #include <thread>
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <dbghelp.h>
 
 #pragma comment(lib, "dbghelp.lib")
+#else
+#include <climits>
+#include <cstdlib>
+#endif
 
 
 
@@ -25,6 +30,7 @@ std::string GetRTXBackendDirectory()
 {
     static const std::string cachedDirectory = []() -> std::string
     {
+#if defined(_WIN32)
         std::vector<char> buffer(
             32768,
             '\0'
@@ -64,6 +70,20 @@ std::string GetRTXBackendDirectory()
             buffer.data(),
             length
         );
+#else
+        Dl_info dlInfo{};
+        if(dladdr(reinterpret_cast<const void*>(&GetRTXBackendDirectory), &dlInfo) == 0 ||
+           dlInfo.dli_fname == nullptr)
+        {
+            fprintf(stderr, "[RUNTIME PATH] dladdr failed\n");
+            fflush(stderr);
+            return {};
+        }
+
+        char resolvedBuf[PATH_MAX]{};
+        const char* resolved = ::realpath(dlInfo.dli_fname, resolvedBuf);
+        std::string modulePath(resolved != nullptr ? resolved : dlInfo.dli_fname);
+#endif
 
 
         const std::string::size_type slash =
@@ -142,9 +162,20 @@ std::string ResolveRTXRuntimePath(
     }
 
 
-    if(IsAbsoluteWindowsPath(path))
+    std::string normalized(path);
+#if !defined(_WIN32)
+    for(char& ch : normalized)
     {
-        return std::string(path);
+        if(ch == '\\')
+        {
+            ch = '/';
+        }
+    }
+#endif
+
+    if(IsAbsoluteWindowsPath(normalized.c_str()))
+    {
+        return normalized;
     }
 
 
@@ -154,14 +185,15 @@ std::string ResolveRTXRuntimePath(
 
     if(baseDirectory.empty())
     {
-        return std::string(path);
+        return normalized;
     }
 
 
-    return
-        baseDirectory +
-        "\\" +
-        path;
+#if defined(_WIN32)
+    return baseDirectory + "\\" + normalized;
+#else
+    return baseDirectory + "/" + normalized;
+#endif
 }
 
 
@@ -185,6 +217,9 @@ std::string ResolveRTXRuntimePath(
 // module is what raises that ceiling.
 void LoadMfgUnlockModuleIfPresent()
 {
+#if !defined(_WIN32)
+    return;
+#else
     static bool attempted = false;
 
 
@@ -241,6 +276,7 @@ void LoadMfgUnlockModuleIfPresent()
     );
 
     fflush(stderr);
+#endif
 }
 
 
@@ -474,6 +510,7 @@ std::string RTXHex(uint64_t value)
 // 故障地址 → "模块名+偏移"（与 hs_err 的 Problematic frame 同口径）。
 std::string RTXModuleOfPc(uintptr_t pc)
 {
+#if defined(_WIN32)
     HMODULE module = nullptr;
 
     if(GetModuleHandleExA(
@@ -497,6 +534,15 @@ std::string RTXModuleOfPc(uintptr_t pc)
         return std::string("<module>+") +
                RTXHex(pc - reinterpret_cast<uintptr_t>(module));
     }
+#else
+    Dl_info info{};
+    if(dladdr(reinterpret_cast<const void*>(pc), &info) != 0 && info.dli_fbase != nullptr)
+    {
+        const char* leaf = info.dli_fname != nullptr ? std::strrchr(info.dli_fname, '/') : nullptr;
+        const char* name = leaf != nullptr ? (leaf + 1) : (info.dli_fname != nullptr ? info.dli_fname : "<module>");
+        return std::string(name) + "+" + RTXHex(pc - reinterpret_cast<uintptr_t>(info.dli_fbase));
+    }
+#endif
 
     return std::string("<unknown module>@") + RTXHex(pc);
 }
@@ -574,6 +620,7 @@ void RTXDumpCrashContext(const std::string& header)
         crashFile.flush();
     }
 }
+#if defined(_WIN32)
 LONG WINAPI RTXUnhandledExceptionFilter(EXCEPTION_POINTERS* info)
 {
     DWORD exceptionCode = 0u;
@@ -627,6 +674,7 @@ LONG WINAPI RTXUnhandledExceptionFilter(EXCEPTION_POINTERS* info)
 
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#endif
 
 
 
@@ -897,7 +945,10 @@ static void rtDumpThreadStack(uint32_t threadId)
     {
         return;
     }
-
+#if !defined(_WIN32)
+    RTLogFlushed("[GPU HANG] stack: render tid=" + std::to_string(threadId) + " (Linux watchdog)");
+    return;
+#else
     HANDLE thread = OpenThread(
         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
         FALSE,
@@ -1041,6 +1092,7 @@ static void rtDumpThreadStack(uint32_t threadId)
 
     ResumeThread(thread);
     CloseHandle(thread);
+#endif
 }
 
 // 2026-11-14：TDR 后 host-visible 实例表的映射可能已死（buffer 被释放/unmap，
@@ -1069,7 +1121,9 @@ static bool rtScanTlasDanglingSeh(
     uint32_t* outPairCount
 )
 {
+#if defined(_WIN32)
     __try
+#endif
     {
         const auto* tlasInstances =
             static_cast<const VkAccelerationStructureInstanceKHR*>(
@@ -1127,10 +1181,12 @@ static bool rtScanTlasDanglingSeh(
         *outPairCount = pairCount;
         return true;
     }
+#if defined(_WIN32)
     __except(EXCEPTION_EXECUTE_HANDLER)
     {
         return false;
     }
+#endif
 }
 
 
@@ -1274,21 +1330,31 @@ static void rtDumpHangState()
     // 2026-11-14：直接查 TLAS 里的实例是否还指向「已释放」的显存区间 ——
     // 这就是 AS / buffer_reference 悬垂的实证（实例表是 host-visible 的）。
     // 扫描本体在 rtScanTlasDanglingSeh 里带 SEH 兜底（映射可能已死）。
-    if(g_tlasInstancesAddress != 0u && g_tlasInstanceCount > 0u)
+    // 实例表必须经持久映射的 host 指针 g_tlasInstancesMapped 读取；
+    // g_tlasInstancesAddress 是 GPU 设备地址（vkGetBufferDeviceAddress），
+    // 直接解引用在 Windows 上被 SEH 吞成 "scan faulted"，Linux 上直接 SIGSEGV。
+    if(g_tlasInstancesMapped != nullptr && g_tlasInstanceCount > 0u)
     {
         // 2026-11-14：上限保护 —— 这里读的是 host-visible 实例表，指针可能
         // 已被 park/释放，读到未映射内存会让看门狗线程自己挂掉，导致后面的
         // 阶段/VLI 信息一行都打不出来（实测就是这样丢的）。
-        const size_t tlasScanCount = std::min<size_t>(
+        size_t tlasScanCount = std::min<size_t>(
             g_tlasInstanceCount,
             8192u);
+        const size_t tlasCapacityCount =
+            static_cast<size_t>(g_tlasInstancesCapacity) /
+            sizeof(VkAccelerationStructureInstanceKHR);
+        if(tlasCapacityCount < tlasScanCount)
+        {
+            tlasScanCount = tlasCapacityCount;
+        }
 
         uint64_t dangling = 0u;
         uint32_t pairCount = 0u;
         RtDanglingPairRecord pairs[4];
 
         const bool scanOk = rtScanTlasDanglingSeh(
-            reinterpret_cast<const void*>(g_tlasInstancesAddress),
+            static_cast<const void*>(g_tlasInstancesMapped),
             tlasScanCount,
             g_rtFreedRanges,
             RT_FREED_RANGE_SLOTS,
@@ -1334,7 +1400,7 @@ void rtHangHeartbeatTick()
 
     // 记住录制线程（卡死时回搠它的调用栈）。
     g_rtRenderThreadId.store(
-        static_cast<uint32_t>(GetCurrentThreadId()),
+        orionCurrentThreadId(),
         std::memory_order_relaxed);
 
     bool expected = false;
@@ -1366,6 +1432,7 @@ void rtHangHeartbeatTick()
             {
                 lastBeat = beat;
                 lastProgress = std::chrono::steady_clock::now();
+                g_rtHangReported.store(false, std::memory_order_relaxed);
                 continue;
             }
 
@@ -1714,6 +1781,7 @@ void vkDebugLabelEnd(VkCommandBuffer cmd)
 // =====================================================
 uint64_t leakProbeCommitBytes()
 {
+#if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS counters{};
 
     if(!GetProcessMemoryInfo(
@@ -1726,6 +1794,22 @@ uint64_t leakProbeCommitBytes()
 
     return static_cast<uint64_t>(
         counters.PagefileUsage);
+#else
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while(std::getline(status, line))
+    {
+        if(line.rfind("VmRSS:", 0) == 0)
+        {
+            unsigned long long kb = 0ull;
+            if(std::sscanf(line.c_str() + 6, "%llu", &kb) == 1)
+            {
+                return kb * 1024ull;
+            }
+        }
+    }
+    return 0u;
+#endif
 }
 
 // 嵌套安全：只有最外层的进入/退出才记账，这样把多个每帧 JNI 入口逐个包上也不会重复计数。
@@ -1880,12 +1964,16 @@ void applyRenderThreadPriorityOnce()
         return;
     }
 
+#if defined(_WIN32)
     const BOOL ok =
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
     RTLog(
         std::string("[RT THREAD] render thread priority=HIGHEST ok=") +
         (ok ? "1" : "0"));
+#else
+    RTLog("[RT THREAD] render thread priority boost skipped on Linux");
+#endif
 }
 
 // =====================================================
@@ -1912,6 +2000,7 @@ void applyRenderThreadPriorityOnce()
 // =====================================================
 void logNativeMemoryReport()
 {
+#if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS memCounters{};
     const bool haveProcessMemory =
         GetProcessMemoryInfo(
@@ -1924,6 +2013,43 @@ void logNativeMemoryReport()
     systemMemory.dwLength = sizeof(systemMemory);
     const bool haveSystemMemory =
         GlobalMemoryStatusEx(&systemMemory) != FALSE;
+    const size_t procRssBytes = haveProcessMemory ? memCounters.WorkingSetSize : 0u;
+    const size_t procPeakRssBytes = haveProcessMemory ? memCounters.PeakWorkingSetSize : 0u;
+    const size_t procPrivateBytes = haveProcessMemory ? memCounters.PagefileUsage : 0u;
+    const uint64_t sysAvailBytes = haveSystemMemory ? systemMemory.ullAvailPhys : 0ull;
+    const uint64_t sysTotalBytes = haveSystemMemory ? systemMemory.ullTotalPhys : 0ull;
+#else
+    size_t procRssBytes = 0u;
+    size_t procPeakRssBytes = 0u;
+    size_t procPrivateBytes = 0u;
+    bool haveProcessMemory = false;
+    {
+        std::ifstream status("/proc/self/status");
+        std::string line;
+        while(std::getline(status, line))
+        {
+            unsigned long long kb = 0ull;
+            if(line.rfind("VmRSS:", 0) == 0 && std::sscanf(line.c_str() + 6, "%llu", &kb) == 1)
+            {
+                procRssBytes = static_cast<size_t>(kb * 1024ull);
+                haveProcessMemory = true;
+            }
+            else if(line.rfind("VmHWM:", 0) == 0 && std::sscanf(line.c_str() + 6, "%llu", &kb) == 1)
+            {
+                procPeakRssBytes = static_cast<size_t>(kb * 1024ull);
+            }
+            else if(line.rfind("VmData:", 0) == 0 && std::sscanf(line.c_str() + 7, "%llu", &kb) == 1)
+            {
+                procPrivateBytes = static_cast<size_t>(kb * 1024ull);
+            }
+        }
+    }
+    struct sysinfo si{};
+    const bool haveSystemMemory = (::sysinfo(&si) == 0);
+    const uint64_t unit = haveSystemMemory && si.mem_unit ? static_cast<uint64_t>(si.mem_unit) : 1ull;
+    const uint64_t sysAvailBytes = haveSystemMemory ? (static_cast<uint64_t>(si.freeram) + static_cast<uint64_t>(si.bufferram)) * unit : 0ull;
+    const uint64_t sysTotalBytes = haveSystemMemory ? static_cast<uint64_t>(si.totalram) * unit : 0ull;
+#endif
 
     VramBudgetSample vramSample;
     queryVramBudget(vramSample);
@@ -2034,18 +2160,18 @@ void logNativeMemoryReport()
     report << std::fixed << std::setprecision(1)
         << "[RT MEM]"
         << " rssMB="
-        << (haveProcessMemory ? toMb(memCounters.WorkingSetSize) : -1.0)
+        << (haveProcessMemory ? toMb(procRssBytes) : -1.0)
         << " peakRssMB="
-        << (haveProcessMemory ? toMb(memCounters.PeakWorkingSetSize) : -1.0)
+        << (haveProcessMemory ? toMb(procPeakRssBytes) : -1.0)
         << " privateMB="
-        << (haveProcessMemory ? toMb(memCounters.PagefileUsage) : -1.0)
+        << (haveProcessMemory ? toMb(procPrivateBytes) : -1.0)
         << " sysAvailMB="
         << (haveSystemMemory
-                ? static_cast<double>(systemMemory.ullAvailPhys) / 1048576.0
+                ? static_cast<double>(sysAvailBytes) / 1048576.0
                 : -1.0)
         << " sysTotalMB="
         << (haveSystemMemory
-                ? static_cast<double>(systemMemory.ullTotalPhys) / 1048576.0
+                ? static_cast<double>(sysTotalBytes) / 1048576.0
                 : -1.0)
         << " vramUsedMB=" << vramUsedMb
         << " vramBudgetMB=" << vramBudgetMb

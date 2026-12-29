@@ -14,7 +14,9 @@
 
 
 
+#if defined(_WIN32)
 extern "C" IMAGE_DOS_HEADER __ImageBase;
+#endif
 
 
 std::ofstream rtLogFile(
@@ -64,7 +66,9 @@ std::atomic<uint64_t> g_rtxLastFrameSerial{0};
 std::atomic<uint64_t> g_rtxDetailSectionKey{0};
 std::atomic<uint64_t> g_rtxDetailSectionVerts{0};
 std::atomic<uint64_t> g_rtxDetailInstances{0};
+#if defined(_WIN32)
 LPTOP_LEVEL_EXCEPTION_FILTER g_rtxPreviousExceptionFilter = nullptr;
+#endif
 
 namespace
 {
@@ -72,8 +76,10 @@ struct RTXCrashFilterInstaller
 {
     RTXCrashFilterInstaller()
     {
+#if defined(_WIN32)
         g_rtxPreviousExceptionFilter =
             SetUnhandledExceptionFilter(&RTXUnhandledExceptionFilter);
+#endif
 
         RTXMarkPhase("startup");
     }
@@ -1314,7 +1320,9 @@ VkImageLayout g_motionLayout =
 
 
 bool g_asBuilt=false;
+#if defined(_WIN32)
 HMODULE g_slModule=NULL;
+#endif
 bool g_slDevPluginsRequested = false;
 std::string g_slActivePluginDir;
 VkFormat
@@ -1413,8 +1421,10 @@ PFN_vkGetDeviceProcAddr
     g_slVkGetDeviceProcAddrProxy = nullptr;
 
 
+#if defined(_WIN32)
 PFN_vkCreateWin32SurfaceKHR
     g_slVkCreateWin32SurfaceKHRProxy = nullptr;
+#endif
 PFN_vkDestroySurfaceKHR
     g_slVkDestroySurfaceKHRProxy = nullptr;
 
@@ -2174,7 +2184,7 @@ VkDeviceMemory g_voxyAtlasMemory = VK_NULL_HANDLE;
 VkImageView g_voxyAtlasView = VK_NULL_HANDLE;
 VkSampler g_voxyAtlasSampler = VK_NULL_HANDLE;
 uint64_t g_voxyAtlasContentHash = 0u;
-VkDescriptorSet g_voxyAtlasDescriptorSet = VK_NULL_HANDLE;
+uint64_t g_voxyAtlasGeneration = 0u;
 uint32_t g_voxyAtlasSize = 256u;
 bool g_particleDebugEpisodeActive = false;
 uint64_t g_particleDebugEpisodeSerial = 0u;

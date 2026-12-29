@@ -1303,8 +1303,27 @@ public final class NativeVulkan {
     private static final String MOD_ID =
             "orion";
 
+    private static final boolean IS_LINUX =
+            System.getProperty("os.name", "")
+                    .toLowerCase(Locale.ROOT)
+                    .contains("linux")
+            || System.getProperty("os.name", "")
+                    .toLowerCase(Locale.ROOT)
+                    .contains("nux");
+
     private static final String NATIVE_RESOURCE_DIR =
-            "natives/windows";
+            IS_LINUX ? "natives/linux" : "natives/windows";
+
+    private static final String BACKEND_LIB_FILENAME =
+            IS_LINUX ? "librtx_backend.so" : "rtx_backend.dll";
+
+    private static boolean isBundledNativeFile(String fileName) {
+        final String lower = fileName.toLowerCase(Locale.ROOT);
+        if (IS_LINUX) {
+            return lower.endsWith(".so") || lower.contains(".so.");
+        }
+        return lower.endsWith(".dll");
+    }
 
 
     /**
@@ -1448,11 +1467,11 @@ public final class NativeVulkan {
                                 .filter(Files::isRegularFile)
                                 .filter(
                                         path ->
-                                                path
-                                                        .getFileName()
-                                                        .toString()
-                                                        .toLowerCase(Locale.ROOT)
-                                                        .endsWith(".dll")
+                                                isBundledNativeFile(
+                                                        path
+                                                                .getFileName()
+                                                                .toString()
+                                                )
                                 )
                                 .toList();
 
@@ -1496,6 +1515,10 @@ public final class NativeVulkan {
                                 StandardCopyOption.REPLACE_EXISTING
                         );
 
+                        if (IS_LINUX) {
+                            target.toFile().setExecutable(true, false);
+                        }
+
 
                         System.out.println(
                                 "[NativeVulkan] Extracted native: "
@@ -1519,15 +1542,17 @@ public final class NativeVulkan {
 
         if (bundledDllCount == 0) {
             throw new IOException(
-                    "No bundled DLL files found under "
+                    "No bundled native library files found under "
                             + NATIVE_RESOURCE_DIR
             );
         }
 
 
         System.out.println(
-                "[NativeVulkan] Bundled native DLL count="
+                "[NativeVulkan] Bundled native library count="
                         + bundledDllCount
+                        + " dir="
+                        + NATIVE_RESOURCE_DIR
         );
     }
 
@@ -1609,13 +1634,13 @@ public final class NativeVulkan {
 
             final Path backendPath =
                     gameDir.resolve(
-                            "rtx_backend.dll"
+                            BACKEND_LIB_FILENAME
                     );
 
 
             if (!Files.isRegularFile(backendPath)) {
                 throw new IOException(
-                        "Bundled rtx_backend.dll was not extracted: "
+                        "Bundled " + BACKEND_LIB_FILENAME + " was not extracted: "
                                 + backendPath
                 );
             }
@@ -1639,7 +1664,7 @@ public final class NativeVulkan {
 
 
             System.out.println(
-                    "[NativeVulkan] Loaded rtx_backend"
+                    "[NativeVulkan] Loaded " + BACKEND_LIB_FILENAME
             );
 
 
@@ -1654,6 +1679,7 @@ public final class NativeVulkan {
             e.printStackTrace();
 
             loaded = false;
+            rtActive = false;
         }
     }
 

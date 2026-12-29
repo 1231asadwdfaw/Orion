@@ -11,6 +11,9 @@
 
 bool ResolveSLVulkanProxies()
 {
+#if !defined(_WIN32)
+    return false;
+#else
     if(
         !g_slModule ||
         g_instance == VK_NULL_HANDLE ||
@@ -201,6 +204,7 @@ bool ResolveSLVulkanProxies()
 
 
     return ready;
+#endif
 }
 
 
@@ -677,6 +681,9 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_clearWorldGeometry(J
 // real refresh rate.
 uint32_t QueryDisplayRefreshHz()
 {
+#if !defined(_WIN32)
+    return 0;
+#else
     DEVMODEW mode{};
 
     mode.dmSize =
@@ -699,6 +706,7 @@ uint32_t QueryDisplayRefreshHz()
     return static_cast<uint32_t>(
         mode.dmDisplayFrequency
     );
+#endif
 }
 
 
@@ -985,10 +993,7 @@ bool SetCurrentPCLMarker(
         // rt_debug.log bloat (365 MB+) and I/O jitter; failures still log immediately.
         if((frameForLog % 3600u) == 0u)
         {
-            DWORD tid = 0u;
-#ifdef _WIN32
-            tid = GetCurrentThreadId();
-#endif
+            const uint32_t tid = orionCurrentThreadId();
             RTLog(
                 "[PCL MARK] marker=" + std::to_string(
                     static_cast<unsigned int>(marker)) +
@@ -1333,6 +1338,7 @@ bool MarkPresentEnd()
 
 bool BeginStreamlineFrame()
 {
+#if defined(_WIN32)
     if(!g_slInitialized ||
        !g_reflexSupported ||
        !g_slGetNewFrameToken ||
@@ -1346,6 +1352,19 @@ bool BeginStreamlineFrame()
 
         return false;
     }
+#else
+    if(!g_slInitialized ||
+       !g_slGetNewFrameToken)
+    {
+        g_currentSLFrameToken =
+            nullptr;
+
+        g_currentSLFrameValid =
+            false;
+
+        return false;
+    }
+#endif
 
 
     const uint32_t frameIndex =
@@ -1411,6 +1430,8 @@ bool BeginStreamlineFrame()
 
 
     const bool skipReflexSleep =
+        !g_reflexSupported ||
+        !g_slReflexSleep ||
         !g_isInWorld ||
         g_fgFullscreenMenuOpen.load(std::memory_order_relaxed);
 
@@ -1529,6 +1550,10 @@ bool BeginStreamlineFrame()
 }
 void initStreamlineInternal()
 {
+#if !defined(_WIN32)
+    initLinuxNgxInternal();
+    return;
+#else
     if(g_device == VK_NULL_HANDLE)
     {
         fprintf(
@@ -2475,7 +2500,7 @@ else
     );
 
     fflush(stderr);
-
+#endif
     }
 
 extern "C"
@@ -2549,6 +2574,12 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_slCreateWin32Surface
     jlong surfaceOutAddress
 )
 {
+#if !defined(_WIN32)
+    (void)instanceHandle;
+    (void)hwndHandle;
+    (void)surfaceOutAddress;
+    return static_cast<jint>(VK_ERROR_FEATURE_NOT_PRESENT);
+#else
     VkInstance instance =
         reinterpret_cast<VkInstance>(
             instanceHandle
@@ -2631,6 +2662,7 @@ JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_slCreateWin32Surface
     return static_cast<jint>(
         result
     );
+#endif
 }
 
 
@@ -4412,6 +4444,10 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_initStreamlineEarly(
     JNIEnv*,
     jclass)
 {
+#if !defined(_WIN32)
+    initLinuxNgxEarly();
+    return;
+#else
     fprintf(
         stderr,
         "[SL EARLY] initStreamlineEarly ENTER device=%p\n",
@@ -5499,6 +5535,7 @@ else
 
     fflush(stderr);
 }
+#endif
 
 }
 

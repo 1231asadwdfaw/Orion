@@ -450,9 +450,11 @@ public abstract class VulkanGpuSurfaceMixin {
             long windowHandle,
             CallbackInfo ci
     ) {
-        NativeVulkan.setFGBackbufferFormat(
-                this.swapchainImageFormat
-        );
+        if (NativeVulkan.isLoaded()) {
+            NativeVulkan.setFGBackbufferFormat(
+                    this.swapchainImageFormat
+            );
+        }
     }
 
     @Redirect(
@@ -476,6 +478,15 @@ public abstract class VulkanGpuSurfaceMixin {
             VkAllocationCallbacks allocator,
             LongBuffer surfaceOut
     ) {
+        if (!NativeVulkan.isLoaded()) {
+            return SDLVulkan.SDL_Vulkan_CreateSurface(
+                    windowHandle,
+                    instance,
+                    allocator,
+                    surfaceOut
+            );
+        }
+
         boolean prepared =
                 NativeVulkan.prepareStreamlineVulkan(
                         instance.address(),
@@ -562,6 +573,9 @@ public abstract class VulkanGpuSurfaceMixin {
             VkAllocationCallbacks allocator,
             LongBuffer swapchainOut
     ) {
+        if (!NativeVulkan.isLoaded()) {
+            return KHRSwapchain.vkCreateSwapchainKHR(device, createInfo, allocator, swapchainOut);
+        }
         return NativeVulkan.slCreateSwapchain(
                 device.address(),
                 createInfo.address(),
@@ -593,6 +607,9 @@ public abstract class VulkanGpuSurfaceMixin {
             IntBuffer count,
             LongBuffer images
     ) {
+        if (!NativeVulkan.isLoaded()) {
+            return KHRSwapchain.vkGetSwapchainImagesKHR(device, swapchain, count, images);
+        }
         return NativeVulkan.slGetSwapchainImages(
                 device.address(),
                 swapchain,
@@ -635,6 +652,9 @@ public abstract class VulkanGpuSurfaceMixin {
             long fence,
             IntBuffer imageIndex
     ) {
+        if (!NativeVulkan.isLoaded()) {
+            return KHRSwapchain.vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, imageIndex);
+        }
         return NativeVulkan.slAcquireNextImage(
                 device.address(),
                 swapchain,
@@ -667,6 +687,10 @@ public abstract class VulkanGpuSurfaceMixin {
             long swapchain,
             VkAllocationCallbacks allocator
     ) {
+        if (!NativeVulkan.isLoaded()) {
+            KHRSwapchain.vkDestroySwapchainKHR(device, swapchain, allocator);
+            return;
+        }
         NativeVulkan.slDestroySwapchain(
                 device.address(),
                 swapchain
@@ -693,6 +717,10 @@ public abstract class VulkanGpuSurfaceMixin {
             long surface,
             VkAllocationCallbacks allocator
     ) {
+        if (!NativeVulkan.isLoaded()) {
+            KHRSurface.vkDestroySurfaceKHR(instance, surface, allocator);
+            return;
+        }
         NativeVulkan.slDestroySurface(
                 instance.address(),
                 surface
@@ -717,6 +745,9 @@ public abstract class VulkanGpuSurfaceMixin {
             VkQueue queue,
             VkPresentInfoKHR presentInfo
     ) {
+        if (!NativeVulkan.isLoaded()) {
+            return KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
+        }
         NativeVulkan.markPresentStart();
 
         try {

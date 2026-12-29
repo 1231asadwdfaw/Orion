@@ -466,4 +466,20 @@ void refreshWindowsDisplayHdrState(void* hwnd)
     RTLogFlushed(hdrSysLog);
 }
 
+#else // !_WIN32
+
+std::atomic<bool> g_winHdrQueryValid{false};
+std::atomic<bool> g_winHdrSupported{false};
+std::atomic<bool> g_winHdrEnabled{false};
+std::atomic<void*> g_gameHwnd{nullptr};
+
+bool windowsHdrAllowsHdrOutput()
+{
+    return true;
+}
+
+void refreshWindowsDisplayHdrState(void*)
+{
+}
+
 #endif // _WIN32

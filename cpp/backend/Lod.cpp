@@ -701,10 +701,46 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_clearDhLodSections(
 //
 // The bridge packs mip0 plus the complete 2x2 downsample chain into one
 // RGBA8 byte array.  Java (VoxyLodManager) re-sends the array on world/pack
-// changes and periodically as device-recreate insurance; a content hash plus
-// the descriptor-set identity make repeat sends free unless something was
-// actually torn down and rebuilt underneath.
+// changes and periodically as device-recreate insurance. The live RT set
+// rotates on texture publication. Binding 45 belongs to the entire ring,
+// so rotating the live set must never invalidate the image itself.
 // =====================================================
+static uint32_t s_voxyAtlasMipLevels = 0u;
+
+// Called only after upload (device idle) or on a newly allocated RT ring.
+void publishVoxyLodAtlasDescriptors()
+{
+    if(g_voxyAtlasView == VK_NULL_HANDLE || g_voxyAtlasSampler == VK_NULL_HANDLE)
+    {
+        return;
+    }
+    if(g_rayTracingDescriptorSet != VK_NULL_HANDLE)
+    {
+        VkDescriptorImageInfo info{};
+        info.sampler = g_voxyAtlasSampler;
+        info.imageView = g_voxyAtlasView;
+        info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        const uint32_t ringCount = g_rtDescriptorRingReady ? RT_DESCRIPTOR_RING_SIZE : 1u;
+        for(uint32_t r = 0u; r < ringCount; ++r)
+        {
+            VkDescriptorSet dstSet = g_rtDescriptorRingReady
+                ? g_rtDescriptorRingSets[r]
+                : g_rayTracingDescriptorSet;
+            if(dstSet == VK_NULL_HANDLE)
+            {
+                continue;
+            }
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = dstSet;
+            write.dstBinding = 45;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write.pImageInfo = &info;
+            vkUpdateDescriptorSets(g_device, 1, &write, 0, nullptr);
+        }
+    }
+}
+
 void destroyVoxyLodAtlasResources()
 {
     if(g_voxyAtlasSampler) { vkDestroySampler(g_device, g_voxyAtlasSampler, nullptr); }
@@ -716,7 +752,7 @@ void destroyVoxyLodAtlasResources()
     g_voxyAtlasImage = VK_NULL_HANDLE;
     g_voxyAtlasMemory = VK_NULL_HANDLE;
     g_voxyAtlasContentHash = 0u;
-    g_voxyAtlasDescriptorSet = VK_NULL_HANDLE;
+    s_voxyAtlasMipLevels = 0u;
 }
 
 extern "C"
@@ -736,7 +772,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_uploadVoxyLodAtl
         return g_voxyAtlasImage != VK_NULL_HANDLE ? JNI_TRUE : JNI_FALSE;
     }
     const uint32_t extent = static_cast<uint32_t>(size);
-    if((extent & (extent - 1u)) != 0u)
+    if((extent & (extent - 1u)) != 0u || (extent >> (mipLevels - 1)) == 0u)
     {
         return g_voxyAtlasImage != VK_NULL_HANDLE ? JNI_TRUE : JNI_FALSE;
     }
@@ -761,13 +797,20 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_uploadVoxyLodAtl
         contentHash *= 1099511628211ull;
     }
     if(g_voxyAtlasImage != VK_NULL_HANDLE &&
-       g_voxyAtlasDescriptorSet == g_rayTracingDescriptorSet &&
+       g_voxyAtlasView != VK_NULL_HANDLE && g_voxyAtlasSampler != VK_NULL_HANDLE &&
+       g_voxyAtlasSize == extent && s_voxyAtlasMipLevels == static_cast<uint32_t>(mipLevels) &&
        contentHash == g_voxyAtlasContentHash)
     {
+        RTLog("[LOD-ATLAS] reused generation=" + std::to_string(g_voxyAtlasGeneration) +
+              " frame=" + std::to_string(g_perfL10FrameSerial) +
+              " slot=" + std::to_string(g_rtDescriptorRingLiveIndex));
         return JNI_TRUE;
     }
 
-    FGDeviceWaitIdle(g_device);
+    if(FGDeviceWaitIdle(g_device) != VK_SUCCESS)
+    {
+        return JNI_FALSE;
+    }
     destroyVoxyLodAtlasResources();
     g_voxyAtlasSize = extent;
 
@@ -840,7 +883,9 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_uploadVoxyLodAtl
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, 0u, 0u, nullptr, 0u, nullptr, 1u, &barrier);
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0u, 0u, nullptr, 0u, nullptr, 1u, &barrier);
     check(vkEndCommandBuffer(commandBuffer), "voxy atlas command end failed");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1u;
@@ -870,33 +915,13 @@ JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_uploadVoxyLodAtl
     samplerInfo.maxLod = static_cast<float>(mipLevels - 1);
     check(vkCreateSampler(g_device, &samplerInfo, nullptr, &g_voxyAtlasSampler), "voxy atlas sampler failed");
 
-    if(g_rayTracingDescriptorSet != VK_NULL_HANDLE)
-    {
-        VkDescriptorImageInfo info{};
-        info.sampler = g_voxyAtlasSampler;
-        info.imageView = g_voxyAtlasView;
-        info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        const uint32_t ringCount = g_rtDescriptorRingReady ? RT_DESCRIPTOR_RING_SIZE : 1u;
-        for(uint32_t r = 0u; r < ringCount; ++r)
-        {
-            VkDescriptorSet dstSet = g_rtDescriptorRingReady
-                ? g_rtDescriptorRingSets[r]
-                : g_rayTracingDescriptorSet;
-            if(dstSet == VK_NULL_HANDLE)
-            {
-                continue;
-            }
-            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            write.dstSet = dstSet;
-            write.dstBinding = 45;
-            write.descriptorCount = 1;
-            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            write.pImageInfo = &info;
-            vkUpdateDescriptorSets(g_device, 1, &write, 0, nullptr);
-        }
-    }
     g_voxyAtlasContentHash = contentHash;
-    g_voxyAtlasDescriptorSet = g_rayTracingDescriptorSet;
+    s_voxyAtlasMipLevels = static_cast<uint32_t>(mipLevels);
+    ++g_voxyAtlasGeneration;
+    publishVoxyLodAtlasDescriptors();
+    RTLog("[LOD-ATLAS] uploaded generation=" + std::to_string(g_voxyAtlasGeneration) +
+          " frame=" + std::to_string(g_perfL10FrameSerial) +
+          " slot=" + std::to_string(g_rtDescriptorRingLiveIndex));
     return JNI_TRUE;
 }
 

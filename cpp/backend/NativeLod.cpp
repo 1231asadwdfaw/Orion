@@ -468,6 +468,7 @@ static VkPipeline g_orionLodPipeline = VK_NULL_HANDLE;
 static VkPipeline g_orionLodSolidPipeline = VK_NULL_HANDLE;
 static float g_lodMaskMaxDistBlocks = 256.0f;
 static VkImageView g_orionLodBoundAtlasView = VK_NULL_HANDLE;
+static uint64_t g_orionLodBoundAtlasGeneration = 0u;
 
 static VkBuffer g_orionLodQuadBuffer = VK_NULL_HANDLE;
 static VkDeviceMemory g_orionLodQuadMemory = VK_NULL_HANDLE;
@@ -1702,6 +1703,7 @@ static void refreshOrionLodPipelineDescriptorSet(VkImageView atlasView) {
     vkUpdateDescriptorSets(g_device, 5u, writes, 0u, nullptr);
   }
   g_orionLodBoundAtlasView = atlasView;
+  g_orionLodBoundAtlasGeneration = g_voxyAtlasGeneration;
 }
 
 static void ensureOrionLodRenderPassAndPipeline() {
@@ -2358,7 +2360,8 @@ void recordOrionLodPass(VkCommandBuffer cmd) {
       return;
     }
     updateOrionLodRtDescriptorsIfNeeded(true);
-    if (g_orionLodBoundAtlasView != g_voxyAtlasView) {
+    if (g_orionLodBoundAtlasView != g_voxyAtlasView ||
+        g_orionLodBoundAtlasGeneration != g_voxyAtlasGeneration) {
       FGDeviceWaitIdle(g_device);
       refreshOrionLodPipelineDescriptorSet(g_voxyAtlasView);
     }
@@ -6247,6 +6250,7 @@ void destroyOrionLodResources() {
     }
   }
   g_orionLodBoundAtlasView = VK_NULL_HANDLE;
+  g_orionLodBoundAtlasGeneration = 0u;
   g_orionLodBoundRtPool = VK_NULL_HANDLE;
   g_orionLodBoundColorView = VK_NULL_HANDLE;
   g_orionLodBoundDepthView = VK_NULL_HANDLE;
