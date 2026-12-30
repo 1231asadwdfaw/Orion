@@ -1,0 +1,23 @@
+pluginManagement {
+	def rootProps = new java.util.Properties()
+	def rootPropsFile = new File(settingsDir, '../gradle.properties')
+	if (rootPropsFile.isFile()) {
+		rootPropsFile.withInputStream { rootProps.load(it) }
+	}
+	def moddevVersion = rootProps.getProperty('moddev_version', '2.0.151')
+
+	repositories {
+		maven {
+			name = 'NeoForged'
+			url = 'https://maven.neoforged.net/releases'
+		}
+		gradlePluginPortal()
+		mavenCentral()
+	}
+
+	plugins {
+		id 'net.neoforged.moddev' version moddevVersion
+	}
+}
+
+rootProject.name = 'orion-neoforge'

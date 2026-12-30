@@ -8,7 +8,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
-import net.fabricmc.loader.api.FabricLoader;
+import com.example.platform.OrionPlatform;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -26,8 +26,7 @@ public final class RTXSettingsConfig {
                         .setPrettyPrinting()
                         .create();
 
-        private static final Path CONFIG_PATH = FabricLoader.getInstance()
-                        .getConfigDir()
+        private static final Path CONFIG_PATH = OrionPlatform.getConfigDir()
                         .resolve(
                                         "rtx-settings.json");
 

@@ -1,0 +1,14 @@
+{
+	"required": true,
+	"package": "com.example.client.mixin.neoforge",
+	"compatibilityLevel": "JAVA_25",
+	"plugin": "com.example.client.mixin.OrionClientMixinPlugin",
+	"client": [
+		"NeoForgeSectionCompilerMixin",
+		"NeoForgeSectionUpdateRenderStateProbeMixin",
+		"NeoForgeEnhancedLighterMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}
