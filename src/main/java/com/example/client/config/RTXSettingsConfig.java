@@ -3787,6 +3787,11 @@ public final class RTXSettingsConfig {
 
         private static final String SHIPPED_DEFAULTS_RESOURCE = "/rtx-settings.default.json";
 
+        // 2026-12-31：随包默认预设版本号。每次把本地实测推荐配置作为新默认发布时 +1：
+        // 老玩家本地 rtx-settings.json 里版本落后时，load() 先备份旧文件再用随包预设覆盖一次；
+        // 覆盖后版本号写盘，之后玩家自己在 UI 里改动并 save() 时保留新版本号，不会重复覆盖。
+        private static final int SHIPPED_PRESET_VERSION = 1;
+
         private static void ensureConfigFromShippedDefaults() {
 
                 try {
@@ -3832,9 +3837,76 @@ public final class RTXSettingsConfig {
                 }
         }
 
+        /**
+         * 一次性预设版本迁移：只覆盖早于当前 {@link #SHIPPED_PRESET_VERSION} 的旧配置。
+         * 新玩家首次复制随包默认文件时已自带当前版本号，不触发；旧玩家覆盖前自动备份。
+         */
+        private static void applyShippedPresetMigration() {
+                try {
+                        if (!Files.exists(CONFIG_PATH)) {
+                                return;
+                        }
+
+                        final JsonObject existing;
+                        try (Reader reader = Files.newBufferedReader(CONFIG_PATH, StandardCharsets.UTF_8)) {
+                                JsonElement parsed = JsonParser.parseReader(reader);
+                                if (parsed == null || !parsed.isJsonObject()) {
+                                        return;
+                                }
+                                existing = parsed.getAsJsonObject();
+                        }
+
+                        int version = 0;
+                        if (existing.has("shippedPresetVersion")
+                                        && existing.get("shippedPresetVersion").isJsonPrimitive()) {
+                                try {
+                                        version = existing.get("shippedPresetVersion").getAsInt();
+                                } catch (Exception ignored) {
+                                        version = 0;
+                                }
+                        }
+                        if (version >= SHIPPED_PRESET_VERSION) {
+                                return;
+                        }
+
+                        final JsonObject shipped;
+                        try (InputStream in = RTXSettingsConfig.class.getResourceAsStream(
+                                        SHIPPED_DEFAULTS_RESOURCE)) {
+                                if (in == null) {
+                                        return;
+                                }
+                                JsonElement parsed = JsonParser.parseReader(
+                                                new InputStreamReader(in, StandardCharsets.UTF_8));
+                                if (parsed == null || !parsed.isJsonObject()) {
+                                        return;
+                                }
+                                shipped = parsed.getAsJsonObject();
+                        }
+                        shipped.addProperty("shippedPresetVersion", SHIPPED_PRESET_VERSION);
+
+                        Files.createDirectories(CONFIG_PATH.getParent());
+                        final Path backup = CONFIG_PATH.resolveSibling(
+                                        CONFIG_PATH.getFileName().toString()
+                                                        + ".bak_pre_preset_v" + SHIPPED_PRESET_VERSION);
+                        Files.copy(CONFIG_PATH, backup,
+                                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+
+                        try (Writer writer = Files.newBufferedWriter(CONFIG_PATH, StandardCharsets.UTF_8)) {
+                                GSON.toJson(shipped, writer);
+                        }
+                        System.out.println("[RTX CONFIG] Migrated settings to shipped preset v"
+                                        + SHIPPED_PRESET_VERSION + " (previous=" + version
+                                        + "); old config backed up to " + backup.getFileName());
+                } catch (Throwable error) {
+                        System.err.println("[RTX CONFIG] preset migration failed: " + error);
+                }
+        }
+
         private static synchronized void load() {
 
                 ensureConfigFromShippedDefaults();
+
+                applyShippedPresetMigration();
 
                 if (!Files.exists(CONFIG_PATH)) {
                         reflexMode = 2;
@@ -5332,6 +5404,7 @@ public final class RTXSettingsConfig {
                         data.cloudModelVersion = CLOUD_MODEL_VERSION;
                         data.waterWaveVersion = WATER_WAVE_VERSION;
                         data.exposureCalibrationVersion = EXPOSURE_CALIBRATION_VERSION;
+                        data.shippedPresetVersion = SHIPPED_PRESET_VERSION;
                         data.cloudHp = cloudHpSettings.toParamArray();
                         data.colorGrade = colorGradeSettings.toParamArray();
                         data.cloudPhiIntensity = cloudMsSettings.phiIntensity();
@@ -5805,6 +5878,7 @@ public final class RTXSettingsConfig {
                 Integer cloudModelVersion;
                 Integer waterWaveVersion;
                 Integer exposureCalibrationVersion;
+                Integer shippedPresetVersion;
                 Float waterSssNonlinear;
                 Float waterSssBoost;
                 Float waterSssPhaseG;
