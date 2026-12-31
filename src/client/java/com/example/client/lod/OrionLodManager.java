@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.example.client.lod;
 
-import com.example.client.compat.VoxyCompat;
-import com.example.client.compat.dh.DhBridge;
 import com.example.client.config.RTXSettingsConfig;
 import com.example.vulkan.NativeVulkan;
 import net.minecraft.client.Minecraft;
@@ -186,7 +184,7 @@ public final class OrionLodManager {
     }
 
     public static void onChunkLoaded(int chunkX, int chunkZ) {
-        if (!RTXSettingsConfig.isBuiltinLodEnabled() || DhBridge.active() || VoxyCompat.available()) {
+        if (!RTXSettingsConfig.isBuiltinLodEnabled()) {
             return;
         }
         long key = ChunkPos.pack(chunkX, chunkZ);
@@ -203,7 +201,7 @@ public final class OrionLodManager {
      * 建筑/挖矿后飞远时自动更新远景体素与持久化缓存。
      */
     public static void onChunkModified(int chunkX, int chunkZ) {
-        if (!RTXSettingsConfig.isBuiltinLodEnabled() || DhBridge.active() || VoxyCompat.available()) {
+        if (!RTXSettingsConfig.isBuiltinLodEnabled()) {
             return;
         }
         final long cKey = ChunkPos.pack(chunkX, chunkZ);
@@ -293,9 +291,7 @@ public final class OrionLodManager {
             return;
         }
 
-        final boolean enabled = RTXSettingsConfig.isBuiltinLodEnabled()
-                && !DhBridge.active()
-                && !VoxyCompat.available();
+        final boolean enabled = RTXSettingsConfig.isBuiltinLodEnabled();
         final int maxDistChunks = RTXSettingsConfig.getBuiltinLodDistanceChunks();
         final int quality = RTXSettingsConfig.getBuiltinLodQuality();
         final int neuralMode = RTXSettingsConfig.getBuiltinLodNeuralMode();
@@ -886,7 +882,7 @@ public final class OrionLodManager {
                     continue;
                 }
                 if (task.epoch != WORLD_EPOCH.get() || task.genEpoch != GEN_EPOCH.get()
-                        || !RTXSettingsConfig.isBuiltinLodEnabled() || DhBridge.active() || VoxyCompat.available()) {
+                        || !RTXSettingsConfig.isBuiltinLodEnabled()) {
                     continue;
                 }
                 final GenContext ctx = task.ctx;
@@ -903,7 +899,7 @@ public final class OrionLodManager {
 
                 final BooleanSupplier isCancelled = () -> task.epoch != WORLD_EPOCH.get()
                         || task.genEpoch != GEN_EPOCH.get()
-                        || !RTXSettingsConfig.isBuiltinLodEnabled() || DhBridge.active() || VoxyCompat.available();
+                        || !RTXSettingsConfig.isBuiltinLodEnabled();
 
                 OrionVoxelLodMesher.ColumnQuadMesh mesh = BRICK_RT_ENABLED
                         ? null

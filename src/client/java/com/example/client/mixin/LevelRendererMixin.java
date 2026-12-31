@@ -5,10 +5,7 @@ package com.example.client.mixin;
 import com.example.vulkan.NativeVulkan;
 import com.example.client.DynamicLightCapture;
 import com.example.client.EntityRtCapture;
-import com.example.client.ParticleRtCapture;import com.example.client.compat.FarFieldGate;
-import com.example.client.compat.VoxyLodManager;
-import com.example.client.compat.dh.DhBridge;
-import com.example.client.compat.dh.DhLodMeshSink;
+import com.example.client.ParticleRtCapture;
 import com.example.client.lod.OrionLodManager;
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.minecraft.client.Minecraft;
@@ -69,8 +66,7 @@ public class LevelRendererMixin {
                 + " heapUsedMB=" + ((runtime.totalMemory() - runtime.freeMemory()) / mb)
                 + " heapTotalMB=" + (runtime.totalMemory() / mb)
                 + " heapMaxMB=" + (runtime.maxMemory() / mb)
-                + " | " + rtx$directMemoryStats()
-                + " | dh=" + DhLodMeshSink.stats());
+                + " | " + rtx$directMemoryStats());
 
         if (RTX$NMT_DIAG_ENABLED && (rtx$nmtReportCount++ % 1L) == 0L) {
             for (final String line : rtx$nativeMemorySummary().split("\\R")) {
@@ -198,16 +194,9 @@ public class LevelRendererMixin {
         com.example.client.FrameBudget.beginCaptureHead();
         rtx$partialTick = Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(false);
         rtx$logJavaMemory();
-        long rtx$tV0 = System.nanoTime();
-        VoxyLodManager.tick();
         long rtx$t0 = System.nanoTime();
-        DhBridge.tick();
         OrionLodManager.tick(cameraState != null ? cameraState.pos : null);
         long rtx$t1 = System.nanoTime();
-        VoxyLodManager.perfAdd(VoxyLodManager.PERF_DH, rtx$t1 - rtx$t0);
-        FarFieldGate.updateNearby(cameraState, viewArea);
-        long rtx$t2 = System.nanoTime();
-        VoxyLodManager.perfAdd(VoxyLodManager.PERF_FFG, rtx$t2 - rtx$t1);
         EntityRtCapture.endHandPhase();
         if (cameraState != null && cameraState.pos != null) {
             EntityRtCapture.syncCameraOriginDouble(cameraState.pos.x, cameraState.pos.y, cameraState.pos.z);
@@ -215,16 +204,15 @@ public class LevelRendererMixin {
         EntityRtCapture.beginEarlyFrame();
         ParticleRtCapture.beginFrame();
         DynamicLightCapture.submitFrame();
-        long rtx$t3 = System.nanoTime();
+        long rtx$t2 = System.nanoTime();
         rtx$uploadVisibleSections(cameraState);
-        long rtx$t4 = System.nanoTime();
-        VoxyLodManager.perfAdd(VoxyLodManager.PERF_CAPTURE, rtx$t4 - rtx$t2);
+        long rtx$t3 = System.nanoTime();
         com.example.client.FrameBudget.recordCaptureHeadBreakdown(
-                (rtx$t0 - rtx$tV0) / 1_000_000.0,
+                0.0,
                 (rtx$t1 - rtx$t0) / 1_000_000.0,
+                0.0,
                 (rtx$t2 - rtx$t1) / 1_000_000.0,
-                (rtx$t3 - rtx$t2) / 1_000_000.0,
-                (rtx$t4 - rtx$t3) / 1_000_000.0);
+                (rtx$t3 - rtx$t2) / 1_000_000.0);
         com.example.client.FrameBudget.endCaptureHead();
     }
 
@@ -306,8 +294,6 @@ public class LevelRendererMixin {
         // 2026-11-09：level render 墙钟终点（第一句，保证覆盖整段）。
         com.example.client.FrameBudget.endLevelRender();
         com.example.client.LevelPhaseProbe.endFrame();
-
-        DhBridge.markFrameEnded();
 
         if (NativeVulkan.handlesPending) {
             System.err.println("[HEART PROBE] LevelRenderer Triggering Init!");

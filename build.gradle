@@ -121,34 +121,6 @@ dependencies {
 		transitive = false
 	}
 
-	// Distant Horizons API 7.2.0（compileOnly）：
-	//   - 编译期可见，运行期绝不打包（LGPLv3，见 THIRD_PARTY_NOTICES.md）。
-	//   - 该 jar 的类签名不引用任何 MC 类型，因此不需要 remap，也不要用
-	//     modImplementation（那会试图 remap 并把它塞进运行时依赖）。
-	//   - 未安装 DH 时，所有 DH 访问点必须保持不可达；隔离层见
-	//     com.example.client.compat.dh.DhBridge（唯一 import DH API 的位置）。
-	compileOnly files("libs/DistantHorizonsApi-7.2.0.jar")
-
-	// Distant Horizons 核心 jar（compileOnly，仅编译期可见，绝不打包）：
-	//   - 我们自己的 Mixin 需要 DH <b>内部</b>类的编译期类型
-	//     （LodBufferContainer / IClientLevelWrapper），API jar 里没有这些类。
-	//   - 不能走 modImplementation：DH 核心类引用 MC 类型，remap 会失败；
-	//     用 files() 则原样进 classpath，不做 remap（DH 类名本身不需 remap）。
-	//   - 运行期由 run/mods 下的真实 mod 提供；未装 DH 时整套混入由
-	//     DhMixinPlugin 跳过（见 src/client/resources/orion.dh.mixins.json）。
-	//
-	//   ⚠ 编译期副本的位置必须与"运行期是否安装 DH"**解耦**。此前这里直接写
-	//     run/mods：玩家/开发者按"未安装 DH"的场景把 jar 移出 run/mods 后，
-	//     DhLodBufferHookMixin / DhRenderListHookMixin 引用的 DH core 内部类就
-	//     解析不到 ⇒ compileClientJava 15 个错误 ⇒ 客户端根本构建/启动不了。
-	//     现在：装有 DH 时优先用 run/mods 那份（升级 DH 无需同步副本），
-	//     缺席时回落到随源码提交的 cpp/shaders/DistantHorizons-*.jar，
-	//     保证"未装 DH"也能构建出含 DH 混入的完整 jar（运行期由插件跳过）。
-	def dhCoreJar = fileTree(dir: "run/mods", include: ["DistantHorizons-*.jar"]).files
-	if (dhCoreJar.isEmpty()) {
-		dhCoreJar = fileTree(dir: "cpp/shaders", include: ["DistantHorizons-*.jar"]).files
-	}
-	compileOnly files(dhCoreJar)
 }
 
 processResources {

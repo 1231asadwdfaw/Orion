@@ -4,8 +4,6 @@ package com.example.client.mixin;
 
 import com.example.client.EntityRtCapture;
 import com.example.client.ParticleRtCapture;
-import com.example.client.compat.FarFieldGate;
-import com.example.client.compat.dh.DhBridge;
 import com.example.client.lod.OrionLodManager;
 import com.example.client.access.SectionUploadDedup;
 import com.example.vulkan.NativeVulkan;
@@ -84,9 +82,6 @@ public class MinecraftLevelLifecycleMixin {
         EntityRtCapture.armTextureRepublish(40);
         SectionUploadDedup.invalidateAll();
 
-        DhBridge.reset();
         OrionLodManager.reset();
-
-        FarFieldGate.onLodHardReset();
     }
 }

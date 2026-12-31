@@ -193,7 +193,7 @@ Orion 将 Minecraft 的地形、实体、方块贴图与光源信息从 Java 侧
 | 模组版本 | `alpha-0.69`（`mod_version=alpha-0.69`） |
 | 操作系统 / 架构 | Windows x64（原生后端 `rtx_backend.dll` 与 Streamline/DLSS DLL 均位于 `src/main/resources/natives/windows/`） |
 | GPU 与驱动 | 支持 Vulkan 硬件光追（`VK_KHR_ray_tracing_pipeline`、`VK_KHR_acceleration_structure`，配合 `VK_KHR_ray_query` / OMM / SER `GL_EXT_shader_invocation_reorder` 等特性）的 NVIDIA RTX 显卡；默认 DLSS RR 路径依赖 NVIDIA Streamline 运行时 |
-| 可选集成 | Distant Horizons（`orion.dh.mixins.json` 及 DH 门控插件，提供远场参数 `dhFarFieldParams` 等；`build.gradle` 通过 `libs/DistantHorizonsApi-7.2.0.jar` 或 `cpp/shaders/` 下的 `DistantHorizons-*.jar` fallback 以 `compileOnly` 引用）；Indigo 渲染接口兼容（`orion.indigo.mixins.json` 及门控插件） |
+| 可选集成 | Indigo 渲染接口兼容（`orion.indigo.mixins.json` 及门控插件）；远场 LOD 为内置自研体素 LOD（`builtinLodEnabled` 默认开启，不再集成外部 Distant Horizons / Voxy） |
 
 > **关于 `gradle.properties` 本机硬编码路径**：当前仓库把 `org.gradle.java.home=D:/RTX`、`org.gradle.installations.paths=D:/RTX,D:/GTX/jdks/jdk-25.0.4.1` 写进了 `gradle.properties`，且关闭了 JDK toolchain 自动检测。在没有 `D:/RTX` 的机器上直接 `./gradlew` 会因找不到指定 Java 安装而失败；`build.gradle` 还支持通过环境变量 `ORION_JDK26` 指定 JDK 26 编译器（仍以 `--release 25` 产出）。
 
@@ -260,7 +260,6 @@ Java 客户端（Fabric / Mixin）
 | --- | --- | --- |
 | `orion.mixins.json` | common（1 个 `mixins` 条目，0 个 `client` 条目） | 通用织入（含 `com.example.mixin.ExampleMixin`） |
 | `orion.client.mixins.json` | client | 客户端核心织入（纹理图集、渲染通道、界面、帧循环等） |
-| `orion.dh.mixins.json` | client | Distant Horizons 相关织入，配有门控插件（`DhMixinPlugin`），DH 不存在时不加载对应 Mixin |
 | `orion.indigo.mixins.json` | client | Indigo 渲染 API 相关织入，配有门控插件（`IndigoMixinPlugin`） |
 
 客户端入口 `ExampleModClient` 串联地形接管（`TerrainTakeover`）、实体/粒子采集（`EntityRtCapture`、`ParticleRtCapture`）、动态光源采集（`DynamicLightCapture`）、PBR 图集动画与捕获（`AtlasPbrAnimation`、`TextureAtlasPBRMixin`、`PBRAtlasStorage`）、帧预算控制（`FrameBudget`）和天气/天空状态同步（`ClientWeather`、`LevelPhaseProbe` 等）。
@@ -389,8 +388,7 @@ Java 客户端（Fabric / Mixin）
 ### 7.3 远景与外部几何源
 
 - `FarVoxelRt.cpp` 提供远景体素/远场光追辅助，定义 `kMaxRegions = 16384`、`kMaxLightsPerRegion = 192`。
-- Distant Horizons 集成：`Frame.cpp` 填充 `dhFarFieldParams`（DH 纹理是否可用、远场矩阵是否可用、近远裁剪面）与 `dhFarFieldInvMvp`/`dhFarFieldMvp` 矩阵，以及 `dhFarFieldLight` 远场光照模式/强度参数（默认强度 `0.65`、增益 `1.0`）。`Shadow.cpp` 在 DH 远场模式启用且未走光栅 LOD 时调整阴影分支。
-- 注意：`src/main/resources/shaders/dh_lod_raster.comp.spv` 在远端仓库中作为预编译 SPV 存在，但远端 `cpp/shaders` 下**没有对应的 `dh_lod_raster.comp` 源码**（属于历史孤儿产物，CI 的 `check_shaders.py` 也因此报“源码不存在”）。
+- 内置远场 LOD（`builtinLodEnabled` 默认开启）由 `Frame.cpp` 将 mode 16 参数写入 `dhFarField*` UBO 槽位（历史槽位名保留），并复用 `rgen_dh_far.glsl` 中的远场着色辅助函数（外部 Distant Horizons / Voxy 模组集成已移除）。
 
 <a id="zh-direct"></a>
 
@@ -667,7 +665,6 @@ Orion 已弃用旧 Bruneton 预计算路线作为大气主链，采用 **Hillair
 ### 15.5 其他远景相关文件说明
 
 - `orion_farfield.dll` 虽在随包 18 个 DLL 中并被释放到 `gameDir`，但当前 `cpp/backend` 非注释代码未检索到对该 DLL 名的加载引用（现役远场由 `NativeLod.cpp` / DH 参数管线和内置 LOD 承担）。
-- `src/main/resources/shaders/dh_lod_raster.comp.spv` 为远端仓库里无源码的历史 SPV 残留。
 
 <a id="zh-dlss"></a>
 
@@ -991,7 +988,7 @@ Orion/
 │  │  └─ resources/
 │  │     ├─ fabric.mod.json           # 模组声明（contact 仍指向旧仓库）
 │  │     ├─ rtx-settings.default.json # 默认设置（322 个顶层键）
-│  │     ├─ orion.mixins.json, orion.client.mixins.json, orion.dh.mixins.json, orion.indigo.mixins.json
+│  │     ├─ orion.mixins.json, orion.client.mixins.json, orion.indigo.mixins.json
 │  │     ├─ natives/windows/          # 18 个预编译 DLL（rtx_backend.dll + Streamline/DLSS）
 │  │     └─ shaders/                  # 随包 SPV 与数据文件（含部分 .bak/孤儿 SPV）
 │  └─ client/
@@ -1256,7 +1253,6 @@ External runtimes and data
 
 - `orion.mixins.json` (common: 1 `mixins` entry, 0 `client` entries).
 - `orion.client.mixins.json` (client core hooks for atlases, render passes, UI and frame loop).
-- `orion.dh.mixins.json` (Distant Horizons hooks, guarded by `DhMixinPlugin` so they only load when DH is present).
 - `orion.indigo.mixins.json` (Indigo hooks, guarded by `IndigoMixinPlugin`).
 
 ### 4.3 Settings UI Pages (Verified)
@@ -1383,7 +1379,7 @@ In non-split K2 (`k2Split=false`), `includeMaterialCallable = !k2Split` is true:
 ### 7.3 Far-Field Modes and External Geometry
 
 - `FarVoxelRt.cpp` provides far-field voxel helpers with `kMaxRegions = 16384` and `kMaxLightsPerRegion = 192`.
-- Distant Horizons integration fills `dhFarFieldParams`, `dhFarFieldInvMvp`/`dhFarFieldMvp` and far-field light parameters in `Frame.cpp` (`Shadow.cpp` adjusts shadow branches when DH far-field mode is active). `dh_lod_raster.comp.spv` is present as a precompiled SPV but has **no `dh_lod_raster.comp` source** in `cpp/shaders`.
+- The built-in far-field LOD (enabled via `builtinLodEnabled`) writes its mode-16 parameters into the `dhFarField*` UBO lanes in `Frame.cpp` and reuses the `dhFarField` shader helpers in `rgen_dh_far.glsl` (legacy external Distant Horizons / Voxy integration has been removed).
 - `orion_farfield.dll` is bundled and extracted to `gameDir`, but non-comment C++ never references or loads it.
 
 <a id="en-direct"></a>
@@ -1655,7 +1651,6 @@ In the **local uncommitted `NativeLod.cpp`** worktree version (unlike remote HEA
 ### 15.5 Other Far-Field Files
 
 - `orion_farfield.dll` ships in `natives/windows` and is extracted to `gameDir`, but non-comment C++ code in `cpp/backend` contains no reference to its module name or loading it.
-- `src/main/resources/shaders/dh_lod_raster.comp.spv` is a precompiled SPV in remote Git with no corresponding source file.
 
 <a id="en-dlss"></a>
 
@@ -1998,7 +1993,7 @@ Orion/
 │  │  └─ resources/
 │  │     ├─ fabric.mod.json           # Mod descriptor (contact URLs point to old repo)
 │  │     ├─ rtx-settings.default.json # Default settings (322 top-level keys)
-│  │     ├─ orion.mixins.json, orion.client.mixins.json, orion.dh.mixins.json, orion.indigo.mixins.json
+│  │     ├─ orion.mixins.json, orion.client.mixins.json, orion.indigo.mixins.json
 │  │     ├─ natives/windows/          # 18 precompiled DLLs (rtx_backend.dll + Streamline/DLSS)
 │  │     └─ shaders/                  # Bundled SPVs and data files (some backups/orphans tracked)
 │  └─ client/

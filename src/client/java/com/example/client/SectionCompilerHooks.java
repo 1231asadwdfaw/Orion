@@ -13,7 +13,6 @@ import com.example.client.access.PBRAtlasStorage;
 import com.example.client.access.OmmCutoutClassifier;
 import com.example.client.access.SectionUploadDedup;
 import com.example.client.access.RtStateCache;
-import com.example.client.compat.FarFieldGate;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.SectionCompiler;
 import net.minecraft.client.renderer.chunk.SectionCopy;
@@ -370,12 +369,6 @@ public final class SectionCompilerHooks {
     public static void onCompileReturn(SectionPos sectionPos, net.minecraft.client.renderer.chunk.RenderSectionRegion region, SectionCompiler.Results results) {
         com.example.client.latency.InteractionLatencyProbe.noteCompileReturn(sectionPos);
         if (results == null) return;
-
-        if (FarFieldGate.shouldSuppress(sectionPos)) {
-            FarFieldGate.recordState(sectionPos, false);
-            return;
-        }
-        FarFieldGate.recordState(sectionPos, true);
 
         final long scStartNanos = System.nanoTime();
         long scTagNanos = 0L;

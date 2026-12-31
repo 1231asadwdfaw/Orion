@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.example.client.lod;
 
-import com.example.client.compat.VoxyCompat;
-import com.example.client.compat.dh.DhBridge;
 import com.example.client.config.RTXSettingsConfig;
 import com.example.vulkan.NativeVulkan;
 import net.minecraft.client.Minecraft;
@@ -108,7 +106,7 @@ public final class OrionVoxelLodEngine {
     }
 
     public static void onChunkLoaded(int chunkX, int chunkZ) {
-        if (!RTXSettingsConfig.isBuiltinLodEnabled() || DhBridge.active() || VoxyCompat.available()) {
+        if (!RTXSettingsConfig.isBuiltinLodEnabled()) {
             return;
         }
         final long cKey = ChunkPos.pack(chunkX, chunkZ);
@@ -173,9 +171,7 @@ public final class OrionVoxelLodEngine {
         if (!NativeVulkan.isLoaded()) {
             return;
         }
-        final boolean shouldRun = RTXSettingsConfig.isBuiltinLodEnabled()
-                && !DhBridge.active()
-                && !VoxyCompat.available();
+        final boolean shouldRun = RTXSettingsConfig.isBuiltinLodEnabled();
         if (!shouldRun) {
             if (activePreviously) {
                 EPOCH.incrementAndGet();
@@ -498,8 +494,7 @@ public final class OrionVoxelLodEngine {
         while (true) {
             try {
                 final MeshTask task = TASK_QUEUE.take();
-                if (task.epoch != EPOCH.get() || !RTXSettingsConfig.isBuiltinLodEnabled()
-                        || DhBridge.active() || VoxyCompat.available()) {
+                if (task.epoch != EPOCH.get() || !RTXSettingsConfig.isBuiltinLodEnabled()) {
                     continue;
                 }
                 final ChunkMap cm = activeChunkMap;

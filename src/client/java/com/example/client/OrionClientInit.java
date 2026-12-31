@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.example.client;
 
-import com.example.client.compat.dh.DhBridge;
 import com.example.client.config.RTXSettingsConfig;
 import net.minecraft.client.Minecraft;
 
@@ -21,8 +20,6 @@ public final class OrionClientInit {
             return;
         }
         initialized = true;
-
-        DhBridge.install();
 
         com.example.client.bench.CameraPathDriver.install();
 

@@ -1,7 +1,7 @@
 # Third-Party Notices
 
 `LICENSE` (Apache-2.0) covers **Orion's own source code and assets only**. The third-party
-components redistributed alongside it (NVIDIA RTX SDKs binaries, Distant Horizons,
+components redistributed alongside it (NVIDIA RTX SDKs binaries,
 Dear ImGui, third-party textures, ...) remain under their own terms — see the
 sections below and the full texts in `licenses/`.
 
@@ -142,20 +142,6 @@ NVIDIA Corporation.
 
 --------------------------------------------------------------------------------
 
-## Distant Horizons (`cpp/shaders/DistantHorizons-*.jar`, `libs/DistantHorizonsApi-*.jar`)
-
-Distant Horizons is licensed under **LGPL-3.0**. The mod is a compile-time and
-runtime dependency only: it is never bundled into the Orion jar. The copies
-kept under `cpp/shaders/` and `libs/` exist so the client sources compile on a
-machine where DH is not installed in `run/mods`.
-
-Upstream: https://gitlab.com/distant-horizons-team/distant-horizons
-Sources for the LGPL binaries are available from upstream.
-Full texts: `licenses/DistantHorizons-LGPL-3.0.txt`,
-`licenses/DistantHorizons-GPL-3.0.txt`,
-`licenses/DistantHorizons-LOGOS-CC-BY-SA-4.0.txt`.
-
---------------------------------------------------------------------------------
 
 ## Dear ImGui (`cpp/external/imgui`)
 

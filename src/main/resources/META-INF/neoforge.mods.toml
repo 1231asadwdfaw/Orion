@@ -20,9 +20,6 @@ config = "orion.mixins.json"
 config = "orion.client.mixins.json"
 
 [[mixins]]
-config = "orion.dh.mixins.json"
-
-[[mixins]]
 config = "orion.neoforge.mixins.json"
 
 [[dependencies.orion]]
@@ -39,9 +36,3 @@ versionRange = "[26.3,26.4)"
 ordering = "NONE"
 side = "CLIENT"
 
-[[dependencies.orion]]
-modId = "distanthorizons"
-type = "optional"
-versionRange = "[3.3.0,)"
-ordering = "NONE"
-side = "CLIENT"

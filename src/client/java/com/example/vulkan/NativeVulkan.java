@@ -250,12 +250,6 @@ public final class NativeVulkan {
      * @return 这套句柄是否与我们的设备同源、可以直接用于 descriptor。
      *         返回 false 时不要指望 C++ 会用它们（细节见 run/rt_debug.log 的 {@code [DH TEX]} 行）。
      */
-    public static native boolean publishDhTextures(
-            long colorImage, long colorView, long colorSampler,
-            long depthImage, long depthView, long depthSampler,
-            long atlasImage, long atlasView, long atlasSampler,
-            long dhDevice, int width, int height);
-
     /**
      * 只推 DH 的 {@code blockRatioAtlas} 句柄（远场顶点纹理采样用，rchit binding 49）。
      *
@@ -267,10 +261,6 @@ public final class NativeVulkan {
      *
      * @return 这张 atlas 是否与我们的设备同源、可以直接绑进 binding 49。
      */
-    public static native boolean publishDhBlockRatioAtlas(
-            long atlasImage, long atlasView, long atlasSampler,
-            long dhDevice);
-
     /**
      * DH stage B：每帧推入 DH 的逆 MVP 与远场阶段开关（24 个 float，布局见 C++）。
      *
@@ -281,9 +271,6 @@ public final class NativeVulkan {
      *
      * @return 载荷是否被接受（长度、全零矩阵与 native 是否加载都会影响它）。
      */
-    public static native boolean updateDhFarField(
-            float[] payload);
-
     public static native boolean setPOMDepth(
             float value
     );
@@ -1184,17 +1171,8 @@ public final class NativeVulkan {
      * <p>原点语义：{@code originX/Y/Z} 是该 section 的最小角（DH 顶点只带 section 内
      * 局部 short 坐标），{@code width} 是方块边长。</p>
      */
-    public static native void uploadDhLodSection(
-            long sectionKey, long version,
-            int originX, int originY, int originZ, int width, byte[] quads
-    );
-
     /** 撤掉一个 DH section（该节不再被 DH 启用 / 换世界）。 */
-    public static native void removeDhLodSection(long sectionKey);
-
     /** 撤掉全部 DH 远场节（关开关 / 换世界）。 */
-    public static native void clearDhLodSections();
-
     /** 仅在设备创建时同步已请求的间接绘制特性。 */
     public static native void setOrionLodMultiDraw(boolean enabled);
 

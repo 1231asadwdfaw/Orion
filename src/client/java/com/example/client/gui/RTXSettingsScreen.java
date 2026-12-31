@@ -1119,11 +1119,11 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                                 (button, value) -> this.pendingBuiltinLodDistanceChunks = value));
                 this.addOptionRow(CycleButton.builder(
                                 (Integer q) -> Component.literal(switch (q) {
-                                        case 0 -> "最低 (DH)";
-                                        case 1 -> "低 (DH)";
-                                        case 2 -> "中 (DH默认)";
-                                        case 3 -> "高 (DH)";
-                                        default -> "极致 (DH)";
+                                        case 0 -> "最低";
+                                        case 1 -> "低";
+                                        case 2 -> "中（默认）";
+                                        case 3 -> "高";
+                                        default -> "极致";
                                 }),
                                 this.pendingBuiltinLodQuality)
                                 .withValues(0, 1, 2, 3, 4)
