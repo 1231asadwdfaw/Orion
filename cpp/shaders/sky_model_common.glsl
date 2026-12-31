@@ -84,7 +84,7 @@ vec3 sunDirection()
 // 月盘却画成月牙"）。
 //
 // ⚠ 这里**只能**放纯函数。引用 cam.sssParams 的包装函数必须写在调用方 TU 里：
-//   cloud_bevy_preview.comp 用的是裁剪版 camera 块（没有 sssParams 字段），
+//   部分噪声/工具着色器使用裁剪版 camera 块（没有 sssParams 字段），
 //   在这里引用会让它编译失败（实测 'sssParams' : no such field in structure）。
 // =============================================================================
 vec3 moonEclipticDirectionAt(float phase01)
@@ -219,7 +219,7 @@ vec3 twilightPalette(float sunElevation)
 // 地形（rt_test.rgen）、云（volumetric_clouds_v3/v5）、体积光（volumetric_light）
 // 四处必须用同一份，否则夜里"地偏银、云恒冷蓝"。
 // 口径：月亮越高越接近银白，越低越偏深蓝（低仰角大气消光 + 浦肯野效应）。
-// ⚠ 本函数**不得**引用 cam.sssParams 之类的"扩展字段"：cloud_bevy_preview.comp
+// ⚠ 本函数**不得**引用 cam.sssParams 之类的"扩展字段"：部分工具着色器
 //   用的是裁剪版 camera block，引用不存在的字段会让它编译失败。
 // sunElevation 就是 sunDirection().y（cos(纬度)·sin(相位)），负值表示太阳在地平线下。
 // =============================================================================
@@ -371,8 +371,8 @@ vec3 skyModelSunColor(vec3 lightDirection, float goldenStrength)
 
         vec3 moonColor = skyModelMoonColor(sunElevationNow);
 
-        // ⚠ 月相调光**只**在 rt_test.rgen 侧做。本头文件被 cloud_bevy_preview.comp
-        // 包含，而它用的是**裁剪版 camera block**（没有 sssParams 字段），
+        // ⚠ 月相调光**只**在 rt_test.rgen 侧做。本头文件被部分工具着色器
+        // 宿主包含它时可能用的是**裁剪版 camera block**（没有 sssParams 字段），
         // 在这里引用 cam.sssParams 会让那个工具着色器编译失败
         //（实测："'sssParams' : no such field in structure"）。
         // 代价：云的月光不随相位变暗，地形的变暗 —— 已知的不一致，宁可如此。

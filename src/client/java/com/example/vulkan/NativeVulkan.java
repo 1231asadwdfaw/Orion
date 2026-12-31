@@ -1091,14 +1091,9 @@ public final class NativeVulkan {
     );
 
     /**
-     * 2026-10-08 末地银河旋钮（Shadertoy "Spiral galaxy" 移植的观感控制）。
-     * 着色器从 {@code CameraUBO.galaxyParams} 每帧读取，所以与雨痕/水色同一条
-     * 应用规则：本调用可能失败，调用方必须保留旧值而不是假设已生效。
-     * {@code scale} 是大小倍率（调小 = 银河更大，出厂 0.85）；{@code tiltDegrees}
-     * 是银河盘面与水平面的夹角（度，出厂 30）；{@code yawDegrees} 是核心方位的
-     * 世界方位角（度，出厂 -45；银河随星图自转，这是相对星空的初始方位）；
-     * {@code mix} 是叠加强度（出厂 0.5）—— 2026-10-08 起图集星空恒做底，银河
-     * 按这个权重加在上面，0 = 只剩原版图集星空，1 = 两者都满亮。
+     * 旧末地参数入口（历史旋钮，现已不参与画面计算）。
+     * 当前 {@code CameraUBO.galaxyParams} 四个槽位每帧由帧循环覆写为末地天空/冰巨星参数，
+     * 本调用只写入旧的全局原子初值，不改变现役画面。
      */
     public static native boolean setGalaxySettings(
             float scale,

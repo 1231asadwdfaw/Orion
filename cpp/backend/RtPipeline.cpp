@@ -863,7 +863,7 @@ VkDescriptorSetLayout createRTDescriptorSetLayout(){
     b[102].descriptorCount = 1;
     b[102].stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR;
 
-    // 2026-12-03 v12 Neural Cloud RT bindings (replacing legacy Tyndall 3D noise):
+    // 2026-12-03 v12 Neural Cloud RT bindings (replacing legacy 3D noise):
     //   103 = cloudAtlas (2D), 104 = froxelLight0 (3D), 105 = froxelLight1 (3D), 106 = cloudShadowMap (2D).
     b[103].binding = 103;
     b[103].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;

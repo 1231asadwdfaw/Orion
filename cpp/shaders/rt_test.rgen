@@ -1379,7 +1379,7 @@ uint g_secondaryCullMask = 0xcfu;
 // The native side still owns the pass and its descriptor; it is never
 // dispatched (kWATER_CAUSTIC_PASS_ENABLED = false), so it costs nothing.
 
-// Static Tyndall 3D fields uploaded once by VulkanCore. They are not tied to
+// Static 3D cloud noise fields uploaded once at device init. They are not tied to
 // the Minecraft atlas and therefore remain valid across resource-pack reloads.
 layout(binding = 38, set = 0) uniform sampler3D cloudShapeNoise;
 layout(binding = 39, set = 0) uniform sampler3D cloudCurlNoise;
@@ -7651,9 +7651,8 @@ void rainFilmSurface(vec2 xz, float distanceToEye, float wet, float porosity,
 }
 
 // -------------------------------------------------------------------------
-// Tyndall-derived cloud field for secondary rays and cloud shadows
+// Cloud sun transmittance cache for ground shadow lookups
 // -------------------------------------------------------------------------
-// Secondary rays use fewer samples of the same curved density field.
 const int C3_CLOUD_HQ_SAMPLES = 16;
 const int C3_CLOUD_LQ_SAMPLES = 5;
 const int C3_CLOUD_SUN_SAMPLES = 5;

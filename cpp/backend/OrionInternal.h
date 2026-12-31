@@ -774,12 +774,12 @@ static_assert(offsetof(CameraUBO, cloudProfileParams) == 1200,
               "cloudProfileParams must start at 1200, immediately after "
               "cloudLightParams2; "
               "all four density consumers declare through it "
-              "(tyndall_cloud_field reads it)");
+              "(cloud density consumers read it)");
 static_assert(offsetof(CameraUBO, cloudDetailParams) == 1216,
               "cloudDetailParams must start at 1216, immediately after "
               "cloudProfileParams; "
               "all four density consumers declare through it "
-              "(tyndall_cloud_field reads it)");
+              "(cloud density consumers read it)");
 static_assert(
     offsetof(CameraUBO, waterWaveParams) == 1232,
     "waterWaveParams must start at 1232, immediately after cloudDetailParams; "

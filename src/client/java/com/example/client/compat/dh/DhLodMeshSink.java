@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 接管 DH <b>已经网格化好的</b> LOD 顶点缓冲（照 Radiance 的形态：我们不生成几何，只搬运）。
+ * 接管 DH <b>已经网格化好的</b> LOD 顶点缓冲（不自行生成几何，只搬运顶点数据）。
  *
  * <h2>职责边界</h2>
  * <p>DH 每构建完一个 section 的顶点缓冲，就在 {@code LodBufferContainer

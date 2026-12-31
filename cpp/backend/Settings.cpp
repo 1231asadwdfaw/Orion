@@ -768,7 +768,7 @@ void populateCloudParams(float *params) {
   //   volumetric_clouds_v5.comp:159-162  stepsOverride = cloudParams6.y
   //   volumetric_clouds_v5.comp:172-175  shadowSteps  = cloudParams6.z
   // 界面上的「光线步进 / 阴影步进」滑条就是写这两个 lane，是对的。
-  // （tyndall_cloud_field.glsl:138 把 .z 当"顶部拉伸"用，是旧路径的残留解读。）
+  // （旧云场路径曾把 .z 当"顶部拉伸"用，属历史残留解读。）
   params[25] = g_cloudSunReddening.load();
   params[26] = g_cloudTopStretch.load();
   params[27] = g_cloudDetileStrength.load();
@@ -1093,7 +1093,7 @@ void populateUeCloudParams(float *cloudA, float *cloudB) {
 
 // 第四阶段（2026-10-02）细节/形状旋钮。4 个 lane 写到
 // CameraUBO.cloudShape2Params
-// （偏移 1136 尾块；tyndall_cloud_field.glsl 直接读，四个消费者都声明）。
+// （偏移 1136 尾块；各云密度消费者直接读取并声明该块）。
 void populateCloudShape2Params(float *params) {
   params[0] = g_cloudDetailScale.load();
   params[1] = g_cloudDetailContrast.load();

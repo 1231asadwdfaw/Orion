@@ -335,7 +335,7 @@ const uint RT_PURPOSE_PRIMARY_TRANSMISSION = 8u;
 #define ORION_GLASS_CHAIN_BIT 1
 #endif
 const uint RT_STATE_PRIMARY_TRANSMISSION_BIT = 1u << 18u;
-// 2026-11-24：漫反射 GI 射线跳过 rmiss 的 24 步 Tyndall 3D 云行军（bit 19）。
+// 2026-11-24：漫反射 GI 射线跳过 rmiss 的次级云采样（bit 19）。
 // 水面/玻璃/glossy 镜面反射保留完整云层，仅半余弦积分后的漫反射 GI 略过，
 // 避免与 bit 14（阴影水面反射也置位，仍需云）混淆。
 const uint RT_STATE_GI_SKIP_CLOUDS_BIT       = 1u << 19u;

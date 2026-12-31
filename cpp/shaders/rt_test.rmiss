@@ -1087,7 +1087,7 @@ void main() {
 #if RMISS_VISIBILITY_EARLYOUT
     // 2026-11-22 非时域性能优化 #1：可见性/距离探针（GLASS_VISIBILITY=5 /
     // VISIBILITY_ONLY=3 / DISTANCE_ONLY=2）不消费天空/云辐亮度。原路径在
-    // 1888 行因 purpose != PRIMARY_SKY 跑满 24 步 Tyndall 3D 云行军 +
+    // 原路径因 purpose != PRIMARY_SKY 执行完整云与天空着色 +
     // 完整大气/日月/冰晕，然后在 1902 行将 finalColor 丢弃。
     // 早退保留 hitDistance=-1、normal=0 与 rahit 累积的 albedoPacked（玻璃透射色），
     // 其余尾部字段清零与原尾部逐位一致。回退：-DRMISS_VISIBILITY_EARLYOUT=0。
@@ -1500,7 +1500,7 @@ void main() {
         finalColor = compositeCirrus(finalColor, gl_WorldRayOriginEXT, rayDir,
             sunDir, moonDir, atmo.sunIrradianceTOA, max(scattering.rgb,vec3(0.0)));
     }
-    // 次级光线保留 Tyndall 云行军；主光线天空像素与漫反射 GI 跳过。
+    // 次级光线保留云反射穹顶合成；主光线天空像素与漫反射 GI 跳过。
     if((payload.state & 0x7u) != RT_PURPOSE_PRIMARY_SKY &&
        (payload.state & RT_STATE_GI_SKIP_CLOUDS_BIT) == 0u)
     {

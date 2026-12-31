@@ -18,7 +18,7 @@
 // 绝不能从这里再 include 它。各 TU 的 include 顺序契约见水体交接 §16/§17。
 //
 // 速度不统一：云 / 雾 / 水波各自的推进速度都是调好的观感旋钮
-//（HP 云 4.9 格/s、tyndall = cloudParams1.y、雾滚 = godRayParams2.z、
+//（HP 云 4.9 格/s、旧云参数 = cloudParams1.y、雾滚 = godRayParams2.z、
 //  水 FFT = waterFftParams.w），本文件只供**方向**，速度一律留在原地。
 // =====================================================
 
@@ -49,8 +49,7 @@ float windGust()
         : 0.0;
 }
 
-// 2D 整数 hash → [0,1)。写法照 tyndall_cloud_field.glsl 的 tyndallRegionHash
-//（同一套 u32 混链），但砍到 2D 双 lane —— 阵风场只要一个标量。
+// 2D 整数 hash → [0,1)，标准 u32 乘加与移位混链，双 lane 编码 —— 阵风场只要一个标量。
 vec2 windHash2(vec2 cell)
 {
     uvec2 h = uvec2(ivec2(cell));

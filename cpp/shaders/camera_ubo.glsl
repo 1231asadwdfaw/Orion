@@ -248,7 +248,7 @@
     //       （回落常量统一在 wind_common.glsl 的 WIND_DEFAULT_DIR / windStrength /
     //       windGust，见该文件头注释）。
     // 消费方：wind_common.glsl（cloud_v5_core 经 HPCloudConfig.windDir 间接）、
-    //         tyndall_cloud_field / cloud_cirrus_v5 / volumetric_fog /
+    //         cloud_cirrus_v5 / volumetric_fog /
     //         volumetric_cloud_resolve / water_wave_field / rgen_water_caustics /
     //         material_resolve + rt_test.rahit（植物）。水 FFT compute 无 cam UBO，
     //         风向走 push constant（Water.cpp waterFftDispatch）。

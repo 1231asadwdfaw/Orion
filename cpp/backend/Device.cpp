@@ -335,7 +335,7 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_initDeviceHandlesNat
         std::cout<<"[RT] createDescriptor"<<std::endl;
         createRayTracingDescriptorPoolAndSet();
 
-        std::cout << "[TYNDALL CLOUD] create static 3D noise resources" << std::endl;
+        std::cout << "[CLOUD NOISE] create static 3D noise resources" << std::endl;
         createCloudNoiseResources();
         createCloudBaseNoiseResources();
         createCloudV3Resources();

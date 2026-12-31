@@ -67,7 +67,7 @@ float bevyRemap(float v, float s, float e)
     return (v - s) / d;
 }
 
-// Hash without Sine (Dave Hoskins, shadertoy 4djSRW)
+// 三维标量哈希（不用三角函数）
 float bevyHash13(vec3 p3in)
 {
     vec3 p3 = fract(p3in * 1031.1031);

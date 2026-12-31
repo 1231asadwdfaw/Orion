@@ -2357,7 +2357,7 @@ void createCloudV4Resources() {
   RTLog("[CLOUD V4] bevy clouds: atlas " + std::to_string(CLOUD_V4_ATLAS_SIZE) +
         "^2 + worley " + std::to_string(CLOUD_V4_WORLEY_SIZE) + "^3 + shape " +
         std::to_string(CLOUD_V4_SHAPE_SIZE) +
-        "^3 baked (MIT, evroon/bevy-volumetric-clouds)");
+        "^3 baked");
 
 #if 0
     {

@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>旧实现是「读 DH 的粗层数据 → 自己网格化」：读 {@code DhTerrainSnapshot}、
  * 一列一列铺顶面与侧墙、自建图集（{@code DhLodMesher} / {@code DhLodBlockAtlas}）。
  * 实机对照后判定这条路画质上打不过 DH 自己的网格化器（台阶、方形断块、空洞俱全），
- * 用户要求推倒重写、照 Radiance（Vista）的形态做：<b>DH 怎么处理远场，我们就怎么处理
+ * 推倒重写为直接复用 DH 网格：<b>DH 怎么处理远场，我们就怎么处理
  * —— 直接吃 DH 的网格</b>。</p>
  *
  * <h2>上传粒度：per-section 增量（10-01 重构，别退回"整包替换"）</h2>

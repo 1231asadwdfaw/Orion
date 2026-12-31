@@ -684,7 +684,7 @@ void main() {
 
     vec3 barycentrics = vec3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);
 
-    // === 远场去重（Vista 模型）与 DH 远场早退 ===
+    // === 远场去重与 DH 远场早退 ===
     // 角色来自 binding 19 的角色表；99.9% 近场命中的 instanceRole != LOD_ROLE_DH_FAR，
     // 跳过 3 次 rtObjectToWorld 矩阵乘与位置插值。
     const uint instanceRole = lodInstanceRole();

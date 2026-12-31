@@ -127,7 +127,7 @@ struct HPCloudConfig
     vec3  lightningColor;
 
     // 2026-11-21 统一风场：平流方向（世界 XZ 单位向量）。本文件刻意无 cam
-    //（cloud_v5_noise.comp / cloud_bevy_preview.comp 没有 cam UBO 也能编译），
+    //（cloud_v5_noise.comp 等噪声烘焙 TU 没有 cam UBO 也能编译），
     // 所以方向经 cfg 传入：hpDefaultConfig 填出厂 (0.862, 0.507)，有 cam 的宿主
     //（volumetric_clouds_v5.comp）用 windDirXZ() 覆盖。速度（4.9 格/s）不动。
     vec2  windDir;
