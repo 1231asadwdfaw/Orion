@@ -187,7 +187,7 @@ nrd.yaml 是 max_accumulated_frame_num 60。这是本次的主要杠杆：
 ★★★ 2026-09-29 一度判为根因：motionVectorBias 必须补偿相机抖动，不能是 0。
 
 ⚠️ 该判断**已被推翻**，不要据它重开开关。同段末尾（"2026-09-29 实测结论"起）
-   与 HANDOFF-2026-09-29-RT-DI-NRD.md §3 第 5 条都记着结论：raw mv 本身已经
+   与早期 NRD/REBLUR 排查结论一致：raw mv 本身已经
    是"非抖动"的（README:435 的要求就是 "must be non-jittered after scaling and
    bias"），再加 bias 等于把抖动量重新加回去；实测加与不加画面无变化。
    下面这一大段推导保留为历史记录。
@@ -217,7 +217,7 @@ nrd.yaml 是 max_accumulated_frame_num 60。这是本次的主要杠杆：
   ⇒ 历史上据此推得"累积停在 (1+√5)/2 ≈ 1.618 帧不动点"。
      ⚠️ **该模型已被证伪**：四 tap 全拒时 A 不是"小"而是**恰好 0**
      （ApplyBilinearCustomWeights 的 dot(w,1)<1e-4 硬分支返回 0），
-     对应的是 **0 帧**。见 HANDOFF-2026-09-29-RT-DI-NRD.md §11.3 / §11.9。
+     对应的是 **0 帧**。见早期 NRD/REBLUR 时域 MV 排查结论（原交接记录已随历史文档清理）。
 
 静止时为什么看不出来：主机位不动 ⇒ mv = 0，且 jitter 逐帧仍在变，但
   prevViewZ_tap 与 viewZ 在同一像素上自洽 ⇒ 门恒过 ⇒ 累积到 63 帧（白）。

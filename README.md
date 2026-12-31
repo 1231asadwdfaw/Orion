@@ -923,13 +923,12 @@ rawNoDenoise       = !useSR && !useRR && !nrdFullscreenActive
 - **大文件直接进 Git（无二进制 LFS）**：`.gitattributes` 没有 Git LFS 规则，本机 `git-lfs` 也未安装。GitHub API 报告仓库 `size` 约 365,691 KiB（约 **357 MiB**），这对开源拉取/CI checkout 都是沉重负担。主要大文件：
   - 18 个 DLL 共约 **125.8 MB**：`nvngx_dlss.dll`（56.2 MB）和 `nvngx_dlssd.dll`（46.1 MB）超过或逼近 GitHub 50 MB 单文件告警线。
   - PNG 约 **98.7 MB**：其中 `rt_end_atlas.png` 约 **82.1 MB**（**超过 GitHub 50 MB 硬告警线**）、`rt_star_map.png` 约 16.1 MB。
-  - UDS `.bin` 3 个共约 44 MB；`cpp/shaders/` 下甚至跟踪了一个约 **27.1 MB 的 `DistantHorizons-*.jar`**（`build.gradle` 把它当作 `dhCoreJar` fallback 用 `compileOnly files(...)` 引用）——把第三方依赖 JAR 放在 shader 源码目录里极不规范，应放 `libs/` 或用 Maven/ModMaven 依赖声明。
-  - 远端 `src/main/resources/shaders` 跟踪 175 个 SPV（约 29.7 MB），而本地 `cpp/shaders` 同时存在源码与同名编译产物 SPV，两套 `.spv` 并存容易失同步（事实也已发生：多处部署靠 `_deploy_stale_spv.py` 三目录对哈希维持）。
-- **垃圾、备份与孤儿文件跟踪进仓库**：
-  - `src/main/resources/shaders` 中有 **12 个 `.spv.bak_pre_...` 备份文件**，以及点文件 `.rahit.spv`、通用残留名 `rgen.spv` / `comp.spv` / `rahit.spv` / `rchit.spv`、`rt_test.rgen.normal.spv`、`sky_atmosphere.comp.brut.spv` 等（`.gitattributes` 或 `.gitignore` 想忽略它们却未阻止已跟踪文件）。JAR 打包虽然排除了 `.bak_*` 和点文件，但 `.normal.spv`、`.brut.spv`、`rgen.spv` 等非点非 `.bak` 文件**满足 `rtxRuntimeShaderFiles` 规则，会被打进 JAR 并在启动时释放到用户 `gameDir/shaders`**（即使运行时从不加载它们）。
-  - 6 个旧 Bruneton `precompute_*.comp.spv` 仍在资源目录且 C++ 0 引用；旧版云着色器 `volumetric_clouds.comp` / `v2` / `v3` / `v4` 等 SPV 残留。
-  - 仓库根目录跟踪了一个**文件名就是一个单引号 `'` 的空文件**（`.gitignore` 里专门写了 `/'` 规则但文件早已 tracked），根目录还有 `rtx-settings.default.json.bak_pre_freeze_...` 与 `src/main/resources/` 根目录下的重复 `rtx_backend.dll` 和两个 `.dll.bak_*`（这些 JAR 打包已排除）。
-  - `docs/` 跟踪了 **63 个文件**，大量是开发交接/顾问咨询文档与历史快照，而非面向用户的正式文档；`cpp/shaders/` 里还有 `.dis` / `.spvglslc` 等反汇编调试残留。
+  - UDS `.bin` 3 个共约 44 MB。（原 `cpp/shaders/` 下跟踪的 `DistantHorizons-*.jar` 及根 `libs/DistantHorizonsApi-*.jar` 已在后续清理中移除，外部 DH/Voxy 桥接已删除。）
+  - 远端 `src/main/resources/shaders` 跟踪 **170 个 SPV**（无 `.spv.bak`、无点文件、无临时残留名）；本地 `cpp/shaders` 若有本地编译产物副本，部署靠 `_deploy_stale_spv.py` 三目录对哈希维持一致。
+- **历史审计所列垃圾与孤儿产物清理现状（2026-12-31 起分批完成）**：
+  - 原审计提到的 `.spv.bak_pre_*`、`rgen.spv` / `comp.spv` 等临时残留名、`precompute_*.comp.spv`（Bruneton 旧大气烘焙）、根目录单引号文件 `'`、根目录 `rtx_backend.dll` 重复副本和 `.json.bak_*` 均已不在 Git 跟踪中；本地未跟踪的 `.bak_*` / 临时 SPV 亦已从资源目录移出，避免误打包进 JAR。
+  - 孤儿云/夜景/预览 shader（含 `volumetric_clouds_v2`、`viewer_taa`、`viewer_tonemap`、旧光栅 `water_caustic_map.vert/frag`、`dh_lod_raster` 等）及其无源码 SPV、4 个零引用 GLSL 头、DH 依赖 JAR 与许可证均已删除；`cpp/shaders/` 的 `.spvasm` / `.spvglslc` 反汇编调试残留也已删除。
+  - `docs/` 已精简为 **12 个现役架构/决策参考文档**（新增 `docs/README.md` 索引），原 49 篇历史交接、顾问咨询与已作废方案文档不再跟踪。
 
 ### 21.4 远端依赖完整性与未跟踪文件复查（含 `dd7d832` 补齐结果）
 
@@ -955,8 +954,8 @@ rawNoDenoise       = !useSR && !useRR && !nrdFullscreenActive
 - **本机绝对路径硬编码**：除 `gradle.properties` 的 `D:/RTX` 外，`_deploy_stale_spv.py` 硬编码 `C:\VulkanSDK\1.4.309.0\Bin\...`；`THIRD_PARTY_NOTICES.md` 引用的 `tools/aces2/` 与 `tools/snow_atlas/` 不在 Git 仓库中。
 - **缺少开源协作治理文件**：没有 `CONTRIBUTING.md`、`SECURITY.md`、`CODE_OF_CONDUCT.md`、`CODEOWNERS`、issue/PR 模板、`.editorconfig`、`.clang-format`（原生与 GLSL 代码风格不一）。`.gitattributes` 只有 `gradlew`/`*.bat` 的行尾规则，缺少通用的 `* text=auto eol=lf` 或源码文本规范，导致 Windows 下 `git add`/`git diff` 大量刷 `LF will be replaced by CRLF` 警告。
 - **正面项（值得保留）**：
-  - 许可证合规文件相对齐全：仓库有 `THIRD_PARTY_NOTICES.md`、`licenses/`（包含 NVIDIA RTX SDK 许可、LGPL/GPL 文本等）以及主动披露未决资产来源缺口的 **`SOURCE_GAPS.md`**（如实列出了 UDS 3 个 `.bin`、`rt_end_atlas.png`、星图、icon/cull 等资产的来源/授权缺口待补）。`build.gradle` 的 `jar` 任务会把 `LICENSE`（重命名为 `LICENSE_<项目名>`）、`THIRD_PARTY_NOTICES.md`、`SOURCE_GAPS.md` 和 `licenses/` 打进 JAR。
-  - 4 个 Mixin 配置文件引用的所有 Mixin 类**零缺失**；DH 与 Indigo Mixin 都配有存在性门控插件，不会在未安装对应模组时硬加载崩溃。
+  - 许可证合规文件相对齐全：仓库有 `THIRD_PARTY_NOTICES.md`、`licenses/`（包含 NVIDIA RTX SDK、ImGui、Remix 等第三方许可文本）以及主动披露未决资产来源缺口的 **`SOURCE_GAPS.md`**（如实列出了 UDS 3 个 `.bin`、`rt_end_atlas.png`、星图、icon/cull 等资产的来源/授权缺口待补）。`build.gradle` 的 `jar` 任务会把 `LICENSE`（重命名为 `LICENSE_<项目名>`）、`THIRD_PARTY_NOTICES.md`、`SOURCE_GAPS.md` 和 `licenses/` 打进 JAR。
+  - 4 个 Mixin 配置文件（`orion.mixins.json`、`orion.client.mixins.json`、`orion.neoforge.mixins.json`、`orion.indigo.mixins.json`）引用的所有 Mixin 类均存在；Indigo Mixin 配有存在性门控插件（`IndigoMixinPlugin`），不会在未安装对应模组时硬加载崩溃（原 DH Mixin 配置已随外部 DH 集成一并移除）。
   - 核心源码在正确的宏参数下（以 `_deploy_stale_spv.py` 部署指纹为准）可以通过 glslang 编译；预编译 SPV 使玩家侧 `gradlew build` 和 JAR 运行无需本机配置 C++ 工具链。
 
 <a id="zh-layout"></a>
@@ -981,7 +980,7 @@ Orion/
 │  └─ check_shaders.py                # CI 用 shader 编译检查脚本（已知缺陷见 §21.2）
 ├─ .github/workflows/
 │  └─ shader-check.yml                # 唯一 CI workflow（无测试/构建 CI）
-├─ docs/                              # 开发记录、交接与顾问文档（63 个跟踪文件）
+├─ docs/                              # 现役架构参考与保留的设计决策记录（含 README.md 索引）
 ├─ src/
 │  ├─ main/
 │  │  ├─ java/com/example/            # ExampleMod、ExampleMixin、RTXSettingsConfig、SkyPreset(未跟踪)
@@ -1924,14 +1923,12 @@ We ran `ci/check_shaders.py` locally using Vulkan SDK **1.4.309.0** `glslangVali
   - GitHub API reports repository `size` ≈ 365,691 KiB (**~357 MiB**). `.gitattributes` has no LFS filters (and no general `* text=auto` rule — only `gradlew` and `*.bat` EOL settings, causing widespread `LF will be replaced by CRLF` warnings on Windows).
   - 18 DLLs total **~125.8 MB**: `nvngx_dlss.dll` (**56.2 MB**) exceeds GitHub's 50 MB recommended file limit and `nvngx_dlssd.dll` (46.1 MB) is close to it.
   - PNG images ~**98.7 MB**: `rt_end_atlas.png` is **~82.1 MB** (well above the 50 MB warning threshold) and `rt_star_map.png` is ~16.1 MB. Three UDS `.bin` files total ~44 MB.
-  - A ~**27.1 MB third-party `DistantHorizons-*.jar`** is tracked **inside `cpp/shaders/`** (used as a `dhCoreJar` fallback via `compileOnly files(...)` in `build.gradle`) — third-party dependencies should live in `libs/` or be declared via Maven coordinates, not inside shader source directories.
+  - The ~**27.1 MB third-party `DistantHorizons-*.jar`** formerly tracked inside `cpp/shaders/` (plus `libs/DistantHorizonsApi-*.jar`) has **been removed** along with external DH/Voxy integration.
   - `cpp/shaders` also holds 194 local `.spv` binaries next to GLSL sources, with two parallel copies (`cpp/shaders` and `src/main/resources/shaders`) kept in sync only by deployment-script hashing.
-- **Tracked backups, dotfiles and orphan SPVs**:
-  - `src/main/resources/shaders` tracks **12 `.spv.bak_pre_...` backup files**, a dotfile `.rahit.spv`, generic names `comp.spv` / `rahit.spv` / `rchit.spv` / `rgen.spv`, and odd variants like `rt_test.rgen.normal.spv` and `sky_atmosphere.comp.brut.spv`.
-  - Important packaging nuance: `processResources`/`jar` and `rtxRuntimeShaderFiles` exclude `.bak_*` files and names starting with `.`, so those **don't enter the JAR**. However, non-dot, non-`.bak` orphans such as `rt_test.rgen.normal.spv` or `rgen.spv` **do pass `rtxRuntimeShaderFiles` and get bundled into the JAR and extracted into players' `gameDir/shaders`** at startup, despite never being loaded.
-  - 6 unused Bruneton `precompute_*.comp.spv` files and legacy cloud SPVs (`volumetric_clouds` v1–v4 family) remain tracked.
-  - Repo root tracks a **file literally named `'` (a single quote character, empty content)** — `.gitignore` even has a `/'` rule, but the file was committed before/force-added. There are also tracked `.json.bak_pre_freeze_*` files and a duplicate root `src/main/resources/rtx_backend.dll` plus `.dll.bak_*` files (excluded from JAR, present in Git).
-  - `docs/` tracks **63 files**, largely internal agent handoff/consultant notes rather than user-facing documentation.
+- **Historical backup / orphan cleanup status (completed in batches since 2026-12-31)**:
+  - The previously reported `.spv.bak_pre_*` files, `rgen.spv` / `comp.spv` temporary leftovers, Bruneton `precompute_*.comp.spv` files, the root file named `'`, duplicate root `src/main/resources/rtx_backend.dll` and `.json.bak_*` files are **no longer tracked**; untracked local `.bak_*` / temporary SPVs were also moved out of the resource folder so local JAR builds stay clean.
+  - Orphan cloud/night/viewer shaders (`volumetric_clouds_v2`, `viewer_taa`, `viewer_tonemap`, legacy raster `water_caustic_map.vert/frag`, `dh_lod_raster`, etc.), 4 unused GLSL headers, DH dependency JARs/licenses and the `.spvasm` / `.spvglslc` disassembly debug dumps have been deleted.
+  - `docs/` is now curated down to **12 active architecture and design-decision files** (indexed by `docs/README.md`); the 49 dated handoff, consultant and obsolete plan documents are no longer tracked.
 
 ### 21.5 Remote Dependency Completeness & Untracked File Review (Updated with `dd7d832`)
 
@@ -1960,8 +1957,8 @@ We ran `ci/check_shaders.py` locally using Vulkan SDK **1.4.309.0** `glslangVali
   - `THIRD_PARTY_NOTICES.md` mentions `tools/aces2/` and `tools/snow_atlas/` directories which are **not in the Git repository** (`/tools/` is gitignored; only `tools/perf_step0.py` is tracked).
 - **Missing collaboration/governance files**: no `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CODEOWNERS`, issue/PR templates, `.editorconfig` or `.clang-format`.
 - **Positive engineering practices worth keeping**:
-  - License and attribution hygiene is comparatively strong: `THIRD_PARTY_NOTICES.md`, `licenses/` (NVIDIA RTX SDK licenses, LGPL/GPL texts) and an unusually honest **`SOURCE_GAPS.md`** that proactively documents unresolved asset provenance/licensing gaps (UDS 3 `.bin` volumes, `rt_end_atlas.png`, star maps, icons/culling textures). `build.gradle`'s `jar` task packs `LICENSE` (renamed `LICENSE_<project>`), `THIRD_PARTY_NOTICES.md`, `SOURCE_GAPS.md` and `licenses/` into the mod JAR.
-  - All classes referenced by the 4 Mixin configs exist (0 missing), and DH / Indigo Mixin configs are guarded by their respective compatibility plugin classes.
+  - License and attribution hygiene is comparatively strong: `THIRD_PARTY_NOTICES.md`, `licenses/` (NVIDIA RTX SDK, ImGui, Remix and other third-party license texts) and an unusually honest **`SOURCE_GAPS.md`** that proactively documents unresolved asset provenance/licensing gaps (UDS 3 `.bin` volumes, `rt_end_atlas.png`, star maps, icons/culling textures). `build.gradle`'s `jar` task packs `LICENSE` (renamed `LICENSE_<project>`), `THIRD_PARTY_NOTICES.md`, `SOURCE_GAPS.md` and `licenses/` into the mod JAR.
+  - All classes referenced by the 4 Mixin configs (`orion.mixins.json`, `orion.client.mixins.json`, `orion.neoforge.mixins.json`, `orion.indigo.mixins.json`) exist, and the Indigo mixin config is guarded by `IndigoMixinPlugin` (the DH mixin config was removed with external DH integration).
   - Precompiled `rtx_backend.dll` and precompiled SPVs mean end users can run `gradlew build` and the mod without a local C++ compiler or Vulkan SDK, and core shader sources compile cleanly under the complete macro sets defined in `_deploy_stale_spv.py`.
 
 <a id="en-layout"></a>
@@ -1986,7 +1983,7 @@ Orion/
 │  └─ check_shaders.py                # CI shader compile script (known defects in §21.3)
 ├─ .github/workflows/
 │  └─ shader-check.yml                # Only CI workflow (shader-only)
-├─ docs/                              # Dev logs, handoff/consultant notes (63 tracked files)
+├─ docs/                              # Curated active architecture references and design decisions (indexed)
 ├─ src/
 │  ├─ main/
 │  │  ├─ java/com/example/            # ExampleMod, ExampleMixin, RTXSettingsConfig, SkyPreset(untracked)

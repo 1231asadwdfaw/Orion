@@ -14,7 +14,7 @@
 ## 1. 开关一览
 
 全部是 **Java 系统属性**（`-D`），不是 `ORION_*` 环境变量 —— 这两个子系统住在 Java 侧，
-`-D` 能到，`std::getenv` 不到（见 [env-switches](env-switches.md) 的说明）。
+`-D` 能到，`std::getenv` 不到（环境变量读取细节以源码 `cpp/backend/Settings.cpp` 与 `README.md` 为准）。
 
 | 属性 | 默认 | 作用 |
 |---|---|---|

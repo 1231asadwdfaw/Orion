@@ -35,7 +35,7 @@
 
 ### 工程
 
-- 47 个 `ORION_*` 环境变量集中登记在 [`docs/env-switches.md`](docs/env-switches.md)
+- 47 个 `ORION_*` 环境变量集中登记（原 `docs/env-switches.md` 已随后续清理移除，现役开关以 `README.md` 与源码为准）
 - 设计取舍与实测记录迁到 [`docs/decisions/`](docs/decisions)
 - CI：每次 push/PR 用官方 Vulkan SDK 的 glslang 编译全部 58 个 shader，并断言 SER 扩展可用
 - 全新 clone 可直接 `gradlew build`（shader 源目录会回退到 `src/main/resources/shaders`）
