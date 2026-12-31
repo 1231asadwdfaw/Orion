@@ -84,6 +84,7 @@ public abstract class VulkanCommandEncoderMixin {
             CallbackInfoReturnable<RenderPassBackend> cir
     ) {
         if (!NativeVulkan.rtActive ||
+                NativeVulkan.menuBlurRunning ||
                 !NativeVulkan.guiRtPending ||
                 NativeVulkan.rtInjectedToMainTarget ||
                 currentCommandBuffer == null) {

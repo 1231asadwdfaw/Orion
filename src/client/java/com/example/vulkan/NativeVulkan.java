@@ -169,7 +169,7 @@ public final class NativeVulkan {
      * 的乘数）。0 = 凝固，1 = 现网观感。
      */
     public static native boolean setAuroraFlowSpeed(float value);
-    public static native void setCloudStorm(int kind, int seed, float age, float x, float y, float z, float fx, float fz);
+    public static native float setCloudStorm(int kind, int seed, float age, float x, float y, float z, float fx, float fz);
 
     public static native void setNetherFog(int density, int palette);
     /**
@@ -1509,6 +1509,9 @@ public final class NativeVulkan {
 
     public static boolean rtInjectedToMainTarget = false;
 
+    /** 菜单模糊 PostChain 执行期间禁止把 RT 注入 mainRenderTarget（防止随后被 box_blur 整屏覆盖）。 */
+    public static volatile boolean menuBlurRunning = false;
+
 
     public static void resetGuiRtState() {
 
@@ -1525,6 +1528,8 @@ public final class NativeVulkan {
         guiRtPending = false;
 
         rtInjectedToMainTarget = false;
+
+        menuBlurRunning = false;
     }
 
     public static native void updateBindlessDescriptorsNative();
@@ -1986,6 +1991,19 @@ public final class NativeVulkan {
                 System.out.println(
                         "[RTX CONFIG] Restored denoiserMode="
                                 + savedDenoiserMode
+                );
+            }
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+
+        // 2026-12-29：ReSTIR PT Enhanced 近中场 GI 档位（0 = 关 / 1 = 标准 / 2 = 极致）。
+        final int savedRestirPtGiMode =
+                RTXSettingsConfig.getRestirPtGiMode();
+        try {
+            if (setRestirPtGiMode(savedRestirPtGiMode)) {
+                System.out.println(
+                        "[RTX CONFIG] Restored restirPtGiMode="
+                                + savedRestirPtGiMode
                 );
             }
         } catch (UnsatisfiedLinkError ignored) {
@@ -2799,6 +2817,8 @@ public final class NativeVulkan {
     // 2026-12-05：降噪器选择（0 = DLSS RR / 1 = NRD 实验 / 2 = 关闭未降噪）。
     public static native boolean setDenoiserMode(int mode);
     public static native int getDenoiserMode();
+    public static native boolean setRestirPtGiMode(int mode);
+    public static native int getRestirPtGiMode();
 
 
     public static native boolean beginStreamlineFrame();

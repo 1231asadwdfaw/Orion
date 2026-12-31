@@ -147,6 +147,56 @@ public class GameRendererMixin {
     }
 
     /**
+     * 2026-12-31：修复开启原版菜单模糊（menuBackgroundBlurriness &gt;= 1，原版默认 5）时按 ESC 退回原版画面。
+     *
+     * <p>原版 GuiRenderer.draw 在 blur 前段与 blur 后段之间执行 processBlurEffect()，其 blur.json
+     * 多趟 box_blur 的 outtarget 直接是 mainRenderTarget。若 RT 恰好在模糊链的某一趟写回 main 的
+     * createRenderPass 起点注入，紧接着的 box_blur 全屏三角形会用模糊纹理把刚注入的 RT 整屏盖掉；
+     * 而 rtInjectedToMainTarget 已被置 true，后续 GuiRenderer 与 afterBlit 都不会再补画 RT。</p>
+     *
+     * <p>这里在模糊链期间挂起 RT 注入（{@link NativeVulkan#menuBlurRunning}），模糊结束返回后立即
+     * 重新上膛；GuiRenderer.draw 在 processBlurEffect() 之后紧接 executeDrawRange("GUI after blur")，
+     * 该 pass 会把光追写进 mainRenderTarget，之后只有菜单控件叠加，不会再有全屏模糊 pass 覆盖它。</p>
+     */
+    @Inject(method = "processBlurEffect", at = @At("HEAD"))
+    private void rtx$suspendRtDuringMenuBlur(CallbackInfo ci) {
+        NativeVulkan.menuBlurRunning = true;
+    }
+
+    @Inject(method = "processBlurEffect", at = @At("RETURN"))
+    private void rtx$rearmRtAfterMenuBlur(CallbackInfo ci) {
+        NativeVulkan.menuBlurRunning = false;
+        if (!NativeVulkan.rtActive || NativeVulkan.rtInjectedToMainTarget) {
+            return;
+        }
+        final Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft == null || minecraft.gameRenderer == null) {
+            return;
+        }
+        final RenderTarget mainTarget = minecraft.gameRenderer.mainRenderTarget();
+        if (mainTarget == null) {
+            return;
+        }
+        final GpuTexture colorTexture = mainTarget.getColorTexture();
+        if (!(colorTexture instanceof VulkanGpuTexture vulkanTexture)) {
+            return;
+        }
+        if ((colorTexture.usage() & GpuTexture.USAGE_COPY_DST) == 0) {
+            return;
+        }
+        final long image = vulkanTexture.vkImage();
+        final int width = colorTexture.getWidth(0);
+        final int height = colorTexture.getHeight(0);
+        if (image == 0L || width <= 0 || height <= 0) {
+            return;
+        }
+        NativeVulkan.pendingGuiTargetImage = image;
+        NativeVulkan.pendingGuiTargetWidth = width;
+        NativeVulkan.pendingGuiTargetHeight = height;
+        NativeVulkan.guiRtPending = true;
+    }
+
+    /**
      * 无手帧兜底：{@code renderLevel} 正常返回时若实体帧还开着，在这里收。
      *
      * <p>幂等（{@code EntityRtCapture.finishEntityFrame} 内部按 entityFrameOpen 早退），
