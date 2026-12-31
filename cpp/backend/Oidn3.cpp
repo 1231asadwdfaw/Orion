@@ -36,6 +36,7 @@ std::unique_ptr<vkoidn::Denoiser> g_oidn3Denoiser;
 bool g_oidn3ContextFailed = false;
 VkDevice g_oidn3ContextDevice = VK_NULL_HANDLE;
 bool g_oidn3HasU8S8CoopMat = false;
+bool g_oidn3HasS8S8CoopMat = false;
 bool g_oidn3UsingTemporal = false;
 
 uint32_t g_oidn3DenoiserInW = 0u;
@@ -374,17 +375,19 @@ bool ensureOidn3AdapterImages(uint32_t width, uint32_t height, bool needTemporal
   return true;
 }
 
-bool probeOidn3U8S8CoopMatSupport() {
+void probeOidn3Int8CoopMatSupport(bool &outU8S8, bool &outS8S8) {
+  outU8S8 = false;
+  outS8S8 = false;
   if (g_instance == VK_NULL_HANDLE || g_physicalDevice == VK_NULL_HANDLE ||
       !g_oidn3CoopMatEnabled.load(std::memory_order_relaxed)) {
-    return false;
+    return;
   }
   auto getProps =
       reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
           vkGetInstanceProcAddr(
               g_instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
   if (!getProps) {
-    return false;
+    return;
   }
 
   VkPhysicalDeviceProperties devProps{};
@@ -392,30 +395,32 @@ bool probeOidn3U8S8CoopMatSupport() {
   const uint32_t maxInv = std::min(devProps.limits.maxComputeWorkGroupInvocations,
                                    devProps.limits.maxComputeWorkGroupSize[0]);
   if (devProps.limits.maxComputeSharedMemorySize < 48u * 1024u || maxInv < 512u) {
-    return false;
+    return;
   }
 
   uint32_t count = 0u;
   if (getProps(g_physicalDevice, &count, nullptr) != VK_SUCCESS || count == 0u) {
-    return false;
+    return;
   }
   std::vector<VkCooperativeMatrixPropertiesKHR> props(
       count, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
   if (getProps(g_physicalDevice, &count, props.data()) != VK_SUCCESS) {
-    return false;
+    return;
   }
 
   for (const auto &p : props) {
     if (p.MSize == 16u && p.NSize == 16u && p.KSize == 32u &&
-        p.AType == VK_COMPONENT_TYPE_UINT8_KHR &&
         p.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
         p.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
         p.ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
         p.scope == VK_SCOPE_SUBGROUP_KHR && !p.saturatingAccumulation) {
-      return true;
+      if (p.AType == VK_COMPONENT_TYPE_UINT8_KHR) {
+        outU8S8 = true;
+      } else if (p.AType == VK_COMPONENT_TYPE_SINT8_KHR) {
+        outS8S8 = true;
+      }
     }
   }
-  return false;
 }
 
 bool ensureOidn3Context() {
@@ -480,25 +485,31 @@ bool ensureOidn3Context() {
     return false;
   }
 
-  g_oidn3HasU8S8CoopMat =
-      g_oidn3Context->isCooperativeMatrixEnabled() && probeOidn3U8S8CoopMatSupport();
+  bool u8s8 = false, s8s8 = false;
+  if (g_oidn3Context->isCooperativeMatrixEnabled()) {
+    probeOidn3Int8CoopMatSupport(u8s8, s8s8);
+  }
+  g_oidn3HasU8S8CoopMat = u8s8;
+  g_oidn3HasS8S8CoopMat = s8s8;
+  const bool hasInt8TensorCore = u8s8 || s8s8;
 
   RTLogFlushed(std::string("[OIDN3] Context created: device=") +
                (g_oidn3Context->getDeviceName() ? g_oidn3Context->getDeviceName()
                                                 : "unknown") +
                " coopMatF16=" +
                (g_oidn3Context->isCooperativeMatrixEnabled() ? "1" : "0") +
-               " coopMatU8S8=" + (g_oidn3HasU8S8CoopMat ? "1" : "0") +
+               " coopMatU8S8=" + (u8s8 ? "1" : "0") +
+               " coopMatS8S8=" + (s8s8 ? "1" : "0") +
                " imageViews=1 (vk_oidn " +
                std::to_string(VK_OIDN_VERSION_MAJOR) + "." +
                std::to_string(VK_OIDN_VERSION_MINOR) + "." +
-               std::to_string(VK_OIDN_VERSION_PATCH) + ")");
+               std::to_string(VK_OIDN_VERSION_PATCH) + "-s8s8)");
 
-  if (!g_oidn3HasU8S8CoopMat) {
+  if (!hasInt8TensorCore) {
     RTLogFlushed(
-        "[OIDN3] 驱动未暴露 16x16x32 UINT8xSINT8->SINT32 cooperative matrix"
-        "（跳过 OIDN 3.0 标量兜底以防 200ms/帧触发 Windows GPU TDR 闪退），"
-        "自动切至 OIDN Filter::eRT (Quality::eFast, F16xF16 Tensor Core 加速)");
+        "[OIDN3] 驱动未暴露 16x16x32 INT8 cooperative matrix"
+        "（跳过 OIDN 3.0 标量兜底以防触发 Windows GPU TDR 闪退），"
+        "自动切至 OIDN Filter::eRT (Quality::eFast)");
   }
   return true;
 }
@@ -511,7 +522,7 @@ bool ensureOidn3Denoiser(VkCommandBuffer cmd, uint32_t inputWidth,
     return false;
   }
 
-  const bool wantTemporal = g_oidn3HasU8S8CoopMat;
+  const bool wantTemporal = g_oidn3HasU8S8CoopMat || g_oidn3HasS8S8CoopMat;
   const uint32_t targetOutW = wantTemporal ? outputWidth : inputWidth;
   const uint32_t targetOutH = wantTemporal ? outputHeight : inputHeight;
 
@@ -573,13 +584,13 @@ bool ensureOidn3Denoiser(VkCommandBuffer cmd, uint32_t inputWidth,
   std::snprintf(
       logBuf, sizeof(logBuf),
       "[OIDN3] Denoiser created (%s): weights=%s in=%ux%u out=%ux%u "
-      "mem=%.1fMB coopMatF16=%d coopMatU8S8=%d",
+      "mem=%.1fMB coopMatF16=%d coopMatU8S8=%d coopMatS8S8=%d",
       wantTemporal ? "eViewportTemporal" : "eRT-Fast",
       g_oidn3Denoiser->getWeightsName() ? g_oidn3Denoiser->getWeightsName()
                                         : "unknown",
       inputWidth, inputHeight, targetOutW, targetOutH, memMb,
       g_oidn3Context->isCooperativeMatrixEnabled() ? 1 : 0,
-      g_oidn3HasU8S8CoopMat ? 1 : 0);
+      g_oidn3HasU8S8CoopMat ? 1 : 0, g_oidn3HasS8S8CoopMat ? 1 : 0);
   RTLogFlushed(logBuf);
   return true;
 }
@@ -689,6 +700,7 @@ void destroyOidn3Resources() {
   g_oidn3ContextFailed = false;
   g_oidn3ContextDevice = VK_NULL_HANDLE;
   g_oidn3HasU8S8CoopMat = false;
+  g_oidn3HasS8S8CoopMat = false;
   g_oidn3UsingTemporal = false;
   g_oidn3PrepPipelineFailed = false;
   g_oidn3DenoiserInW = 0u;

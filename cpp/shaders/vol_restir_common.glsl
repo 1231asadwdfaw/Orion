@@ -173,4 +173,22 @@ mat4 volRestirPrevViewProj()
     return cam.prevViewProj;
 }
 
+// Inverse of volRestirFroxelCenter. Return normalized coordinates before
+// subtracting the half texel for manual interpolation. View depth is measured
+// along the previous camera axis, independent of projection jitter.
+bool volPreviousUVW(vec3 center, float maxDistance, float exponent, out vec3 uvw)
+{
+    uvw = vec3(0.0);
+    if(cam.historyValid == 0u) return false;
+    vec4 clip = volRestirPrevViewProj() * vec4(center, 1.0);
+    if(clip.w <= 1.0e-6) return false;
+    float z = dot(center - cam.prevViewInverse[3].xyz,
+                  -normalize(cam.prevViewInverse[2].xyz));
+    float d = (z - max(cam.cameraParams.x, 1.0e-3)) / max(maxDistance, 1.0);
+    if(!(d >= 0.0 && d < 1.0)) return false;
+    uvw.xy = (clip.xy / clip.w) * vec2(0.5, -0.5) + 0.5;
+    uvw.z = pow(d, 1.0 / max(exponent, 1.0));
+    return all(greaterThanEqual(uvw, vec3(0.0))) && all(lessThan(uvw, vec3(1.0)));
+}
+
 #endif

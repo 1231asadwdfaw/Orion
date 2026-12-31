@@ -26,6 +26,18 @@
 
 #include "diffuse_gi_fresnel.glsl"
 
+// 2026-12-29 HPG 2026 CGNS + Phase-Locked Blue-Noise Active Lattice:
+//   - Eliminates 50%-75% dead thinned-pixel taps in the old fixed cross/(+-r,+-r) loop
+//     by targeting exact active (!vptGiThinnedOut) lattice offsets for both 1/2 (4-16m)
+//     and 1/4 (>16m) thinning bands, with IGN blue-noise chirality rotation.
+//   - Replaces flat nDot^2 weight with smooth CGNS geometric + co-planar + PBR
+//     (roughness/metallic) compatibility score (eliminates urban facade/trim GI bleed).
+//   - Strictly zero local arrays (fnArr=0, prArr=0), zero RT cold compile.
+// Rollback: -DK2I_STGI_CGNS_BLUE_NOISE=0.
+#ifndef K2I_STGI_CGNS_BLUE_NOISE
+#define K2I_STGI_CGNS_BLUE_NOISE 1
+#endif
+
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(binding = 2, set = 0) uniform CameraProperties
@@ -60,6 +72,96 @@ layout(push_constant) uniform StgiPush
 } pc;
 
 const uint RT_STATE_GLASS_HANDOFF_BIT = 1u << 13u;
+
+#if K2I_STGI_CGNS_BLUE_NOISE
+float stgiBlueNoiseIGN(ivec2 px, uint frameIdx)
+{
+    const float f = float(frameIdx & 63u);
+    const vec2 p = vec2(px) + vec2(5.588238 * f, 4.218439 * f);
+    return fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
+}
+
+// Phase-locked active-lattice offsets for p(x,y) = 3x + 5y + frameCount:
+//   - 4-16m (p & 1 == 1): oy - ox odd -> 100% of 8 taps hit active (!thinned) pixels.
+//   - >16m  (p & 3 == rem in {1,2,3}): (oy - ox + rem) & 3 == 0 -> 100% active taps!
+//   - flipChiral driven by spatiotemporal IGN blue noise breaks grid correlation.
+ivec2 stgiActiveTapOffset(int tap, uint rem, bool farBand, bool flipChiral)
+{
+    if(!farBand)
+    {
+        if(tap == 0)      return ivec2( 1,  0);
+        else if(tap == 1) return ivec2(-1,  0);
+        else if(tap == 2) return ivec2( 0,  1);
+        else if(tap == 3) return ivec2( 0, -1);
+        else if(!flipChiral)
+        {
+            if(tap == 4)      return ivec2( 2,  1);
+            else if(tap == 5) return ivec2(-2, -1);
+            else if(tap == 6) return ivec2(-1,  2);
+            else              return ivec2( 1, -2);
+        }
+        else
+        {
+            if(tap == 4)      return ivec2( 2, -1);
+            else if(tap == 5) return ivec2(-2,  1);
+            else if(tap == 6) return ivec2( 1,  2);
+            else              return ivec2(-1, -2);
+        }
+    }
+
+    if(rem == 1u)
+    {
+        if(tap == 0)      return ivec2( 1,  0);
+        else if(tap == 1) return ivec2( 0, -1);
+        else if(tap == 2) return ivec2( 2,  1);
+        else if(tap == 3) return ivec2(-1, -2);
+        else if(tap == 4) return ivec2(-2,  1);
+        else if(tap == 5) return ivec2(-1,  2);
+        else if(!flipChiral)
+        {
+            return (tap == 6) ? ivec2(-3,  0) : ivec2( 0,  3);
+        }
+        else
+        {
+            return (tap == 6) ? ivec2( 3,  2) : ivec2(-2, -3);
+        }
+    }
+    else if(rem == 2u)
+    {
+        if(tap == 0)      return ivec2( 1, -1);
+        else if(tap == 1) return ivec2(-1,  1);
+        else if(tap == 2) return ivec2( 2,  0);
+        else if(tap == 3) return ivec2(-2,  0);
+        else if(tap == 4) return ivec2( 0,  2);
+        else if(tap == 5) return ivec2( 0, -2);
+        else if(!flipChiral)
+        {
+            return (tap == 6) ? ivec2( 3,  1) : ivec2(-3, -1);
+        }
+        else
+        {
+            return (tap == 6) ? ivec2( 1,  3) : ivec2(-1, -3);
+        }
+    }
+    else // rem == 3u
+    {
+        if(tap == 0)      return ivec2(-1,  0);
+        else if(tap == 1) return ivec2( 0,  1);
+        else if(tap == 2) return ivec2(-2, -1);
+        else if(tap == 3) return ivec2( 1,  2);
+        else if(tap == 4) return ivec2( 2, -1);
+        else if(tap == 5) return ivec2( 1, -2);
+        else if(!flipChiral)
+        {
+            return (tap == 6) ? ivec2( 3,  0) : ivec2( 0, -3);
+        }
+        else
+        {
+            return (tap == 6) ? ivec2(-3, -2) : ivec2( 2,  3);
+        }
+    }
+}
+#endif
 
 bool vptGiThinnedOut(ivec2 pixelCoord, float primaryHitDistance, uint frameCount)
 {
@@ -321,6 +423,60 @@ void main()
         vec3 spSumE = vec3(0.0);
         float spSumW = 0.0;
         const float spDepthEps = max(0.06 * curViewDepth, 0.10);
+#if K2I_STGI_CGNS_BLUE_NOISE
+        const bool farBand = (primaryHitDistance > 16.0);
+        const uint phaseP = uint(pixelCoord.x) * 3u + uint(pixelCoord.y) * 5u + cam.frameCount;
+        const uint rem = farBand ? (phaseP & 3u) : (phaseP & 1u);
+        const bool flipChiral = (stgiBlueNoiseIGN(pixelCoord, cam.frameCount) >= 0.5);
+        const vec2 curRf = unpackHalf2x16(mr.a.w);
+        const float curMetal = (int(round(clamp(curRf.y, 0.0, 1.0) * 255.0)) >= 230) ? 1.0 : 0.0;
+
+        for(int tap = 0; tap < 8; ++tap)
+        {
+            const ivec2 ofs = stgiActiveTapOffset(tap, rem, farBand, flipChiral);
+            const ivec2 nbPx = pixelCoord + ofs;
+            if(nbPx.x < 0 || nbPx.x >= width || nbPx.y < 0 || nbPx.y >= height) continue;
+
+            const uint nbIdx = uint(nbPx.y) * pc.prevMetaBda.z + uint(nbPx.x);
+            const MatReuseRecord nbMr = matReuseRecords[nbIdx];
+            const float nbDist = uintBitsToFloat(nbMr.a.x);
+            if((nbMr.b.w >> 24u) != expectedTag || nbDist <= 0.0) continue;
+            if(((nbMr.a.y >> 3u) & 0x3u) != 0u || (nbMr.a.y & RT_STATE_GLASS_HANDOFF_BIT) != 0u) continue;
+            if(vptGiThinnedOut(nbPx, nbDist, cam.frameCount)) continue;
+
+            const vec4 nbTrace = imageLoad(k2GiTraceImage, nbPx);
+            if(nbTrace.a <= -50.0) continue;
+
+            const vec3 nbRayDir = reconstructRayDirWorld(nbPx, invSize);
+            const vec3 nbHitPos = cam.viewInverse[3].xyz + nbRayDir * nbDist;
+            const float nbViewDepth = max(-(cam.viewMatrix * vec4(nbHitPos, 1.0)).z, 0.01);
+            const float depthDiff = abs(nbViewDepth - curViewDepth);
+            if(depthDiff > spDepthEps) continue;
+            const float planeDist = abs(dot(nbHitPos - hitPos, hitNormal));
+            if(planeDist > 0.08) continue;
+
+            vec3 nbNormal;
+            const vec3 nbBrdf = computeDiffuseBrdfWeight(nbMr, nbRayDir, nbNormal);
+            const float nDot = dot(nbNormal, hitNormal);
+            if(nDot < 0.92) continue;
+
+            // CGNS smooth compatibility weighting: depth + co-planar + normal + PBR material.
+            const vec2 nbRf = unpackHalf2x16(nbMr.a.w);
+            const float nbMetal = (int(round(clamp(nbRf.y, 0.0, 1.0) * 255.0)) >= 230) ? 1.0 : 0.0;
+            const float dRatio = depthDiff / max(spDepthEps, 1.0e-4);
+            const float pRatio = planeDist * (1.0 / 0.08);
+            const float distSqPx = float(ofs.x * ofs.x + ofs.y * ofs.y);
+            const float spatialKernel = exp(-0.12 * distSqPx);
+            const float geomCompat = exp(-2.5 * dRatio * dRatio - 4.0 * pRatio * pRatio);
+            const float matCompat = exp(-2.5 * abs(nbRf.x - curRf.x) - 2.5 * abs(nbMetal - curMetal));
+            const float n2 = nDot * nDot;
+            const float w = spatialKernel * geomCompat * matCompat * n2 * n2;
+
+            const vec3 nbE = clamp(nbTrace.rgb / max(nbBrdf, vec3(0.04)), vec3(0.0), vec3(64.0));
+            spSumE += nbE * w;
+            spSumW += w;
+        }
+#else
         const int radius = (primaryHitDistance > 16.0) ? 3 : 2;
 
         // 8-tap rotated Poisson/cross taps (zero local arrays).
@@ -366,6 +522,7 @@ void main()
             spSumE += nbE * w;
             spSumW += w;
         }
+#endif
 
         const bool hasSpatial = (spSumW > 1.0e-4);
         const vec3 spatialE = hasSpatial ? (spSumE / spSumW) : vec3(0.0);

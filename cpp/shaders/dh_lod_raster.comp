@@ -1,0 +1,187 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_8bit_storage : require
+
+// =============================================================================
+// DH LOD 投影（G-buffer 光栅，阶段二第一片，2026-11-18）
+//
+// 目的：把 DH 远场 LOD 的 quad 记录（C++ g_chunkMeshes 的 64B/quad 转换格式，
+//       与 uploadDhLodSection 收到的字节流同构）投影到屏幕，写进引擎自有的
+//       color+depth 图（代替「DH 键在 TLAS 里被主射线命中」的旧路径）。
+//       K1 合成块（rgen_main_body.glsl DH 分支）以 mode=14 读这两张图，
+//       复用既有的 gamma/光照强度/雾机制。
+//
+// 布局约定（与 DH 图像同一套，K1 的 dhFarTextureUv 无需改动）：
+//   · 像素 y 按 DH 翻转约定写入：py = (1 - (ndc.y*0.5+0.5)) * H
+//   · depth = 本 MVP 的 clip.z/w（Vulkan [0,1]）；未覆盖像素保持 0.0 = 无几何
+//   · color = RGBA8（alpha：255=不透明，128=水；K1 分支可用）
+//
+// v1 语义（如实记录）：
+//   · 逐 quad 无序写入（last-writer-wins）：LOD 远场地形屏幕重叠极少，
+//     重叠像素颜色取最后写入者；v2 如有可见伪影再升级 atomic 深度两核版。
+//   · 颜色取 vertex0 的 RGB（DH quad 内四顶点颜色一致）。
+//   · 水（material=12）与不透明写同一张图，alpha 区分。
+//
+// 派发：每 section 一次（与 uploadDhLodSection 同粒度），local_size=64，
+//       一个 invocation 处理一个 quad；push constants 传 section 原点与 quad 数。
+//
+// 2026-11-19 引擎接线（阶段二余下，本次改动）：
+//   · countsAndDims.w 由 pad 复用为「本节记录流在大 SSBO 内的字节偏移」——
+//     C++ 侧所有节的 64B 记录保留在同一个 device-local storage buffer 里
+//     （256B 对齐分配），binding 1 绑整段缓冲，每节派发用 push constant 带
+//     偏移。偏移按字节编码，上限 2^31（2GB 记录流，远超 DH 远场实际规模）。
+//   · 原语义（offset=0）在 C++ 侧把所有记录放进缓冲开头即可退化成立，旧
+//     行为（单节独占 binding 1）不受影响。
+//
+// C++ 接线（待办，另一智能体修主 bug 期间不动引擎文件）：
+//   · set0/binding1 绑定本 section 的 64B×N 记录 SSBO；
+//   · set0/binding2、3 建 W×H RGBA8 / R32F storage image（与 DH 图同尺寸）；
+//   · 每帧在 rgen 主 pass 前派发本 pass（每 section 一次）；
+//   · Java 侧 mode=14 时把本引擎 MVP 推进 dhFarFieldMvp（重建用）。
+// =============================================================================
+
+layout(set = 0, binding = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+// quad 记录流：64B/quad = 4 顶点 × 16B（转换后的我方格式，见 DhLodMeshSink javadoc）
+layout(set = 0, binding = 1, std430) readonly buffer LodQuads
+{
+    uint8_t records[];
+}
+lodQuads;
+
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D lodColorImage;
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D lodDepthImage;
+
+layout(push_constant) uniform SectionPush
+{
+    ivec4 originAndWidth;   // x,y,z = section 最小角（世界格），w = blockWidth
+    ivec4 countsAndDims;    // x = quadCount, y = 图像宽, z = 图像高,
+                            // w = 本节 64B 记录流在 binding1 大 SSBO 内的字节偏移
+                            //（2026-11-19 起，原 pad 位复用；见文件头注释）
+}
+sectionPush;
+
+// 16B 顶点解码（LE；布局 = DhLodMeshSink.convert 的我方 16B 契约）
+ivec3 vertexPos(uint base)
+{
+    return ivec3(
+        int(uint(lodQuads.records[base]) | (uint(lodQuads.records[base + 1u]) << 8u)),
+        int(uint(lodQuads.records[base + 2u]) | (uint(lodQuads.records[base + 3u]) << 8u)),
+        int(uint(lodQuads.records[base + 4u]) | (uint(lodQuads.records[base + 5u]) << 8u)));
+}
+
+uvec2 vertexTileNormal(uint base)
+{
+    return uvec2(
+        uint(lodQuads.records[base + 6u]) | (uint(lodQuads.records[base + 7u]) << 8u),
+        uint(lodQuads.records[base + 8u]) | (uint(lodQuads.records[base + 9u]) << 8u));
+}
+
+void main()
+{
+    const uint quad = gl_GlobalInvocationID.x;
+    if (quad >= uint(sectionPush.countsAndDims.x)) {
+        return;
+    }
+
+    // base = 全局记录流内偏移 + 本 quad 的 64B 记录起点
+    const uint base = quad * 64u + uint(sectionPush.countsAndDims.w);
+    const uint material = uint(lodQuads.records[base + 14u]);
+    if (material == 14u) {
+        return; // 空气
+    }
+
+    const int width = sectionPush.originAndWidth.w;
+    const uint maxLocal = uint(width) + 1u;
+
+    // 有效性（与 C++ appendDhLodQuads 同判据）+ 世界坐标收集
+    vec3 world[4];
+    for (uint v = 0u; v < 4u; ++v) {
+        const uint vb = base + v * 16u;
+        const ivec3 local = vertexPos(vb);
+        if (local.x < 0 || local.x > int(maxLocal) || local.z < 0 || local.z > int(maxLocal)) {
+            return;
+        }
+        world[v] = vec3(sectionPush.originAndWidth.xyz) + vec3(local);
+    }
+
+    // 顶点 0 的颜色（quad 内颜色一致）；水（material=12）写 alpha 区分
+    const float r = float(uint(lodQuads.records[base + 10u])) / 255.0;
+    const float g = float(uint(lodQuads.records[base + 11u])) / 255.0;
+    const float b = float(uint(lodQuads.records[base + 12u])) / 255.0;
+    const float alpha = (material == 12u) ? (128.0 / 255.0) : 1.0;
+    const vec4 color = vec4(r, g, b, alpha);
+
+    // 世界 → clip（worldToClip = inverse(projInverse) * inverse(viewInverse)）
+    const mat4 worldToClip = inverse(cam.projInverse) * inverse(cam.viewInverse);
+
+    vec4 clip[4];
+    vec2 screen[4];
+    float depth[4];
+    const vec2 dims = vec2(sectionPush.countsAndDims.y, sectionPush.countsAndDims.z);
+    bool anyVisible = false;
+    for (uint v = 0u; v < 4u; ++v) {
+        clip[v] = worldToClip * vec4(world[v], 1.0);
+        if (clip[v].w <= 0.0) {
+            return; // 顶点在相机后：v1 整 quad 放弃
+        }
+        const vec3 ndc = clip[v].xyz / clip[v].w;
+        screen[v] = vec2((ndc.x * 0.5 + 0.5) * dims.x,
+                         (1.0 - (ndc.y * 0.5 + 0.5)) * dims.y); // DH 翻转约定
+        depth[v] = clip[v].z / clip[v].w;
+        if (screen[v].x >= 0.0 && screen[v].x < dims.x && screen[v].y >= 0.0
+            && screen[v].y < dims.y) {
+            anyVisible = true;
+        }
+    }
+    if (!anyVisible) {
+        return;
+    }
+
+    // 屏幕包围盒（两三角形 0,1,2 / 0,2,3 的联合覆盖范围）
+    const float minX = min(min(screen[0].x, screen[1].x), min(screen[2].x, screen[3].x));
+    const float minY = min(min(screen[0].y, screen[1].y), min(screen[2].y, screen[3].y));
+    const float maxX = max(max(screen[0].x, screen[1].x), max(screen[2].x, screen[3].x));
+    const float maxY = max(max(screen[0].y, screen[1].y), max(screen[2].y, screen[3].y));
+    const ivec2 lo = ivec2(max(0, int(floor(minX) - 1)), max(0, int(floor(minY) - 1)));
+    const ivec2 hi = ivec2(min(int(dims.x) - 1, int(floor(maxX) + 1)),
+                           min(int(dims.y) - 1, int(floor(maxY) + 1)));
+
+    for (int py = lo.y; py <= hi.y; ++py) {
+        for (int px = lo.x; px <= hi.x; ++px) {
+            const vec2 center = vec2(float(px) + 0.5, float(py) + 0.5);
+            bool covered = false;
+            float depthOut = 1.0;
+            for (uint t = 0u; t < 2u && !covered; ++t) {
+                const uint i0 = 0u;
+                const uint i1 = (t == 0u) ? 1u : 2u;
+                const uint i2 = (t == 0u) ? 2u : 3u;
+                const vec2 a = screen[i0];
+                const vec2 bpos = screen[i1];
+                const vec2 c = screen[i2];
+                const float denom = (bpos.y - c.y) * (a.x - c.x)
+                    + (c.x - bpos.x) * (a.y - c.y);
+                if (abs(denom) < 1.0e-12) {
+                    continue;
+                }
+                const float w0 = ((bpos.y - c.y) * (center.x - c.x)
+                    + (c.x - bpos.x) * (center.y - c.y)) / denom;
+                const float w1 = ((c.y - a.y) * (center.x - c.x)
+                    + (a.x - c.x) * (center.y - c.y)) / denom;
+                const float w2 = 1.0 - w0 - w1;
+                if (w0 >= -1.0e-4 && w1 >= -1.0e-4 && w2 >= -1.0e-4) {
+                    covered = true;
+                    depthOut = depth[i0] * w0 + depth[i1] * w1 + depth[i2] * w2;
+                }
+            }
+            if (!covered) {
+                continue;
+            }
+            imageStore(lodColorImage, ivec2(px, py), color);
+            imageStore(lodDepthImage, ivec2(px, py), vec4(depthOut, 0.0, 0.0, 0.0));
+        }
+    }
+}

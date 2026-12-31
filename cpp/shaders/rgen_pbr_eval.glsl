@@ -861,19 +861,155 @@ int waterFlowAt(ivec2 cell)
     return a < 128 ? -1 : (255 - a) / 3;
 }
 
+#ifndef WATER_FALL_SIDE_STABLE_FIX
+#define WATER_FALL_SIDE_STABLE_FIX 1
+#endif
+
+#include "water_events.glsl"
+vec3 fallSheet(vec3 pos,vec3 n,float distanceToEye,float t){
+    vec3 tangent=vec3(-n.z,0,n.x);
+#if WATER_FALL_SIDE_STABLE_FIX
+    // Anchor falling-sheet coordinates to world Y so player movement / waterSurfaceY
+    // jumps never shift or drop vertical waterfall ripples.
+    float x=pos.x+pos.z, y=pos.y;
+    float impactBoost = (cam.glassCausticParams.w >= 0.5 && cam.waterSimSurfaceAndOrigin.x > -500.0)
+        ? (1.-smoothstep(0.,.8,abs(pos.y-cam.waterSimSurfaceAndOrigin.x)))
+        : 0.;
+#else
+    float x=pos.x+pos.z, y=pos.y-cam.waterSimSurfaceAndOrigin.x;
+    float impactBoost = 1.-smoothstep(0.,.8,y);
+#endif
+
+    vec2 wide=fallBundle(x,y,t);
+    vec2 cell=vec2(x*3.65,(y+t*2.94)*.84);
+    vec2 q=fract(cell)-.5;
+    float swirl=max(0.,1.-4.*dot(q,q));
+    float turn=swirl*swirl*wide.y*(3.2+1.9*impactBoost);
+    vec2 curl=turn*vec2(-q.y,q.x);
+    float u=x+.027*wide.x+.19*curl.x;
+    float v=y+.46*curl.y;
+    vec2 folds=fallField(vec2(u*15.,(v+t*3.18)*1.39)+wide*.21);
+#if WATER_FALL_SIDE_STABLE_FIX
+    float lod=1.-smoothstep(6.,18.,distanceToEye);
+#else
+    float lod=1.-smoothstep(4.,10.,distanceToEye);
+#endif
+    vec2 thread=vec2(0);
+    if(lod>0.)thread=fallField(vec2(u*43.,(v+t*3.41)*2.95)+folds*.48);
+    vec2 slope=wide*vec2(.098,.039)+folds*vec2(.209,.076)
+              +thread*vec2(.145,.062)*lod*(.86+.46*folds.y)+curl*.48;
+    slope.x*=tangent.x+tangent.z;
+    slope.y=clamp(slope.y,-.21,.21);
+#if WATER_FALL_SIDE_STABLE_FIX
+    return normalize(n+(tangent*slope.x+vec3(0,slope.y,0))*(1.-smoothstep(18.,36.,distanceToEye)));
+#else
+    return normalize(n+(tangent*slope.x+vec3(0,slope.y,0))*(1.-smoothstep(8.,16.,distanceToEye)));
+#endif
+}
+
+vec2 waterRainRings(vec2 p,float rain,float strength,float radiusScale,float t,float pixel,vec2 projectDir,inout float crown){
+ ivec2 base=ivec2(floor(p/rainCell-.5));
+ vec2 sum=vec2(0);
+ for(int j=0;j<4;++j){
+  ivec2 id=base+ivec2(j&1,j>>1);
+  float age;
+  vec4 e=rainEvent(id,t,age);
+  if(e.z>=rain)continue;
+  float life=.36+.37*e.w;
+  if(age>=life)continue;
+  vec2 d=p-(vec2(id)+e.xy)*rainCell;
+  float u=age/life;
+  float size=min(.182,(.096+.086*e.w)*radiusScale);
+  float front=size*(.08+u*(1.34-.42*u));
+  // Broader ring profile keeps the crest resolved at oblique angles.
+  float width=size*(.1284+.054*e.x+.036*u);
+  float r=length(d);
+
+// Project a short-lived raised rim back onto the water plane along view.
+// The normal perturbation at its base is shared by reflection and refraction.
+  if(age<.136 && pixel<.009 && dot(d,d)<.012){
+    float b=age/.136;
+    float arc=4.*b*(1.-b);
+    float radius=size*(.086+.188*b);
+    float height=size*.145*arc;
+    vec2 lift=projectDir*height;
+    vec2 uv=d-lift;
+    float l=length(uv);
+    vec2 v=uv/max(l,.0001);
+    vec2 q=vec2(v.x*v.x-v.y*v.y,2.*v.x*v.y);
+    vec2 q4=vec2(q.x*q.x-q.y*q.y,2.*q.x*q.y);
+    float tip=dot(q4,vec2(q.x,-q.y))*.34+.5+.16*dot(q4,v);
+    float shape=.32+.9*tip;
+    // Intersect the view ray with a flared sheet. Project fractional
+    // heights back to the base to estimate coverage and refracted facets.
+    float film=0.;
+    int count=pixel<.0016?20:6;
+    for(int h=0;h<count;h++){
+      float a=(float(h)+.5)/float(count);
+      vec2 delta=d-lift*a;
+      float len=length(delta);
+      vec2 axis=delta/max(len,.0001);
+      vec2 z2=vec2(axis.x*axis.x-axis.y*axis.y,2.*axis.x*axis.y);
+      vec2 z4=vec2(z2.x*z2.x-z2.y*z2.y,2.*z2.x*z2.y);
+      float spire=.43+.43*dot(z4,vec2(z2.x,-z2.y))+.14*dot(z4,axis);
+      float path=len-radius*(.75+.25*a*a+.08*spire);
+      float band=1.-smoothstep(.0005,max(pixel,.0038),abs(path));
+      float cap=1.-smoothstep(.19+.81*spire,.3+.81*spire,a);
+      film+=band*cap*(.3+.65*a);
+    }
+    film=1.-exp2(-film*(8./float(count)));
+    float w=max(.0013,pixel*.78);
+    float rim=l-radius*(1.+.24*(tip-.5))-dot(lift,v)*(shape-1.);
+    float edge=(1.-smoothstep(.00035,w,abs(rim)))*smoothstep(.45,.98,tip);
+    vec2 spray=d-1.52*lift;
+    float drop=length(spray)-radius*1.24;
+    vec2 beadDir=spray/max(length(spray),.0001);
+    vec2 two=vec2(beadDir.x*beadDir.x-beadDir.y*beadDir.y,2.*beadDir.x*beadDir.y);
+    float dots=two.x*(4.*two.x*two.x-3.);
+    float bead=(1.-smoothstep(.00045,w,abs(drop)))*smoothstep(.948,.999,dots)*smoothstep(.14,.45,b);
+    float cover=arc*(1.-smoothstep(.003,.009,pixel))*min(1.,.0032/w);
+    crown=max(crown,cover*(film*.57+edge*.54+bead));
+    float radial=(r-radius)/(.004+pixel);
+    sum+=v*film*cover*.31+d/max(r,.001)*(.25*arc*radial*exp2(-radial*radial*1.3)*cover);
+  }
+  float x=(front-r)/width;
+  if(x< -1.25 || x>3.7)continue;
+  float first=x*exp2(-3.*x*x)*3.6;
+  float tail=x-1.85;
+  float wave=first+.99*tail*exp2(-2.25*tail*tail);
+  float fade=smoothstep(0.,.07,u)*(1.-smoothstep(.23,1.,u));
+  float aa=1.-smoothstep(.36,1.5,pixel/width);
+  sum+=d/max(r,.006)*wave*fade*aa*(.105+.1175*e.w)*(e.w>.958?.56:1.);
+ }
+ return sum*strength;
+}
+
+vec3 rainReflectionNormal(vec3 n,vec2 p,float rain,float pixel){
+    if(rain<=.48 || pixel>=.043)return n;
+    float t=uintBitsToFloat(cam.padding);
+    vec2 jitter=fallField(mat2(25.,-16.,16.,25.)*p+vec2(.69*sin(t*8.),.74*cos(t*9.7)));
+    float c=cos(t*6.),s=sin(t*6.);
+    jitter=mat2(c,s,-s,c)*jitter;
+    jitter*=smoothstep(.48,.98,rain)*(1.-smoothstep(.011,.043,pixel))*.042;
+    return normalize(n+vec3(jitter.x,0.,jitter.y));
+}
+
 vec3 waterFallNormal(vec3 pos, vec3 n, float distanceToEye)
 {
+#if WATER_FALL_SIDE_STABLE_FIX
+    // Exposed vertical water side faces are inherently waterfall / column walls;
+    // do not gate them on the single-Y-slice 2D waterBiomeMaskMap (which flickers
+    // whenever waterSurfaceY jumps or the column lies outside the 12-block probe disk).
+    if(distanceToEye >= 36.0) return n;
+    return fallSheet(pos,n,distanceToEye,uintBitsToFloat(cam.padding));
+#else
     if(distanceToEye >= 16.0 || cam.glassCausticParams.w < 0.5) return n;
     ivec2 cell = ivec2(floor(pos.xz - n.xz * 0.06 - cam.glassCausticParams.xy));
     if(any(lessThan(cell, ivec2(0))) || any(greaterThanEqual(cell, textureSize(waterBiomeMaskMap, 0)))) return n;
     int flow = waterFlowAt(cell);
     if(flow != 9 && flow != 10) return n;
-    vec3 tangent = vec3(-n.z, 0.0, n.x);
-    float stripe = dot(pos, tangent) * 23.0;
-    float phase = pos.y * 6.0 + uintBitsToFloat(cam.padding) * 17.0;
-    float streak = sin(stripe + 0.55 * sin(phase));
-    return normalize(n + (tangent * (0.11 * streak) + vec3(0, 0.08 * sin(phase + stripe), 0)) *
-                     (1.0 - smoothstep(8.0, 16.0, distanceToEye)));
+    return fallSheet(pos,n,distanceToEye,uintBitsToFloat(cam.padding));
+#endif
 }
 
 #include "surface_swell.glsl"
@@ -1080,8 +1216,7 @@ vec3 waterContactNormal(vec3 pos, vec3 n, float distanceToEye, vec4 swell, float
     vec2 offset = fract(pos.xz)-0.5;
     int wet = inMask ? int(texelFetch(waterBiomeMaskMap,cell,0).a*255.0+0.5) : 0;
     int flow = wet >= 128 ? (255-wet)/3 : -1;
-    if(flow == 9)
-        wash = 0.9 * (1.0 - smoothstep(0.25,0.72,length(offset)));
+    // Impact foam follows the simulation, including the edges of wide falls.
     float fade = 1.0 - smoothstep(16.0,64.0,distanceToEye);
     float t = uintBitsToFloat(cam.padding);
     if(flow > 0 && flow <= 8)
@@ -1159,12 +1294,22 @@ vec3 waterWhitecaps(vec3 color, vec3 pos, vec3 eyeDir, float dist, float wash,
     if(cam.waterWaveShapeParams.y <= 0.0 && (cam.waterWaveShapeParams.w <= 1.0 || dist >= 54.0)) return color;
 #endif
     float cap = waveFoam.x;
+    float wakeCap=0.;
     vec2 wind = windDirXZ();
     if(cam.waterWaveShapeParams.y>0.0 && dist < 16.0 && cam.waterSimState.y != 0u && cam.waterSimSurfaceAndOrigin.w > 0.0 &&
        abs(pos.y - cam.waterSimSurfaceAndOrigin.x) < 0.65 && cam.waterWaveParams.y > 0.0)
     {
         float wakeGain = (1.0-smoothstep(9.0,16.0,dist))*min(cam.waterWaveParams.y,1.0);
-        wash = max(wash,0.20*waterWakeAir(pos.xz)*wakeGain);
+        float mask=waterWakeAir(pos.xz)*wakeGain;
+        if(mask>.105){
+            float clock=uintBitsToFloat(cam.padding);
+            vec2 uv=pos.xz+.037*swell.yz;
+            vec2 clump=fallField(uv*11.+vec2(clock*.47,-clock*.31));
+            vec2 fleck=fallField(uv*52.+clump*.82+clock*.54);
+            float density=min(mask,.72)+.38*clump.x+.32*fleck.x+.14*fleck.y+
+                          .31*fallField(uv*4.2-clock*.72).x;
+            wakeCap=.79*smoothstep(.10,.5,mask)*smoothstep(.52,.93,density);
+        }
     }
     float t = swellTimeSeconds();
     float sprayGain = clamp((cam.waterWaveShapeParams.w-1.0)*0.2,0.0,2.0);
@@ -1173,14 +1318,14 @@ vec3 waterWhitecaps(vec3 color, vec3 pos, vec3 eyeDir, float dist, float wash,
     float projection=float(rtLaunchSize().y)/(2.0*max(tan(cam.cameraParams.z*0.5),0.05));
     float tuft=crestTuft(crestPos,swell,t,swellFootprint(dist,projection,eyeDir.y),
                          swellSpacing(),wind,waveScale);
-    if(max(max(cap,wash),tuft)<0.0001 && waveFoam.y*sprayGain<0.008) return color;
+    if(max(max(cap,max(wakeCap,wash)),tuft)<0.0001 && waveFoam.y*sprayGain<0.008) return color;
     float spray = waterCrestSpray(pos.xz,crestPos,swell.x,eyeDir,dist,wind,t,
                                   waveFoam.y*sprayGain,projection,waveScale,swellSpacing());
-    if(max(max(cap,wash),max(tuft,spray)) < 0.0001) return color;
+    if(max(max(cap,max(wakeCap,wash)),max(tuft,spray)) < 0.0001) return color;
     // When the lace becomes subpixel resolve to its mean coverage.
     float pixel = exp2(lod)*cam.waterFftParams.x/512.0;
     float lace = cam.waterWaveShapeParams.y>0.0 ? swellLace(crestPos,pos.xz,wind,t,pixel,swell,cap,wash) : 0.0;
-    float coverage = clamp(max(lace,tuft)*cam.waterWaveShapeParams.y,0.0,1.0);
+    float coverage = clamp(max(max(lace,tuft),wakeCap)*cam.waterWaveShapeParams.y,0.0,1.0);
     coverage += (1.0-coverage)*spray;
     // Diffuse scattering replaces part of the transmitted radiance. Keep
     // shadows and highlights, but avoid painting saturated sun tint on water.

@@ -488,22 +488,23 @@ vec2 waterInteractionSlope(vec2 worldXZ, out float stateAndBorderMask)
 
     float stateLayer = float(cam.waterSimState.x);
     vec2 uvStep = vec2(1.0 / 512.0);
-    float heightLeft = texture(
+    vec2 history=vec2(1.,-float(cam.waterSimState.z)/65535.);
+    float heightLeft = dot(texture(
         waterSimulationState,
         vec3(simulationUV - vec2(uvStep.x, 0.0), stateLayer)
-    ).r;
-    float heightRight = texture(
+    ).rg,history);
+    float heightRight = dot(texture(
         waterSimulationState,
         vec3(simulationUV + vec2(uvStep.x, 0.0), stateLayer)
-    ).r;
-    float heightDown = texture(
+    ).rg,history);
+    float heightDown = dot(texture(
         waterSimulationState,
         vec3(simulationUV - vec2(0.0, uvStep.y), stateLayer)
-    ).r;
-    float heightUp = texture(
+    ).rg,history);
+    float heightUp = dot(texture(
         waterSimulationState,
         vec3(simulationUV + vec2(0.0, uvStep.y), stateLayer)
-    ).r;
+    ).rg,history);
 
     float calibration = clamp(cam.waterWaveParams.x, 0.0, 1.0);
     float strength = clamp(cam.waterWaveParams.y, 0.0, 2.0);

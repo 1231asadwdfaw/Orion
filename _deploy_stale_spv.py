@@ -324,6 +324,7 @@ def collect_targets():
         if spv not in [t[1] for t in targets]:
             targets.append((source, spv, extra))
 
+    add('dh_lod_raster.comp', 'dh_lod_raster.comp.spv', [])
     add('lod_direct_audit.comp', 'lod_direct_audit.comp.spv', [])
     add('lod_direct_audit.comp', 'lod_direct_capture.comp.spv', ['-DLOD_DIRECT_CAPTURE=1'])
     add('lod_neural_train.comp', 'lod_neural_refill.comp.spv', ['-DLOD_NN_REFILL=1'])
@@ -344,6 +345,7 @@ def collect_targets():
     add('rt_test.rgen', 'rt_test_ser.rgen.spv', ['-DRT_ENABLE_SER'])
     add('rt_test.rmiss', 'rt_test_ser.rmiss.spv', ['-DRT_ENABLE_SER'])
     add('rt_test.rmiss', 'rt_test_nocloud.rmiss.spv', ['-DRMISS_SKIP_CLOUDS=1'])
+    add('rt_test.rmiss', 'rt_refl_slim.rmiss.spv', ['-DRMISS_REFL_SLIM=1'])
 
     # 3) SHaRC update 变体：同一份源码 + -DSHARC_UPDATE=1（走 K2-I 轻量化管线 + MatReuse 消费瘦身）。
     sharc_update_flags = [
@@ -378,6 +380,9 @@ def collect_targets():
     add('vpt_k2_mega_compact.comp', 'vpt_k2_mega_compact.comp.spv', [])
     add('k2i_voxel_sharc.comp', 'k2i_voxel_sharc.comp.spv', [])
     add('k2i_stgi_resolve.comp', 'k2i_stgi_resolve.comp.spv', [])
+    add('k2i_restir_pt_dupmap.comp', 'k2i_restir_pt_dupmap.comp.spv', [])
+    add('k2i_restir_pt_temporal.comp', 'k2i_restir_pt_temporal.comp.spv', [])
+    add('k2i_restir_pt_spatial.comp', 'k2i_restir_pt_spatial.comp.spv', [])
     add('rt_k2_mat_resolve.comp', 'rt_k2_mat_resolve.comp.spv', [])
     add('aces2_bake_lut.comp', 'aces2_bake_lut.comp.spv', [])
     add('cloud_gi_dome_filter.comp', 'cloud_gi_dome_filter.comp.spv', [])

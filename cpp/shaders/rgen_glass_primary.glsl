@@ -548,6 +548,8 @@ bool glassStraightGel(int profile)
 }
 
 #if defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF
+// Negative = no transmissive miss, zero = sky, positive = voxel LOD hit.
+float g_glassFogT = -1.0;
 bool g_glassHandoffActive = false;
 vec3 g_glassHandoffOrigin = vec3(0.0);
 vec3 g_glassHandoffDir = vec3(0.0, 0.0, -1.0);
@@ -770,6 +772,35 @@ bool glassSolveTwoPlaneFermatPrevEntry(
 #endif
 #endif
 #include "glass_face_state.glsl"
+// Continue the actual transmitted ray, not the camera ray used by LOD composition.
+// Match the secondary voxel tracer's near exclusion and preserve the miss sky.
+vec3 glassTransmissionMiss(vec3 rayOrigin, vec3 rayDir, vec3 sunDir,
+                           float rayMax, vec3 sky)
+{
+#if ORION_FAR_VOXEL_RT_PHASE2 && !defined(ORION_K2I_COMPOSE_COMPUTE)
+#if defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF
+    g_glassFogT = 0.0;
+    g_glassHandoffOrigin = rayOrigin;
+    g_glassHandoffDir = rayDir;
+#endif
+    if(int(cam.dhFarFieldLight.x + 0.5) == 16 && farLodParams.activeFlag != 0u)
+    {
+        float limit = min(rayMax, farLodParams.maxTraceDist);
+        float farT;
+        vec3 farRadiance;
+        if(limit > 4.0 && farLodTraceRadiance(rayOrigin, rayDir, sunDir,
+            4.0, limit, true, false, farT, farRadiance))
+        {
+#if defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF
+            g_glassFogT = farT;
+#endif
+            return farRadiance;
+        }
+    }
+#endif
+    return sky;
+}
+
 vec3 tracePrimaryDielectricGlassRadiance(
     vec3 glassSurfacePosition,
     vec3 rayDirection,
@@ -793,6 +824,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
     g_glassReflectionDominatesPixel = false;
 #endif
 #if defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF
+    g_glassFogT = -1.0;
     g_glassHandoffActive = false;
     g_glassHandoffCamDist = 0.0;
 #if ORION_GLASS_ANALYTIC_MV
@@ -1103,6 +1135,14 @@ vec3 tracePrimaryDielectricGlassRadiance(
     vec3 gMvExitNormalUnfolded = vec3(0.0, 0.0, -1.0);
 #endif
 
+// 2026-12-31 Batch 10: Strip 100% unreachable inline water/opaque receiver shading
+// (~485 lines after unconditional return in ORION_K1_GLASS_ONLY && ORION_GLASS_K2_HANDOFF)
+// to slash rt_test_k1_glass[_ser].rgen.spv size & register pressure (0 behavioral change).
+// Rollback: set ORION_K1_GLASS_DEAD_STRIP_OPT 0.
+#ifndef ORION_K1_GLASS_DEAD_STRIP_OPT
+#define ORION_K1_GLASS_DEAD_STRIP_OPT 1
+#endif
+#if !(ORION_K1_GLASS_DEAD_STRIP_OPT && defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF)
     bool hitOpaqueReceiver = false;
     vec3 opqHitPos = vec3(0.0);
     vec3 opqHitNormal = vec3(0.0, 1.0, 0.0);
@@ -1111,6 +1151,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
     float opqHitF0Metal = 0.0;
     vec3 opqHitEmission = vec3(0.0);
     float opqHitPomSelfShadow = 1.0;
+#endif
 
     // 2026-12-14 堆叠半透明体修复：放宽多层玻璃/玻璃板堆叠步数上限（<28m:16 / 28~64m:10 / >=64m:6），
     // 普通 1~2 层玻璃窗提前退出零额外开销，避免深堆叠在 20m 处阶跃跳变。回退：置 0。
@@ -1128,11 +1169,24 @@ vec3 tracePrimaryDielectricGlassRadiance(
 #ifndef ORION_GLASS_DIST_LOD_V2
 #define ORION_GLASS_DIST_LOD_V2 1
 #endif
+// 2026-12-30 Batch 6 (SIGGRAPH 2026 VRRT): Cap far (>=24m) skyscraper multi-pane
+// curtain-wall glass traversal from 6 to 4 interfaces (1-2 layer windows exit early
+// anyway; <24m stacked glass unchanged; Rule 11 glass RR guides untouched).
+// Rollback: set ORION_GLASS_VRRT_S171_OPT 0.
+#ifndef ORION_GLASS_VRRT_S171_OPT
+#define ORION_GLASS_VRRT_S171_OPT 1
+#endif
 #if ORION_GLASS_DIST_LOD_V3
     const int baseGlassInterfaces =
         (glassCamDist < 4.0)
             ? 10
-            : ((glassCamDist < 16.0) ? 8 : 6);
+            : ((glassCamDist < 16.0)
+                ? 8
+#if ORION_GLASS_VRRT_S171_OPT
+                : ((glassCamDist < 24.0) ? 6 : 4));
+#else
+                : 6);
+#endif
 #elif ORION_GLASS_DIST_LOD_V2
     const int baseGlassInterfaces =
         (glassCamDist < 12.0)
@@ -1154,10 +1208,28 @@ vec3 tracePrimaryDielectricGlassRadiance(
             ? min(VPT_GLASS_MAX_INTERFACES, baseGlassInterfaces)
             : 0;
     int internalGlassSkips = 0;
+// 2026-12-29 Batch 2: Skyscraper curtain-wall k1g lossless tail cap (rollback: set ORION_GLASS_S168_CURTAIN_OPT 0):
+// Distance-tier internal seam skips (<12m: 4, 12..32m: 2, >=32m: 1) and slightly earlier
+// throughput cutoff (0.06) after 4+ distant tinted panes; preserves <12m stacked glass & RR guides 100%.
+#ifndef ORION_GLASS_S168_CURTAIN_OPT
+#define ORION_GLASS_S168_CURTAIN_OPT 1
+#endif
+#if ORION_GLASS_S168_CURTAIN_OPT
+    const int maxInternalGlassSkips =
+        (glassCamDist < 12.0) ? 4 : ((glassCamDist < 32.0) ? 2 : 1);
+#else
+    const int maxInternalGlassSkips = 4;
+#endif
 
     for(int slabStep = 0; slabStep < effectiveGlassMaxInterfaces; ++slabStep)
     {
+#if ORION_GLASS_S168_CURTAIN_OPT
+        const float slabMinThroughput =
+            (slabStep >= 4 && glassCamDist >= 24.0) ? 0.06 : 0.03;
+        if(max(throughput.r, max(throughput.g, throughput.b)) < slabMinThroughput)
+#else
         if(max(throughput.r, max(throughput.g, throughput.b)) < 0.03)
+#endif
         {
             break;
         }
@@ -1334,9 +1406,21 @@ vec3 tracePrimaryDielectricGlassRadiance(
 #ifndef ORION_GLASS_S161_OPT
 #define ORION_GLASS_S161_OPT 1
 #endif
+// 2026-12-29 Batch 4: 100% lossless 6-bit SER coherence hint encoding volumetric profile
+// and insideGlass exit parity so Ada SER separates glass-exit vs air-to-pane shading.
+// Rollback: set ORION_GLASS_S170_SER_COHERENCE_OPT 0.
+#ifndef ORION_GLASS_S170_SER_COHERENCE_OPT
+#define ORION_GLASS_S170_SER_COHERENCE_OPT 1
+#endif
 #if defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF && defined(RT_ENABLE_SER) && ORION_GLASS_TRANSMIT_SER_OPT
 #if ORION_GLASS_S161_OPT
         const uint glassSlabSerHint =
+#if ORION_GLASS_S170_SER_COHERENCE_OPT
+#if !defined(ORION_K2_TRANSPORT) && ORION_GLASS_TWO_INTERFACE_REFRACT
+            (uint(currentGlassProfile >= 2) << 5u) |
+            (uint(insideGlass) << 4u) |
+#endif
+#endif
             (uint(slabStep > 0) << 3u) |
             (travelDirection.x >= 0.0 ? 1u : 0u) |
             (travelDirection.y >= 0.0 ? 2u : 0u) |
@@ -1478,7 +1562,9 @@ vec3 tracePrimaryDielectricGlassRadiance(
         if(hit.hitDistance < 0.0)
         {
             // 天空 / 无命中：miss shader 已经把天空辐射写进 albedoPacked。
-            transmittedRadiance += throughput * unpackAlbedoUnorm(hit.albedoPacked);
+            transmittedRadiance += throughput * glassTransmissionMiss(
+                travelOrigin, travelDirection, sunDirection, slabRayTMax,
+                unpackAlbedoUnorm(hit.albedoPacked));
 #if !defined(ORION_K2_TRANSPORT) && ORION_GLASS_TWO_INTERFACE_REFRACT
             rrGlassPaneTransmissionFilter =
                 clamp(throughput, vec3(0.0), vec3(1.0));
@@ -1517,7 +1603,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
                 accumulatedGlassOpticalDist += 0.002;
 #if ORION_GLASS_CAUSTICA_VOLUME
 #if ORION_GLASS_DIST_LOD_V3
-                if(internalGlassSkips < 4)
+                if(internalGlassSkips < maxInternalGlassSkips)
 #else
                 if(internalGlassSkips < 12)
 #endif
@@ -1700,7 +1786,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
                     accumulatedGlassOpticalDist += 0.002;
 #if ORION_GLASS_CAUSTICA_VOLUME
 #if ORION_GLASS_DIST_LOD_V3
-                    if(internalGlassSkips < 4)
+                    if(internalGlassSkips < maxInternalGlassSkips)
 #else
                     if(internalGlassSkips < 12)
 #endif
@@ -2163,6 +2249,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
         return handoffSurfaceRefl;
 #endif
 #endif
+#if !(ORION_K1_GLASS_DEAD_STRIP_OPT && defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF)
 
         if(hitClass == RT_HIT_WATER)
         {
@@ -2529,6 +2616,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
         hitOpaqueReceiver = true;
         reachedEndpoint = true;
         break;
+#endif
     }
 
 #if ORION_GLASS_CLUSTER_BLACK_FIX
@@ -2643,7 +2731,9 @@ vec3 tracePrimaryDielectricGlassRadiance(
 #endif
         if(hit.hitDistance < 0.0)
         {
-            transmittedRadiance += throughput * unpackAlbedoUnorm(hit.albedoPacked);
+            transmittedRadiance += throughput * glassTransmissionMiss(
+                travelOrigin, fallbackDir, sunDirection, fbGlassTMax,
+                unpackAlbedoUnorm(hit.albedoPacked));
 #if !defined(ORION_K2_TRANSPORT) && ORION_GLASS_TWO_INTERFACE_REFRACT
             rrGlassPaneTransmissionFilter = clamp(throughput, vec3(0.0), vec3(1.0));
 #if GI_GLASS_DOMINANT_GUIDE
@@ -2753,6 +2843,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
 #endif
     }
 
+#if !(ORION_K1_GLASS_DEAD_STRIP_OPT && defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF)
     if(hitOpaqueReceiver)
     {
         transmissionInfo.waterPathLength = max(accumulatedGlassOpticalDist, 0.0);
@@ -2873,6 +2964,7 @@ vec3 tracePrimaryDielectricGlassRadiance(
 #endif
         transmittedRadiance += throughput * receiverRadiance;
     }
+#endif
 
     if(!reachedEndpoint)
     {
@@ -2929,6 +3021,13 @@ vec3 tracePrimaryDielectricGlassRadiance(
 #endif
     return glassProfileColor(transparentProfile, profileEvents, throughput, mediumScatter, surfaceReflection);
 #else
+#if defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF
+    if(g_glassFogT >= 0.0)
+    {
+        g_glassHandoffReflection = surfaceReflection;
+        g_glassHandoffThroughput = throughput;
+    }
+#endif
     return surfaceReflection + transmittedRadiance;
 #endif
 }

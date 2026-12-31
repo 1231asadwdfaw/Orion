@@ -51,6 +51,13 @@ VARIANTS = {
     'rr_display_post.comp.spv': ('rr_display_post.comp', []),
     # 2026-11-08：与 _deploy_stale_spv.py 同口径 —— edge-aware 关闭（回到 11-02 纯 rate 掩码）。
     'sparse_active_mask.comp.spv': ('sparse_active_mask.comp', ['-DSPARSE_ORDERED_BAYER=0']),
+    # LOD 宏 permutation：与 _deploy_stale_spv.py collect_targets() 的 add() 逐项一致。
+    'lod_direct_capture.comp.spv': ('lod_direct_audit.comp', ['-DLOD_DIRECT_CAPTURE=1']),
+    'lod_neural_refill.comp.spv': ('lod_neural_train.comp', ['-DLOD_NN_REFILL=1']),
+    'lod_neural_validate.comp.spv': ('lod_neural_train.comp', ['-DLOD_NN_VALIDATE=1']),
+    'lod_neural_validate_ema.comp.spv': ('lod_neural_train.comp', ['-DLOD_NN_VALIDATE=1', '-DLOD_NN_EMA=1']),
+    'lod_neural_finalize.comp.spv': ('lod_neural_adam.comp', ['-DLOD_NN_FINALIZE=1']),
+    'orion_lod_solid.frag.spv': ('orion_lod.frag', ['-DORION_LOD_SOLID_NO_DISCARD=1']),
 }
 
 TARGET_ENVS = ('vulkan1.2', 'vulkan1.4')

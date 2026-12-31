@@ -3137,6 +3137,39 @@ extern "C" JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getDenois
     return static_cast<jint>(g_denoiserMode.load());
 }
 
+// =====================================================
+// 2026-12-29：ReSTIR PT Enhanced (I3D 2026) 近中场 GI 开关。
+//   0 = 关（默认既有 STGI）/ 1 = 标准 Balanced / 2 = 极致 Ultra。
+// =====================================================
+extern "C" JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setRestirPtGiMode(
+    JNIEnv*, jclass, jint mode)
+{
+    const int requested = static_cast<int>(mode);
+    if(requested < RESTIR_PT_GI_OFF || requested > RESTIR_PT_GI_ULTRA)
+    {
+        return JNI_FALSE;
+    }
+
+    const int oldVal = g_restirPtGiMode.exchange(requested);
+    if(oldVal != requested)
+    {
+        RTLog(
+            "[RESTIR-PT GI] mode " +
+            std::to_string(oldVal) +
+            " -> " +
+            std::to_string(requested) +
+            " (0=OFF 1=Balanced 2=Ultra)"
+        );
+    }
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_example_vulkan_NativeVulkan_getRestirPtGiMode(
+    JNIEnv*, jclass)
+{
+    return static_cast<jint>(g_restirPtGiMode.load());
+}
+
 
 extern "C"
 JNIEXPORT jboolean JNICALL Java_com_example_vulkan_NativeVulkan_setPerformanceSettingsNative(

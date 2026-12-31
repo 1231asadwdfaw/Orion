@@ -21,11 +21,13 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #define gl_LaunchIDEXT gl_GlobalInvocationID
 #define gl_LaunchSizeEXT uvec3(imageSize(image), 1u)
 layout(push_constant) uniform SunBInlinePush {
-    uvec4 sunBInputInfo; // x=bdaLo, y=bdaHi, z=0, w=0
+    uvec4 sunBInputInfo;    // x=bdaLo, y=bdaHi, z=0, w=0
+    uvec4 solidBitmaskInfo; // x=bdaLo, y=bdaHi, z=pageCap, w=0
 } sunBInlinePush;
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SunBCompactInputRef {
     uint dispatchX;
@@ -34,6 +36,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Sun
     uint activeCount;
     uint coords[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SunBSolidBitmaskRef {
+    uint words[];
+};
 ivec2 g_sunBInlinePixelCoord = ivec2(0);
 #elif defined(ORION_K2_LOC_NEE_COMPUTE)
 #extension GL_EXT_ray_query : require
@@ -41,11 +46,13 @@ ivec2 g_sunBInlinePixelCoord = ivec2(0);
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #define gl_LaunchIDEXT gl_GlobalInvocationID
 #define gl_LaunchSizeEXT uvec3(imageSize(image), 1u)
 layout(push_constant) uniform NeeInlinePush {
-    uvec4 neeInputInfo; // x=bdaLo, y=bdaHi, z=0, w=0
+    uvec4 neeInputInfo;     // x=bdaLo, y=bdaHi, z=0, w=0
+    uvec4 solidBitmaskInfo; // x=bdaLo, y=bdaHi, z=pageCap, w=0
 } neeInlinePush;
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer NeeCompactInputRef {
     uint dispatchX;
@@ -53,6 +60,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Nee
     uint dispatchZ;
     uint activeCount;
     uint coords[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer NeeSolidBitmaskRef {
+    uint words[];
 };
 ivec2 g_neeInlinePixelCoord = ivec2(0);
 bool g_neeNeedsFallback = false;
@@ -402,6 +412,9 @@ uniform image2D nrdSpecularColorImage;
 #if defined(ORION_K2_INDIRECT_STAGE) && !SHARC_UPDATE
 layout(binding = 92, set = 0, rgba16f)
 uniform image2D k2GiTraceImage;
+#endif
+#if defined(ORION_K2_INDIRECT_TRACE_ONLY)
+#include "restir_pt_common.glsl"
 #endif
 
 #if defined(ORION_K2_INDIRECT_STAGE) || defined(ORION_K2_DIRECT_LOCAL_STAGE) || defined(ORION_K2_DIRECT_SUN_STAGE_B) || defined(ORION_K1_GLASS_ONLY) || defined(ORION_K2_WATER_COMPACT) || SHARC_UPDATE
@@ -3010,6 +3023,54 @@ bool vptReadSourceVoxel(ivec3 worldBlock, out uint source)
     return true;
 }
 
+// 2026-12-30 Batch 9 + 2026-12-31 Batch 10: 100% bit-exact 1-bit solidBitmask lookup
+// (520B/page vs 16KB/page vliPagesBuffer = 31x smaller L2 footprint) for K2-SunB-Inline
+// and K2-Loc-NEE-Inline voxel gates. Rollback: set VPT_SUNB_SOLID_BITMASK_OPT / VPT_NEE_SOLID_BITMASK_OPT 0.
+#ifndef VPT_SUNB_SOLID_BITMASK_OPT
+#define VPT_SUNB_SOLID_BITMASK_OPT 1
+#endif
+#ifndef VPT_NEE_SOLID_BITMASK_OPT
+#define VPT_NEE_SOLID_BITMASK_OPT 1
+#endif
+bool vptIsVoxelSolidFast(ivec3 worldBlock)
+{
+#if VPT_SUNB_SOLID_BITMASK_OPT && defined(ORION_K2_SUNB_COMPUTE)
+    const uint64_t bmBda =
+        uint64_t(sunBInlinePush.solidBitmaskInfo.x) |
+        (uint64_t(sunBInlinePush.solidBitmaskInfo.y) << 32u);
+    const uint bmCap = sunBInlinePush.solidBitmaskInfo.z;
+    if(bmBda != 0ul && bmCap > 0u)
+    {
+        ivec3 sectionCoord = vliSectionCoord(worldBlock);
+        uint pageIndex;
+        if(!vptLookupCachedPage(sectionCoord, pageIndex) || pageIndex >= bmCap) return false;
+        ivec3 local = vliLocalCoord(worldBlock);
+        uint idx = uint(local.x) + 16u * (uint(local.z) + 16u * uint(local.y));
+        SunBSolidBitmaskRef bm = SunBSolidBitmaskRef(bmBda);
+        uint w = bm.words[pageIndex * 130u + (idx >> 5u)];
+        return (w & (1u << (idx & 31u))) != 0u;
+    }
+#elif VPT_NEE_SOLID_BITMASK_OPT && defined(ORION_K2_LOC_NEE_COMPUTE)
+    const uint64_t bmBda =
+        uint64_t(neeInlinePush.solidBitmaskInfo.x) |
+        (uint64_t(neeInlinePush.solidBitmaskInfo.y) << 32u);
+    const uint bmCap = neeInlinePush.solidBitmaskInfo.z;
+    if(bmBda != 0ul && bmCap > 0u)
+    {
+        ivec3 sectionCoord = vliSectionCoord(worldBlock);
+        uint pageIndex;
+        if(!vptLookupCachedPage(sectionCoord, pageIndex) || pageIndex >= bmCap) return false;
+        ivec3 local = vliLocalCoord(worldBlock);
+        uint idx = uint(local.x) + 16u * (uint(local.z) + 16u * uint(local.y));
+        NeeSolidBitmaskRef bm = NeeSolidBitmaskRef(bmBda);
+        uint w = bm.words[pageIndex * 130u + (idx >> 5u)];
+        return (w & (1u << (idx & 31u))) != 0u;
+    }
+#endif
+    uint src = 0u;
+    return vptReadSourceVoxel(worldBlock, src) && ((src & 3u) == 1u);
+}
+
 vec3 selectedGuideFilter(ivec3 cell, float level)
 {
     uint word;
@@ -3254,13 +3315,11 @@ bool vptVoxelPathBlocked(
             const bool tieX = (axis != 0) && (abs(tMax.x - t) <= cornerEps);
             const bool tieY = (axis != 1) && (abs(tMax.y - t) <= cornerEps);
             const bool tieZ = (axis != 2) && (abs(tMax.z - t) <= cornerEps);
-            uint edgeSrc = 0u;
             if(tieX)
             {
                 ivec3 adjX = cell + ivec3(stepVector.x, 0, 0);
                 if(!all(equal(adjX, emitterBlock)) &&
-                   vptReadSourceVoxel(adjX, edgeSrc) &&
-                   ((edgeSrc & 3u) == 1u))
+                   vptIsVoxelSolidFast(adjX))
                 {
                     return true;
                 }
@@ -3269,8 +3328,7 @@ bool vptVoxelPathBlocked(
             {
                 ivec3 adjY = cell + ivec3(0, stepVector.y, 0);
                 if(!all(equal(adjY, emitterBlock)) &&
-                   vptReadSourceVoxel(adjY, edgeSrc) &&
-                   ((edgeSrc & 3u) == 1u))
+                   vptIsVoxelSolidFast(adjY))
                 {
                     return true;
                 }
@@ -3279,8 +3337,7 @@ bool vptVoxelPathBlocked(
             {
                 ivec3 adjZ = cell + ivec3(0, 0, stepVector.z);
                 if(!all(equal(adjZ, emitterBlock)) &&
-                   vptReadSourceVoxel(adjZ, edgeSrc) &&
-                   ((edgeSrc & 3u) == 1u))
+                   vptIsVoxelSolidFast(adjZ))
                 {
                     return true;
                 }
@@ -3308,8 +3365,7 @@ bool vptVoxelPathBlocked(
             return false;
         }
 
-        uint source;
-        if(vptReadSourceVoxel(cell, source) && ((source & 3u) == 1u))
+        if(vptIsVoxelSolidFast(cell))
         {
             return true;
         }
@@ -3935,8 +3991,7 @@ void vptEmitterVisibleFaceWeights(
         vec3 d = hitPos - vec3(bMax.x, bCenter.y, bCenter.z);
         float w = max(d.x / max(length(d), 1.0e-5), 1.0e-4);
         rawPosW.x = w;
-        uint adjSrc = 0u;
-        if(!vptReadSourceVoxel(emitterBlock + ivec3(1, 0, 0), adjSrc) || ((adjSrc & 3u) != 1u))
+        if(!vptIsVoxelSolidFast(emitterBlock + ivec3(1, 0, 0)))
         {
             posW.x = w;
         }
@@ -3946,8 +4001,7 @@ void vptEmitterVisibleFaceWeights(
         vec3 d = vec3(bMin.x, bCenter.y, bCenter.z) - hitPos;
         float w = max(d.x / max(length(d), 1.0e-5), 1.0e-4);
         rawNegW.x = w;
-        uint adjSrc = 0u;
-        if(!vptReadSourceVoxel(emitterBlock + ivec3(-1, 0, 0), adjSrc) || ((adjSrc & 3u) != 1u))
+        if(!vptIsVoxelSolidFast(emitterBlock + ivec3(-1, 0, 0)))
         {
             negW.x = w;
         }
@@ -3958,8 +4012,7 @@ void vptEmitterVisibleFaceWeights(
         vec3 d = hitPos - vec3(bCenter.x, bMax.y, bCenter.z);
         float w = max(d.y / max(length(d), 1.0e-5), 1.0e-4);
         rawPosW.y = w;
-        uint adjSrc = 0u;
-        if(!vptReadSourceVoxel(emitterBlock + ivec3(0, 1, 0), adjSrc) || ((adjSrc & 3u) != 1u))
+        if(!vptIsVoxelSolidFast(emitterBlock + ivec3(0, 1, 0)))
         {
             posW.y = w;
         }
@@ -3969,8 +4022,7 @@ void vptEmitterVisibleFaceWeights(
         vec3 d = vec3(bCenter.x, bMin.y, bCenter.z) - hitPos;
         float w = max(d.y / max(length(d), 1.0e-5), 1.0e-4);
         rawNegW.y = w;
-        uint adjSrc = 0u;
-        if(!vptReadSourceVoxel(emitterBlock + ivec3(0, -1, 0), adjSrc) || ((adjSrc & 3u) != 1u))
+        if(!vptIsVoxelSolidFast(emitterBlock + ivec3(0, -1, 0)))
         {
             negW.y = w;
         }
@@ -3981,8 +4033,7 @@ void vptEmitterVisibleFaceWeights(
         vec3 d = hitPos - vec3(bCenter.x, bCenter.y, bMax.z);
         float w = max(d.z / max(length(d), 1.0e-5), 1.0e-4);
         rawPosW.z = w;
-        uint adjSrc = 0u;
-        if(!vptReadSourceVoxel(emitterBlock + ivec3(0, 0, 1), adjSrc) || ((adjSrc & 3u) != 1u))
+        if(!vptIsVoxelSolidFast(emitterBlock + ivec3(0, 0, 1)))
         {
             posW.z = w;
         }
@@ -3992,8 +4043,7 @@ void vptEmitterVisibleFaceWeights(
         vec3 d = vec3(bCenter.x, bCenter.y, bMin.z) - hitPos;
         float w = max(d.z / max(length(d), 1.0e-5), 1.0e-4);
         rawNegW.z = w;
-        uint adjSrc = 0u;
-        if(!vptReadSourceVoxel(emitterBlock + ivec3(0, 0, -1), adjSrc) || ((adjSrc & 3u) != 1u))
+        if(!vptIsVoxelSolidFast(emitterBlock + ivec3(0, 0, -1)))
         {
             negW.z = w;
         }
@@ -4785,10 +4835,13 @@ vec3 evaluateVPTRISDirectLightingSingle(
     // =====================================================================
     // ===== DBG_LADDER_C: 单个本地光 RIS 可达 → 纯黄 =====
     if(DBG_LADDER_C) { return vec3(1.0, 1.0, 0.0); }
+// 2026-12-30 ReSTIR DI Regression Fix: restore VPT_LOCAL_ENABLE_TEMPORAL_RESERVOIR=1
+// for ORION_K2_LOC_NEE_ONLY (previously stripped on 2026-11-28 AO-2 under directLightMode=0
+// assumption, which silently broke temporal reservoir production and spatial reuse under
+// directLightMode=1). Rollback: -DVPT_LOCAL_ENABLE_TEMPORAL_RESERVOIR=0 or re-add ORION_K2_LOC_NEE_ONLY.
 #ifndef VPT_LOCAL_ENABLE_TEMPORAL_RESERVOIR
 #if defined(ORION_K1_PRIMARY) || defined(ORION_K2_DIRECT_SUN_STAGE_A) \
     || defined(ORION_K2_DIRECT_SUN_STAGE_B) || defined(ORION_K2_INDIRECT_STAGE) \
-    || defined(ORION_K2_LOC_NEE_ONLY) \
     || (defined(SHARC_UPDATE) && SHARC_UPDATE != 0)
 #define VPT_LOCAL_ENABLE_TEMPORAL_RESERVOIR 0
 #else
@@ -4870,14 +4923,12 @@ vec3 evaluateVPTRISDirectLightingSingle(
                 bool midBlocked = false;
                 if(any(notEqual(midBlk, baseBlk)))
                 {
-                    uint midSrc = 0u;
-                    midBlocked = vptReadSourceVoxel(midBlk, midSrc) && ((midSrc & 3u) == 1u);
+                    midBlocked = vptIsVoxelSolidFast(midBlk);
                 }
                 bool endBlocked = midBlocked;
                 if(!endBlocked && any(notEqual(endBlk, midBlk)) && any(notEqual(endBlk, baseBlk)))
                 {
-                    uint endSrc = 0u;
-                    endBlocked = vptReadSourceVoxel(endBlk, endSrc) && ((endSrc & 3u) == 1u);
+                    endBlocked = vptIsVoxelSolidFast(endBlk);
                 }
 
                 gridLookupPos = !endBlocked ? candPos : (!midBlocked ? midPos : basePos);
@@ -4889,9 +4940,23 @@ vec3 evaluateVPTRISDirectLightingSingle(
                 ivec3 gridCellCoord = gridOrigin + relCell;
                 gridPadMin = vec3(gridCellCoord) * 4.0 - vec3(0.5);
                 gridPadMax = vec3(gridCellCoord) * 4.0 + vec3(4.5);
+// 2026-12-29 Batch 3: 100% lossless Subgroup Uniform LightGrid Coalescing in K2-Loc-NEE compute.
+// When all active lanes in a 32-lane warp map to the same 4x4x4 LightGrid cell, promote
+// cellMeta and exhaustive slot loads to uniform scalar broadcasts (L1/constant cache).
+// Rollback: set VPT_SUBGROUP_LIGHTGRID_COALESCE_OPT 0.
+#ifndef VPT_SUBGROUP_LIGHTGRID_COALESCE_OPT
+#define VPT_SUBGROUP_LIGHTGRID_COALESCE_OPT 1
+#endif
                 gridCellIdx = uint(relCell.y) * 1600u +
                     uint(relCell.z) * 40u + uint(relCell.x);
+#if defined(ORION_K2_LOC_NEE_COMPUTE) && VPT_SUBGROUP_LIGHTGRID_COALESCE_OPT
+                const uint metaCellIdx = subgroupAllEqual(gridCellIdx)
+                    ? subgroupBroadcastFirst(gridCellIdx)
+                    : gridCellIdx;
+                uvec4 meta = vptLightGridBuffer.cellMeta[metaCellIdx];
+#else
                 uvec4 meta = vptLightGridBuffer.cellMeta[gridCellIdx];
+#endif
                 gridCellCount = meta.x;
                 gridCellSumP = uintBitsToFloat(meta.y);
                 gridHasResidual = (meta.z != 0u);
@@ -5226,9 +5291,26 @@ vec3 evaluateVPTRISDirectLightingSingle(
 #ifndef VPT_RESTIR_INITIAL_OPT
 #define VPT_RESTIR_INITIAL_OPT 1
 #endif
+// 2026-12-29 Batch 2: Unbiased far-field (>=48m) initial RIS proposal reduction under
+// temporalMode (4->2 grid / 6->3 dir) since temporal reuse already accumulates across frames.
+// Rollback: set VPT_RESTIR_FAR_BUDGET_OPT 0.
+#ifndef VPT_RESTIR_FAR_BUDGET_OPT
+#define VPT_RESTIR_FAR_BUDGET_OPT 1
+#endif
+    const vec3 vptCamDelta = hitPos - cam.viewInverse[3].xyz;
+    const bool farLocalCamDist = dot(vptCamDelta, vptCamDelta) >= (48.0 * 48.0);
+#if VPT_RESTIR_FAR_BUDGET_OPT
+    uint temporalCap = ((VPT_RESTIR_INITIAL_OPT != 0) && useLightGrid)
+        ? (farLocalCamDist ? 2u : 4u)
+        : (farLocalCamDist ? 3u : 6u);
+    uint baseBudget = temporalMode
+        ? min(vptRisProposalCount(), temporalCap)
+        : vptRisProposalCount();
+#else
     uint baseBudget = temporalMode
         ? min(vptRisProposalCount(), ((VPT_RESTIR_INITIAL_OPT != 0) && useLightGrid) ? 4u : 6u)
         : vptRisProposalCount();
+#endif
     const bool useMisTwoStrategy =
         useLightGrid &&
         gridHasResidual &&
@@ -5245,9 +5327,8 @@ vec3 evaluateVPTRISDirectLightingSingle(
     float effectiveProposalCount = 1.0;
 
 #if VPT_LIGHT_GRID_DIST_LOD_R10
-    const vec3 vptCamDelta = hitPos - cam.viewInverse[3].xyz;
     const bool farLocalRisLod =
-        !bounceCaller && !temporalMode && (dot(vptCamDelta, vptCamDelta) >= (48.0 * 48.0));
+        !bounceCaller && !temporalMode && farLocalCamDist;
 #else
     const bool farLocalRisLod = false;
 #endif
@@ -5391,7 +5472,22 @@ vec3 evaluateVPTRISDirectLightingSingle(
                         ? bucket
                         : min(aw >> 16u, gridCellCount - 1u);
                 }
+#if defined(ORION_K2_LOC_NEE_COMPUTE) && VPT_SUBGROUP_LIGHTGRID_COALESCE_OPT
+                uvec4 slotData;
+                if(gridExhaustive && subgroupAllEqual(gridCellIdx) && subgroupAllEqual(chosenIdx))
+                {
+                    slotData = vptLightGridBuffer.slots[
+                        subgroupBroadcastFirst(gridCellIdx) * 32u +
+                        subgroupBroadcastFirst(chosenIdx)
+                    ];
+                }
+                else
+                {
+                    slotData = vptLightGridBuffer.slots[gridCellIdx * 32u + chosenIdx];
+                }
+#else
                 uvec4 slotData = vptLightGridBuffer.slots[gridCellIdx * 32u + chosenIdx];
+#endif
                 pCell = uintBitsToFloat(slotData.w);
                 uint packedYMeta = slotData.y;
                 uint identity = packedYMeta >> 16u;
@@ -5620,7 +5716,22 @@ vec3 evaluateVPTRISDirectLightingSingle(
                         ? bucket
                         : min(aw >> 16u, gridCellCount - 1u);
                 }
+#if defined(ORION_K2_LOC_NEE_COMPUTE) && VPT_SUBGROUP_LIGHTGRID_COALESCE_OPT
+                uvec4 slotData;
+                if(gridExhaustive && subgroupAllEqual(gridCellIdx) && subgroupAllEqual(chosenIdx))
+                {
+                    slotData = vptLightGridBuffer.slots[
+                        subgroupBroadcastFirst(gridCellIdx) * 32u +
+                        subgroupBroadcastFirst(chosenIdx)
+                    ];
+                }
+                else
+                {
+                    slotData = vptLightGridBuffer.slots[gridCellIdx * 32u + chosenIdx];
+                }
+#else
                 uvec4 slotData = vptLightGridBuffer.slots[gridCellIdx * 32u + chosenIdx];
+#endif
                 float pCell = uintBitsToFloat(slotData.w);
                 uint packedYMeta = slotData.y;
                 uint identity = packedYMeta >> 16u;
@@ -5992,8 +6103,7 @@ vec3 evaluateVPTRISDirectLightingSingle(
     if(!waterColumnReceiver && geometricFaceKnown && dot(localGeometricN, neeRayDirection) > 0.0)
     {
         vec3 airBiasedPos = hitPos + localGeometricN * 0.002;
-        uint biasSrc = 0u;
-        if(!vptReadSourceVoxel(ivec3(floor(airBiasedPos)), biasSrc) || ((biasSrc & 3u) != 1u))
+        if(!vptIsVoxelSolidFast(ivec3(floor(airBiasedPos))))
         {
             receiverBase = airBiasedPos;
         }
@@ -6756,8 +6866,7 @@ vec3 evaluateVPTLocalSecondaryBounce(
     // 透墙亮斑。嵌入即视为无弹射（保守且正确：嵌入的接收点本就看不见
     // 任何弹射面）。彩玻/未知 section 不算嵌入，与循环内的走行策略一致。
     {
-        uint startSource;
-        if(vptReadSourceVoxel(cell, startSource) && (startSource & 3u) == 1u)
+        if(vptIsVoxelSolidFast(cell))
         {
             return vec3(0.0);
         }
@@ -7569,20 +7678,9 @@ float c3Saturate(float value)
 
 #include "wind_common.glsl"
 
-// 云影总开关（CLOUD_SHADOWS，默认 1；置 0 回纯透射桩 = 无云影）。
-// 实现原本就在（此前被注释停用）：沿受光方向穿过云壳段取 5 个 cheap 密度
-// 样本积分透射率；8 个消费点（水面高光/POM/玻璃/DH 远场）早已乘好该系数，
-// 本体启用即全线生效。性能：仅主世界 + 光源在地平线上时走；浓影早退
-// （transmittance<0.10 即 break）；每次 ≈15 次 noise 读，只付给被直射
-// 命中的表面像素，不进 GI/反射循环。
-// =====================================================
-// 2026-10-02（帧率优化 B3）：云影透射的**单入口缓存**
-//
-// 每次 c3CloudSunTransmittance 都要做 C3_CLOUD_SUN_SAMPLES(=5) 次带 mip 的 3D 采样
-// （tyndallDensity → textureLod），而同一个着色点在一帧里常被**多处**重复查询：
-// 太阳直射的两个入口（6757 / 17394）、玻璃与水面的高光/透射（12607 / 6659 / 11719）、
-// 同一个 GI 顶点的多次估计（18608）、DH 远场（19715）……
-//
+#include "ground_cloud_atlas.glsl"
+
+// Cache the same surface query across material and direct-light evaluations.
 // 缓存键 = 世界位置 + 太阳方向；位置用**很松的容差**（默认 0.05 格），因为各调用点
 // 对同一个点用的是不同的小偏移（+L*0.001 / +N*0.035 / 不加偏移），只有松容差才能让
 // 它们命中同一条。云影场是公里尺度、在 0.05 格内可视为常量 ⇒ 复用与重算**视觉等价**
@@ -7644,71 +7742,31 @@ float c3CloudSunTransmittanceUncached(vec3 worldPos, vec3 sunDirection)
         return 1.0;
     }
 
-    const vec3 cameraPos = cam.viewInverse[3].xyz;
-    const float invSinSun = 1.0 / max(sunDirection.y, 0.12);
-    const float camToCloud = max(cloudBottom - cameraPos.y, 0.0);
-    const float camSlant = min(camToCloud * invSinSun, 4096.0);
-    const vec2 shadowOriginXZ = cameraPos.xz + sunDirection.xz * camSlant;
+    // The atlas is built for the sun, never for the night-time moon.
+    if (sunDirection.y <= 0.02 || getTimeDrivenSunDirection().y <= 0.02) return 1.0;
+    vec3 eye = cam.viewInverse[3].xyz;
+    vec2 slope = sunDirection.xz / sunDirection.y;
+    vec2 q = (worldPos.xz - eye.xz) + (LOD_CLOUD_PLANE - worldPos.y) * slope;
+    float edge = max(abs(q.x), abs(q.y));
+    if (edge >= 10240.0) return 1.0;
 
-    const float heightToCloud = max(cloudBottom - worldPos.y, 0.0);
-    const float slant = min(heightToCloud * invSinSun, 4096.0);
-    const vec2 cloudHitXZ = worldPos.xz + sunDirection.xz * slant;
+    // Red is centred on the prepass's cloud-base footprint, not on the
+    // receiver. Above the clouds this footprint may be kilometres away.
+    float camSlant = min(max(cloudBottom - eye.y, 0.0) / max(sunDirection.y, 0.12), 4096.0);
+    vec2 nearXZ = q + (cloudBottom - LOD_CLOUD_PLANE) * slope - sunDirection.xz * camSlant;
+    float nearEdge = max(abs(nearXZ.x), abs(nearXZ.y));
+    float nearW = (1.0 - smoothstep(320.0, 496.0, nearEdge))
+                * smoothstep(0.15, 0.24, sunDirection.y)
+                * (1.0 - smoothstep(GROUND_BLEND_START, GROUND_BLEND_END, edge));
+    float trans = 1.0;
+    if (nearW < 1.0)
+        trans = groundCloudAtlas(rtCloudShadowMap, eye.xz, q, edge);
+    if (nearW > 0.0)
+        trans = mix(trans, textureLod(rtCloudShadowMap, nearXZ / 1024.0 + 0.5, 0.0).r, nearW);
 
-    const vec2 relXZ = (cloudHitXZ - shadowOriginXZ) * (1.0 / 512.0);
-    const float edgeDist = max(abs(relXZ.x), abs(relXZ.y));
-
-    float nearTrans = 1.0;
-    if(edgeDist < 1.0)
-    {
-        const vec2 shadowUv = relXZ * 0.5 + 0.5;
-        nearTrans = clamp(textureLod(rtCloudShadowMap, shadowUv, 0.0).r, 0.0, 1.0);
-    }
-
-    float trans = nearTrans;
-    if(edgeDist > 0.78)
-    {
-        const float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
-        const float thunder = clamp(cam.weatherParams.y, 0.0, 1.0);
-        const float weatherCoupling = clamp(cam.cloudSkyHueParams.w, 0.0, 2.0);
-        const float stormBuild = clamp((rain * 0.85 + thunder * 0.70) * weatherCoupling, 0.0, 1.35);
-        const float covSetting = clamp(mix(cam.cloudParams0.z, 0.94, clamp(stormBuild * 0.85, 0.0, 1.0)), 0.05, 0.96);
-        const float sigmaT = 0.026 * (clamp(cam.cloudParams0.w, 0.10, 15.0) / 1.80) * (1.0 + stormBuild * 0.35);
-        const float wScale = mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
-        const float wTile = 40000.0 * wScale;
-        const float driftMul = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
-        const float tSec = max(uintBitsToFloat(cam.padding), 0.0);
-        const vec2 wDir = windDirXZ();
-        const vec2 wOff = wDir * (12.0 * driftMul * windStrength() * tSec);
-        const float shearMul = clamp(cam.cloudShapeParams.y >= 0.0 ? cam.cloudShapeParams.y : 1.0, 0.0, 3.0);
-        const vec2 anchorXZ = cam.cloudParams3.xy;
-
-        const float midAlt = cloudBottom + 0.35 * cloudThickness;
-        const float midSlant = min(max(midAlt - worldPos.y, 0.0) / max(sunDirection.y, 0.15), 8192.0);
-        const vec2 atlasXZ = (worldPos.xz - anchorXZ) + sunDirection.xz * midSlant - wOff - wDir * (0.35 * 260.0 * shearMul);
-        const vec2 cmap = textureLod(rtCloudAtlasTex, atlasXZ / wTile + 0.5, 0.0).rg;
-
-        float farCover = 0.0;
-        if(cam.skyModelParams.x > 0.5)
-        {
-            const float breakup = clamp(cam.cloudTemporalParams.w, 0.0, 1.5);
-            const float baseD = mix(0.22, 2.85, covSetting);
-            const float finalD = clamp(baseD + (cmap.r - 0.5) * 1.85 * (0.65 + 0.35 * breakup), 0.10, 3.40);
-            farCover = smoothstep(0.62, 2.35, finalD);
-        }
-        else
-        {
-            farCover = smoothstep(0.18, 0.85, cmap.r) * (0.65 + 0.35 * cmap.g);
-        }
-        const float remaining = clamp(cloudBottom + cloudThickness - worldPos.y, 0.0, cloudThickness);
-        const float pathLen = min(remaining / max(sunDirection.y, 0.18), 2400.0);
-        const float farTrans = exp(-farCover * sigmaT * pathLen * 0.42);
-        const float blendW = smoothstep(0.78, 1.0, edgeDist);
-        trans = mix(nearTrans, farTrans, blendW);
-    }
-
-    const float lowSunFade = smoothstep(0.015, 0.12, sunDirection.y);
-    const float shaped = mix(0.12, 1.0, clamp(trans, 0.0, 1.0));
-    return mix(1.0, shaped, lowSunFade);
+    float below = 1.0 - smoothstep(cloudBottom, cloudBottom + cloudThickness, worldPos.y);
+    float daylight = smoothstep(0.02, 0.12, sunDirection.y);
+    return 1.0 - 0.88 * daylight * below * (1.0 - trans);
 #else
     return 1.0;
 #endif
@@ -9546,8 +9604,7 @@ vec3 vptLocalEmitterSampleTransmittance(
         if(vptVoxelFaceNormalFromHit(hitPos, faceAxis, faceN) && dot(faceN, neeRayDirection) > 0.0)
         {
             vec3 airBiasedPos = hitPos + faceN * 0.002;
-            uint biasSrc = 0u;
-            if(!vptReadSourceVoxel(ivec3(floor(airBiasedPos)), biasSrc) || ((biasSrc & 3u) != 1u))
+            if(!vptIsVoxelSolidFast(ivec3(floor(airBiasedPos))))
             {
                 receiverBase = airBiasedPos;
             }
@@ -9681,6 +9738,25 @@ ivec2 vptApplyPermutationSampling(ivec2 prevPixelPos, uint frameIdx)
     return prevPixelPos;
 }
 
+// Exact 1:1 match with sparse_active_mask.comp::sparseBlueNoiseThreshold() using
+// the already-bound binding-76 128x128x64 blue-noise table (16 KB/layer, L1 resident).
+float vptSparseBlueNoiseThresholdExact(uvec2 pixelCoord, uint frameIdx)
+{
+#if BLUENOISE_64_CYCLE_DECORR
+    const uint cycle = frameIdx >> 6u;
+    const uint x = (pixelCoord.x + cycle * 47u) & 127u;
+    const uint y = (pixelCoord.y + cycle * 79u) & 127u;
+#else
+    const uint x = pixelCoord.x & 127u;
+    const uint y = pixelCoord.y & 127u;
+#endif
+    const uint layer = frameIdx & 63u;
+    const uint byteIndex = 16384u * layer + 128u * y + x;
+    const uint word = glassBlueNoise.words[byteIndex >> 2u];
+    const uint raw = (word >> ((byteIndex & 3u) * 8u)) & 0xFFu;
+    return float(raw) * (1.0 / 255.0);
+}
+
 bool vptProbeTemporalHistory(
     vec3 hitPos,
     vec3 receiverNormal,
@@ -9715,6 +9791,18 @@ bool vptProbeTemporalHistory(
         {
             continue;
         }
+
+#if VPT_RESTIR_ACTIVE_SNAP_OPT && VPT_RESTIR_TEMPORAL_BN_FILTER_OPT
+        if(useBnPreFilter &&
+           vptSparseBlueNoiseThresholdExact(uvec2(coord), prevFrameIdx) > prevSparseRate)
+        {
+            continue;
+        }
+        if(++histReadCount > 2)
+        {
+            break;
+        }
+#endif
 
         const VPTDirectHistory probe = vptReadPrimaryHistory(
             uint(coord.y * renderSize.x + coord.x));
@@ -9853,6 +9941,15 @@ vec3 evaluateVPTDirectLightReservoirTail(
             qTrans = initTrans;
         }
     }
+#ifdef ORION_K2_LOC_NEE_COMPUTE
+    // Inline compute fallback guard: if visibility ray hit a complex translucent/OMM
+    // fallback candidate, bail before probing or overwriting vptDirectHistory so the
+    // RT fallback leg (rt_test_k2loc_nee.rgen) produces the authoritative reservoir.
+    if(g_neeNeedsFallback)
+    {
+        return vec3(0.0);
+    }
+#endif
 
     // Scheme B Step 2: 0-ray temporal history probe + O(1) voxel validation.
     bool hasHistory = false;
@@ -10597,7 +10694,9 @@ bool tryOpaqueSunVisibilityQuery(
 #else
 const float PI = 3.14159265358979323846;
 #endif
+#if !defined(ORION_K2_DIRECT_SUN_STAGE_B) && !defined(ORION_K2_LOC_NEE_ONLY)
 #include "water_column_light.glsl"
+#endif
 #include "rgen_pbr_eval.glsl"
 #include "rgen_sun_lighting.glsl"
 #if !defined(ORION_K2_DIRECT_SUN_STAGE_B)

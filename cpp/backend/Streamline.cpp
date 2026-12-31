@@ -677,6 +677,23 @@ JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_clearWorldGeometry(J
 // real refresh rate.
 uint32_t QueryDisplayRefreshHz()
 {
+    // 2026-12-30（借鉴 EngineHook present/screen.rs）：
+    // 优先使用 DisplayConfig 对游戏窗口所在显示器读出的精确分数刷新率并四舍五入
+    // （如 60000/1001 → 60 Hz，避免 EnumDisplaySettings 截断为 59 且多屏只看主屏）。
+    static constexpr bool kEXACT_MONITOR_REFRESH_HZ = true;
+    if(kEXACT_MONITOR_REFRESH_HZ)
+    {
+        const double exactHz = g_winDisplayRefreshHzExact.load();
+        if(exactHz >= 20.0 && exactHz <= 1000.0)
+        {
+            const uint32_t rounded = static_cast<uint32_t>(exactHz + 0.5);
+            if(rounded > 1u)
+            {
+                return rounded;
+            }
+        }
+    }
+
     DEVMODEW mode{};
 
     mode.dmSize =

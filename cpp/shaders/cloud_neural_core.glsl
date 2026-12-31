@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #ifndef CLOUD_NC_CORE_GLSL
 #define CLOUD_NC_CORE_GLSL
+#define ORION_CLOUD_SELECTORS_ONLY
+#include "cloud_version.glsl"
+#undef ORION_CLOUD_SELECTORS_ONLY
 
 // Orion v5 Froxel Neural Light Field Cloud Core (2026-12-02).
 // Advisor P0-2 photorealistic density field + Frustum-Aligned Froxel mapping.

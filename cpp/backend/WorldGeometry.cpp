@@ -7,6 +7,33 @@
 #include "OrionInternal.h"
 #include "TrackingHooks.h"
 #include <iterator>
+#if defined(_MSC_VER) || defined(__SSE__)
+#include <xmmintrin.h>
+#endif
+
+namespace
+{
+    // 2026-12-30（借鉴 EngineHook rt-gather/ahead.rs）：
+    // orderedSections 存的是堆上离散 RTSectionAS* 指针；按 16 项前置软件预取
+    // 隐藏指针追踪 DRAM 延迟，同时将每 section 的 std::hypot 换为无分支 sqrt。
+    // 回退：置 kTLAS_GATHER_PREFETCH_OPT = false。
+    constexpr bool kTLAS_GATHER_PREFETCH_OPT = true;
+    constexpr size_t kTLAS_GATHER_PREFETCH_AHEAD = 16u;
+
+    inline void prefetchSectionAS(const RTSectionAS* p)
+    {
+#if defined(_MSC_VER) || defined(__SSE__)
+        if(p != nullptr)
+        {
+            const char* base = reinterpret_cast<const char*>(p);
+            _mm_prefetch(base, _MM_HINT_T0);
+            _mm_prefetch(base + 64, _MM_HINT_T0);
+        }
+#else
+        (void)p;
+#endif
+    }
+}
 
 // Published with the legacy XZ snapshot under g_tlasPrimaryChunksMutex.
 std::vector<uint64_t> g_primaryLodSections;
@@ -5842,7 +5869,9 @@ bool rebuildWorldGeometry(
                 const float diagDx = sectionWorldX - diagCenterX;
                 const float diagDy = sectionWorldY - diagCenterY;
                 const float diagDz = sectionWorldZ - diagCenterZ;
-                diagHorizDistance = std::hypot(diagDx, diagDz);
+                diagHorizDistance = kTLAS_GATHER_PREFETCH_OPT
+                    ? std::sqrt(diagDx * diagDx + diagDz * diagDz)
+                    : std::hypot(diagDx, diagDz);
                 diagDistance = std::sqrt(
                     diagDx * diagDx + diagDy * diagDy + diagDz * diagDz);
 
@@ -6529,8 +6558,14 @@ bool rebuildWorldGeometry(
             s_cachedTerrainInstancesValid = false;
             s_primaryTerrainChunksScratch.clear();
             primarySections.clear();
-            for(const RTSectionAS* section : orderedSections)
+            for(size_t i = 0u, n = orderedSections.size(); i < n; ++i)
             {
+                if(kTLAS_GATHER_PREFETCH_OPT &&
+                   i + kTLAS_GATHER_PREFETCH_AHEAD < n)
+                {
+                    prefetchSectionAS(orderedSections[i + kTLAS_GATHER_PREFETCH_AHEAD]);
+                }
+                const RTSectionAS* section = orderedSections[i];
                 emitSectionInstances(*section, instances, activeWaterSectionCount, activeMaxTopY);
             }
             emitRegionBlasInstances(instances, activeWaterSectionCount, activeMaxTopY);
@@ -6553,8 +6588,14 @@ bool rebuildWorldGeometry(
             s_cachedTerrainMaxTopY = -1000.0f;
             uint32_t dynWaterCount = 0u;
             float dynMaxTopY = -1000.0f;
-            for(const RTSectionAS* section : orderedSections)
+            for(size_t i = 0u, n = orderedSections.size(); i < n; ++i)
             {
+                if(kTLAS_GATHER_PREFETCH_OPT &&
+                   i + kTLAS_GATHER_PREFETCH_AHEAD < n)
+                {
+                    prefetchSectionAS(orderedSections[i + kTLAS_GATHER_PREFETCH_AHEAD]);
+                }
+                const RTSectionAS* section = orderedSections[i];
                 const bool isDynSection =
                     isDynamicSpatialKey(section->sectionKey);
                 if(isDynSection)

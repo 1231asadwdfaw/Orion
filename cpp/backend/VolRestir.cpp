@@ -7,6 +7,23 @@
 #include "OrionInternal.h"
 #include "TrackingHooks.h"
 
+// A view may survive a zero-light frame. Only expose a completed producer.
+static bool s_volumeShProduced = false;
+static bool s_volumeHistoryValid = false;
+static uint32_t s_volumeLastRevision = 0u;
+static uint32_t s_volumeLastFrame = 0u;
+
+bool volumeShReadyThisFrame()
+{
+    return s_volumeShProduced && s_volumeLastFrame == g_cameraUboHost.frameCount;
+}
+
+static VkImageView g_volCompBoundDepthView = VK_NULL_HANDLE;
+static VkImageView g_volCompBoundRadianceView = VK_NULL_HANDLE;
+static VkImageView g_volCompBoundOutputView = VK_NULL_HANDLE;
+static VkImageView g_volCompBoundDensity = VK_NULL_HANDLE;
+static VkImageView g_volCompBoundLit = VK_NULL_HANDLE;
+
 
 
 // 2026-10-26：体积光 ReSTIR 开关（只读一次环境变量）。
@@ -549,6 +566,8 @@ void destroyVolumeRestirResources()
         vkDestroyDescriptorPool(g_device, g_volRestirCompositeDescriptorPool, nullptr);
         g_volRestirCompositeDescriptorPool = VK_NULL_HANDLE;
         g_volRestirCompositeSet = VK_NULL_HANDLE;
+        g_volCompBoundDepthView = g_volCompBoundRadianceView = VK_NULL_HANDLE;
+        g_volCompBoundDensity = g_volCompBoundLit = g_volCompBoundOutputView = VK_NULL_HANDLE;
     }
     if(g_volRestirIntegrateSetLayout != VK_NULL_HANDLE)
     {
@@ -583,6 +602,8 @@ void destroyVolumeRestirResources()
         g_volRestirVisibilitySetLayout = VK_NULL_HANDLE;
     }
 
+    s_volumeShProduced = false;
+    s_volumeHistoryValid = false;
     g_volRestirLayoutReady = false;
 
     g_volRestirBoundLightBuffer = VK_NULL_HANDLE;
@@ -1080,7 +1101,7 @@ static void recordVolumeRestirTemporalStage(VkCommandBuffer cmd, bool skipPreBar
     pushConstants.temporalParams[0] = VOL_RESTIR_MAX_DISTANCE;
     pushConstants.temporalParams[1] = VOL_RESTIR_DEPTH_EXPONENT;
     pushConstants.temporalParams[2] = static_cast<float>(VOL_RESTIR_MAX_SAMPLES);
-    pushConstants.temporalParams[3] = 0.0f;
+    pushConstants.temporalParams[3] = s_volumeHistoryValid ? 0.0f : 1.0f;
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_volRestirTemporalPipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1391,7 +1412,7 @@ void createVolumeRestirOutputPipelines()
         }
 
         {
-            VkDescriptorSetLayoutBinding bindings[4]{};
+            VkDescriptorSetLayoutBinding bindings[6]{};
             bindings[0] = { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u,
                 VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
             bindings[1] = { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
@@ -1401,17 +1422,21 @@ void createVolumeRestirOutputPipelines()
             bindings[3] = { 3u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,
                 VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
 
+            bindings[4] = bindings[2];
+            bindings[4].binding = 4u;
+            bindings[5] = bindings[2];
+            bindings[5].binding = 5u;
             VkDescriptorSetLayoutCreateInfo layoutInfo{
                 VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
             };
-            layoutInfo.bindingCount = 4u;
+            layoutInfo.bindingCount = 6u;
             layoutInfo.pBindings = bindings;
             check(vkCreateDescriptorSetLayout(g_device, &layoutInfo, nullptr,
                 &g_volRestirCompositeSetLayout), "vol restir composite set layout failed");
 
             VkDescriptorPoolSize poolSizes[3] = {
                 { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u },
-                { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u },
+                { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4u },
                 { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u }
             };
             VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1873,7 +1898,7 @@ static void recordVolumeRestirIntegrateDispatch(VkCommandBuffer cmd, bool skipPr
     pushConstants.volumeParams[1] = VOL_RESTIR_DEPTH_EXPONENT;
     // z = NEE 探针开关（2026-11-09）。0 = 不累加，逐字节等价于改动前。
     pushConstants.volumeParams[2] = volNeeProbeEnabled() ? 1.0f : 0.0f;
-    pushConstants.volumeParams[3] = 0.0f;
+    pushConstants.volumeParams[3] = s_volumeHistoryValid ? 0.0f : 1.0f;
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_volRestirIntegratePipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1923,18 +1948,12 @@ static void recordVolumeRestirShHistoryCopy(VkCommandBuffer cmd, bool emitRadian
         shRange.baseArrayLayer = 0u;
         shRange.layerCount = 1u;
 
-        VkClearColorValue shZero{};
-        shZero.float32[0] = 0.0f;
-        shZero.float32[1] = 0.0f;
-        shZero.float32[2] = 0.0f;
-        shZero.float32[3] = 0.0f;
-
         VkImageMemoryBarrier shPrepare[3]{};
         for(uint32_t i = 0u; i < 3u; ++i)
         {
             shPrepare[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             shPrepare[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-            shPrepare[i].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            shPrepare[i].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
             shPrepare[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
             shPrepare[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
             shPrepare[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1947,19 +1966,8 @@ static void recordVolumeRestirShHistoryCopy(VkCommandBuffer cmd, bool emitRadian
 
         vkCmdPipelineBarrier(cmd,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, 0u,
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u,
             0u, nullptr, 0u, nullptr, 3u, shPrepare);
-
-        if(g_volShNeedsInit)
-        {
-            vkCmdClearColorImage(cmd, g_volShYImage[1], VK_IMAGE_LAYOUT_GENERAL,
-                &shZero, 1u, &shRange);
-            vkCmdClearColorImage(cmd, g_volShCoCgImage[1], VK_IMAGE_LAYOUT_GENERAL,
-                &shZero, 1u, &shRange);
-            vkCmdClearColorImage(cmd, g_volAgeImage[1], VK_IMAGE_LAYOUT_GENERAL,
-                &shZero, 1u, &shRange);
-            g_volShNeedsInit = false;
-        }
 
         VkImageCopy shRegion{};
         shRegion.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u };
@@ -1990,6 +1998,9 @@ static void recordVolumeRestirShHistoryCopy(VkCommandBuffer cmd, bool emitRadian
         shDone[0].image = g_volShYImage[1];
         shDone[1].image = g_volShCoCgImage[1];
         shDone[2].image = g_volAgeImage[1];
+        s_volumeLastRevision = g_localLightRevision;
+        s_volumeLastFrame = g_cameraUboHost.frameCount;
+        s_volumeShProduced = true;
 
         vkCmdPipelineBarrier(cmd,
             VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -2010,18 +2021,19 @@ void recordVolumeRestirIntegrate(VkCommandBuffer cmd)
 // [CLOUD ADAPT] 切档会重建 g_godRayTargetView（froxel 尺寸不变 ⇒ 本 set 不重建），
 // 所以必须在录制时比对并重写，与 g_sunVisTlasHandle / g_terrainHeightTlasHandle
 // 同一套约定。
-static VkImageView g_volCompBoundDepthView = VK_NULL_HANDLE;
-static VkImageView g_volCompBoundRadianceView = VK_NULL_HANDLE;
-static VkImageView g_volCompBoundOutputView = VK_NULL_HANDLE;
-
-static void refreshVolRestirCompositeViews()
+static void refreshVolRestirCompositeViews(bool water)
 {
     if(g_volRestirCompositeSet == VK_NULL_HANDLE)
     {
         return;
     }
 
-    if(g_volCompBoundDepthView == g_dlssDepthView &&
+    // Underwater never samples the air grid. Keep descriptors valid even
+    // before the first air dispatch by binding the resident 3D radiance.
+    VkImageView density = water ? g_volRadianceView[0] : g_fogFroxelDensityView;
+    VkImageView lit = water ? g_volRadianceView[0] : g_fogFroxelIntegratedView;
+    if(g_volCompBoundDensity == density && g_volCompBoundLit == lit &&
+       g_volCompBoundDepthView == g_dlssDepthView &&
        g_volCompBoundRadianceView == g_volRadianceView[0] &&
        g_volCompBoundOutputView == g_godRayTargetView)
     {
@@ -2049,7 +2061,7 @@ static void refreshVolRestirCompositeViews()
     outputInfo.imageView = g_godRayTargetView;
     outputInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-    VkWriteDescriptorSet writes[3]{};
+    VkWriteDescriptorSet writes[5]{};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].dstSet = g_volRestirCompositeSet;
     writes[0].dstBinding = 1u;
@@ -2069,8 +2081,19 @@ static void refreshVolRestirCompositeViews()
     writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     writes[2].pImageInfo = &outputInfo;
 
-    vkUpdateDescriptorSets(g_device, 3u, writes, 0u, nullptr);
+    VkDescriptorImageInfo densityInfo = radianceInfo, litInfo = radianceInfo;
+    densityInfo.imageView = density;
+    litInfo.imageView = lit;
+    writes[3] = writes[1];
+    writes[3].dstBinding = 4u;
+    writes[3].pImageInfo = &densityInfo;
+    writes[4] = writes[1];
+    writes[4].dstBinding = 5u;
+    writes[4].pImageInfo = &litInfo;
+    vkUpdateDescriptorSets(g_device, 5u, writes, 0u, nullptr);
 
+    g_volCompBoundDensity = density;
+    g_volCompBoundLit = lit;
     g_volCompBoundDepthView = g_dlssDepthView;
     g_volCompBoundRadianceView = g_volRadianceView[0];
     g_volCompBoundOutputView = g_godRayTargetView;
@@ -2082,11 +2105,18 @@ bool recordVolumeRestirScreenComposite(VkCommandBuffer cmd)
     {
         return false;
     }
-    if(g_volRestirCompositePipeline == VK_NULL_HANDLE || g_volRestirCompositeSet == VK_NULL_HANDLE ||
+    if(!g_dlssDepthView || !g_volRadianceView[0] || !g_godRayTargetView ||
+       g_volRestirCompositePipeline == VK_NULL_HANDLE || g_volRestirCompositeSet == VK_NULL_HANDLE ||
        g_godRayWidth == 0u || g_godRayHeight == 0u || g_godRayTargetImage == VK_NULL_HANDLE)
     {
         return false;
     }
+
+    const bool water = g_cameraUboHost.cameraInWater != 0u;
+    if(!water && (!airVolumetricFogOrGodRayActive() ||
+       g_fogFroxelFrameSerial != g_perfL10FrameSerial ||
+       !g_fogFroxelDensityView || !g_fogFroxelIntegratedView))
+        return false;
 
     // 首帧（或刚重建图像时）layout 还是 UNDEFINED：这种 oldLayout 下
     // srcAccessMask 必须为 0、source stage 必须是 TOP_OF_PIPE，否则是 VUID 且
@@ -2116,10 +2146,7 @@ bool recordVolumeRestirScreenComposite(VkCommandBuffer cmd)
         0u, nullptr, 0u, nullptr, 1u, &targetBarrier);
 
     {
-        // 场景深度：本 pass 现在排在 recordVolumetricClouds 之前（见调用点注释），
-        // 此时深度只被 RT pass 写过，recordVolumetricClouds 里那条
-        // RAY_TRACING -> COMPUTE 的读屏障还没执行。这里补一条，与调用位置无关地
-        // 保证 textureLod(sceneDepth) 的读后写顺序。
+        // Publish depth and the current fog density and lit extinction together.
         VkImageMemoryBarrier depthBarrier{};
         depthBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         depthBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -2132,12 +2159,15 @@ bool recordVolumeRestirScreenComposite(VkCommandBuffer cmd)
         depthBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         depthBarrier.subresourceRange.levelCount = 1u;
         depthBarrier.subresourceRange.layerCount = 1u;
+        VkImageMemoryBarrier inputs[3]{depthBarrier, depthBarrier, depthBarrier};
+        inputs[1].image = g_fogFroxelDensityImage;
+        inputs[2].image = g_fogFroxelIntegratedImage;
 
         vkCmdPipelineBarrier(cmd,
             VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u,
-            0u, nullptr, 0u, nullptr, 1u, &depthBarrier);
+            0u, nullptr, 0u, nullptr, water ? 1u : 3u, inputs);
     }
 
     VolRestirCompositePushConstants pushConstants{};
@@ -2152,7 +2182,8 @@ bool recordVolumeRestirScreenComposite(VkCommandBuffer cmd)
     const uint32_t compositeDownscale = volCompositeDownscale();
     pushConstants.grid[3] = static_cast<int32_t>(compositeDownscale);
 
-    refreshVolRestirCompositeViews();
+    pushConstants.fogMaxDistance = water ? 0.0f : effectiveFogFroxelMaxDistance();
+    refreshVolRestirCompositeViews(water);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_volRestirCompositePipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -2214,6 +2245,41 @@ static void recordVolumeRestirInitialStage(VkCommandBuffer cmd, bool emitTrailin
         g_volRestirBoundGridBuffer = g_localLightGridGpuBuffer;
     }
 
+    // First use after allocation: transition both SH sets before Integrate,
+    // and clear every previous-frame input before any temporal read.
+    if(g_volShNeedsInit)
+    {
+        s_volumeHistoryValid = false;
+        const VkImage images[] = {g_volShYImage[0], g_volShCoCgImage[0], g_volAgeImage[0],
+                                  g_volShYImage[1], g_volShCoCgImage[1], g_volAgeImage[1],
+                                  g_volReservoirImage[1]};
+        VkImageMemoryBarrier init[7]{};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        for(uint32_t i = 0; i < 7; ++i)
+        {
+            auto& b = init[i];
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.dstAccessMask = i < 3 ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = images[i];
+            b.subresourceRange = range;
+        }
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 0u, nullptr, 0u, nullptr, 7u, init);
+        const VkClearColorValue zero{};
+        for(uint32_t i = 3; i < 7; ++i)
+            vkCmdClearColorImage(cmd, images[i], VK_IMAGE_LAYOUT_GENERAL, &zero, 1u, &range);
+        VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &ready, 0u, nullptr, 0u, nullptr);
+        g_volShNeedsInit = false;
+    }
+
     if(!g_volRestirLayoutReady || emitTrailingBarrier)
     {
         VkImageMemoryBarrier imageBarriers[3]{};
@@ -2236,6 +2302,8 @@ static void recordVolumeRestirInitialStage(VkCommandBuffer cmd, bool emitTrailin
         imageBarriers[0].image = g_volReservoirImage[0];
         imageBarriers[1].image = g_volRadianceImage[0];
         imageBarriers[2].image = g_volReservoirImage[1];
+        // Already transitioned and cleared above. Never discard the first clear.
+        imageBarriers[2].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
 
         vkCmdPipelineBarrier(cmd,
             g_volRestirLayoutReady
@@ -2336,6 +2404,12 @@ void recordVolumeRestir(VkCommandBuffer cmd, uint32_t renderWidth, uint32_t rend
 
 void prepareVolumeRestirOverlapped(VkCommandBuffer cmd, uint32_t renderWidth, uint32_t renderHeight)
 {
+    // Light indices are valid only within the same packed GPU light table.
+    s_volumeHistoryValid = s_volumeShProduced &&
+        s_volumeLastRevision == g_localLightRevision &&
+        s_volumeLastFrame + 1u == g_cameraUboHost.frameCount &&
+        g_cameraUboHost.historyValid != 0u;
+    s_volumeShProduced = false;
     g_volRestirWaveOverlappedActive = false;
     g_volRestirWaveNextStage = 6u;
     if(!kVOL_RESTIR_K2_WAVE_OVERLAP_OPT)

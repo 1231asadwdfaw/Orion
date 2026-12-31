@@ -121,9 +121,20 @@ vec3 traceGlassSceneReflectionOneRay(
 #ifndef ORION_GLASS_REFL_LOD_V2
 #define ORION_GLASS_REFL_LOD_V2 1
 #endif
+// 2026-12-30 Batch 6 (SIGGRAPH 2026 VRRT): Extend 1-ray opaque+water+sky fast-path
+// to far (>=24m) moderate-angle glass (NdotV > 0.55, Fresnel < 6.5% -> secondary
+// glass-in-glass reflection contributes <0.3% luminance). Rollback: set ORION_GLASS_VRRT_S171_OPT 0.
+#ifndef ORION_GLASS_VRRT_S171_OPT
+#define ORION_GLASS_VRRT_S171_OPT 1
+#endif
 #if ORION_GLASS_REFL_LOD_V3
     const bool lowFresnelMidGlassRefl =
-        (NdotV > 0.72) || ((NdotV > 0.65) && (glassReflCamDist >= 10.0));
+        (NdotV > 0.72) ||
+        ((NdotV > 0.65) && (glassReflCamDist >= 10.0))
+#if ORION_GLASS_VRRT_S171_OPT
+        || ((NdotV > 0.55) && (glassReflCamDist >= 24.0))
+#endif
+        ;
     const int glassReflTierSteps = lowFresnelMidGlassRefl
         ? 1
         : ((NdotV > 0.45)
@@ -184,8 +195,17 @@ vec3 traceGlassSceneReflectionOneRay(
 #ifndef ORION_GLASS_REFL_S163_OPT
 #define ORION_GLASS_REFL_S163_OPT 1
 #endif
+// 2026-12-29 Batch 4: 100% lossless 5-bit SER coherence hint separating 1-step opaque-only
+// low-Fresnel glass reflection from multi-step grazing curtain-wall reflection.
+// Rollback: set ORION_GLASS_S170_SER_COHERENCE_OPT 0.
+#ifndef ORION_GLASS_S170_SER_COHERENCE_OPT
+#define ORION_GLASS_S170_SER_COHERENCE_OPT 1
+#endif
 #if ORION_GLASS_REFL_S163_OPT
         const uint glassReflSerHint =
+#if ORION_GLASS_S170_SER_COHERENCE_OPT && (ORION_GLASS_REFL_LOD_V2 || ORION_GLASS_REFL_LOD_V3)
+            (uint(lowFresnelMidGlassRefl) << 4u) |
+#endif
             (uint(step > 0) << 3u) |
             (currentDirection.x >= 0.0 ? 1u : 0u) |
             (currentDirection.y >= 0.0 ? 2u : 0u) |

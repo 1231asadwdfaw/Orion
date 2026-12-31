@@ -96,12 +96,20 @@ public final class RTXSettingsConfig {
         public static final int DENOISER_MODE_NRD = 1;
         public static final int DENOISER_MODE_OFF = 2;
         public static final int DENOISER_MODE_OIDN3 = 3;
+        // 2026-12-29：ReSTIR PT Enhanced (I3D 2026) 可选近中场 GI 档位。
+        //   0 = 关（默认既有 STGI + Voxel-SHaRC，0 显存、0 耗时）
+        //   1 = 标准 Balanced（4–24m 1/2 棋盘抽稀 + 互易空间复用 + DupMap）
+        //   2 = 极致 Ultra（<=24m 100% 实追初始路径 + 互易空间复用 + DupMap）
+        public static final int RESTIR_PT_GI_OFF = 0;
+        public static final int RESTIR_PT_GI_BALANCED = 1;
+        public static final int RESTIR_PT_GI_ULTRA = 2;
 
         private static int rrMode = RR_MODE_ULTRA_PERFORMANCE;
         private static int upscalerMode = UPSCALER_MODE_RR;
         private static int srMode = RR_MODE_QUALITY;
         private static int customUpscalePercent = CUSTOM_UPSCALE_OFF;
         private static int denoiserMode = DENOISER_MODE_DLSS_RR;
+        private static int restirPtGiMode = RESTIR_PT_GI_OFF;
 
         private static float noDirectLightAmbient = 0.0032f;
 
@@ -2831,6 +2839,19 @@ public final class RTXSettingsConfig {
                 }
         }
 
+        public static synchronized int getRestirPtGiMode() {
+                return restirPtGiMode;
+        }
+
+        public static synchronized void setRestirPtGiMode(int mode) {
+                if (mode < RESTIR_PT_GI_OFF || mode > RESTIR_PT_GI_ULTRA)
+                        throw new IllegalArgumentException("Invalid ReSTIR PT GI mode: " + mode);
+                if (restirPtGiMode != mode) {
+                        restirPtGiMode = mode;
+                        markDirty();
+                }
+        }
+
         public static synchronized void setUpscalerMode(int mode) {
                 if (mode < 0 || mode > 1)
                         throw new IllegalArgumentException("Invalid upscaler mode: " + mode);
@@ -3823,6 +3844,7 @@ public final class RTXSettingsConfig {
                         srMode = RR_MODE_QUALITY;
                         customUpscalePercent = CUSTOM_UPSCALE_OFF;
                         denoiserMode = DENOISER_MODE_DLSS_RR;
+                        restirPtGiMode = RESTIR_PT_GI_OFF;
 
                         noDirectLightAmbient = 0.0032f;
 
@@ -3887,6 +3909,7 @@ public final class RTXSettingsConfig {
                                 srMode = RR_MODE_QUALITY;
                                 customUpscalePercent = CUSTOM_UPSCALE_OFF;
                                 denoiserMode = DENOISER_MODE_DLSS_RR;
+                                restirPtGiMode = RESTIR_PT_GI_OFF;
 
                                 noDirectLightAmbient = 0.0032f;
 
@@ -4077,6 +4100,11 @@ public final class RTXSettingsConfig {
                                         && data.denoiserMode <= DENOISER_MODE_OIDN3)
                                         ? data.denoiserMode
                                         : DENOISER_MODE_DLSS_RR;
+                        restirPtGiMode = (data.restirPtGiMode != null
+                                        && data.restirPtGiMode >= RESTIR_PT_GI_OFF
+                                        && data.restirPtGiMode <= RESTIR_PT_GI_ULTRA)
+                                        ? data.restirPtGiMode
+                                        : RESTIR_PT_GI_OFF;
 
                         if (Float.isFinite(
                                         data.noDirectLightAmbient) &&
@@ -4980,6 +5008,7 @@ public final class RTXSettingsConfig {
                         srMode = RR_MODE_QUALITY;
                         customUpscalePercent = CUSTOM_UPSCALE_OFF;
                         denoiserMode = DENOISER_MODE_DLSS_RR;
+                        restirPtGiMode = RESTIR_PT_GI_OFF;
 
                         noDirectLightAmbient = 0.0032f;
 
@@ -5222,6 +5251,7 @@ public final class RTXSettingsConfig {
                         data.srMode = srMode;
                         data.customUpscalePercent = customUpscalePercent;
                         data.denoiserMode = denoiserMode;
+                        data.restirPtGiMode = restirPtGiMode;
 
                         data.noDirectLightAmbient = noDirectLightAmbient;
 
@@ -5683,6 +5713,8 @@ public final class RTXSettingsConfig {
                 Integer customUpscalePercent;
                 // 2026-12-05：降噪器选择（0 = DLSS RR / 1 = NRD 实验 / 2 = 关闭未降噪）。
                 Integer denoiserMode;
+                // 2026-12-29：ReSTIR PT Enhanced 近中场 GI 档位（0=关 / 1=标准 / 2=极致）。
+                Integer restirPtGiMode;
 
                 float noDirectLightAmbient = 0.0032f;
 

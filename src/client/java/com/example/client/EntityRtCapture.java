@@ -2519,16 +2519,23 @@ public final class EntityRtCapture {
                         }
                         topRadius *= radiusScale;
                         bottomRadius *= radiusScale;
-                        emitLightningQuad(consumer, pose, startX, startZ, endX, endZ,
+                        // Keep the random trunk and all branches joined, but shear its
+                        // 128-block top back to the axis used by the GPU cloud channel.
+                        float join = StormDischarge.connectTrunk() ? .125f : 0f;
+                        float x0 = startX + finalXOffset * segment * join;
+                        float z0 = startZ + finalZOffset * segment * join;
+                        float x1 = endX + finalXOffset * (segment+1) * join;
+                        float z1 = endZ + finalZOffset * (segment+1) * join;
+                        emitLightningQuad(consumer, pose, x0, z0, x1, z1,
                                 segment, topRadius, bottomRadius, false, false, true, false,
                                 (segment + branch) & 7);
-                        emitLightningQuad(consumer, pose, startX, startZ, endX, endZ,
+                        emitLightningQuad(consumer, pose, x0, z0, x1, z1,
                                 segment, topRadius, bottomRadius, true, false, true, true,
                                 (segment + branch + 2) & 7);
-                        emitLightningQuad(consumer, pose, startX, startZ, endX, endZ,
+                        emitLightningQuad(consumer, pose, x0, z0, x1, z1,
                                 segment, topRadius, bottomRadius, true, true, false, true,
                                 (segment + branch + 4) & 7);
-                        emitLightningQuad(consumer, pose, startX, startZ, endX, endZ,
+                        emitLightningQuad(consumer, pose, x0, z0, x1, z1,
                                 segment, topRadius, bottomRadius, false, true, false, false,
                                 (segment + branch + 6) & 7);
                     }

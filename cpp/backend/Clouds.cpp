@@ -4,7 +4,6 @@
 
 #include "CloudFroxelNeuralWeights.h"
 #include "CloudNeuralMsWeightsDynamic.h"
-#include "CloudV10MsWeights.h"
 #include "CloudResolveNeuralWeights.h"
 #include "CloudSrNeuralWeights.h"
 #include "CloudWeatherNeuralWeights.h"
@@ -121,7 +120,7 @@ VkBuffer g_lodFogShadowBuffer = VK_NULL_HANDLE;
 uint64_t g_lodFogShadowGeneration = 0;
 namespace {
 VkDeviceMemory s_lodFogShadowMemory = VK_NULL_HANDLE;
-constexpr VkDeviceSize kLodFogBytes = (12u + 256u * 256u + 1u + 4u * 160u * 160u) * sizeof(float);
+constexpr VkDeviceSize kLodFogBytes = (12u + 256u * 256u + 1u + 4u * 160u * 160u + 2u * 80u * 80u) * sizeof(float);
 // Binding 38, std430 layout in rain_ground_common.glsl.
 constexpr VkDeviceSize kRainGroundBytes = 4 * 16 + 32 * 32 * 4 + 2 * 128 * 128 * 8;
 VkBuffer g_rainGroundBuffer = VK_NULL_HANDLE;
@@ -2998,7 +2997,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
     g_godRayHistoryNeedsClear.store(true);
   }
 
-  VkDescriptorSetLayoutBinding renderBindings[47]{};
+  VkDescriptorSetLayoutBinding renderBindings[51]{};
   renderBindings[0] = {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u,
                        VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   renderBindings[1] = {1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
@@ -3101,7 +3100,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
   renderBindings[42] = {42u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u,
                         VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   // 43/44/45 = V10 2-Tier Dynamic Streaming Cloud Shadow Density Cache (23 MiB R8 + 80 B UBO)
-  // 46 = V10 2-Stage Neural Multiple-Scattering 3D Grid (96x24x96 RG16F, 4 specialized 28->32->16->1 ReLU MLPs)
+  // 46 = V10 2-Stage Neural Multiple-Scattering 3D Grid (96x24x96 RG16F, V16 solar)
   renderBindings[43] = {43u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
                         VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   renderBindings[44] = {44u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
@@ -3110,7 +3109,15 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                         VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
   renderBindings[46] = {46u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
                         VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-  renderLayoutInfo.bindingCount = 47u;
+  renderBindings[47] = {47u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u,
+                        VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  for (uint32_t i = 48u; i <= 49u; ++i)
+    renderBindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u,
+                         VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+  // V31 reads the existing neural extinction field during the primary march.
+  renderBindings[50] = renderBindings[46];
+  renderBindings[50].binding = 50u;
+  renderLayoutInfo.bindingCount = 51u;
   renderLayoutInfo.pBindings = renderBindings;
   check(vkCreateDescriptorSetLayout(g_device, &renderLayoutInfo, nullptr,
                                     &g_volumetricCloudRenderSetLayout),
@@ -3219,9 +3226,9 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
   VkDescriptorPoolSize poolSizes[5] = {
       {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 4u},
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 20u},
-      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 132u},
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 135u},
       {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32u},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16u}};
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 18u}};
   VkDescriptorPoolCreateInfo poolInfo{
       VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   poolInfo.maxSets = 6u;
@@ -3578,7 +3585,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                                      : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   VkDescriptorImageInfo msCacheInitInfo = shapeInfo;
   VkDescriptorImageInfo froxel1InitInfo = shapeInfo;
-  VkWriteDescriptorSet writes[84]{};
+  std::array<VkWriteDescriptorSet, 84> writes{};
   writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                nullptr,
                g_volumetricCloudRenderSet,
@@ -3854,7 +3861,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                 nullptr};
   uint32_t writeCount = 27u;
   if (sunShadowBound) {
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             6u,
@@ -3866,7 +3873,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                             nullptr};
   }
   if (sunShadowFarBound) {
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             8u,
@@ -3878,7 +3885,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                             nullptr};
   }
   if (terrainHeightBound) {
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             7u,
@@ -3889,7 +3896,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                             nullptr,
                             nullptr};
   }
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricLightSet,
                           8u,
@@ -3899,7 +3906,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           &godRayHistoryInfo,
                           nullptr,
                           nullptr};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudRenderSet,
                           29u,
@@ -3909,7 +3916,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           &skyLutInfo,
                           nullptr,
                           nullptr};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudRenderSet,
                           31u,
@@ -3919,7 +3926,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           &hilTransLutInfo,
                           nullptr,
                           nullptr};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudRenderSet,
                           32u,
@@ -3929,7 +3936,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           &skyAerialLutInfo,
                           nullptr,
                           nullptr};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudRenderSet,
                           33u,
@@ -3939,7 +3946,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           &msCacheInitInfo,
                           nullptr,
                           nullptr};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudRenderSet,
                           34u,
@@ -3959,7 +3966,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
   VkDescriptorBufferInfo fogNnWeightsInfo{g_fogNeuralMsWeightsBuffer, 0u,
                                           sizeof(FogNeuralWeightsUbo)};
   if (g_fogNeuralMsWeightsBuffer != VK_NULL_HANDLE) {
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             35u,
@@ -4013,7 +4020,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
       vkUpdateDescriptorSets(g_device, 1u, &profWrite, 0u, nullptr);
     }
   }
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudResolveSet,
                           6u,
@@ -4023,7 +4030,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           &cloudResolvedDepthStorageInfo,
                           nullptr,
                           nullptr};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudCompositeSet,
                           7u,
@@ -4033,7 +4040,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           &v3WeatherInfo,
                           nullptr,
                           nullptr};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudCompositeSet,
                           8u,
@@ -4043,7 +4050,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           &cloudBaseNoiseInfo,
                           nullptr,
                           nullptr};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudCompositeSet,
                           9u,
@@ -4053,7 +4060,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           &v3CurlInfo,
                           nullptr,
                           nullptr};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudCompositeSet,
                           10u,
@@ -4063,7 +4070,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           &skyLutInfo,
                           nullptr,
                           nullptr};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudCompositeSet,
                           11u,
@@ -4083,7 +4090,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
   VkDescriptorBufferInfo srNnWeightsInfo{g_cloudSrNeuralWeightsBuffer, 0u,
                                          sizeof(CloudSrNeuralWeightsUbo)};
   if (g_cloudSrNeuralWeightsBuffer != VK_NULL_HANDLE) {
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudCompositeSet,
                             12u,
@@ -4102,7 +4109,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
       (g_cloudDynamic2dPackView != VK_NULL_HANDLE)
           ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
           : v3WeatherInfo.imageLayout};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudCompositeSet,
                           17u,
@@ -4129,7 +4136,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
       (g_earthCloudView != VK_NULL_HANDLE)
           ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
           : v3WeatherInfo.imageLayout};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudCompositeSet,
                           18u,
@@ -4139,7 +4146,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           &earthSurfaceInfo,
                           nullptr,
                           nullptr};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudCompositeSet,
                           19u,
@@ -4161,7 +4168,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
       g_cloudResolveNeuralWeightsBuffer, 0u,
       sizeof(CloudResolveNeuralWeightsUbo)};
   if (g_cloudResolveNeuralWeightsBuffer != VK_NULL_HANDLE) {
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudResolveSet,
                             7u,
@@ -4226,7 +4233,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
       g_volumetricCloudSampler, g_cloudSrHistoryView, VK_IMAGE_LAYOUT_GENERAL};
   VkDescriptorImageInfo srCurStorageInfo{VK_NULL_HANDLE, g_cloudSrCurrentView,
                                          VK_IMAGE_LAYOUT_GENERAL};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudCompositeSet,
                           13u,
@@ -4236,7 +4243,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           &srHistSamplerInfo,
                           nullptr,
                           nullptr};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudCompositeSet,
                           14u,
@@ -4246,7 +4253,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           &srCurStorageInfo,
                           nullptr,
                           nullptr};
-  writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                           nullptr,
                           g_volumetricCloudCompositeSet,
                           15u,
@@ -4257,7 +4264,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                           nullptr,
                           nullptr};
   if (fogDynamicLightInfo.buffer != VK_NULL_HANDLE) {
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             30u,
@@ -4270,7 +4277,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
   }
   if (fogLightListInfo.buffer != VK_NULL_HANDLE &&
       fogLightGridInfo.buffer != VK_NULL_HANDLE) {
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             12u,
@@ -4280,7 +4287,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                             nullptr,
                             &fogLightListInfo,
                             nullptr};
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             13u,
@@ -4317,7 +4324,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
     fogDensityStorageInfo.imageView = g_fogFroxelDensityView;
     fogDensityStorageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             17u,
@@ -4327,7 +4334,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                             &fogDensitySamplerInfo,
                             nullptr,
                             nullptr};
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             18u,
@@ -4344,7 +4351,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
     fogShadowSamplerInfo.sampler = g_volumetricCloudSampler;
     fogShadowSamplerInfo.imageView = g_fogFroxelShadowView;
     fogShadowSamplerInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             23u,
@@ -4354,7 +4361,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                             &fogShadowStorageInfo,
                             nullptr,
                             nullptr};
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             25u,
@@ -4369,7 +4376,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
     fogLightHistorySamplerInfo.sampler = g_volumetricCloudSampler;
     fogLightHistorySamplerInfo.imageView = g_fogFroxelLightHistoryView;
     fogLightHistorySamplerInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             26u,
@@ -4386,7 +4393,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
     fogIntegratedSamplerInfo.sampler = g_volumetricCloudSampler;
     fogIntegratedSamplerInfo.imageView = g_fogFroxelIntegratedView;
     fogIntegratedSamplerInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             27u,
@@ -4396,7 +4403,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                             &fogIntegratedStorageInfo,
                             nullptr,
                             nullptr};
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             28u,
@@ -4420,7 +4427,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
     fogDistSamplerInfo.imageView = g_fogScreenDistView;
     fogDistSamplerInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             19u,
@@ -4430,7 +4437,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                             &fogColorStorageInfo,
                             nullptr,
                             nullptr};
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             20u,
@@ -4440,7 +4447,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                             &fogDistStorageInfo,
                             nullptr,
                             nullptr};
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             21u,
@@ -4450,7 +4457,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                             &fogColorSamplerInfo,
                             nullptr,
                             nullptr};
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             nullptr,
                             g_volumetricCloudRenderSet,
                             22u,
@@ -4467,8 +4474,8 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
   fogTlasInitInfo.accelerationStructureCount = 1u;
   fogTlasInitInfo.pAccelerationStructures = &fogTlasInitHandle;
   if (kCLOUD_DESCRIPTOR_GENERATION_GUARD &&
-      fogTlasInitHandle != VK_NULL_HANDLE && writeCount < 64u) {
-    writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      fogTlasInitHandle != VK_NULL_HANDLE) {
+    writes.at(writeCount++) = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                             &fogTlasInitInfo,
                             g_volumetricCloudRenderSet,
                             16u,
@@ -4479,12 +4486,6 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
                             nullptr,
                             nullptr};
   }
-  if (writeCount > 64u) {
-    RTLogFlushed("[VK GUARD] cloud: writeCount overflow " +
-                 std::to_string(writeCount) + " > 64");
-    writeCount = 64u;
-  }
-
   {
     uint32_t safeCount = 0u;
 
@@ -4525,7 +4526,7 @@ void createVolumetricCloudResources(uint32_t width, uint32_t height) {
       writes[safeCount++] = w;
     }
 
-    vkUpdateDescriptorSets(g_device, safeCount, writes, 0u, nullptr);
+    vkUpdateDescriptorSets(g_device, safeCount, writes.data(), 0u, nullptr);
     // 2026-11-15：把实际写入条数打出来。绑定数量必须与 writeCount 一致，
     // 否则就是又被数组上限截断了（上一轮 binding 23 就是这么丢的）。
     RTLogFlushed("[VOLCLOUD] render set descriptors written: " +
@@ -4799,6 +4800,9 @@ void createVolumetricCloudPipeline(uint32_t width, uint32_t height) {
         VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     resolveLayoutInfo.setLayoutCount = 1u;
     resolveLayoutInfo.pSetLayouts = &g_volumetricCloudResolveSetLayout;
+    VkPushConstantRange prevFlash{VK_SHADER_STAGE_COMPUTE_BIT,0u,sizeof(float)};
+    resolveLayoutInfo.pushConstantRangeCount = 1;
+    resolveLayoutInfo.pPushConstantRanges = &prevFlash;
     check(vkCreatePipelineLayout(g_device, &resolveLayoutInfo, nullptr,
                                  &g_volumetricCloudResolvePipelineLayout),
           "volumetric cloud resolve pipeline layout failed");
@@ -6306,6 +6310,14 @@ void syncCloudLodDepth(VkImageView view) {
   generation = g_volumetricCloudSetGeneration;
 }
 
+// Use the allocation stride, including when SPP changes without a resize.
+static uint32_t fogGlassSlots() {
+  return k1k2SplitEnabled() && g_k1LandingBuffer && g_glassHandoffBuffer &&
+         g_k1LandingWidth == g_rtOutputWidth && g_k1LandingHeight == g_rtOutputHeight &&
+         g_glassHandoffWidth == g_rtOutputWidth && g_glassHandoffHeight == g_rtOutputHeight &&
+         g_k1LandingSlots == g_glassHandoffSlots ? g_k1LandingSlots : 0u;
+}
+
 void syncFogRenderTargets() {
   if (g_rtOutputView == VK_NULL_HANDLE || g_dlssDepthView == VK_NULL_HANDLE ||
       g_volumetricCloudRenderSet == VK_NULL_HANDLE) {
@@ -6319,7 +6331,13 @@ void syncFogRenderTargets() {
   static VkImageView boundApplyDepth = VK_NULL_HANDLE;
   static VkDescriptorSet boundApplySet = VK_NULL_HANDLE;
   static uint64_t boundApplyGen = 0u;
-  if (boundApplyTarget != g_rtOutputView ||
+  static VkBuffer boundLanding = VK_NULL_HANDLE, boundGlass = VK_NULL_HANDLE;
+  static uint32_t boundSlots = 0u;
+  const uint32_t slots = fogGlassSlots();
+  const VkBuffer landing = slots ? g_k1LandingBuffer : g_lodFogShadowBuffer;
+  const VkBuffer glass = slots ? g_glassHandoffBuffer : g_lodFogShadowBuffer;
+  if (boundSlots != slots || boundLanding != landing || boundGlass != glass ||
+      boundApplyTarget != g_rtOutputView ||
       boundApplyDepth != g_dlssDepthView ||
       boundApplySet != g_volumetricCloudRenderSet ||
       (kCLOUD_DESCRIPTOR_GENERATION_GUARD &&
@@ -6333,7 +6351,7 @@ void syncFogRenderTargets() {
     depthInfo.imageView = g_dlssDepthView;
     depthInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-    VkWriteDescriptorSet writes[2]{};
+    VkWriteDescriptorSet writes[4]{};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].dstSet = g_volumetricCloudRenderSet;
     writes[0].dstBinding = 24u;
@@ -6348,7 +6366,16 @@ void syncFogRenderTargets() {
     writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     writes[1].pImageInfo = &depthInfo;
 
-    vkUpdateDescriptorSets(g_device, 2u, writes, 0u, nullptr);
+    VkDescriptorBufferInfo paths[2] = {{landing, 0, VK_WHOLE_SIZE},
+                                       {glass, 0, VK_WHOLE_SIZE}};
+    for (uint32_t i = 0; i < 2; ++i)
+      writes[2+i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                     g_volumetricCloudRenderSet, 48u+i, 0u, 1u,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &paths[i], nullptr};
+    vkUpdateDescriptorSets(g_device, 4u, writes, 0u, nullptr);
+    boundSlots = slots;
+    boundLanding = landing;
+    boundGlass = glass;
     boundApplyTarget = g_rtOutputView;
     boundApplyDepth = g_dlssDepthView;
     boundApplySet = g_volumetricCloudRenderSet;
@@ -6771,7 +6798,14 @@ static void recordFogScreenApplyImpl(VkCommandBuffer cmd, bool skipPreBarrier) {
                                (!kCLOUD_DESCRIPTOR_GENERATION_GUARD ||
                                 g_cloudShadowBoundGen == g_volumetricCloudSetGeneration))
                                   ? 1.0f : 0.0f,
-                              0.0f, 0.0f};
+                              float(fogGlassSlots()), 0.0f};
+  // K1 writes transmission misses, K2 consumes the same records for near hits.
+  VkMemoryBarrier pathsReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  pathsReady.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  pathsReady.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       0, 1, &pathsReady, 0, nullptr, 0, nullptr);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                     g_fogScreenApplyPipeline);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -8962,12 +8996,20 @@ VkImage g_cloudV10MsFeatImage = VK_NULL_HANDLE;
 VkDeviceMemory g_cloudV10MsFeatMemory = VK_NULL_HANDLE;
 VkImageView g_cloudV10MsFeatView = VK_NULL_HANDLE;
 VkSampler g_cloudV10MsFeatSampler = VK_NULL_HANDLE;
+// Local lightning volume. Bake both channels once for an anchored event.
+struct StormField16 {
+  VkImage image = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkImageView view = VK_NULL_HANDLE;
+  VkSampler sampler = VK_NULL_HANDLE;
+};
+StormField16 stormDirect16, stormScatter16;
+float stormBakedSeed16 = -1.f;
+bool stormReady16 = false;
 VkImage g_cloudV10MsOutImage = VK_NULL_HANDLE;
 VkDeviceMemory g_cloudV10MsOutMemory = VK_NULL_HANDLE;
 VkImageView g_cloudV10MsOutView = VK_NULL_HANDLE;
 VkSampler g_cloudV10MsOutSampler = VK_NULL_HANDLE;
-VkBuffer g_cloudV10MsWeightsBuffer = VK_NULL_HANDLE;
-VkDeviceMemory g_cloudV10MsWeightsMemory = VK_NULL_HANDLE;
 
 VkDescriptorSetLayout g_cloudV10MsSetLayout = VK_NULL_HANDLE;
 VkDescriptorPool g_cloudV10MsPool = VK_NULL_HANDLE;
@@ -9064,7 +9106,8 @@ void writeCloudV10Ubo(bool active, bool msReady = false, float windX = 0.0f, flo
   u.flags[0] = active ? 1.0f : 0.0f;
   u.flags[1] = (active && g_cloudV10RingReady) ? 1.0f : 0.0f;
   u.flags[2] = static_cast<float>(kCloudV10T1D);
-  u.flags[3] = (active && msReady) ? 1.0f : 0.0f;
+  // Bit 0 solar field, bit 1 local lightning field.
+  u.flags[3] = active ? ((msReady ? 1.f : 0.f) + (stormReady16 ? 2.f : 0.f)) : 0.f;
   std::memcpy(g_cloudV10UboMapped, &u, sizeof(u));
 }
 
@@ -9167,9 +9210,10 @@ bool ensureCloudV10ShadowCacheImages() {
     create3DVolume(kCloudV10MsXZ, kCloudV10MsY, kCloudV10MsXZ, VK_FORMAT_R16G16_SFLOAT,
                    VK_FILTER_LINEAR, true,
                    g_cloudV10MsOutImage, g_cloudV10MsOutMemory, g_cloudV10MsOutView, g_cloudV10MsOutSampler);
-    uploadDeviceLocalBufferOnce(kCloudV10MsWeights, sizeof(kCloudV10MsWeights),
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                g_cloudV10MsWeightsBuffer, g_cloudV10MsWeightsMemory);
+    for (auto *field : {&stormDirect16, &stormScatter16}) {
+      create3DVolume(48, 32, 48, VK_FORMAT_R16G16_SFLOAT, VK_FILTER_LINEAR, false,
+                     field->image, field->memory, field->view, field->sampler);
+    }
 
     createBuffer(g_device, g_physicalDevice, sizeof(CloudV10ShadowCacheUbo),
                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
@@ -9185,7 +9229,7 @@ bool ensureCloudV10ShadowCacheImages() {
     g_cloudV10MsLayoutReady = false;
     g_cloudV10MsNeedsReset = true;
     g_cloudV10MsReady = false;
-    RTLog("[CLOUD V10] Shadow Cache (23.0 MiB R8) + Neural MS Grid (2.53 MiB FP16, 4x 28->32->16->1 ReLU MLPs) allocated");
+    RTLog("[CLOUD V10] Shadow Cache (23.0 MiB R8) + Neural MS Grid (2.53 MiB grid + 0.5625 MiB local flash) allocated");
     return true;
   } catch (const std::exception &e) {
     RTLog(std::string("[CLOUD V10 SHADOW] image init failed: ") + e.what());
@@ -9194,6 +9238,9 @@ bool ensureCloudV10ShadowCacheImages() {
   }
 }
 
+VkBuffer g_stormAnchors = VK_NULL_HANDLE;
+VkDeviceMemory g_stormAnchorMemory = VK_NULL_HANDLE;
+float g_stormAnchorSeed = -1.f;
 void updateCloudV10PassDescriptors() {
   if (g_cloudV10Set == VK_NULL_HANDLE || g_cameraUboBuffer == VK_NULL_HANDLE ||
       g_cloudV4AtlasView == VK_NULL_HANDLE || g_cloudV10T1View == VK_NULL_HANDLE ||
@@ -9218,7 +9265,7 @@ void updateCloudV10PassDescriptors() {
   VkDescriptorImageInfo t1OutInfo{VK_NULL_HANDLE, g_cloudV10T1View, VK_IMAGE_LAYOUT_GENERAL};
   VkDescriptorImageInfo t2OutInfo{VK_NULL_HANDLE, g_cloudV10T2View, VK_IMAGE_LAYOUT_GENERAL};
 
-  VkWriteDescriptorSet writes[7]{};
+  VkWriteDescriptorSet writes[8]{};
   writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10Set, 0u, 0u, 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &camInfo, nullptr};
   writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10Set, 1u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mapInfo, nullptr, nullptr};
   writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10Set, 2u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &baseInfo, nullptr, nullptr};
@@ -9226,7 +9273,9 @@ void updateCloudV10PassDescriptors() {
   writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10Set, 4u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &profInfo, nullptr, nullptr};
   writes[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10Set, 5u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &t1OutInfo, nullptr, nullptr};
   writes[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10Set, 6u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &t2OutInfo, nullptr, nullptr};
-  vkUpdateDescriptorSets(g_device, 7u, writes, 0u, nullptr);
+  VkDescriptorBufferInfo anchorInfo{g_stormAnchors,0u,32u};
+  writes[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10Set, 7u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &anchorInfo, nullptr};
+  vkUpdateDescriptorSets(g_device, 8u, writes, 0u, nullptr);
   g_cloudV10PassDescriptorsDirty = false;
 }
 
@@ -9245,7 +9294,11 @@ bool ensureCloudV10ShadowCachePass() {
     return false;
   }
   try {
-    VkDescriptorSetLayoutBinding bindings[7]{};
+    createBuffer(g_device, g_physicalDevice, 32u,
+                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, g_stormAnchors, g_stormAnchorMemory);
+    VkDescriptorSetLayoutBinding bindings[8]{};
+    bindings[7] = {7u,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1u,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
     bindings[0] = {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     bindings[1] = {1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     bindings[2] = {2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -9254,17 +9307,18 @@ bool ensureCloudV10ShadowCachePass() {
     bindings[5] = {5u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     bindings[6] = {6u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dsl.bindingCount = 7u;
+    dsl.bindingCount = 8u;
     dsl.pBindings = bindings;
     check(vkCreateDescriptorSetLayout(g_device, &dsl, nullptr, &g_cloudV10SetLayout), "v10 shadow dsl failed");
 
-    VkDescriptorPoolSize poolSizes[3] = {
+    VkDescriptorPoolSize poolSizes[4] = {
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4u},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2u}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pi.maxSets = 1u;
-    pi.poolSizeCount = 3u;
+    pi.poolSizeCount = 4u;
     pi.pPoolSizes = poolSizes;
     check(vkCreateDescriptorPool(g_device, &pi, nullptr, &g_cloudV10Pool), "v10 shadow pool failed");
 
@@ -9326,7 +9380,7 @@ void updateCloudV10MsPassDescriptors() {
   if (g_cloudV10MsSet == VK_NULL_HANDLE || g_cameraUboBuffer == VK_NULL_HANDLE ||
       g_cloudV4AtlasView == VK_NULL_HANDLE || g_cloudV10T1View == VK_NULL_HANDLE ||
       g_cloudV10T2View == VK_NULL_HANDLE || g_cloudV10UboBuffer == VK_NULL_HANDLE ||
-      g_cloudV10MsWeightsBuffer == VK_NULL_HANDLE || g_cloudV10MsFeatView == VK_NULL_HANDLE ||
+      g_cloudV10MsFeatView == VK_NULL_HANDLE ||
       g_cloudV10MsOutView == VK_NULL_HANDLE) {
     return;
   }
@@ -9348,12 +9402,11 @@ void updateCloudV10MsPassDescriptors() {
   VkDescriptorImageInfo t1Info{g_cloudV10T1Sampler, g_cloudV10T1View, VK_IMAGE_LAYOUT_GENERAL};
   VkDescriptorImageInfo t2Info{g_cloudV10T2Sampler, g_cloudV10T2View, VK_IMAGE_LAYOUT_GENERAL};
   VkDescriptorBufferInfo shadowUboInfo{g_cloudV10UboBuffer, 0u, sizeof(CloudV10ShadowCacheUbo)};
-  VkDescriptorBufferInfo weightsInfo{g_cloudV10MsWeightsBuffer, 0u, sizeof(kCloudV10MsWeights)};
   VkDescriptorImageInfo featImgInfo{VK_NULL_HANDLE, g_cloudV10MsFeatView, VK_IMAGE_LAYOUT_GENERAL};
   VkDescriptorImageInfo featTexInfo{g_cloudV10MsFeatSampler, g_cloudV10MsFeatView, VK_IMAGE_LAYOUT_GENERAL};
   VkDescriptorImageInfo outImgInfo{VK_NULL_HANDLE, g_cloudV10MsOutView, VK_IMAGE_LAYOUT_GENERAL};
 
-  VkWriteDescriptorSet writes[12]{};
+  VkWriteDescriptorSet writes[14]{};
   writes[0]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10MsSet,  0u, 0u, 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &camInfo, nullptr};
   writes[1]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10MsSet,  1u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mapInfo, nullptr, nullptr};
   writes[2]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10MsSet,  2u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &baseInfo, nullptr, nullptr};
@@ -9362,11 +9415,16 @@ void updateCloudV10MsPassDescriptors() {
   writes[5]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10MsSet,  5u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &t1Info, nullptr, nullptr};
   writes[6]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10MsSet,  6u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &t2Info, nullptr, nullptr};
   writes[7]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10MsSet,  7u, 0u, 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &shadowUboInfo, nullptr};
-  writes[8]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10MsSet,  8u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &weightsInfo, nullptr};
   writes[9]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10MsSet,  9u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &featImgInfo, nullptr, nullptr};
   writes[10] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10MsSet, 10u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &featTexInfo, nullptr, nullptr};
   writes[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10MsSet, 11u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outImgInfo, nullptr, nullptr};
-  vkUpdateDescriptorSets(g_device, 12u, writes, 0u, nullptr);
+  VkDescriptorImageInfo direct{VK_NULL_HANDLE, stormDirect16.view, VK_IMAGE_LAYOUT_GENERAL};
+  VkDescriptorImageInfo sample{stormDirect16.sampler, stormDirect16.view, VK_IMAGE_LAYOUT_GENERAL};
+  VkDescriptorImageInfo scatter{VK_NULL_HANDLE, stormScatter16.view, VK_IMAGE_LAYOUT_GENERAL};
+  writes[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10MsSet, 12u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &direct, nullptr, nullptr};
+  writes[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10MsSet, 13u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &sample, nullptr, nullptr};
+  writes[8] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_cloudV10MsSet, 8u, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &scatter, nullptr, nullptr};
+  vkUpdateDescriptorSets(g_device, 14u, writes, 0u, nullptr);
   g_cloudV10MsPassDescriptorsDirty = false;
 }
 
@@ -9375,11 +9433,11 @@ bool ensureCloudV10MsPass() {
   if (g_cloudV10MsFailed || !ensureCloudV10ShadowCacheImages()) return false;
   if (g_cameraUboBuffer == VK_NULL_HANDLE || g_cloudV4AtlasView == VK_NULL_HANDLE ||
       g_cloudV4BaseView == VK_NULL_HANDLE || g_cloudV4WorleyView == VK_NULL_HANDLE ||
-      g_cloudV10MsWeightsBuffer == VK_NULL_HANDLE) {
+      stormScatter16.view == VK_NULL_HANDLE) {
     return false;
   }
   try {
-    VkDescriptorSetLayoutBinding bindings[12]{};
+    VkDescriptorSetLayoutBinding bindings[14]{};
     bindings[0]  = { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     bindings[1]  = { 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     bindings[2]  = { 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -9388,23 +9446,24 @@ bool ensureCloudV10MsPass() {
     bindings[5]  = { 5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     bindings[6]  = { 6u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     bindings[7]  = { 7u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    bindings[8]  = { 8u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     bindings[9]  = { 9u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     bindings[10] = {10u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     bindings[11] = {11u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dsl.bindingCount = 12u;
+    bindings[12] = bindings[11]; bindings[12].binding = 12u;
+    bindings[13] = bindings[10]; bindings[13].binding = 13u;
+    bindings[8] = bindings[11]; bindings[8].binding = 8u;
+    dsl.bindingCount = 14u;
     dsl.pBindings = bindings;
     check(vkCreateDescriptorSetLayout(g_device, &dsl, nullptr, &g_cloudV10MsSetLayout), "v10 ms dsl failed");
 
-    VkDescriptorPoolSize poolSizes[4] = {
+    VkDescriptorPoolSize poolSizes[3] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 7u},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2u}};
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4u}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pi.maxSets = 1u;
-    pi.poolSizeCount = 4u;
+    pi.poolSizeCount = 3u;
     pi.pPoolSizes = poolSizes;
     check(vkCreateDescriptorPool(g_device, &pi, nullptr, &g_cloudV10MsPool), "v10 ms pool failed");
 
@@ -9432,7 +9491,7 @@ bool ensureCloudV10MsPass() {
     check(vkCreateComputePipelines(g_device, getSharedPipelineCache(), 1u, &cpi, nullptr, &g_cloudV10MsPipeline),
           "v10 ms pipeline failed");
     vkDestroyShaderModule(g_device, mod, nullptr);
-    RTLog("[CLOUD V10 MS] cloud_v10_ms_net.comp pipeline ready (4x 28->32->16->1 ReLU MLPs)");
+    RTLog("[CLOUD V10 MS] cloud_v10_ms_net.comp pipeline ready (rolling solar/city + dual flash)");
     return true;
   } catch (const std::exception &e) {
     RTLog(std::string("[CLOUD V10 MS] pass init failed (fallback to legacy MS): ") + e.what());
@@ -9465,12 +9524,17 @@ void syncCloudV10ShadowCacheRenderDescriptors() {
   VkDescriptorImageInfo t2Info{g_cloudV10T2Sampler, g_cloudV10T2View, VK_IMAGE_LAYOUT_GENERAL};
   VkDescriptorBufferInfo uboInfo{g_cloudV10UboBuffer, 0u, sizeof(CloudV10ShadowCacheUbo)};
   VkDescriptorImageInfo msOutInfo{g_cloudV10MsOutSampler, g_cloudV10MsOutView, VK_IMAGE_LAYOUT_GENERAL};
-  VkWriteDescriptorSet writes[4]{};
+  VkDescriptorImageInfo scatter{stormScatter16.sampler,stormScatter16.view,VK_IMAGE_LAYOUT_GENERAL};
+  VkWriteDescriptorSet writes[6]{};
   writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_volumetricCloudRenderSet, 43u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &t1Info, nullptr, nullptr};
   writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_volumetricCloudRenderSet, 44u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &t2Info, nullptr, nullptr};
   writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_volumetricCloudRenderSet, 45u, 0u, 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr};
   writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_volumetricCloudRenderSet, 46u, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &msOutInfo, nullptr, nullptr};
-  vkUpdateDescriptorSets(g_device, 4u, writes, 0u, nullptr);
+  writes[4] = writes[3]; writes[4].dstBinding = 47u; writes[4].pImageInfo = &scatter;
+  // Sample G with the output sampler (linear, repeat XZ, clamp Y).
+  VkDescriptorImageInfo extinction{g_cloudV10MsOutSampler, g_cloudV10MsFeatView, VK_IMAGE_LAYOUT_GENERAL};
+  writes[5] = writes[3]; writes[5].dstBinding = 50u; writes[5].pImageInfo = &extinction;
+  vkUpdateDescriptorSets(g_device, 6u, writes, 0u, nullptr);
   g_cloudV10BoundRenderSet = g_volumetricCloudRenderSet;
   g_cloudV10BoundRenderGen = g_volumetricCloudSetGeneration;
 }
@@ -9523,6 +9587,57 @@ void hotReloadCloudV10ShadowCachePipeline() {
 
 namespace {
 
+// Cache only positions. The frame upload still supplies the live pulse and
+// leader fraction. Keep GPU results on-device and never wait for a readback.
+void locateStormAnchors(VkCommandBuffer cmd,const CameraUBO &cam){
+  if(cam.storm[0][3]<=0.f){g_stormAnchorSeed=-1.f;return;}
+  if(g_stormAnchorSeed!=cam.storm[1][3]){
+    VkMemoryBarrier reuse{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    reuse.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+    reuse.dstAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0,1,&reuse,0,nullptr,0,nullptr);
+    CloudV10ShadowCachePush pc{};
+    pc.rightAndParams[3]=2.f;
+    vkCmdPushConstants(cmd,g_cloudV10PipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pc),&pc);
+    vkCmdDispatch(cmd,1,1,1);
+    g_stormAnchorSeed=cam.storm[1][3];
+  }
+  VkBufferMemoryBarrier before[2]{};
+  for(auto &bar:before){
+    bar.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    bar.srcQueueFamilyIndex=bar.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+    bar.size=32;
+  }
+  before[0].buffer=g_stormAnchors;
+  before[0].srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+  before[0].dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+  before[1].buffer=g_cameraUboBuffer;
+  before[1].offset=offsetof(CameraUBO,storm);
+  before[1].srcAccessMask=VK_ACCESS_UNIFORM_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
+  before[1].dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       0,0,nullptr,2,before,0,nullptr);
+  VkBufferCopy copy{0,offsetof(CameraUBO,storm),32};
+  vkCmdCopyBuffer(cmd,g_stormAnchors,g_cameraUboBuffer,1,&copy);
+  auto after=before[1];
+  after.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+  after.dstAccessMask=VK_ACCESS_UNIFORM_READ_BIT;
+  vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                       0,0,nullptr,1,&after,0,nullptr);
+}
+
+// One resolve per frame, either on the serial or wave recording path.
+static void pushFlashHistory16(VkCommandBuffer cmd) {
+  static float lastPulse = 0.f, lastSeed = -1.f;
+  const auto &storm = g_cameraUboHost.storm;
+  const float previous = lastSeed == storm[1][3] ? lastPulse : 0.f;
+  vkCmdPushConstants(cmd,g_volumetricCloudResolvePipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,
+                     0u,sizeof(previous),&previous);
+  lastPulse = storm[0][3]>0.f ? storm[2][0] : 0.f;
+  lastSeed = storm[1][3];
+}
+
 void recordCloudV10ShadowCache(VkCommandBuffer cmd) {
   syncCloudV10ShadowCacheRenderDescriptors();
   const auto &cam = g_cameraUboHost;
@@ -9539,9 +9654,9 @@ void recordCloudV10ShadowCache(VkCommandBuffer cmd) {
 
   // Transition shadow + neural MS images UNDEFINED -> GENERAL once before first write/read.
   if (!g_cloudV10LayoutReady) {
-    VkImageMemoryBarrier bars[4]{};
-    VkImage imgs[4] = {g_cloudV10T1Image, g_cloudV10T2Image, g_cloudV10MsFeatImage, g_cloudV10MsOutImage};
-    for (uint32_t i = 0u; i < 4u; ++i) {
+    VkImageMemoryBarrier bars[6]{};
+    VkImage imgs[6] = {g_cloudV10T1Image, g_cloudV10T2Image, g_cloudV10MsFeatImage, g_cloudV10MsOutImage, stormDirect16.image, stormScatter16.image};
+    for (uint32_t i = 0u; i < 6u; ++i) {
       bars[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
       bars[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
       bars[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -9554,7 +9669,7 @@ void recordCloudV10ShadowCache(VkCommandBuffer cmd) {
     }
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr,
-                         0u, nullptr, 4u, bars);
+                         0u, nullptr, 6u, bars);
     g_cloudV10LayoutReady = true;
     g_cloudV10MsLayoutReady = true;
     g_cloudV10NeedsReset = true;
@@ -9605,6 +9720,10 @@ void recordCloudV10ShadowCache(VkCommandBuffer cmd) {
     velZ = std::clamp(camAltZ - g_cloudV10LastCamAltZ, -200.0f, 200.0f);
     yawVel = std::clamp(cloudV10AngleDiff(curYaw, g_cloudV10LastYaw), -0.35f, 0.35f);
   }
+  // The V31 outer cells change footprint when the 250 m inner grid moves.
+  // Old ring entries would otherwise shade unrelated clouds for a full cycle.
+  const bool msGridMoved = std::floor(camAltX / 250.f) != std::floor(g_cloudV10LastCamAltX / 250.f) ||
+                           std::floor(camAltZ / 250.f) != std::floor(g_cloudV10LastCamAltZ / 250.f);
   g_cloudV10LastCamAltX = camAltX;
   g_cloudV10LastCamAltZ = camAltZ;
   g_cloudV10LastYaw = curYaw;
@@ -9781,14 +9900,53 @@ void recordCloudV10ShadowCache(VkCommandBuffer cmd) {
                          0u, nullptr, cnt, bars);
   }
 
+  const bool newStorm = cam.storm[0][3] > 0.f && g_stormAnchorSeed != cam.storm[1][3];
+  locateStormAnchors(cmd,cam);
+  if (newStorm || cam.storm[0][3] <= 0.f) stormBakedSeed16 = -1.f;
+  stormReady16 = false;
+  if (cam.storm[0][3] > 0.f && cloudMsYunjingActive(cam) && ensureCloudV10MsPass()) {
+    if (g_cloudV10MsPassDescriptorsDirty) updateCloudV10MsPassDescriptors();
+    if (stormBakedSeed16 != cam.storm[1][3]) {
+      vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g_cloudV10MsPipeline);
+      vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g_cloudV10MsPipelineLayout,
+                              0u,1u,&g_cloudV10MsSet,0u,nullptr);
+      auto syncField = [&]() {
+        VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        m.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        m.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0,1,&m,0,nullptr,0,nullptr);
+      };
+      syncField();
+      for (uint32_t mode : {2u,3u}) {
+        CloudV10MsPush push{0u,48u,mode,0u};
+        vkCmdPushConstants(cmd,g_cloudV10MsPipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),&push);
+        vkCmdDispatch(cmd,12,8,12);
+        syncField();
+      }
+      stormBakedSeed16 = cam.storm[1][3];
+    }
+    stormReady16 = true;
+  }
   if (shadowTimed) s_cloudShadowTimer.end(cmd);
-  // V10 2-Stage Neural Multiple-Scattering Grid (active in Yunjing twilight/golden-hour window; 0 ms at noon/midnight)
+  // V10 2-Stage Neural Multiple-Scattering Grid (Yunjing twilight and daytime)
   const float skyPhase = cam.historyParamsPadding1 - std::floor(cam.historyParamsPadding1);
   const float sunSin = std::sin(skyPhase * 6.28318530718f);
   const bool yjActive = cloudMsYunjingActive(cam);
   // Match sunDirection().y and v10MsElevWInv, with a small warm margin.
   const float elevation = sunSin * std::sqrt(std::max(0.f,1.f-cam.skyParams[1]*cam.skyParams[1]));
-  const bool inV10MsWindow = yjActive && elevation >= -0.05f && elevation <= 0.181f;
+  // Version changes require a restart, as does switching the shader set.
+  static const bool useV31 = [] {
+    std::ifstream input(ResolveRTXRuntimePath("shaders/cloud-version.txt"));
+    std::string label;
+    input >> label;
+    RTLog(std::string("[CLOUD] Active shader set V") + label);
+    return label == "31";
+  }();
+  const bool cityMs = useV31 && yjActive && elevation < -0.045f &&
+      std::any_of(std::begin(cam.cityLights.rgb), std::end(cam.cityLights.rgb),
+                  [](uint32_t rgb) { return rgb != 0u; });
+  const bool inV10MsWindow = yjActive && (cityMs || elevation >= -0.05f);
   bool msActive = false;
   if (inV10MsWindow && ensureCloudV10MsPass()) {
     if (g_cloudV10MsPassDescriptorsDirty) {
@@ -9821,14 +9979,17 @@ void recordCloudV10ShadowCache(VkCommandBuffer cmd) {
     const float phaseDelta = std::fabs(skyPhase-g_cloudMsPrevPhase);
     const float sunChange = std::fabs(elevation-g_cloudMsPrevElevation);
     g_cloudMsPrevPhase = skyPhase;
-    g_cloudMsPrevElevation = elevation;
+
     const float travel = std::max(std::fabs(velX),std::fabs(velZ));
-    const bool doReset = g_cloudV10MsNeedsReset || std::min(phaseDelta,1.f-phaseDelta) > .01f ||
+    // Never blend solar predictions with the city-light network.
+    const bool changedExpert = useV31 && ((elevation < -0.045f) != (g_cloudMsPrevElevation < -0.045f));
+    g_cloudMsPrevElevation = elevation;
+    const bool doReset = (useV31 && msGridMoved) || changedExpert || g_cloudV10MsNeedsReset || std::min(phaseDelta,1.f-phaseDelta) > .01f ||
                          sunChange > .025f || travel >= 180.f;
-    // The world-locked grid does not rotate with the view. Refresh all 96
-    // slices in 12 stable frames or 6 moving frames. Keep workgroup alignment.
+    // V31 uses the laboratory four-slice budget at rest. Refresh all 96
+    // slices on a grid change, and keep moving updates workgroup aligned.
     const uint32_t budget = (travel > 1.f || sunChange > .0006f || std::fabs(wSpeed)>40.f)
-                              ? kCloudV10MsSlicesPerFrame : kCloudV10MsSlicesPerFrame/2u;
+                              ? kCloudV10MsSlicesPerFrame : (useV31 ? 4u : kCloudV10MsSlicesPerFrame/2u);
     const uint32_t zStart = doReset ? 0u : g_cloudV10MsSliceZ;
     const uint32_t zCount = doReset ? kCloudV10MsXZ : std::min(budget, kCloudV10MsXZ - zStart);
     CloudGpuSpan span(s_cloudMsTimer,cmd,"neural-ms",zCount,doReset);
@@ -9855,7 +10016,7 @@ void recordCloudV10ShadowCache(VkCommandBuffer cmd) {
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr,
                          0u, nullptr, 1u, &featBar);
 
-    // Pass B: 26-Neighbor Assembly + 28->32->16->1 ReLU MLP Inference
+    // Pass B: 26-Neighbor Assembly + V16 32-input solar inference
     msPc.mode = 1u;
     vkCmdPushConstants(cmd, g_cloudV10MsPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(msPc), &msPc);
     vkCmdDispatch(cmd, kCloudV10MsXZ / 4u, kCloudV10MsY / 4u, (zCount + 3u) / 4u);
@@ -9886,12 +10047,24 @@ void recordCloudV10ShadowCache(VkCommandBuffer cmd) {
 
 void destroyCloudV10ShadowCacheResources() {
   if (g_device != VK_NULL_HANDLE) {
+    if(g_stormAnchors) vkDestroyBuffer(g_device,g_stormAnchors,nullptr);
+    if(g_stormAnchorMemory) vkFreeMemory(g_device,g_stormAnchorMemory,nullptr);
+    g_stormAnchors=VK_NULL_HANDLE;
+    g_stormAnchorMemory=VK_NULL_HANDLE;
+    g_stormAnchorSeed=-1.f;
     if (g_cloudV10MsPipeline) vkDestroyPipeline(g_device, g_cloudV10MsPipeline, nullptr);
     if (g_cloudV10MsPipelineLayout) vkDestroyPipelineLayout(g_device, g_cloudV10MsPipelineLayout, nullptr);
     if (g_cloudV10MsPool) vkDestroyDescriptorPool(g_device, g_cloudV10MsPool, nullptr);
     if (g_cloudV10MsSetLayout) vkDestroyDescriptorSetLayout(g_device, g_cloudV10MsSetLayout, nullptr);
-    if (g_cloudV10MsWeightsBuffer) vkDestroyBuffer(g_device, g_cloudV10MsWeightsBuffer, nullptr);
-    if (g_cloudV10MsWeightsMemory) vkFreeMemory(g_device, g_cloudV10MsWeightsMemory, nullptr);
+    for (auto *field : {&stormDirect16, &stormScatter16}) {
+      if (field->sampler) vkDestroySampler(g_device,field->sampler,nullptr);
+      if (field->view) vkDestroyImageView(g_device,field->view,nullptr);
+      if (field->image) vkDestroyImage(g_device,field->image,nullptr);
+      if (field->memory) vkFreeMemory(g_device,field->memory,nullptr);
+      *field = {};
+    }
+    stormBakedSeed16 = -1.f;
+    stormReady16 = false;
     if (g_cloudV10MsOutSampler) vkDestroySampler(g_device, g_cloudV10MsOutSampler, nullptr);
     if (g_cloudV10MsOutView) vkDestroyImageView(g_device, g_cloudV10MsOutView, nullptr);
     if (g_cloudV10MsOutImage) vkDestroyImage(g_device, g_cloudV10MsOutImage, nullptr);
@@ -9921,8 +10094,6 @@ void destroyCloudV10ShadowCacheResources() {
   g_cloudV10MsPool = VK_NULL_HANDLE;
   g_cloudV10MsSetLayout = VK_NULL_HANDLE;
   g_cloudV10MsSet = VK_NULL_HANDLE;
-  g_cloudV10MsWeightsBuffer = VK_NULL_HANDLE;
-  g_cloudV10MsWeightsMemory = VK_NULL_HANDLE;
   g_cloudV10MsOutSampler = VK_NULL_HANDLE;
   g_cloudV10MsOutView = VK_NULL_HANDLE;
   g_cloudV10MsOutImage = VK_NULL_HANDLE;
@@ -11463,6 +11634,7 @@ static void dispatchOverlappedCloudResolve(VkCommandBuffer cmd,
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                           g_volumetricCloudResolvePipelineLayout, 0u, 1u,
                           &activeResolveSet, 0u, nullptr);
+  pushFlashHistory16(cmd);
   CloudGpuSpan span(s_cloudResolveTimer,cmd,"resolve-wave");
   vkCmdDispatch(cmd, (g_volumetricCloudWidth + 7u) / 8u,
                 (g_volumetricCloudHeight + 7u) / 8u, 1u);
@@ -11651,7 +11823,7 @@ void recordCloudFogWave3(VkCommandBuffer cmd, CloudFogWaveOverlapContext &ctx) {
   g_fogFroxelFrameSerial = g_perfL10FrameSerial;
 }
 
-void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten) {
+bool recordVolumetricClouds(VkCommandBuffer cmd) {
   // Cover skipped dispatches too. Every query in the active slot must be written once.
   const auto stampSkippedClouds = [cmd]() {
     if (cmd == VK_NULL_HANDLE) return;
@@ -11825,7 +11997,7 @@ void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten) {
   // =====================================================================
   if (g_tlas == VK_NULL_HANDLE) {
     if (cloudActive) stampSkippedClouds();
-    return;
+    return false;
   }
   if (!waveOverlappedThisFrame && !prepassesDoneInK1) {
     syncCloudRenderSetTlasDescriptor();
@@ -12278,6 +12450,7 @@ void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 g_volumetricCloudResolvePipelineLayout, 0u, 1u,
                                 &activeResolveSet, 0u, nullptr);
+        pushFlashHistory16(cmd);
         CloudGpuSpan span(s_cloudResolveTimer,cmd,"resolve-serial");
         vkCmdDispatch(cmd, (g_volumetricCloudWidth + 7u) / 8u,
                       (g_volumetricCloudHeight + 7u) / 8u, 1u);
@@ -12472,6 +12645,11 @@ after_clouds:
     recordFogScreenApplyImpl(cmd, fogFroxelOverlapped);
     rtCheckpoint(cmd, "cloud:fogapply");
   }
+
+  // Consume only this frame's completed medium, including serialized fog
+  // and both wave paths. The god-ray target must be written before its blend.
+  const bool volumeWritten = recordVolumeRestirScreenComposite(cmd);
+  rtCheckpoint(cmd, "frame:post-volrestir");
 
   // Underwater god rays (volumetric_light.comp) & VolReSTIR composite
   // (god_ray_composite.comp). Air god rays are handled by the unified froxel
@@ -12920,6 +13098,7 @@ after_clouds:
       godRayProbe(cmd);
     }
   }
+  return volumeWritten;
 }
 
 // ============================================================

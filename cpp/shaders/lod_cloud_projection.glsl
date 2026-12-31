@@ -5,6 +5,16 @@
 const int LOD_CLOUD_SIZE = 96;
 const float LOD_CLOUD_PITCH = 128.0;
 const float LOD_CLOUD_PLANE = 64.0;
+// Same alpha atlas, adjacent 48x48 tile. The central 16x16 cells are
+// outside every outer bilinear footprint, even at a half-pitch rebase.
+const int LOD_OUTER_SIZE=48;
+const float LOD_OUTER_PITCH=448.0;
+const ivec2 LOD_OUTER_TILE=ivec2(LOD_CLOUD_SIZE,0);
+const float LOD_SHAFT_END=8192.0;
+vec2 lodOuterCenter(vec2 eyeXZ)
+{
+    return floor(eyeXZ/LOD_OUTER_PITCH+0.5)*LOD_OUTER_PITCH;
+}
 vec2 lodCloudCenter(vec2 eyeXZ)
 {
     return floor(eyeXZ/LOD_CLOUD_PITCH+0.5)*LOD_CLOUD_PITCH;

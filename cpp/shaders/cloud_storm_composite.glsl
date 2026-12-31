@@ -2,20 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Evaluate only the small portion of the discharge near this view ray.
 // Axis and seed stay fixed across the leader and all return strokes.
-float hashStorm14(float n) {
-    uint v=uint(n)+uint(cam.stormB.w)*747796405u;
-    v=(v^(v>>16u))*2246822519u;
-    return float(v^(v>>13u))*(1./4294967296.);
-}
-float stormNoise14(float t) {
-    float f=floor(t);
-    return mix(hashStorm14(f),hashStorm14(f+1.),fract(t))-.5;
-}
-vec3 arcPoint14(vec3 a,vec3 v,vec3 side,float t,float seed,float width) {
-    float offset=stormNoise14(t*6.+seed)+.34*stormNoise14(t*22.+seed+20.)
-                +.12*stormNoise14(t*71.+seed+60.)+.045*stormNoise14(t*169.+seed+151.);
-    return a+t*v+side*(width*offset*min(1.,6.*min(t,1.-t)));
-}
+#include "cloud_storm_path.glsl"
 float arcStrip14(vec3 rd,vec3 a,vec3 b,vec3 side,float width,float seed,
                  float pixelAngle,float limit,float reach,out float depth) {
     vec3 v=b-a;
@@ -57,7 +44,10 @@ vec3 stormComposite14(vec3 scene,vec2 uv,vec2 ndc,vec3 ray,float pixelAngle) {
     }
     if(kind<2. || pulse.z<.0007)return scene;
     // The real lightning entity already has captured geometry at its base.
-    if(kind>3.5)b.y+=min(118.,max(0.,a.y-b.y)*.65);
+    if(kind>3.5){
+        // Eight 16-block segments in EntityRtCapture. Meet the captured trunk exactly.
+        b.y+=min(128.,max(0.,a.y-b.y));
+    }
     vec3 side=cross(a,b);
     float sideLen=length(side);
     if(sideLen<.001)return scene;

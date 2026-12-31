@@ -5,6 +5,7 @@
 
 // Self-trained neural cloud CS_DensityShadowMap equivalent: soft cloud shadow map (256x256, +-512 blocks)
 // using the exact same ncSampleDensity() & ncWindOffsetXZ() as volumetric_clouds_v5.comp.
+// Alpha stores three snapped world-space tiers for ground shadows and fog.
 // ZERO local arrays (`funcArr=0`).
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -30,14 +31,12 @@ const float CLOUD_SHADOW_EXTENT = 512.0;
 const int CLOUD_SHADOW_STEPS = 6;
 
 shared vec2 s_shadow[8][8];
-#include "lod_cloud_projection.glsl"
+#include "ground_cloud_atlas.glsl"
 
 // Eight deterministic strata in the curved cloud shell. A path darker
 // than half an RGBA8 level cannot change the stored transmittance.
-float lodSolarTransmission(ivec2 pixel, vec3 eye, vec3 L, vec3 camAlt, NcCloudParams p)
+float lodSolarTransmission(vec2 rel, vec3 L, vec3 camAlt, NcCloudParams p)
 {
-    vec2 grid = vec2(pixel)+0.5-0.5*float(LOD_CLOUD_SIZE);
-    vec2 rel = (lodCloudCenter(eye.xz)-eye.xz)+grid*LOD_CLOUD_PITCH;
     float R=p.cloudCurvatureRadius;
     vec3 origin=vec3(rel.x,R+LOD_CLOUD_PLANE,rel.y);
     float t0,t1;
@@ -112,10 +111,28 @@ void main()
                 float density = ncSampleDensity(samplePos, camAlt, 1.0, true, p,
                     cloudWeather, cloudBase, cloudErosion, dummyH);
                 opticalDepth += density * pathStep;
+                if(opticalDepth > 6.24) break; // Below half an RGBA8 level.
             }
             rawTrans = exp(-opticalDepth);
-            if(all(lessThan(pixel,ivec2(LOD_CLOUD_SIZE))) && lodCloudActive(sunDir.y))
-                farTrans=lodSolarTransmission(pixel,cameraPos,sunDir,camAlt,p);
+            if(abs(cam.weatherParams.z - 1.0) < 0.25) {
+                ivec2 finePx = pixel - GROUND_TILE;
+                ivec2 outerPx=pixel-LOD_OUTER_TILE;
+                if(all(lessThan(pixel,ivec2(LOD_CLOUD_SIZE)))) {
+                    vec2 grid=vec2(pixel)+0.5-0.5*float(LOD_CLOUD_SIZE);
+                    vec2 rel=lodCloudCenter(cameraPos.xz)-cameraPos.xz+grid*LOD_CLOUD_PITCH;
+                    farTrans=lodSolarTransmission(rel,sunDir,camAlt,p);
+                } else if(all(greaterThanEqual(finePx, ivec2(0))) && all(lessThan(finePx, ivec2(GROUND_SIZE)))) {
+                    vec2 grid = vec2(finePx) + 0.5 - 0.5 * float(GROUND_SIZE);
+                    vec2 rel = groundCloudCenter(cameraPos.xz) - cameraPos.xz + grid * GROUND_PITCH;
+                    farTrans = lodSolarTransmission(rel, sunDir, camAlt, p);
+                } else if(outerPx.x>=0 && all(lessThan(outerPx,ivec2(LOD_OUTER_SIZE)))) {
+                    vec2 grid=vec2(outerPx)+0.5-0.5*float(LOD_OUTER_SIZE);
+                    if(max(abs(grid.x),abs(grid.y))>=8.0) {
+                        vec2 rel=lodOuterCenter(cameraPos.xz)-cameraPos.xz+grid*LOD_OUTER_PITCH;
+                        farTrans=lodSolarTransmission(rel,sunDir,camAlt,p);
+                    }
+                }
+            }
         }
     }
 

@@ -53,6 +53,7 @@ layout(std140, set = 0, binding = 45) uniform CloudShadowCacheParams
     vec4 flags;   // x = cacheActive (0/1), y = ringReady (0/1), z = tier1Depth (64), w = v10MsReady (0/1)
 } v10Shadow;
 layout(set = 0, binding = 46) uniform sampler3D cloudV10MsTex;
+layout(set=0,binding=47) uniform sampler3D stormLight16;
 #define DYNAMIC_PROFILE_2D_LUT 1
 #ifndef CLOUD_V10_SHADOW_CACHE_OPT
 #define CLOUD_V10_SHADOW_CACHE_OPT 1
@@ -76,6 +77,13 @@ layout(set = 0, binding = 46) uniform sampler3D cloudV10MsTex;
 #define NC_MARCH_LAZY_CLIP 1
 #define NC_MARCH_FIXED_OCTAVES 1
 #define NC_MARCH_ZERO_FADE 1
+#include "cloud_version.glsl"
+#if ORION_CLOUD_V20
+// Capture the existing density taps on this ray only. Shadow and froxel
+// dispatches do not need the view-dependent shading term.
+#define YJ_RIM_CAPTURE
+float yjFold20;
+#endif
 #include "cloud_neural_core.glsl"
 #include "cloud_v12_filter.glsl"
 
@@ -189,6 +197,18 @@ void storeEmptyPixel(ivec2 pixel)
 #if CLOUD_V10_SHADOW_CACHE_OPT
 // Decode log2(1 + 350 * rho) / log2(12.2) back to m^-1 (exact roundtrip for [0, 0.032] m^-1).
 #include "cloud_shadow_stream.glsl"
+#if ORION_CLOUD_V31
+
+layout(set=0,binding=50) uniform sampler3D densityGrid31;
+vec2 lookup31(vec2 pos,vec2 eye){
+    vec2 snap=floor(eye/NC_CLIP_V0);
+    vec2 local=pos/NC_CLIP_V0-snap;
+    vec2 a=abs(local);
+    // Centre-to-centre transition at 6.875 to 7.5 km.
+    vec2 u=a-.6*max(a-27.5,vec2(0.))-.15*max(a-30.,vec2(0.));
+    return fract((snap+sign(local)*u)/96.);
+}
+#endif
 
 float v10SampleShadowCache(vec3 q, vec3 camAlt, float mip, NcCloudParams p)
 {
@@ -694,6 +714,10 @@ void main()
 #endif
 
     vec3 scattering = vec3(0.0);
+#if ORION_CLOUD_V23B
+    float clear23=morningClear23(lightDir0,cam.weatherParams.xyz,cam.skyModelParams.x);
+    float fill23=.24*clear23*smoothstep(-.08,.025,lightDir0.y)*(1.-smoothstep(.11,.23,lightDir0.y));
+#endif
     float transmittance = 1.0;
     float cloudDistance = V4_EMPTY;
     float meanDistance = V4_EMPTY;
@@ -715,6 +739,10 @@ void main()
             uint rank = (yjNoise.words[idx >> 2u] >> ((idx & 3u) * 8u)) & 255u;
             float seed = (float(rank) + 0.5) * (1.0 / 256.0);
             rayJitter = fract(seed + float(visit & 7u) * 0.625);
+            if(stormActive14() && cam.stormPulse.x>.002){
+                uint lane=(uint(gid.x)&1u)+2u*(uint(gid.y)&1u);
+                rayJitter=(float(lane^(visit&3u))+rayJitter)*.25;
+            }
         }
 #else
         if(yjEnabled()){
@@ -935,6 +963,16 @@ void main()
             bool inCloud = false;
             int emptyFine = 0;
             int emptyCoarse = 0;
+// 2026-12-30 Batch 5: NAADF 3D Cloud Step-2 (100% lossless):
+// 1) Exact curved-shell early exit when 3D cache sees h01 out of [0,1] and ray diverges.
+// 2) Proven 3D-empty stride boost (2.25x, capped at min(thickness*0.55, 1100m)) while
+//    preserving exact retreat on first cloud hit. Rollback: set CLOUD_MARCH_NAADF_ACCEL_OPT 0.
+#ifndef CLOUD_MARCH_NAADF_ACCEL_OPT
+#define CLOUD_MARCH_NAADF_ACCEL_OPT 1
+#endif
+#if CLOUD_MARCH_NAADF_ACCEL_OPT && CLOUD_V10_SHADOW_CACHE_OPT
+            bool prevSkipped3d = false;
+#endif
             float hitDist = cloudDistance;
 
             // M1 Nighttime Lossless Cloud Perf Opt: smooth step-count & step-size relaxation
@@ -956,7 +994,7 @@ void main()
             const float nightCoarseRatio = nightDtCoarseMul / nightDtFineMul;
             const float emptyMaxDt = min(p.thickness * 0.45, 900.0);
             const float weatherTileWorld = NC_WEATHER_TILE * p.weatherScale;
-            const float invHorizSpeed = 1.0 / max(length(worldDirection.xz), 0.15);
+            const float invHorizSpeed = 1.0 / max(length(worldDirection.xz)+(yjEnabled() && cam.ueCloudA.x==4. ? max(.77,2100./max(1.,p.thickness))*abs(worldDirection.y) : 0.), 0.15);
             int baseIter = (p.viewSteps >= 80) ? 96 : ((p.viewSteps >= 60) ? 72 : 56);
             int maxIter = int(round(mix(float(baseIter), 32.0, fNightCloud)));
             float thickScale = dynamicCloudModeActive() ? clamp(sqrt(max(p.thickness / 2400.0, 1.0)), 1.0, 1.85) : 1.0;
@@ -966,12 +1004,18 @@ void main()
             bool yj=yjEnabled();
             float yjDay=yj ? 1.-.75*fNightCloud : 0.;
 #if CLOUD_V10_NEURAL_MS_OPT
-            // V10 28->32->16->1 neural multiple-scattering active in trained twilight/golden window (-2.5..+10 deg)
-            const float v10MsElevWInv = (yj && isDynamicGlobal && v10Shadow.flags.w > 0.5)
-                ? (smoothstep(-0.044, -0.017, sunElevation) * (1.0 - smoothstep(0.105, 0.175, sunElevation)))
+            // V16 solar network, low-angle and daylight experts share the rolling grid
+            const float v10MsElevWInv = (yj && isDynamicGlobal && (uint(v10Shadow.flags.w)&1u)!=0u)
+                ? (smoothstep(-0.044, -0.017, sunElevation))
                 : 0.0;
             const vec2 v10MsSnap0Inv = (floor(camAlt.xz / NC_CLIP_V0) + 0.5) * NC_CLIP_V0;
 #endif
+            float stormStep16=1.;
+            if(stormActive14()){
+                vec3 delta=.5*(cam.stormA.xyz+cam.stormB.xyz)-cameraPosition;
+                float facing=dot(worldDirection,delta)/max(1.,length(delta));
+                stormStep16-=.23*smoothstep(.88,.97,facing)*smoothstep(.04,.8,cam.stormPulse.x);
+            }
             float lastIntegrated=0.;
             // Keep full-interval stratification through adaptive steps and hit
             // retreats. Shifting only the ray origin used to drop the first
@@ -979,12 +1023,25 @@ void main()
             const bool stratify = yj && (CLOUD_V10_JITTER_OPT != 0);
             float dist = stratify ? 0.0 : rayJitter * dtFine0 * mix(3.2,1.25,yjDay*smoothstep(5000.,14000.,marchStart));
             float fineUntilDist = -1.0;
+#if ORION_CLOUD_V22
+            // Vertical ray footprint, independent of display resolution or RR preset.
+            float zoom22 = 1.0 - smoothstep(0.09, 0.46, abs(cam.projInverse[1][1]));
+            // Preserve V20 tower sampling in a normal view: fine-scale relief
+            // is phase-sensitive. The resolve still handles sparse tower edges.
+            bool tower22 = cam.ueCloudA.x == 4.0 || cam.ueCloudA.x == 5.0;
+            float detail22 = yjDay * mix(tower22 ? 0.0 : 0.095, 0.245, zoom22);
+            float invBudget22 = 1.0 / float(maxIter);
+#endif
 
             for(int iter = 0; iter < maxIter && dist < totalDist; ++iter)
             {
                 float absDist = marchStart + dist;
                 float fineFloor = insideShell ? mix(10.0, 26.0 * thickScale, smoothstep(0.0, 220.0, absDist)) : (26.0 * thickScale);
-                float dtFine = clamp(fineFloor + absDist * (0.0065 * thickScale), fineFloor, 520.0) * nightDtFineMul;
+#if ORION_CLOUD_V31
+                float dtFine = stormStep16 * (yj ? (tower22 ? 1.125 : 1.065) : 1.) * clamp(fineFloor + absDist * (0.0065 * thickScale), fineFloor, 520.0) * nightDtFineMul;
+#else
+                float dtFine = stormStep16 * clamp(fineFloor + absDist * (0.0065 * thickScale), fineFloor, 520.0) * nightDtFineMul;
+#endif
 #if CLOUD_V10_JITTER_OPT
                 if(yj && cam.ueCloudA.x == 4.0)
                 {
@@ -1014,7 +1071,11 @@ void main()
                     if(emptyFine == 0 && dist >= fineUntilDist && transmittance < 0.80)
                     {
                         float covered = 1.0 - smoothstep(0.12, 0.80, transmittance);
+#if ORION_CLOUD_V31
+                        float boost = mix(0.52, 0.84, smoothstep(1200.0, 7000.0, absDist));
+#else
                         float boost = mix(0.18, 0.42, smoothstep(1200.0, 7000.0, absDist));
+#endif
                         dt = min(dt * (1.0 + boost * covered), totalDist - dist);
                     }
 #endif
@@ -1023,6 +1084,13 @@ void main()
                 {
                     dtCoarse = dtFine * mix(3.2, 5.0, smoothstep(4000.0, 18000.0, absDist)) * nightCoarseRatio;
 #if CLOUD_MARCH_EMPTY_SKIP_OPT
+#if CLOUD_MARCH_NAADF_ACCEL_OPT && CLOUD_V10_SHADOW_CACHE_OPT
+                    if(prevSkipped3d && emptyCoarse >= 3)
+                    {
+                        dtCoarse = min(dtCoarse * 2.25, min(p.thickness * 0.55, 1100.0));
+                    }
+                    else
+#endif
                     if(emptyCoarse >= 2)
                     {
                         float emptyAccel = (emptyCoarse >= 4) ? 1.85 : 1.50;
@@ -1051,16 +1119,45 @@ void main()
                 if(inCloud && emptyFine == 0 && dist >= fineUntilDist && transmittance < 0.80)
                 {
                     float covered = 1.0 - smoothstep(0.12, 0.80, transmittance);
+#if ORION_CLOUD_V31
+                    float boost = mix(0.52, 0.84, smoothstep(1200.0, 7000.0, absDist));
+#else
                     float boost = mix(0.18, 0.42, smoothstep(1200.0, 7000.0, absDist));
+#endif
                     dt = min(dt * (1.0 + boost * covered), totalDist - dist);
                 }
 #endif
 #endif
 
+// 2026-12-29 Batch 2: Wave 1 Cloud March-Wave perf opt (rollback: set CLOUD_MARCH_V16_WAVE1_OPT 0):
+// 1) Preserve CLOUD_MARCH_EMPTY_SKIP_OPT acceleration when yjFar && !inCloud && emptyCoarse >= 2
+//    and ease sub-fine 0.76x far-cloud clamping to 0.92x.
+// 2) Always run 32m near-shadow tap in simpleMode (no sub-voxel erosion on light probes) and
+//    gate 26km farSkinW shadow tap on active v10 shadow cache (v10Shadow.flags.x > 0.5).
+// 3) Tighten transmittance early-out from 0.045 to 0.055.
+#ifndef CLOUD_MARCH_V16_WAVE1_OPT
+#define CLOUD_MARCH_V16_WAVE1_OPT 1
+#endif
                 float yjFar=yjDay*smoothstep(5500.,17500.,absDist);
                 if(yjFar>0.){
                     // Progressively return the budget to the original march
                     // if a grazing ray is still travelling near its limit.
+#if CLOUD_MARCH_V16_WAVE1_OPT
+                    float budget=1.-smoothstep(.48,.84,float(iter)/float(maxIter));
+                    float refine=yjFar*budget;
+                    if(inCloud){
+                        float edge=dist<fineUntilDist||emptyFine>0 ? 1. :
+                                   smoothstep(.32,.93,transmittance);
+                        float target=dtFine*mix(1.28,.92,edge);
+                        dt=mix(dt,min(dt,target),refine*(.37+.63*edge));
+                    }else if(emptyCoarse < 2){
+                        // Probe thin distant layers right after leaving a cloud,
+                        // without cancelling empty-sky acceleration on open gaps.
+                        float probe=min(dtFine*3.1,max(225.,.31*p.thickness));
+                        dtCoarse=mix(dt,min(dt,probe),refine);
+                        dt=dtCoarse;
+                    }
+#else
                     float budget=1.-smoothstep(.59,.91,float(iter)/float(maxIter));
                     float refine=yjFar*budget;
                     if(inCloud){
@@ -1074,11 +1171,33 @@ void main()
                         dtCoarse=mix(dt,min(dt,probe),refine);
                         dt=dtCoarse;
                     }
+#endif
                 }
+#if ORION_CLOUD_V22
+                // Keep the full blue-noise interval. Spend the extra samples on
+                // translucent lobes and gap crossings, releasing the budget on long rays.
+                if(detail22 > 0.0 && (inCloud || emptyCoarse < 2))
+                {
+                    float room22 = 1.0 - smoothstep(0.42, 0.79, float(iter) * invBudget22);
+                    float thin22 = smoothstep(0.46, 0.94, transmittance);
+                    float gain22 = detail22 * room22 * thin22;
+                    if(inCloud)
+                        dt *= 1.0 - gain22;
+                    else
+                    {
+                        dt *= 1.0 - 0.75 * gain22;
+                        dtCoarse = dt;
+                    }
+                }
+#endif
                 // Clamp the last coarse and fine intervals too. A loop-start
                 // test alone lets the final midpoint fall behind a building.
                 dt = min(dt, totalDist - dist);
+#if ORION_CLOUD_V31
+                float sampleDist = absDist + (stratify ? (.12+.76*rayJitter) : .5) * dt;
+#else
                 float sampleDist = absDist + (stratify ? rayJitter : 0.5) * dt;
+#endif
                 vec3 posAlt = camAlt + worldDirection * sampleDist;
                 bool useSimple = (!inCloud) || (transmittance < 0.12);
 #if CLOUD_MARCH_EMPTY_SKIP_OPT
@@ -1086,15 +1205,84 @@ void main()
 #else
                 float mip = log2(max(dt / 34.0, 1.0));
 #endif
+// 2026-12-29 Batch 3 (EG 2026 NAADF-style 3D Empty-Space Conservative Skip):
+// During !inCloud coarse marching (>1.2km), query the already-bound 23MB 3D V10 trilinear
+// density volume (cloudStreamDensity) in 1 cheap R8_UNORM fetch. Hardware trilinear returns
+// 0.0 iff ALL 8 surrounding 3D voxel corners are empty -> skip full 5-6 3D-fetch ncSampleDensity.
+// Cache miss (-1.0) or any nonzero corner falls through to exact ncSampleDensity (100% lossless).
+// Rollback: set CLOUD_MARCH_NAADF_3D_SKIP_OPT 0.
+#ifndef CLOUD_MARCH_NAADF_3D_SKIP_OPT
+#define CLOUD_MARCH_NAADF_3D_SKIP_OPT 1
+#endif
                 float h01 = 0.0;
-                float weatherSkip;
-                float density = ncSampleDensity(posAlt, camAlt, mip, useSimple, p,
+#if ORION_CLOUD_V20
+                yjFold20 = 0.0;
+#endif
+                float weatherSkip = 0.0;
+                float density = 0.0;
+#if CLOUD_MARCH_NAADF_3D_SKIP_OPT && CLOUD_V10_SHADOW_CACHE_OPT
+                bool skippedBy3dCache = false;
+                if(!inCloud && v10Shadow.flags.x > 0.5 && absDist > 1200.0)
+                {
+                    h01 = ncHeight01(posAlt, camAlt, p);
+                    if(h01 <= 0.0 || h01 >= 1.0)
+                    {
+                        skippedBy3dCache = true;
+                    }
+                    else
+                    {
+                        float cached3d = cloudStreamDensity(posAlt.xz, h01);
+                        if(cached3d >= 0.0 && cached3d < 1.0e-5)
+                        {
+                            skippedBy3dCache = true;
+                        }
+                    }
+                }
+#if CLOUD_MARCH_NAADF_ACCEL_OPT
+                if(skippedBy3dCache &&
+                   ((h01 >= 1.0 && worldDirection.y > 0.05) ||
+                    (h01 <= 0.0 && worldDirection.y < -0.05)))
+                {
+                    break;
+                }
+#endif
+                if(!skippedBy3dCache)
+                {
+                    density = ncSampleDensity(posAlt, camAlt, mip, useSimple, p,
+                        cloudAtlas, baseTex, cloudWorley, h01, weatherSkip);
+                }
+#else
+                density = ncSampleDensity(posAlt, camAlt, mip, useSimple, p,
                     cloudAtlas, baseTex, cloudWorley, h01, weatherSkip);
+#endif
 
+#if ORION_CLOUD_V20
+                // Secondary light rays also call ncSampleDensity.
+                float visibleFold20 = yjFold20;
+#endif
+#if ORION_CLOUD_V22
+                // Taper the optical contribution around the old binary density cutoff.
+                // Never attenuate the coarse hit used to trigger a fine retrace.
+#if ORION_CLOUD_V31
+                if(yj && inCloud)
+#else
+                if(yj && !tower22 && inCloud)
+#endif
+                    density *= smoothstep(0.00032, 0.00065, density);
+#if ORION_CLOUD_V31
+                if(density > (yj && inCloud ? (tower22?.00022:.00002) : 0.0005))
+#else
+                if(density > (yj && !tower22 && inCloud ? 0.00002 : 0.0005))
+#endif
+#else
                 if(density > 0.0005)
+#endif
                 {
                     emptyFine = 0;
                     emptyCoarse = 0;
+#if CLOUD_MARCH_NAADF_ACCEL_OPT && CLOUD_V10_SHADOW_CACHE_OPT
+                    prevSkipped3d = false;
+#endif
                     if(!inCloud)
                     {
                         fineUntilDist = dist + dtCoarse;
@@ -1150,7 +1338,31 @@ void main()
 #ifndef CLOUD_FAR_SHADOW_QUALITY_OPT
 #define CLOUD_FAR_SHADOW_QUALITY_OPT 1
 #endif
+#if ORION_CLOUD_V31
+                        if(tower22 && yj && fNightCloud<.55 && !stormActive14() && (uint(v10Shadow.flags.w)&1u)!=0u && sampleDist<25000.){
+                            vec3 q31=posAlt+shOffBaseDynInv;
+                            float up31=ncHeight01(q31,camAlt,p);
+                            vec2 uv31=lookup31(q31.xz,camAlt.xz);
+                            float ks31=textureLod(densityGrid31,vec3(uv31.x,(.5+23.*clamp(up31,0.,1.))/24.,uv31.y),0.).g*.001;
+                            float k31=mix(ks31,density,.17+.27*smoothstep(6500.,17700.,sampleDist));
+                            if(transmittance>.84 && sampleDist<11000.){
+                                float exact31=v10SampleShadowCache(q31,camAlt,max(mip,.8),p);
+                                k31=mix(k31,exact31,.83*smoothstep(.84,.98,transmittance)*(1.-smoothstep(8000.,11000.,sampleDist)));
+                            }
+                            float base31=k31*shWeightBaseMidDynInv*.88+density*shWeightNearDynInv*1.15;
+                            if(nearShW>.01){
+                                vec3 f31=posAlt+shOffFarDynInv;
+                                float h31=clamp(ncHeight01(f31,camAlt,p),0.,1.);
+                                vec2 st31=lookup31(f31.xz,camAlt.xz);
+                                float kf31=textureLod(densityGrid31,vec3(st31.x,(.5+23.*h31)/24.,st31.y),0.).g*.001;
+                                base31=mix(base31,density*shWeightNearDynInv+k31*shWeightBaseNearDynInv+kf31*shWeightFarDynInv,nearShW);
+                            }
+                            localSunOd=base31;
+                        }
+                        else if(fNightCloud > 0.85)
+#else
                         if(fNightCloud > 0.85)
+#endif
                         {
                             localSunOd = density * nightOdScaleInv * exp(-h01 * 1.35);
                         }
@@ -1164,7 +1376,13 @@ void main()
 #if CLOUD_FAR_SHADOW_QUALITY_OPT
                             float dSelfNear = density * (shWeightNearDynInv * 1.15);
                             float odMid1 = dSelfNear + baseShadow * (shWeightBaseMidDynInv * 0.88);
+#if CLOUD_MARCH_V16_WAVE1_OPT && CLOUD_V10_SHADOW_CACHE_OPT
+                            float farSkinW = (v10Shadow.flags.x > 0.5)
+                                ? ((1.0 - smoothstep(18000.0, 26000.0, absDist)) * smoothstep(0.48, 0.70, transmittance))
+                                : 0.0;
+#else
                             float farSkinW = (1.0 - smoothstep(18000.0, 26000.0, absDist)) * smoothstep(0.42, 0.65, transmittance);
+#endif
                             float farShW = max(nearShW, farSkinW);
                             if(farShW > 0.01 && fNightCloud < 0.55)
                             {
@@ -1176,7 +1394,9 @@ void main()
                                 float dNearTerm = dSelfNear;
                                 if(nearShW > 0.01)
                                 {
-#if CLOUD_MARCH_R10_OPT
+#if CLOUD_MARCH_V16_WAVE1_OPT
+                                    float dNear = ncSampleDensity(posAlt + shOffNearDynInv, camAlt, max(mip, 0.65), true, p, cloudAtlas, baseTex, cloudWorley, dh) * shWeightNearDynInv;
+#elif CLOUD_MARCH_R10_OPT
                                     bool nearShadowSimple = (absDist > 2500.0) || (transmittance < 0.45);
                                     float dNear = ncSampleDensity(posAlt + shOffNearDynInv, camAlt, max(mip, 0.45), nearShadowSimple, p, cloudAtlas, baseTex, cloudWorley, dh) * shWeightNearDynInv;
 #else
@@ -1531,17 +1751,32 @@ void main()
                         if(v10MsElevWInv > 0.001)
                         {
                             vec2 rel0 = abs(posAlt.xz - v10MsSnap0Inv);
+#if ORION_CLOUD_V31
+                            float edge0 = max(rel0.x,rel0.y)/27000.;
+#else
                             float edge0 = max(rel0.x, rel0.y) / (float(NC_CLIP_XZ) * 0.5 * NC_CLIP_V0);
+#endif
                             if(edge0 < 0.96)
                             {
+#if ORION_CLOUD_V31
+                                vec2 uw0 = lookup31(posAlt.xz,camAlt.xz);
+#else
                                 vec2 uw0 = fract(posAlt.xz / (float(NC_CLIP_XZ) * NC_CLIP_V0));
+#endif
                                 float v0 = (0.5 + clamp(shellH, 0.0, 1.0) * float(NC_CLIP_Y - 1)) / float(NC_CLIP_Y);
                                 vec2 v10Cached = soft12 > 0. ? cloudV12Sample(cloudV10MsTex,uw0,rows12).rg : textureLod(cloudV10MsTex, vec3(uw0.x, v0, uw0.y), 0.0).rg;
+#if ORION_CLOUD_V31
+                                float border = 1.0 - smoothstep(0.885, 0.96, edge0);
+#else
                                 float border = 1.0 - smoothstep(0.82, 0.96, edge0);
+#endif
                                 v10MsW = v10MsElevWInv * border * smoothstep(0.01, 0.48, v10Cached.g);
                                 if(v10MsW > 0.001)
                                 {
                                     v10MsGain = v10Cached.r / max(0.001, v10Cached.g);
+#if ORION_CLOUD_V23B
+                                    v10MsGain*=1.+fill23*smoothstep(.001,.012,density)*(1.-.65*h01);
+#endif
                                     if(sunIsDirectLight)
                                     {
                                         float v10Scale = clamp(dynamicEffMsInv, 0.45, 1.45) * msDeepDamp;
@@ -1593,6 +1828,11 @@ void main()
                         if(v4TwActiveInv && v4TwBlendInv > 0.001)
                         {
                             float v4Rim = exp(-density * 55.0) * smoothstep(0.0, 0.006, density);
+                            if(yj){
+                                float halo16=v4TwBlendInv*v4Rim*smoothstep(.74,.987,v4SunDotRay)*
+                                             (.30+.70*transmittance);
+                                directL+=v4BeamColor*halo16*(.26*f0.r+.017*f1.r);
+                            }
 #if CLOUD_WARM_COOL_CONTRAST_OPT
                             directL += v4BeamColor * (0.062 * f1.r * v4Rim * (0.35 + 0.65 * v4ForwardRay) * v4TwBlendInv);
 #else
@@ -1899,6 +2139,54 @@ void main()
                         directL*=relief.x;
                         skyL*=relief.y;
                     }
+#if ORION_CLOUD_V20
+                    if (yj && sunIsDirectLight) {
+                        // Live equivalents of the lab's direct and diffuse terms.
+                        float fill20 = smoothstep(.06,.76,clamp(f1.r,0.,1.));
+                        float lift20 = smoothstep(0.,p.bottomSmoothHeight,h01);
+                        float volume20 = (.35+.65*fill20)*(1.-smoothstep(23000.,42000.,sampleDist));
+#if ORION_CLOUD_V31
+                        float model20 = (.34*(clamp(t1,0.,1.)-.38)+.27*(lift20-.55))*volume20;
+#else
+                        float model20 = (.32*(clamp(t1,0.,1.)-.38)+.27*(lift20-.55))*volume20;
+#endif
+                        float flank20 = clamp(.58*visibleFold20,-.14,.14)*(1.-smoothstep(8000.,23000.,sampleDist));
+                        float flash20 = stormActive14() ? smoothstep(.002,.08,cam.stormPulse.x) : 0.;
+#if ORION_CLOUD_V24
+                        float far24=smoothstep(5700.,14000.,sampleDist)*(1.-smoothstep(21000.,29000.,sampleDist));
+                        float shoulder24=clamp(.33*(t1-.45)+.15*(lift20-.55)+.36*visibleFold20,-.19,.18);
+#if ORION_CLOUD_V31
+                        float fold31=clamp(visibleFold20,-.39,.39);
+                        float near31=smoothstep(.0007,.0035,density);
+                        float internal31=near31*fold31*(.70+.25*far24);
+                        float relief20 = 1.+(model20+flank20+.93*far24*shoulder24+internal31)*(1.-flash20)*smoothstep(-.05,.035,sunElevation);
+#else
+                        float relief20 = 1.+(model20+flank20+.56*far24*shoulder24)*(1.-flash20)*smoothstep(-.05,.035,sunElevation);
+#endif
+#else
+                        float relief20 = 1.+(model20+flank20)*(1.-flash20)*smoothstep(-.05,.035,sunElevation);
+#endif
+                        directL *= relief20;
+                        skyL *= relief20;
+                        groundL *= relief20;
+                    }
+#endif
+#if ORION_CLOUD_V23B
+                    // Separate cool skylight from the directional warm component.
+                    if(sunElevation>-.16 && sunElevation<.23 && clear23>0.0){
+                        float rise=clear23*smoothstep(-.16,-.05,sunElevation)*(1.-smoothstep(.12,.23,sunElevation));
+                        float shade=(1.-smoothstep(.2,.92,h01));
+                        float w=rise*(.36+.64*shade);
+                        vec3 amb=skyL+groundL;
+                        float y=dot(amb,vec3(.2126,.7152,.0722));
+                        vec3 diff=y*vec3(.82,1.04,1.47);
+                        skyL+=w*(diff-amb)*.64;
+                        float back=smoothstep(.55,1.,dot(worldDirection,lightDir0));
+                        float lum=dot(directL,vec3(.2126,.7152,.0722));
+                        directL*=mix(vec3(1),vec3(.96,1.015,1.23),rise);
+                        directL/=1.+rise*back*.105*max(lum-.4,0.);
+                    }
+#endif
                     lastIntegrated=dist+dt;
                     vec3 stepL = (directL + skyL + groundL + lightningTerm) * albedoRgb + dynamicEmissive;
 
@@ -1912,7 +2200,9 @@ void main()
                     cityDistanceSum += receiver * sampleDist;
                     transmittance *= sT;
 
-#if CLOUD_MARCH_R10_OPT
+#if CLOUD_MARCH_V16_WAVE1_OPT
+                    if(transmittance < 0.055)
+#elif CLOUD_MARCH_R10_OPT
                     if(transmittance < 0.045)
 #else
                     if(transmittance < 0.035)
@@ -1927,14 +2217,25 @@ void main()
                     if(!inCloud)
                     {
                         emptyCoarse = min(emptyCoarse + 1, 8);
+#if CLOUD_MARCH_NAADF_ACCEL_OPT && CLOUD_MARCH_NAADF_3D_SKIP_OPT && CLOUD_V10_SHADOW_CACHE_OPT
+                        prevSkipped3d = skippedBy3dCache;
+#endif
                         float normH = clamp(h01, 0.0, 1.0);
                         {
                             // Both density paths fetch the same UV at mip 0 inside the shell.
                             // At and beyond its boundaries they return before the fetch.
                             float skipFrac = weatherSkip;
+#if CLOUD_MARCH_NAADF_3D_SKIP_OPT && CLOUD_V10_SHADOW_CACHE_OPT
+                            if(h01 <= 0.0 || h01 >= 1.0 || (skippedBy3dCache && emptyCoarse == 1))
+#else
                             if(h01 <= 0.0 || h01 >= 1.0)
+#endif
                             {
                                 vec2 mapXZ = posAlt.xz - windUV;
+                                if(yj && cam.ueCloudA.x==4.){
+                                    float cap16=smoothstep(.30,.82,normH);
+                                    mapXZ+=vec2(440.,350.)*cap16-vec2(71.,160.)*smoothstep(.03,.33,normH)*(1.-cap16);
+                                }
                                 if(!yj)mapXZ -= windDir * (normH * (260.0 * p.windShearMul));
                                 skipFrac = textureLod(cloudAtlas, mapXZ / (NC_WEATHER_TILE * p.weatherScale) + 0.5, 0.0).a;
                             }
@@ -1945,7 +2246,7 @@ void main()
                                 dist += min(safeSkip, 3600.0);
 #else
                                 float skipWorld = skipFrac * (NC_WEATHER_TILE * p.weatherScale);
-                                float horizSpeed = max(length(worldDirection.xz), 0.15);
+                                float horizSpeed = max(length(worldDirection.xz)+(yjEnabled() && cam.ueCloudA.x==4. ? max(.77,2100./max(1.,p.thickness))*abs(worldDirection.y) : 0.), 0.15);
                                 float safeSkip = max(skipWorld / horizSpeed - dtCoarse, dt);
                                 float maxSkip = 3600.0;
                                 dist += min(safeSkip, maxSkip);
@@ -1966,6 +2267,9 @@ void main()
                             inCloud = false;
                             emptyFine = 0;
                             emptyCoarse = 0;
+#if CLOUD_MARCH_NAADF_ACCEL_OPT && CLOUD_V10_SHADOW_CACHE_OPT
+                            prevSkipped3d = false;
+#endif
                         }
                     }
                 }
@@ -2000,9 +2304,28 @@ void main()
         {
             vec2 offsetXZ = worldDirection.xz * (cityDistanceSum / max(cityReceiver, 1e-8));
             vec3 light = cityUplight(cameraPosition.xz + offsetXZ, length(offsetXZ));
+#if ORION_CLOUD_V31
+            float night = 1.0 - smoothstep(-0.145, 0.0, sunElevation);
+#else
             float night = 1.0 - smoothstep(-0.15, 0.0, sunElevation);
+#endif
             float heightFade = min(1.5, 2000.0 / max(p.bottomHeight, 1.0));
+#if ORION_CLOUD_V31
+            vec3 cityL29=.32*light;
+            float fade29=1.-smoothstep(-.14,-.055,sunElevation);
+            if(fade29>0. && length(offsetXZ)<11000. && (uint(v10Shadow.flags.w)&1u)!=0u){
+                vec2 uv29=lookup31(cameraPosition.xz-p.anchorXZ+offsetXZ,cameraPosition.xz-p.anchorXZ);
+                float h29=clamp((cameraPosition.y+worldDirection.y*cityDistanceSum/cityReceiver-p.bottomHeight)/p.thickness,0.,1.);
+                vec2 cached=textureLod(cloudV10MsTex,vec3(uv29.x,(.5+23.*h29)/24.,uv29.y),0.).rg;
+                float support=smoothstep(.06,.6,cached.g)*(1.-smoothstep(8000.,11000.,length(offsetXZ)));
+                float energy=cached.r/max(.001,cached.g);
+                vec3 chroma=(light+vec3(.035,.022,.012))/dot(light+vec3(.035,.022,.012),vec3(.2126,.7152,.0722));
+                cityL29=mix(cityL29,1.65*energy*chroma,fade29*support);
+            }
+            scattering+=cityL29*(cityReceiver*night*heightFade);
+#else
             scattering += 0.052 * light * (cityReceiver * night * heightFade);
+#endif
         }
         float extraDist = max(apDist - 16000.0, 0.0);
         float cloudOpacity = clamp(1.0 - transmittance, 0.0, 1.0);

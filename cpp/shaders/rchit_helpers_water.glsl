@@ -13,20 +13,10 @@ struct WaterWaveSurface {
 
 // Integer-free value hash.  Unlike sin-based shader hashes this is cheap on
 // the closest-hit path and remains deterministic for DLSS/RR reprojection.
-#include "rain_impacts.glsl"
-vec2 rainImpactRippleGradient(vec2 worldXZ, float cameraDistance)
-{
-    if(getRayPurpose(payload.state) != RT_PURPOSE_PRIMARY_SKY ||
-       abs(cam.weatherParams.z-1.0) >= 0.25 || cam.surfacePrecipitation.x <= 0.01 ||
-       cameraDistance >= 52.0) return vec2(0.0);
-    return rainWavePacket(worldXZ,clamp(cam.surfacePrecipitation.x,0.0,1.0),
-        cam.godRayParams2.w,uintBitsToFloat(cam.padding))
-        * (0.21 * (1.0-smoothstep(15.0,52.0,cameraDistance)));
-}
-
+// Primary rain is applied once, after swell and contact in raygen.
 WaterWaveSurface evaluateWaterWaveSurface(vec2 worldXZ, float waterY)
 // 2026-11-16 副本收敛说明：本文件是 evaluateWaterWaveSurface /
-// evaluateWaterWaveSurfaceClassify / rainImpactRippleGradient 的**唯一活跃
+// evaluateWaterWaveSurfaceClassify 的**唯一活跃
 // 副本**（消费者：rt_test.rchit 与 rgen_k2_material_inline）。第三份
 // rt_test_translucent.rchit:267 的同名函数是 2026-09-30 时代的 legacy 解析
 // 波实现（5 平面波 + 域扭曲 + 自带交互场，不走 FFT）——它是半透明命中组
@@ -95,13 +85,6 @@ WaterWaveSurface evaluateWaterWaveSurface(vec2 worldXZ, float waterY)
         interactionSlope * (stateAndBorderMask * elevationMatch),
         waterWaveBlendMode()
     );
-
-    // Rain uses the analytic field above instead of injecting the local
-    // player-water simulation.  That makes visible water at any elevation
-    // respond while the player is on land, and leaves the 512x512 simulation
-    // reserved for actual player entry/exit and movement wakes.
-    // （雨滴是高频细节，保持加性、不参与波面混合 —— 参考里没有对应项。）
-    gradient += rainImpactRippleGradient(worldXZ, cameraDistance);
 
     WaterWaveSurface result;
     result.normal = normalize(vec3(-gradient.x, 1.0, -gradient.y));

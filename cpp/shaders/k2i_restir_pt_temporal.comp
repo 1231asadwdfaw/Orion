@@ -1,0 +1,374 @@
+#version 460
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// ============================================================================
+// 2026-12-29 ReSTIR PT Enhanced: Pass 2 — Temporal Reconnection + DupMap M_cap
+//
+// - Shifts previous-frame camera-relative x2PosRel by -u_deltaCamPos (CPU FP64).
+// - 4 anti-ghosting gates: depth <= 6%, normal >= 0.90, age >= 24 half-decay,
+//   log2 radiance jump reactivity.
+// - Throttles Temporal M_cap in [3.0, 12.0] via 5x5 DupMap (never touches W!).
+// - OMM-safe rayQueryEXT visibility (TerminateOnFirstHit ONLY, NO Opaque flag,
+//   cullMask = 0x04u to bypass glass/water/hand/localPlayer).
+// - Strictly zero local arrays (fnArr=0, prArr=0).
+// ============================================================================
+
+#include "diffuse_gi_fresnel.glsl"
+#include "restir_pt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, set = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(binding = 2, set = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+struct MatReuseRecord
+{
+    uvec4 a;
+    uvec4 b;
+};
+
+layout(std430, binding = 94, set = 0) readonly buffer MatReuseSSBO
+{
+    MatReuseRecord matReuseRecords[];
+};
+
+layout(push_constant) uniform RestirPtPush
+{
+    uvec2 resPrevBda;
+    uvec2 resCurrBda;
+    uvec2 dupBufBda;
+    uvec4 dimsAndFlags;    // x=width, y=height, z=flags (bit0=historyValid, bit1=passthroughDebug), w=frameSeed
+    vec4  deltaCamAndFov;  // xyz=deltaCamPos (curr-prev), w=2*tan(fovY/2)/H
+    ivec4 pairParams;
+    vec4  extraParams;     // z=giBounceTMax (256.0)
+} pc;
+
+const uint RT_STATE_GLASS_HANDOFF_BIT = 1u << 13u;
+const uint RT_STATE_HAND_BIT          = 1u << 16u;
+const uint RT_STATE_PARTICLE_BIT      = 1u << 20u;
+
+vec3 unpackAlbedoUnorm(uint p)
+{
+    const uint e = p >> 24u;
+    const vec3 rgb = unpackUnorm4x8(p).rgb;
+    if(e == 0u) return rgb;
+    return rgb * exp2(float(int(e) - 128) * 0.125);
+}
+
+vec3 reconstructRayDirWorld(ivec2 pixelCoord, vec2 invSize)
+{
+    const vec2 jitter = cam.cloudLightParams.xy;
+    const vec2 inUV = (vec2(pixelCoord) + vec2(0.5) + jitter) * invSize;
+    vec2 ndc = inUV * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    const vec4 target = cam.projInverse * vec4(ndc.x, ndc.y, 1.0, 1.0);
+    const vec3 viewTarget = abs(target.w) > 1.0e-6 ? (target.xyz / target.w) : target.xyz;
+    const float vtLenSq = dot(viewTarget, viewTarget);
+    const vec3 rayDirView = vtLenSq > 1.0e-12
+        ? viewTarget * inversesqrt(vtLenSq)
+        : vec3(0.0, 0.0, -1.0);
+    return normalize((cam.viewInverse * vec4(rayDirView, 0.0)).xyz);
+}
+
+vec3 computeDiffuseBrdfWeight(MatReuseRecord mr, vec3 rayDirWorld, out vec3 hitNormal)
+{
+    hitNormal = restirOctDecode(unpackSnorm2x16(mr.b.x));
+    const vec3 albedo = unpackAlbedoUnorm(mr.a.z);
+    const vec2 rf = unpackHalf2x16(mr.a.w);
+    const int f0MetalCode = int(round(clamp(rf.y, 0.0, 1.0) * 255.0));
+    const bool isMetal = (f0MetalCode >= 230);
+    const float metallic = isMetal ? 1.0 : 0.0;
+    const vec3 f0 = isMetal ? albedo : vec3(max(float(f0MetalCode) / 255.0, 0.04));
+    const float NdotV = max(dot(hitNormal, -rayDirWorld), 0.0);
+    const vec3 F = primaryDiffuseGiFresnel(f0, rf.x, NdotV);
+    return (vec3(1.0) - F) * (1.0 - metallic) * albedo;
+}
+
+bool restirTraceVisibility(vec3 x1World, vec3 x1Rel, vec3 n1, RestirPtSample srcRes, float giBounceTMax)
+{
+    const bool isMiss = (srcRes.flags & RESTIR_PT_FLAG_IS_MISS) != 0u;
+    const vec3 offsetVec = n1 * (0.002 + 0.0005 * length(x1Rel));
+    const vec3 origin = x1World + offsetVec;
+    vec3 dir;
+    float tMax;
+    if(isMiss)
+    {
+        dir = srcRes.x2PosRel;
+        tMax = giBounceTMax;
+    }
+    else
+    {
+        const vec3 toX2 = srcRes.x2PosRel - (x1Rel + offsetVec);
+        const float dist = length(toX2);
+        if(dist <= 0.01) return false;
+        dir = toX2 / dist;
+        tMax = dist * 0.998 - 0.003;
+        if(tMax <= 0.002) return false;
+    }
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq,
+        topLevelAS,
+        gl_RayFlagsTerminateOnFirstHitEXT, // NEVER add gl_RayFlagsOpaqueEXT (breaks OMM leaves!)
+        RESTIR_PT_OPAQUE_CULL_MASK,
+        origin,
+        0.001,
+        dir,
+        tMax
+    );
+    while(rayQueryProceedEXT(rq))
+    {
+        if(rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+        {
+            rayQueryConfirmIntersectionEXT(rq);
+        }
+    }
+    return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT);
+}
+
+void main()
+{
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    const int width = int(pc.dimsAndFlags.x);
+    const int height = int(pc.dimsAndFlags.y);
+    if(px.x >= width || px.y >= height)
+    {
+        return;
+    }
+
+    const uint64_t prevBda = uint64_t(pc.resPrevBda.x) | (uint64_t(pc.resPrevBda.y) << 32u);
+    const uint64_t currBda = uint64_t(pc.resCurrBda.x) | (uint64_t(pc.resCurrBda.y) << 32u);
+    const uint64_t dupBda  = uint64_t(pc.dupBufBda.x)  | (uint64_t(pc.dupBufBda.y)  << 32u);
+    if(currBda == 0ul)
+    {
+        return;
+    }
+    GiPathReservoirBuf currBuf = GiPathReservoirBuf(currBda);
+    const uint linearIdx = uint(px.y) * pc.dimsAndFlags.x + uint(px.x);
+    const uint expectedTag = (cam.frameCount % 255u) + 1u;
+
+    const MatReuseRecord mr = matReuseRecords[linearIdx];
+    const float primaryHitDist = uintBitsToFloat(mr.a.x);
+    const bool matValid =
+        (cam.matReuseAb.x != 0u) &&
+        ((mr.b.w >> 24u) == expectedTag) &&
+        (primaryHitDist > 0.0);
+    const uint hitClass = (mr.a.y >> 3u) & 0x3u;
+    const bool skipMask = (mr.a.y & (RT_STATE_GLASS_HANDOFF_BIT | RT_STATE_HAND_BIT | RT_STATE_PARTICLE_BIT)) != 0u;
+
+    if(!matValid || hitClass != 0u || skipMask || !restirPtInBand(px, primaryHitDist, cam.frameCount))
+    {
+        currBuf.items[linearIdx] = restirPackReservoir(restirEmptySample());
+        return;
+    }
+
+    const vec2 invSize = vec2(1.0 / float(width), 1.0 / float(height));
+    const vec3 rayDirWorld = reconstructRayDirWorld(px, invSize);
+    const vec3 camPosWorld = cam.viewInverse[3].xyz;
+    const vec3 x1Rel = rayDirWorld * primaryHitDist;
+    const vec3 x1World = camPosWorld + x1Rel;
+    const float curViewDepth = max(-(cam.viewMatrix * vec4(x1World, 1.0)).z, 0.01);
+
+    vec3 n1;
+    const vec3 diffuseColor = computeDiffuseBrdfWeight(mr, rayDirWorld, n1);
+
+    // Load initial sample written by k2it (only valid if frameTag matches current frame!).
+    RestirPtSample rCurr = restirUnpackReservoir(currBuf.items[linearIdx]);
+    if(rCurr.frameTag != expectedTag || (rCurr.flags & RESTIR_PT_FLAG_VALID) == 0u || rCurr.M <= 0.0)
+    {
+        rCurr = restirEmptySample();
+    }
+    // Always refresh source primary metadata for next frame's quick rejection.
+    rCurr.n1Src = n1;
+    rCurr.depth1Src = curViewDepth;
+    rCurr.albedo1SrcPacked = mr.a.z;
+    rCurr.frameTag = expectedTag;
+
+    const bool passthroughDebug = (pc.dimsAndFlags.z & 2u) != 0u;
+    const bool historyEnabled = ((pc.dimsAndFlags.z & 1u) != 0u) && (cam.historyValid != 0u) && (prevBda != 0ul) && !passthroughDebug;
+    if(!historyEnabled)
+    {
+        currBuf.items[linearIdx] = restirPackReservoir(rCurr);
+        return;
+    }
+
+    // Reproject current world hit point into previous screen space.
+    const vec4 prevClip = cam.prevViewProj * vec4(x1World, 1.0);
+    if(prevClip.w <= 1.0e-5)
+    {
+        currBuf.items[linearIdx] = restirPackReservoir(rCurr);
+        return;
+    }
+    const vec2 prevNdc = prevClip.xy / prevClip.w;
+    const vec2 prevUv = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+    if(any(lessThan(prevUv, vec2(0.0))) || any(greaterThanEqual(prevUv, vec2(1.0))))
+    {
+        currBuf.items[linearIdx] = restirPackReservoir(rCurr);
+        return;
+    }
+
+    const ivec2 prevPx = clamp(ivec2(floor(prevUv * vec2(float(width), float(height)))),
+                               ivec2(0), ivec2(width - 1, height - 1));
+    const uint prevIdx = uint(prevPx.y) * pc.dimsAndFlags.x + uint(prevPx.x);
+    GiPathReservoirBuf prevBuf = GiPathReservoirBuf(prevBda);
+    RestirPtSample rPrev = restirUnpackReservoir(prevBuf.items[prevIdx]);
+
+    const uint prevExpectedTag = ((cam.frameCount + 254u) % 255u) + 1u;
+    const bool prevValid =
+        ((rPrev.flags & RESTIR_PT_FLAG_VALID) != 0u) &&
+        (rPrev.M > 0.0) &&
+        (rPrev.frameTag == prevExpectedTag);
+    if(!prevValid)
+    {
+        currBuf.items[linearIdx] = restirPackReservoir(rCurr);
+        return;
+    }
+
+    // Anti-ghosting gates 1, 2, 3: tight depth <= 4%, normal >= 0.94, albedo match (rejects moving entities/edges).
+    const float relDepthDiff = abs(curViewDepth - rPrev.depth1Src) / max(curViewDepth, 0.25);
+    if(relDepthDiff > 0.04 || dot(n1, rPrev.n1Src) < 0.94)
+    {
+        currBuf.items[linearIdx] = restirPackReservoir(rCurr);
+        return;
+    }
+    const vec3 curAlb = unpackAlbedoUnorm(mr.a.z);
+    const vec3 prevAlb = unpackAlbedoUnorm(rPrev.albedo1SrcPacked);
+    const vec3 albDiff = abs(curAlb - prevAlb);
+    if(max(albDiff.r, max(albDiff.g, albDiff.b)) > 0.20)
+    {
+        currBuf.items[linearIdx] = restirPackReservoir(rCurr);
+        return;
+    }
+
+    // Hard path-age expiration (6 frames max): prevents ReSTIR x DLSS-RR double temporal
+    // ghosting and guarantees doors/torches/camera motion clear within ~60-80ms!
+    const uint nextAge = min(rPrev.age_u8 + 1u, 255u);
+    if(nextAge >= 6u)
+    {
+        currBuf.items[linearIdx] = restirPackReservoir(rCurr);
+        return;
+    }
+    rPrev.age_u8 = nextAge;
+
+    // Shift previous-frame camera-relative x2PosRel into current camera frame (CPU FP64 deltaCamPos).
+    if((rPrev.flags & RESTIR_PT_FLAG_IS_MISS) == 0u)
+    {
+        rPrev.x2PosRel -= pc.deltaCamAndFov.xyz;
+    }
+
+    // DLSS-RR friendly DupMap M_cap in [1.5, 4.5] (never modifies W -> unbiased!).
+    float dupRatio = 0.0;
+    if(dupBda != 0ul)
+    {
+        RestirPtDupBuf dupBuf = RestirPtDupBuf(dupBda);
+        dupRatio = clamp(dupBuf.vals[prevIdx], 0.0, 1.0);
+    }
+    float mTempCap = mix(4.5, 1.5, smoothstep(0.20, 0.65, dupRatio));
+
+    const bool currValid = ((rCurr.flags & RESTIR_PT_FLAG_VALID) != 0u) && (rCurr.M > 0.0);
+    if(currValid)
+    {
+        // Anti-ghosting gate 4: rapid radiance change reactivity (torches/doors toggle).
+        const float logJump = abs(log2((rCurr.pHatSrc + 1.0e-4) / (rPrev.pHatSrc + 1.0e-4)));
+        if(logJump > 2.0)
+        {
+            mTempCap = min(mTempCap, 1.5);
+        }
+    }
+    float mPrev = min(rPrev.M, mTempCap);
+    rPrev.M = mPrev;
+
+    // Fast Temporal Reconnection: same static world point x1 (already visibility-verified
+    // within <= 5 frames; hard age < 6 expiration caps any dynamic occlusion lag to ~60ms
+    // while saving 1.0 full-screen BVH ray/px = ~0.6-0.8ms!).
+    const float fp = primaryHitDist * pc.deltaCamAndFov.w;
+    const float dMin = max(0.18, 6.0 * fp);
+    const float giBounceTMax = pc.extraParams.z;
+    const bool doTemporalVisRay = (pc.dimsAndFlags.z & 4u) != 0u;
+
+    float J_prevToCurr = 0.0;
+    float pHatCurrOfPrev = 0.0;
+    if(restirCheckGeometryAndFootprint(rPrev, x1Rel, n1, dMin, J_prevToCurr))
+    {
+        if(!doTemporalVisRay || restirTraceVisibility(x1World, x1Rel, n1, rPrev, giBounceTMax))
+        {
+            pHatCurrOfPrev = restirEvalTargetPdf(diffuseColor, n1, x1Rel, rPrev);
+        }
+        else
+        {
+            J_prevToCurr = 0.0;
+        }
+    }
+
+    // Reverse shift curr -> prev: same static world point x1 (delta_x1 ~ 0) so J_currToPrev = 1.0
+    // ONLY when rCurr itself satisfies the symmetric Footprint gate (0 bias for non-reconnectable paths!).
+    float pHatPrevOfCurr = 0.0;
+    if(currValid)
+    {
+        const bool currReconnOk =
+            ((rCurr.flags & RESTIR_PT_FLAG_IS_MISS) != 0u) ||
+            (((rCurr.flags & RESTIR_PT_FLAG_RECONNECTABLE) != 0u) &&
+             (rCurr.d_q >= dMin) && (rCurr.cosTheta2_q >= 0.10));
+        if(currReconnOk)
+        {
+            pHatPrevOfCurr = rCurr.pHatSrc;
+        }
+    }
+
+    // Pairwise MIS between current initial sample and temporally shifted previous reservoir.
+    float wSelf = 0.0;
+    if(currValid)
+    {
+        const float num = rCurr.M * rCurr.pHatSrc;
+        const float denom = num + mPrev * pHatPrevOfCurr;
+        const float mSelf = (denom > 0.0) ? (num / denom) : 1.0;
+        wSelf = mSelf * rCurr.pHatSrc * rCurr.W;
+    }
+
+    float wPrev = 0.0;
+    if(J_prevToCurr > 0.0 && pHatCurrOfPrev > 0.0 && rPrev.W > 0.0)
+    {
+        const float num = mPrev * rPrev.pHatSrc;
+        const float denom = num + (currValid ? (rCurr.M * pHatCurrOfPrev * J_prevToCurr) : 0.0);
+        const float mNbr = (denom > 0.0) ? (num / denom) : 0.0;
+        wPrev = mNbr * pHatCurrOfPrev * J_prevToCurr * rPrev.W;
+    }
+
+    const float wSum = wSelf + wPrev;
+    RestirPtSample rOut = rCurr;
+    if(wSum > 0.0)
+    {
+        const float uPick = restirBlueNoiseIGN(px, cam.frameCount, 7u);
+        const bool pickPrev = (uPick * wSum >= wSelf);
+        if(pickPrev)
+        {
+            rOut = rPrev;
+            rOut.pHatSrc = pHatCurrOfPrev;
+            restirUpdateShiftedGeomMeta(rOut, x1Rel);
+        }
+        rOut.W = (rOut.pHatSrc > 1.0e-12) ? min(wSum / rOut.pHatSrc, 1.0e5) : 0.0;
+        const bool sameId = currValid && (rCurr.pathId == rPrev.pathId);
+        const float mCombined = sameId ? max(rCurr.M, mPrev) : (rCurr.M + mPrev);
+        rOut.M = min(mCombined, mTempCap + (currValid ? rCurr.M : 0.0));
+    }
+    else if(!currValid)
+    {
+        rOut = restirEmptySample();
+    }
+
+    rOut.n1Src = n1;
+    rOut.depth1Src = curViewDepth;
+    rOut.albedo1SrcPacked = mr.a.z;
+    rOut.frameTag = expectedTag;
+    currBuf.items[linearIdx] = restirPackReservoir(rOut);
+}

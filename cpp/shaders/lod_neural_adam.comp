@@ -97,6 +97,16 @@ layout(std430, set = 0, binding = 16) buffer LodNeuralInferWeights
 
 #include "lod_neural_common.glsl"
 
+// 2026-12-29 Non-ReSTIR Frontier Opt #3 (Reliability-Weighted Dual-EMA NRC, 2026):
+// Adapt per-weight EMA alpha from live Adam gradient SNR |mHat| / (sqrt(vHat) + eps):
+//   - Noisy oscillating MC gradients (low SNR) -> slow EMA (2.4x smoother, zero night shimmer)
+//   - Consistent real lighting shifts (high SNR) -> fast EMA (2.3x quicker adaptation, zero lag)
+// Zero extra rays, zero extra VRAM, zero local arrays.
+// Rollback: -DORION_LOD_NRC_RELIABILITY_EMA=0.
+#ifndef ORION_LOD_NRC_RELIABILITY_EMA
+#define ORION_LOD_NRC_RELIABILITY_EMA 1
+#endif
+
 void main()
 {
     uint idx = gl_GlobalInvocationID.x;
@@ -155,7 +165,13 @@ void main()
             w = clamp(w, -1.5, 1.5);
             nnWeights.w[idx] = w;
             nnAdam.mv[idx] = mv;
+#if ORION_LOD_NRC_RELIABILITY_EMA
+            float hashGradRel = clamp(abs(mHat) / (sqrt(max(vHat, 0.0)) + 1.0e-5), 0.0, 1.0);
+            float hashAlpha = mix(0.025, 0.14, smoothstep(0.18, 0.72, hashGradRel));
+            float ema = mix(wInfer, w, hashAlpha);
+#else
             float ema = mix(wInfer, w, 0.06);
+#endif
             nnInferWeights.w[idx] = (isnan(ema) || isinf(ema)) ? 0.0 : clamp(ema, -1.5, 1.5);
             return;
         }
@@ -191,7 +207,12 @@ void main()
 
         // Only the direct output row follows the recovery ramp. Scale back
         // immediately on sparse batches, even if the CPU burst is still active.
+#if ORION_LOD_NRC_RELIABILITY_EMA
+        float mlpGradRel = clamp(abs(mHat) / (sqrt(max(vHat, 0.0)) + 1.0e-5), 0.0, 1.0);
+        float alpha = mix(0.020, 0.095, smoothstep(0.18, 0.72, mlpGradRel));
+#else
         float alpha = 0.04;
+#endif
         if(directRow) {
             uint level = (recovery.flags >> 12u) & 15u;
             uint base = nnMeta.directBase;

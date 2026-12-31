@@ -196,9 +196,15 @@
             float lodExposure = swellBiome(lodPos,fallback);
             vec2 lodCrest = lodPos.xz;
             vec2 lodShadingSlope;
+            // From altitude, filter along the longer projected water-plane axis.
+            // Reuse the FFT footprint and retain the shoreline view at low altitude.
+            float foamPixel=exp2(lodWaveLod)*cam.waterFftParams.x/512.0;
+            float swellPixel = swellFootprint(lodDist,lodProjScale,lodWaterNoV);
+            swellPixel = mix(swellPixel, max(swellPixel, foamPixel),
+                smoothstep(256.0, 640.0, lodDist * lodWaterNoV));
             vec4 lodSwell = surfaceSwell(lodCrest,lodViewDir,windDirXZ(),
                 swellTimeSeconds(),
-                swellIntensity(lodExposure),lodDist,swellFootprint(lodDist,lodProjScale,lodWaterNoV),lodShadingSlope);
+                swellIntensity(lodExposure),lodDist,swellPixel,lodShadingSlope);
             waterN = swellNormal(waterN,lodShadingSlope,lodExposure,lodWaveLod);
             // Match the primary interface before computing the Fresnel term,
             // ray and denoiser guide. A post-reflection clamp alone leaves
@@ -416,11 +422,10 @@
             float shoaling = 1.0 - smoothstep(1.0,4.0,waterDepthBlocks);
             float meanBreak = smoothstep(0.76,1.55,swellIntensity(lodExposure)) *
                               smoothstep(0.36,0.92,cam.waterFftParams.z/3.0)*0.006;
-            float foamPixel=exp2(lodWaveLod)*cam.waterFftParams.x/512.0;
             float resolvedFoam=swellLace(lodCrest,lodPos.xz,windDirXZ(),swellTimeSeconds(),
                                          foamPixel,lodSwell,lodFoam.x,0.0);
             float tuft=crestTuft(lodCrest,lodSwell,swellTimeSeconds(),
-                swellFootprint(lodDist,lodProjScale,lodWaterNoV),swellSpacing(),
+                swellPixel,swellSpacing(),
                 windDirXZ(),swellIntensity(lodExposure));
             float coverage = mix(max(resolvedFoam,tuft),meanBreak,smoothstep(256.0,1024.0,lodDist));
             coverage = clamp(coverage*(1.0+0.45*shoaling)*cam.waterWaveShapeParams.y,0.0,1.0);

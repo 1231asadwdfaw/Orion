@@ -1487,7 +1487,7 @@ void recordGlassAlphaBlend(
     push.shMaxDistance = VOL_RESTIR_MAX_DISTANCE;
     push.shDepthExponent = VOL_RESTIR_DEPTH_EXPONENT;
     push.shValid =
-        (g_volShYView[0] != VK_NULL_HANDLE && g_volShCoCgView[0] != VK_NULL_HANDLE)
+        (volumeShReadyThisFrame() && g_volShYView[0] != VK_NULL_HANDLE && g_volShCoCgView[0] != VK_NULL_HANDLE)
             ? 1.0f : 0.0f;
     push.neighborSearch = glassAlphaBlendNeighborSearchEnabled() ? 1u : 0u;
     push.enableFilter = glassAlphaBlendRadianceVolumeEnabled() ? 1u : 0u;

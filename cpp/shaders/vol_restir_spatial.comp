@@ -54,6 +54,7 @@ void main()
 
     int candidateCount = 0;
     float weightTotal = 0.0;
+    uint totalM = 0u;
 
     for(int slot = 0; slot < SPATIAL_MAX_CANDIDATES; ++slot)
     {
@@ -83,6 +84,8 @@ void main()
         }
 
         float weight = max(reservoir.weightSum, 0.0);
+        if(!(weight > 0.0)) continue;
+        totalM += reservoir.sampleCount;
         weightTotal += weight;
         if(candidateCount == 0 || (weight > 0.0 && volRestirRand(randomState) * weightTotal <= weight))
         {
@@ -97,14 +100,18 @@ void main()
         return;
     }
 
-    merged.weightSum = weightTotal;
-    merged.weight = weightTotal / float(max(merged.sampleCount, 1u));
+    // A neighborhood contributes at most one batch to the next frame.
+    // Preserve its mean weight, independent of the number of neighbors.
+    merged.sampleCount = min(totalM, uint(VOL_RESTIR_SAMPLE_COUNT));
+    merged.weight = weightTotal / float(totalM);
+    merged.weightSum = merged.weight * float(merged.sampleCount);
     imageStore(volReservoirOut, restirCoord, volRestirPack(merged));
 #else
     VolReservoir candidates[SPATIAL_MAX_CANDIDATES];
     float candidateWeight[SPATIAL_MAX_CANDIDATES];
     int candidateCount = 0;
     float weightTotal = 0.0;
+    uint totalM = 0u;
 
     for(int slot = 0; slot < SPATIAL_MAX_CANDIDATES; ++slot)
     {
@@ -134,6 +141,8 @@ void main()
         }
 
         float weight = max(reservoir.weightSum, 0.0);
+        if(!(weight > 0.0)) continue;
+        totalM += reservoir.sampleCount;
         candidates[candidateCount] = reservoir;
         candidateWeight[candidateCount] = weight;
         weightTotal += weight;
@@ -164,8 +173,11 @@ void main()
     }
 
     VolReservoir merged = candidates[selectedIndex];
-    merged.weightSum = weightTotal;
-    merged.weight = weightTotal / float(max(merged.sampleCount, 1u));
+    // A neighborhood contributes at most one batch to the next frame.
+    // Preserve its mean weight, independent of the number of neighbors.
+    merged.sampleCount = min(totalM, uint(VOL_RESTIR_SAMPLE_COUNT));
+    merged.weight = weightTotal / float(totalM);
+    merged.weightSum = merged.weight * float(merged.sampleCount);
 
     imageStore(volReservoirOut, restirCoord, volRestirPack(merged));
 #endif

@@ -409,15 +409,60 @@ OrionParcompResult orionParcompAttempt(
             }
         };
 
+        // 2026-12-30（借鉴 EngineHook compile_stack.rs）：
+        // vkDeferredOperationJoinKHR 的并行编译线程同样给 64 MiB 虚拟预留栈，
+        // 防 NVIDIA 驱动编译大型 RT 管线时在 1 MiB 默认栈上溢出。
+        static constexpr bool kDEFERRED_JOIN_LARGE_STACK = true;
+        static constexpr size_t kDEFERRED_JOIN_STACK_RESERVE_BYTES = 64u * 1024u * 1024u;
+
         std::vector<std::thread> joiners;
+#ifdef _WIN32
+        struct JoinThreadCtx
+        {
+            decltype(joinLoop)* fn;
+            static DWORD WINAPI entry(LPVOID raw)
+            {
+                auto* ctx = static_cast<JoinThreadCtx*>(raw);
+                (*ctx->fn)();
+                return 0u;
+            }
+        };
+        JoinThreadCtx joinCtx{&joinLoop};
+        std::vector<HANDLE> winJoiners;
+#endif
 
         for(uint32_t i = 1u; i < threads; ++i)
         {
+#ifdef _WIN32
+            if(kDEFERRED_JOIN_LARGE_STACK)
+            {
+                HANDLE h = CreateThread(
+                    nullptr,
+                    kDEFERRED_JOIN_STACK_RESERVE_BYTES,
+                    &JoinThreadCtx::entry,
+                    &joinCtx,
+                    STACK_SIZE_PARAM_IS_A_RESERVATION,
+                    nullptr
+                );
+                if(h != nullptr)
+                {
+                    winJoiners.push_back(h);
+                    continue;
+                }
+            }
+#endif
             joiners.emplace_back(joinLoop);
         }
 
         const VkResult callerJoin = joinLoop();
 
+#ifdef _WIN32
+        for(HANDLE h : winJoiners)
+        {
+            WaitForSingleObject(h, INFINITE);
+            CloseHandle(h);
+        }
+#endif
         for(auto& t : joiners)
         {
             t.join();
@@ -519,6 +564,11 @@ OrionParcompResult orionParcompAttempt(
 // staging；force=true：OOM 重试前再收一次。
 double orionReleaseBuffersForRtCompile(bool force)
 {
+    // The boot worker must never wait on or reclaim render-owned texture staging,
+    // even on the OOM retry path.
+    if(isRtBootWorker())
+        return 0.0;
+
     static bool sReleased = false;
 
     if(sReleased && !force)

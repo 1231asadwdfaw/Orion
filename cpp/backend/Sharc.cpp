@@ -1532,6 +1532,245 @@ VkDeviceMemory s_stgiMetaMemories[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
 VkDeviceAddress s_stgiMetaAddresses[2] = {0ull, 0ull};
 uint32_t s_stgiMetaCapacity = 0u;
 bool s_stgiMetaNeedsClear = true;
+
+// ============================================================================
+// 2026-12-29 ReSTIR PT Enhanced (I3D 2026) — Optional UI Near/Mid GI Pipeline
+// Lazy-allocated ONLY when g_restirPtGiMode != 0 (OFF = 0 VRAM, 0 GPU cost).
+// Exact 64-byte GiPathReservoir Ping-Pong (2 x 64B/px) + 4B/px DupMap buffer.
+// ============================================================================
+VkPipelineLayout s_restirPtPipelineLayout = VK_NULL_HANDLE;
+VkPipeline s_restirPtDupMapPipeline = VK_NULL_HANDLE;
+bool s_restirPtDupMapPipelineFailed = false;
+VkPipeline s_restirPtTemporalPipeline = VK_NULL_HANDLE;
+bool s_restirPtTemporalPipelineFailed = false;
+VkPipeline s_restirPtSpatialPipeline = VK_NULL_HANDLE;
+bool s_restirPtSpatialPipelineFailed = false;
+VkBuffer s_restirPtResBuffers[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+VkDeviceMemory s_restirPtResMemories[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+VkDeviceAddress s_restirPtResAddresses[2] = {0ull, 0ull};
+VkBuffer s_restirPtDupBuffer = VK_NULL_HANDLE;
+VkDeviceMemory s_restirPtDupMemory = VK_NULL_HANDLE;
+VkDeviceAddress s_restirPtDupAddress = 0ull;
+uint32_t s_restirPtCapacity = 0u;
+uint32_t s_restirPtAllocWidth = 0u;
+uint32_t s_restirPtAllocHeight = 0u;
+bool s_restirPtNeedsClear = true;
+uint32_t s_restirPtConsecutiveFrames = 0u;
+
+struct RestirPtPushHost {
+  uint32_t resPrevBda[2];   // offset 0
+  uint32_t resCurrBda[2];   // offset 8
+  uint32_t dupBufBda[2];    // offset 16
+  uint32_t padBda[2];       // offset 24 (matches GLSL std430 16-byte align of uvec4)
+  uint32_t dimsAndFlags[4]; // offset 32
+  float deltaCamAndFov[4];  // offset 48
+  int32_t pairParams[4];    // offset 64
+  float extraParams[4];     // offset 80
+};
+static_assert(offsetof(RestirPtPushHost, dimsAndFlags) == 32u,
+              "RestirPtPushHost::dimsAndFlags must start at offset 32");
+static_assert(sizeof(RestirPtPushHost) == 96u,
+              "RestirPtPushHost must match 96-byte GLSL push_constant");
+
+void destroyRestirPtResourcesImpl() {
+  if (g_device == VK_NULL_HANDLE) {
+    return;
+  }
+  if (s_restirPtDupMapPipeline != VK_NULL_HANDLE) {
+    vkDestroyPipeline(g_device, s_restirPtDupMapPipeline, nullptr);
+    s_restirPtDupMapPipeline = VK_NULL_HANDLE;
+  }
+  if (s_restirPtTemporalPipeline != VK_NULL_HANDLE) {
+    vkDestroyPipeline(g_device, s_restirPtTemporalPipeline, nullptr);
+    s_restirPtTemporalPipeline = VK_NULL_HANDLE;
+  }
+  if (s_restirPtSpatialPipeline != VK_NULL_HANDLE) {
+    vkDestroyPipeline(g_device, s_restirPtSpatialPipeline, nullptr);
+    s_restirPtSpatialPipeline = VK_NULL_HANDLE;
+  }
+  if (s_restirPtPipelineLayout != VK_NULL_HANDLE) {
+    vkDestroyPipelineLayout(g_device, s_restirPtPipelineLayout, nullptr);
+    s_restirPtPipelineLayout = VK_NULL_HANDLE;
+  }
+  s_restirPtDupMapPipelineFailed = false;
+  s_restirPtTemporalPipelineFailed = false;
+  s_restirPtSpatialPipelineFailed = false;
+  for (uint32_t i = 0u; i < 2u; ++i) {
+    if (s_restirPtResBuffers[i] != VK_NULL_HANDLE) {
+      vkDestroyBuffer(g_device, s_restirPtResBuffers[i], nullptr);
+      s_restirPtResBuffers[i] = VK_NULL_HANDLE;
+    }
+    if (s_restirPtResMemories[i] != VK_NULL_HANDLE) {
+      vkFreeMemory(g_device, s_restirPtResMemories[i], nullptr);
+      s_restirPtResMemories[i] = VK_NULL_HANDLE;
+    }
+    s_restirPtResAddresses[i] = 0ull;
+  }
+  if (s_restirPtDupBuffer != VK_NULL_HANDLE) {
+    vkDestroyBuffer(g_device, s_restirPtDupBuffer, nullptr);
+    s_restirPtDupBuffer = VK_NULL_HANDLE;
+  }
+  if (s_restirPtDupMemory != VK_NULL_HANDLE) {
+    vkFreeMemory(g_device, s_restirPtDupMemory, nullptr);
+    s_restirPtDupMemory = VK_NULL_HANDLE;
+  }
+  s_restirPtDupAddress = 0ull;
+  s_restirPtCapacity = 0u;
+  s_restirPtAllocWidth = 0u;
+  s_restirPtAllocHeight = 0u;
+  s_restirPtNeedsClear = true;
+  s_restirPtConsecutiveFrames = 0u;
+}
+
+static void ensureRestirPtResources(uint32_t width, uint32_t height,
+                                    bool alreadyWaitedIdle = false) {
+  if (g_device == VK_NULL_HANDLE || g_physicalDevice == VK_NULL_HANDLE ||
+      g_rayTracingDescriptorSetLayout == VK_NULL_HANDLE || width == 0u ||
+      height == 0u) {
+    return;
+  }
+  const uint32_t pixels = width * height;
+  const bool needRealloc =
+      (s_restirPtResBuffers[0] == VK_NULL_HANDLE || s_restirPtCapacity < pixels);
+  if (needRealloc) {
+    if (s_restirPtResBuffers[0] != VK_NULL_HANDLE && !alreadyWaitedIdle) {
+      FGDeviceWaitIdle(g_device);
+    }
+    for (uint32_t i = 0u; i < 2u; ++i) {
+      if (s_restirPtResBuffers[i] != VK_NULL_HANDLE) {
+        vkDestroyBuffer(g_device, s_restirPtResBuffers[i], nullptr);
+        s_restirPtResBuffers[i] = VK_NULL_HANDLE;
+      }
+      if (s_restirPtResMemories[i] != VK_NULL_HANDLE) {
+        vkFreeMemory(g_device, s_restirPtResMemories[i], nullptr);
+        s_restirPtResMemories[i] = VK_NULL_HANDLE;
+      }
+      s_restirPtResAddresses[i] = 0ull;
+    }
+    if (s_restirPtDupBuffer != VK_NULL_HANDLE) {
+      vkDestroyBuffer(g_device, s_restirPtDupBuffer, nullptr);
+      s_restirPtDupBuffer = VK_NULL_HANDLE;
+    }
+    if (s_restirPtDupMemory != VK_NULL_HANDLE) {
+      vkFreeMemory(g_device, s_restirPtDupMemory, nullptr);
+      s_restirPtDupMemory = VK_NULL_HANDLE;
+    }
+    s_restirPtDupAddress = 0ull;
+    s_restirPtCapacity = 0u;
+
+    const VkDeviceSize resBytes = static_cast<VkDeviceSize>(pixels) * 64ull;
+    const VkDeviceSize dupBytes = static_cast<VkDeviceSize>(pixels) * 4ull;
+    bool allOk = true;
+    for (uint32_t i = 0u; i < 2u; ++i) {
+      createBuffer(g_device, g_physicalDevice, resBytes,
+                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                       VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, s_restirPtResBuffers[i],
+                   s_restirPtResMemories[i], false);
+      if (s_restirPtResBuffers[i] != VK_NULL_HANDLE) {
+        s_restirPtResAddresses[i] =
+            getBufferDeviceAddress(g_device, s_restirPtResBuffers[i]);
+      } else {
+        allOk = false;
+      }
+    }
+    createBuffer(g_device, g_physicalDevice, dupBytes,
+                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                     VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, s_restirPtDupBuffer,
+                 s_restirPtDupMemory, false);
+    if (s_restirPtDupBuffer != VK_NULL_HANDLE) {
+      s_restirPtDupAddress =
+          getBufferDeviceAddress(g_device, s_restirPtDupBuffer);
+    } else {
+      allOk = false;
+    }
+    if (allOk) {
+      s_restirPtCapacity = pixels;
+      s_restirPtAllocWidth = width;
+      s_restirPtAllocHeight = height;
+      s_restirPtNeedsClear = true;
+      s_restirPtConsecutiveFrames = 0u;
+      RTLog("[RESTIR-PT GI] lazy buffers allocated: " + std::to_string(width) +
+            "x" + std::to_string(height) + " (" +
+            std::to_string((resBytes * 2ull + dupBytes) / (1024ull * 1024ull)) +
+            " MB)");
+    }
+  } else if (s_restirPtAllocWidth != width || s_restirPtAllocHeight != height) {
+    // Shrunk or aspect-changed within existing capacity: reuse buffers with 0 WaitIdle!
+    s_restirPtAllocWidth = width;
+    s_restirPtAllocHeight = height;
+    s_restirPtNeedsClear = true;
+    s_restirPtConsecutiveFrames = 0u;
+  }
+
+  if (s_restirPtPipelineLayout == VK_NULL_HANDLE) {
+    try {
+      VkPushConstantRange pushRange{};
+      pushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+      pushRange.offset = 0u;
+      pushRange.size = sizeof(RestirPtPushHost);
+      VkPipelineLayoutCreateInfo plci{
+          VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+      plci.setLayoutCount = 1u;
+      plci.pSetLayouts = &g_rayTracingDescriptorSetLayout;
+      plci.pushConstantRangeCount = 1u;
+      plci.pPushConstantRanges = &pushRange;
+      check(vkCreatePipelineLayout(g_device, &plci, nullptr,
+                                   &s_restirPtPipelineLayout),
+            "ReSTIR PT pipeline layout failed");
+    } catch (const std::exception &err) {
+      s_restirPtPipelineLayout = VK_NULL_HANDLE;
+      s_restirPtDupMapPipelineFailed = true;
+      s_restirPtTemporalPipelineFailed = true;
+      s_restirPtSpatialPipelineFailed = true;
+      RTLog(std::string("[RESTIR-PT GI] layout 创建失败: ") + err.what());
+      return;
+    }
+  }
+
+  auto ensureRestirPipe = [](const char *spvPath, const char *tag,
+                             VkPipeline &pipe, bool &failed) {
+    if (pipe != VK_NULL_HANDLE || failed ||
+        s_restirPtPipelineLayout == VK_NULL_HANDLE) {
+      return;
+    }
+    try {
+      const std::vector<uint8_t> code = loadSpv(spvPath);
+      VkShaderModule mod = createShaderModule(g_device, code);
+      VkPipelineShaderStageCreateInfo st{
+          VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+      st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+      st.module = mod;
+      st.pName = "main";
+      VkComputePipelineCreateInfo ci{
+          VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+      ci.stage = st;
+      ci.layout = s_restirPtPipelineLayout;
+      const VkResult res = vkCreateComputePipelines(
+          g_device, getSharedPipelineCache(), 1u, &ci, nullptr, &pipe);
+      vkDestroyShaderModule(g_device, mod, nullptr);
+      check(res, "ReSTIR PT compute pipeline creation failed");
+      RTLog(std::string(tag) + " 就绪 (" + spvPath + ")");
+    } catch (const std::exception &err) {
+      pipe = VK_NULL_HANDLE;
+      failed = true;
+      RTLog(std::string(tag) + " 不可用，自动回退: " + err.what());
+    }
+  };
+
+  ensureRestirPipe("shaders/k2i_restir_pt_dupmap.comp.spv",
+                   "[RESTIR-PT DUPMAP]", s_restirPtDupMapPipeline,
+                   s_restirPtDupMapPipelineFailed);
+  ensureRestirPipe("shaders/k2i_restir_pt_temporal.comp.spv",
+                   "[RESTIR-PT TEMPORAL]", s_restirPtTemporalPipeline,
+                   s_restirPtTemporalPipelineFailed);
+  ensureRestirPipe("shaders/k2i_restir_pt_spatial.comp.spv",
+                   "[RESTIR-PT SPATIAL]", s_restirPtSpatialPipeline,
+                   s_restirPtSpatialPipelineFailed);
+}
 // 2026-12-21 Option 1 Batch 1/2B 实机实证回退：341-377 KB 大体积 Compute 变体 +
 // 波次内 COMPUTE->RT 屏障在 Wave 2 导致 k2loc +0.37 ms 退化且触发 JIT
 // watchdog，不如既有精简 plain .rgen（已内联 rayQueryEXT 95%+
@@ -1585,6 +1824,8 @@ void recordCompactIndirectTrace(
 void recordCompactBufferDisabledFallback(VkCommandBuffer cmd, uint32_t height,
                                          uint32_t slotIndex = 0u);
 } // namespace
+
+void destroyRestirPtResources() { destroyRestirPtResourcesImpl(); }
 
 void recordSharcUpdateImpl(VkCommandBuffer cmd, uint32_t width, uint32_t height,
                            bool skipTrailingBarrier) {
@@ -2709,6 +2950,7 @@ void destroyK2iCompactResources() {
   }
   s_stgiMetaCapacity = 0u;
   s_stgiMetaNeedsClear = true;
+  destroyRestirPtResourcesImpl();
   if (s_k2sunBInlinePipeline != VK_NULL_HANDLE) {
     vkDestroyPipeline(g_device, s_k2sunBInlinePipeline, nullptr);
     s_k2sunBInlinePipeline = VK_NULL_HANDLE;
@@ -2830,8 +3072,10 @@ void ensureK2iCompactResources(uint32_t width, uint32_t height) {
                              g_k2iCompactCapacityPixels >= pixels &&
                              g_k2iCompactBufferAddress != 0u;
 
+  bool compactWaitedIdle = false;
   if (!imageMatches || !bufferMatches) {
     FGDeviceWaitIdle(g_device);
+    compactWaitedIdle = true;
     if (!imageMatches) {
       if (g_k2GiTraceImage != VK_NULL_HANDLE) {
         destroyHistoryImage(g_k2GiTraceImage, g_k2GiTraceMemory,
@@ -2995,6 +3239,18 @@ void ensureK2iCompactResources(uint32_t width, uint32_t height) {
       s_stgiMetaCapacity = pixels;
       s_stgiMetaNeedsClear = true;
     }
+  }
+
+  if (g_restirPtGiMode.load() != RESTIR_PT_GI_OFF) {
+    ensureRestirPtResources(width, height, compactWaitedIdle);
+  } else if (s_restirPtResBuffers[0] != VK_NULL_HANDLE ||
+             s_restirPtResBuffers[1] != VK_NULL_HANDLE ||
+             s_restirPtDupBuffer != VK_NULL_HANDLE) {
+    // Release on the render thread only, before recording any PT buffer addresses.
+    if (!compactWaitedIdle) {
+      FGDeviceWaitIdle(g_device);
+    }
+    destroyRestirPtResourcesImpl();
   }
 
   if (kGlassOpticsIndirectOpt &&
@@ -4967,7 +5223,7 @@ static void recordTcHardcoreMode0(VkCommandBuffer cmd,
   s_tcHistoryValid = true;
 }
 
-void ensureK1K2Pipelines() {
+std::function<void()> prepareK1K2SbtUpload() {
   const bool k2Split = k2DirectIndirectSplitEnabled();
   // ④ K2-D 再拆分：三腿 SUN/LOC/I（ORION_K2_SPLIT2=0 回退 ③ 两腿 D/I）
   const bool k2Three = k2Split && k2ThreeSplitEnabled();
@@ -4989,14 +5245,14 @@ void ensureK1K2Pipelines() {
   if ((g_k1Pipeline != VK_NULL_HANDLE && g_k1GlassPipeline != VK_NULL_HANDLE &&
        k2TransportReady) ||
       g_k1K2PipelineFailed) {
-    return;
+    return {};
   }
   if (!k1k2SplitEnabled()) {
-    return;
+    return {};
   }
   if (g_rayTracingPipelineLayout == VK_NULL_HANDLE ||
       g_handleSizeAligned == 0u) {
-    return;
+    return {};
   }
 
   std::cerr << "[K1/K2] 开始创建 K1/K2 拆分管线（驱动编译着色器，可能阻塞数秒）"
@@ -5115,6 +5371,13 @@ void ensureK1K2Pipelines() {
             : std::vector<uint8_t>{};
     auto miss = loadSpv("shaders/rt_test.rmiss.spv");
     auto nocloudMiss = loadSpv("shaders/rt_test_nocloud.rmiss.spv");
+    // 2026-12-31 Batch 10: 100% lossless ~30 KB secondary reflection/glass miss
+    // (replaces 315.5 KB full primary sky rmiss on k1-glass & k2loc-glossy).
+    // Rollback: set kREFL_SLIM_RMISS_OPT = false.
+    static constexpr bool kREFL_SLIM_RMISS_OPT = true;
+    auto reflSlimMiss = kREFL_SLIM_RMISS_OPT
+                            ? loadSpv("shaders/rt_refl_slim.rmiss.spv")
+                            : std::vector<uint8_t>{};
     auto ahit = loadSpv("shaders/rt_test.rahit.spv");
     auto secondaryAhit = loadSpv("shaders/rt_secondary.rahit.spv");
     auto translucentChit = loadSpv("shaders/rt_test_translucent.rchit.spv");
@@ -5185,6 +5448,10 @@ void ensureK1K2Pipelines() {
       makeModule(materialCode, mods[8]);
     }
     makeModule(nocloudMiss, mods[13]);
+    VkShaderModule reflSlimMissMod = VK_NULL_HANDLE;
+    if (kREFL_SLIM_RMISS_OPT && !reflSlimMiss.empty()) {
+      makeModule(reflSlimMiss, reflSlimMissMod);
+    }
 
     // 每条管线的 stage 0 换成自己的 rgen；stage 1（主命中组 chit）K1 用精简版；
     // stage 6 = 材质 callable（仅单发 K2 启用，k2Split 全部走内联材质）
@@ -5298,6 +5565,17 @@ void ensureK1K2Pipelines() {
     }
     k1GlassStages[0].module = mods[14];
     k1GlassStages[1].module = secondaryGiChitMod;
+    if (kREFL_SLIM_RMISS_OPT && reflSlimMissMod != VK_NULL_HANDLE) {
+      k1GlassStages[2].module = reflSlimMissMod;
+    }
+    // 2026-12-31 Batch 10: k1-glass only traces secondary refraction/reflection rays
+    // (never RT_PURPOSE_PRIMARY_SKY), so switch to secondaryAhitMod / secondaryTranslucentAhitMod.
+    // Rollback: set kK1_GLASS_SEC_AHIT_OPT = false.
+    static constexpr bool kK1_GLASS_SEC_AHIT_OPT = true;
+    if (kK1_GLASS_SEC_AHIT_OPT) {
+      k1GlassStages[3].module = secondaryAhitMod;
+      k1GlassStages[5].module = secondaryTranslucentAhitMod;
+    }
     if (kK1_GLASS_SLIM_PIPELINE_OPT &&
         k1GlassTranslucentChitMod != VK_NULL_HANDLE) {
       k1GlassStages[4].module = k1GlassTranslucentChitMod;
@@ -5366,7 +5644,10 @@ void ensureK1K2Pipelines() {
              &g_k2locNeePipeline, visDummyChitMod, visOnlyMissMod,
              visDummyChitMod, secondaryAhitMod, secondaryTranslucentAhitMod},
             {"k2loc-glossy", "shaders/rt_test_k2loc_glossy.rgen.spv", &mods[16],
-             &g_k2locGlossyPipeline, secondaryGiChitMod, mods[4],
+             &g_k2locGlossyPipeline, secondaryGiChitMod,
+             (kREFL_SLIM_RMISS_OPT && reflSlimMissMod != VK_NULL_HANDLE)
+                 ? reflSlimMissMod
+                 : mods[4],
              secondaryGiChitMod, secondaryAhitMod, secondaryTranslucentAhitMod},
             {"k2i-indirect", "shaders/rt_test_k2i.rgen.spv", &mods[12],
              &g_k2iPipeline, secondaryGiChitMod, mods[13], secondaryGiChitMod,
@@ -5545,6 +5826,9 @@ void ensureK1K2Pipelines() {
     vkDestroyShaderModule(g_device, secondaryGiChitMod, nullptr);
     if (k1GlassTranslucentChitMod != VK_NULL_HANDLE) {
       vkDestroyShaderModule(g_device, k1GlassTranslucentChitMod, nullptr);
+    }
+    if (reflSlimMissMod != VK_NULL_HANDLE) {
+      vkDestroyShaderModule(g_device, reflSlimMissMod, nullptr);
     }
     vkDestroyShaderModule(g_device, secondaryAhitMod, nullptr);
     vkDestroyShaderModule(g_device, secondaryTranslucentAhitMod, nullptr);
@@ -5729,69 +6013,76 @@ void ensureK1K2Pipelines() {
       }
     }
 
-    uploadDeviceLocalBufferOnce(data.data(), sbtSize,
-                                VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR |
-                                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                g_k1k2SbtBuffer, g_k1k2SbtMemory);
+    // Copy offsets and arrays of pointers to static regions by value.
+    // No stack references or shader module handles survive the worker.
+    return [=, data = std::move(data)] {
+      uploadDeviceLocalBufferOnce(data.data(), sbtSize,
+                                  VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR |
+                                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                  g_k1k2SbtBuffer, g_k1k2SbtMemory);
 
-    const uint64_t sbtAddress =
-        getBufferDeviceAddress(g_device, g_k1k2SbtBuffer);
+      const uint64_t sbtAddress =
+          getBufferDeviceAddress(g_device, g_k1k2SbtBuffer);
 
-    g_k1RaygenRegion.deviceAddress = sbtAddress + raygen1Offset;
-    g_k1RaygenRegion.stride = handleAligned;
-    g_k1RaygenRegion.size = handleAligned;
-    g_k1MissRegion.deviceAddress = sbtAddress + missOffset;
-    g_k1MissRegion.stride = handleAligned;
-    g_k1MissRegion.size = handleAligned;
-    g_k1HitRegion.deviceAddress = sbtAddress + hitOffset;
-    g_k1HitRegion.stride = handleAligned;
-    g_k1HitRegion.size = k1HitRecordCount * handleAligned;
-    if (includeMaterialCallable) {
-      g_k1CallableRegion.deviceAddress = sbtAddress + callableOffset;
-      g_k1CallableRegion.stride = handleAligned;
-      g_k1CallableRegion.size = handleAligned;
-    } else {
-      g_k1CallableRegion = {};
-    }
-    for (uint32_t leg = 0u; leg < k2LegCount; ++leg) {
-      k2LegRaygen[leg]->deviceAddress = sbtAddress + legRaygenOffset[leg];
-      k2LegRaygen[leg]->stride = handleAligned;
-      k2LegRaygen[leg]->size = handleAligned;
-      k2LegMiss[leg]->deviceAddress = sbtAddress + legMissOffset[leg];
-      k2LegMiss[leg]->stride = handleAligned;
-      k2LegMiss[leg]->size = handleAligned;
-      const uint32_t legHitCount =
-          (leg == 0u) ? (2u * SBT_HIT_RECORD_COUNT) : SBT_HIT_RECORD_COUNT;
-      k2LegHit[leg]->deviceAddress = sbtAddress + legHitOffset[leg];
-      k2LegHit[leg]->stride = handleAligned;
-      k2LegHit[leg]->size = legHitCount * handleAligned;
+      if (!sbtAddress || sbtAddress % ba != 0u)
+        throw std::runtime_error("Invalid K1/K2 SBT device address");
+
+      g_k1RaygenRegion.deviceAddress = sbtAddress + raygen1Offset;
+      g_k1RaygenRegion.stride = handleAligned;
+      g_k1RaygenRegion.size = handleAligned;
+      g_k1MissRegion.deviceAddress = sbtAddress + missOffset;
+      g_k1MissRegion.stride = handleAligned;
+      g_k1MissRegion.size = handleAligned;
+      g_k1HitRegion.deviceAddress = sbtAddress + hitOffset;
+      g_k1HitRegion.stride = handleAligned;
+      g_k1HitRegion.size = k1HitRecordCount * handleAligned;
       if (includeMaterialCallable) {
-        k2LegCallable[leg]->deviceAddress = sbtAddress + legCallableOffset[leg];
-        k2LegCallable[leg]->stride = handleAligned;
-        k2LegCallable[leg]->size = handleAligned;
+        g_k1CallableRegion.deviceAddress = sbtAddress + callableOffset;
+        g_k1CallableRegion.stride = handleAligned;
+        g_k1CallableRegion.size = handleAligned;
       } else {
-        *k2LegCallable[leg] = {};
+        g_k1CallableRegion = {};
       }
-    }
-    if (!k2Split) {
-      g_k2CallableRegion = g_k1CallableRegion;
-    }
+      for (uint32_t leg = 0u; leg < k2LegCount; ++leg) {
+        k2LegRaygen[leg]->deviceAddress = sbtAddress + legRaygenOffset[leg];
+        k2LegRaygen[leg]->stride = handleAligned;
+        k2LegRaygen[leg]->size = handleAligned;
+        k2LegMiss[leg]->deviceAddress = sbtAddress + legMissOffset[leg];
+        k2LegMiss[leg]->stride = handleAligned;
+        k2LegMiss[leg]->size = handleAligned;
+        const uint32_t legHitCount =
+            (leg == 0u) ? (2u * SBT_HIT_RECORD_COUNT) : SBT_HIT_RECORD_COUNT;
+        k2LegHit[leg]->deviceAddress = sbtAddress + legHitOffset[leg];
+        k2LegHit[leg]->stride = handleAligned;
+        k2LegHit[leg]->size = legHitCount * handleAligned;
+        if (includeMaterialCallable) {
+          k2LegCallable[leg]->deviceAddress = sbtAddress + legCallableOffset[leg];
+          k2LegCallable[leg]->stride = handleAligned;
+          k2LegCallable[leg]->size = handleAligned;
+        } else {
+          *k2LegCallable[leg] = {};
+        }
+      }
+      if (!k2Split) {
+        g_k2CallableRegion = g_k1CallableRegion;
+      }
 
-    {
-      std::ostringstream dbg;
-      dbg << "[K1/K2] SBT addr=0x" << std::hex << sbtAddress
-          << " hs=" << std::dec << hs << " ha=" << ha << " ba=" << ba
-          << " rg1=" << raygen1Offset << " miss=" << missOffset
-          << " hit1=" << hitOffset << " call=" << callableOffset
-          << " legs=" << k2LegCount << " size=" << sbtSize;
-      RTLog(dbg.str());
-    }
+      {
+        std::ostringstream dbg;
+        dbg << "[K1/K2] SBT addr=0x" << std::hex << sbtAddress
+            << " hs=" << std::dec << hs << " ha=" << ha << " ba=" << ba
+            << " rg1=" << raygen1Offset << " miss=" << missOffset
+            << " hit1=" << hitOffset << " call=" << callableOffset
+            << " legs=" << k2LegCount << " size=" << sbtSize;
+        RTLog(dbg.str());
+      }
 
-    std::cerr << "[K1/K2] 管线已创建（k1=主视线落盘, k2=读盘续算传输）"
-              << std::endl;
+      std::cerr << "[K1/K2] 管线已创建（k1=主视线落盘, k2=读盘续算传输）"
+                << std::endl;
 
-    // 2026-11-06：同 GI HALF，改为交给 maybePersist 去抖。
-    g_pipelineCachePersistCountdown = 60u;
+      // 2026-11-06：同 GI HALF，改为交给 maybePersist 去抖。
+      g_pipelineCachePersistCountdown = 60u;
+    };
   } catch (const std::exception &error) {
     // 2026-11-22 批A：失败必须同时进 RTLog。原来只写 std::cerr（不进
     // rt_debug.log），2026-11-21 夜三连败时 rt_debug.log 里"查无死因"
@@ -5807,7 +6098,30 @@ void ensureK1K2Pipelines() {
     g_k1Pipeline = VK_NULL_HANDLE;
     g_k2Pipeline = VK_NULL_HANDLE;
   }
+  return {};
 }
+
+bool finishK1K2SbtUpload(std::function<void()> upload) {
+  if (!upload)
+    return false;
+  try {
+    upload();
+    return true;
+  } catch (const std::exception &error) {
+    RTLogFlushed(std::string("[K1/K2] SBT upload FAILED: ") + error.what());
+  } catch (...) {
+    RTLogFlushed("[K1/K2] SBT upload FAILED (unknown exception)");
+  }
+  destroyK1K2Pipeline();
+  g_k1K2PipelineFailed = true;
+  return false;
+}
+
+// Synchronous entry for the standalone precache tool.
+void ensureK1K2Pipelines() {
+  finishK1K2SbtUpload(prepareK1K2SbtUpload());
+}
+
 namespace {
 void recordCompactIndirectTrace(
     VkCommandBuffer cmd, uint32_t width, uint32_t height,
@@ -6305,7 +6619,8 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
     return false;
   }
 
-  ensureK1K2Pipelines();
+  if (g_k1k2SbtBuffer == VK_NULL_HANDLE)
+    return false;
   {
     const bool k2Split = k2DirectIndirectSplitEnabled();
     const bool k2Three = k2Split && k2ThreeSplitEnabled();
@@ -6508,10 +6823,25 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
       const bool zeroSceneLights =
           (g_vptTotalEmitterCount.load(std::memory_order_relaxed) == 0u) &&
           (g_localLightGpuCount == 0u) && (g_dynamicLightUpload.count == 0u);
+      // 2026-12-30 Batch 6 (ReSTIR DI Ultra-Fast):
+      // Replace full-screen 857K-thread ReSTIR-InactiveCarry (~0.7ms + 77MB/frame)
+      // with self-stamped frame-generation tags + 4x2 sparse-block active-snap in
+      // Spatial + 5-tap L2-local Temporal reprojection + indirect compact Spatial dispatch.
+      // Rollback: set kRESTIR_ACTIVE_SNAP_NO_CARRY_OPT = false.
+      static constexpr bool kRESTIR_ACTIVE_SNAP_NO_CARRY_OPT = true;
+      const bool restirActiveSnapNoCarry =
+          kRESTIR_ACTIVE_SNAP_NO_CARRY_OPT && useMegaCompact &&
+          !zeroSceneLights && (sparsePct > 0 && sparsePct < 100) &&
+          (effectiveSparsePct > 0.0f && effectiveSparsePct < 100.0f) &&
+          g_vptRestirSpatialActiveFrame &&
+          (g_vptRestirSpatialPipeline != VK_NULL_HANDLE) &&
+          (s_neeInputBuffer != VK_NULL_HANDLE) && (s_neeInputAddress != 0ull) &&
+          kK2_LOC_NEE_INLINE_COMPUTE_OPT &&
+          (s_k2locNeeInlinePipeline != VK_NULL_HANDLE);
       static constexpr bool kRESTIR_INACTIVE_CARRY_COMPUTE_OPT = true;
       const bool restirInactiveCarryCompute =
-          kRESTIR_INACTIVE_CARRY_COMPUTE_OPT && !zeroSceneLights &&
-          (sparsePct > 0 && sparsePct < 100) &&
+          !restirActiveSnapNoCarry && kRESTIR_INACTIVE_CARRY_COMPUTE_OPT &&
+          !zeroSceneLights && (sparsePct > 0 && sparsePct < 100) &&
           (effectiveSparsePct > 0.0f && effectiveSparsePct < 100.0f) &&
           (g_cameraUboHost.sparseParams[0] >= 0.5f) &&
           (g_cameraUboHost.sparseParams[2] > 0.5f) &&
@@ -6520,7 +6850,7 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
           zeroSceneLights
               ? 0u
               : ((sparsePct > 0 && sparsePct < 100)
-                     ? (restirInactiveCarryCompute
+                     ? ((restirInactiveCarryCompute || restirActiveSnapNoCarry)
                             ? 3u
                             : ((g_cameraUboHost.sparseParams[0] < 0.5f ||
                                 g_cameraUboHost.sparseParams[2] <= 0.5f)
@@ -6531,6 +6861,31 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
           (giBounces == 0u) ? 0u
                             : ((sparsePct > 0 && sparsePct < 100) ? 1u : 2u);
       const uint32_t cap = g_k2iCompactCapacityPixels;
+
+      // 2026-12-29 ReSTIR PT Enhanced (optional UI toggle, default OFF = 0 VRAM / 0 cost).
+      const int restirPtModeReq = g_restirPtGiMode.load();
+      bool restirPtActive = false;
+      const uint32_t restirPrevSlot = g_cameraUboHost.historyReadIndex & 1u;
+      const uint32_t restirCurrSlot = 1u - restirPrevSlot;
+      if (restirPtModeReq != RESTIR_PT_GI_OFF && giBounces > 0u &&
+          useMegaCompact && (g_cameraUboHost.giRayParams[1] <= 0.5f)) {
+        // Resources are lazily allocated/grown safely in ensureK2iCompactResources()
+        // BEFORE command recording (with FGDeviceWaitIdle). Never reallocate mid-cmd!
+        const uint32_t neededPixels = width * height;
+        restirPtActive = (s_restirPtPipelineLayout != VK_NULL_HANDLE) &&
+                         (s_restirPtDupMapPipeline != VK_NULL_HANDLE) &&
+                         (s_restirPtTemporalPipeline != VK_NULL_HANDLE) &&
+                         (s_restirPtSpatialPipeline != VK_NULL_HANDLE) &&
+                         (s_restirPtResAddresses[0] != 0ull) &&
+                         (s_restirPtResAddresses[1] != 0ull) &&
+                         (s_restirPtDupAddress != 0ull) &&
+                         (s_restirPtCapacity >= neededPixels) &&
+                         (s_restirPtAllocWidth == width) &&
+                         (s_restirPtAllocHeight == height);
+      }
+      if (!restirPtActive) {
+        s_restirPtConsecutiveFrames = 0u;
+      }
 
       static constexpr bool kFUSE_COMPACT_HEADER_CLEAR = true;
       bool megaHeadersPreCleared = false;
@@ -6552,10 +6907,16 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
                              &preWaterUpdate, 0u, nullptr, 0u, nullptr);
 
         if (kFUSE_COMPACT_HEADER_CLEAR && useMegaCompact) {
+          const uint32_t rptModeVal =
+              restirPtActive ? static_cast<uint32_t>(restirPtModeReq) : 0u;
+          const uint64_t rptCurrBda =
+              restirPtActive ? s_restirPtResAddresses[restirCurrSlot] : 0ull;
           const CompactSlotHeaderHost allHdrs[6] = {
-              {0u, 1u, 1u, 1u, 0u, 0u, 0u, 0u},
-              {0u, 1u, 1u, sunBMode, 0u, 1u * cap, 0u, 0u},
-              {0u, 1u, 1u, neeMode, 0u, 2u * cap, 0u, 0u},
+              {0u, 1u, 1u, 1u, 0u, 0u, rptModeVal, 0u},
+              {0u, 1u, 1u, sunBMode, 0u, 1u * cap, 0u,
+               static_cast<uint32_t>(rptCurrBda & 0xFFFFFFFFull)},
+              {0u, 1u, 1u, neeMode, 0u, 2u * cap, 0u,
+               static_cast<uint32_t>(rptCurrBda >> 32u)},
               {0u, 1u, 1u, 1u, 0u, 3u * cap, 0u, 0u},
               {0u, 1u, 1u, giMode, 0u, 4u * cap, 0u, 0u},
               {0u, 1u, 1u, sharcActive ? 1u : 0u, 0u, 5u * cap, 0u, 0u},
@@ -6767,7 +7128,7 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
             (s_voxelSharcCompactBuffer != VK_NULL_HANDLE) &&
             (s_voxelSharcCompactAddress != 0ull) && (g_vliPageCapacity > 0u);
         const bool stgiResampleActive =
-            kSTGI_RESAMPLE_OPT && (giBounces > 0u) &&
+            !restirPtActive && kSTGI_RESAMPLE_OPT && (giBounces > 0u) &&
             (g_cameraUboHost.giRayParams[1] <= 0.5f) &&
             (s_k2iStgiResolvePipeline != VK_NULL_HANDLE) &&
             (s_stgiMetaAddresses[0] != 0ull) &&
@@ -6776,6 +7137,23 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
             (g_giTemporalHistoryImages[1] != VK_NULL_HANDLE) &&
             (g_giTemporalHistoryWidth == width) &&
             (g_giTemporalHistoryHeight == height);
+        if (restirPtActive && s_restirPtNeedsClear) {
+          vkCmdFillBuffer(cmd, s_restirPtResBuffers[0], 0ull, VK_WHOLE_SIZE,
+                          0u);
+          vkCmdFillBuffer(cmd, s_restirPtResBuffers[1], 0ull, VK_WHOLE_SIZE,
+                          0u);
+          vkCmdFillBuffer(cmd, s_restirPtDupBuffer, 0ull, VK_WHOLE_SIZE, 0u);
+          VkMemoryBarrier rptClearBar{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+          rptClearBar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+          rptClearBar.dstAccessMask =
+              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+          vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               0u, 1u, &rptClearBar, 0u, nullptr, 0u, nullptr);
+          s_restirPtNeedsClear = false;
+          s_restirPtConsecutiveFrames = 0u;
+        }
         if (stgiResampleActive && s_stgiMetaNeedsClear) {
           vkCmdFillBuffer(cmd, s_stgiMetaBuffers[0], 0ull, VK_WHOLE_SIZE, 0u);
           vkCmdFillBuffer(cmd, s_stgiMetaBuffers[1], 0ull, VK_WHOLE_SIZE, 0u);
@@ -6811,11 +7189,16 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
         uint32_t thCenterZBits = 0u;
         std::memcpy(&thCenterXBits, &thCenterX, sizeof(uint32_t));
         std::memcpy(&thCenterZBits, &thCenterZ, sizeof(uint32_t));
-        const uint32_t megaFlags = (voxelSharcGiActive ? 1u : 0u) |
-                                   (stgiResampleActive ? 2u : 0u) |
-                                   (sunBInlineComputeActive ? 4u : 0u) |
-                                   (neeInlineComputeActive ? 8u : 0u) |
-                                   (terrainHeightCullActive ? 16u : 0u);
+        const uint32_t megaFlags =
+            (voxelSharcGiActive ? 1u : 0u) | (stgiResampleActive ? 2u : 0u) |
+            (sunBInlineComputeActive ? 4u : 0u) |
+            (neeInlineComputeActive ? 8u : 0u) |
+            (terrainHeightCullActive ? 16u : 0u) |
+            (restirPtActive ? ((restirPtModeReq == RESTIR_PT_GI_BALANCED)
+                                   ? 32u
+                                   : 64u)
+                            : 0u) |
+            (restirActiveSnapNoCarry ? 128u : 0u);
         const uint32_t megaPush[16] = {
             static_cast<uint32_t>(g_vliSolidBitmaskAddress & 0xFFFFFFFFull),
             static_cast<uint32_t>(g_vliSolidBitmaskAddress >> 32u),
@@ -7007,9 +7390,15 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                     s_k2iCompactPipelineLayout, 0u, 1u,
                                     &g_rayTracingDescriptorSet, 0u, nullptr);
-            const uint32_t sunBPush[4] = {
+            const uint32_t sunBPush[8] = {
                 static_cast<uint32_t>(s_sunBInputAddress & 0xFFFFFFFFull),
-                static_cast<uint32_t>(s_sunBInputAddress >> 32u), 0u, 0u};
+                static_cast<uint32_t>(s_sunBInputAddress >> 32u),
+                0u,
+                0u,
+                static_cast<uint32_t>(g_vliSolidBitmaskAddress & 0xFFFFFFFFull),
+                static_cast<uint32_t>(g_vliSolidBitmaskAddress >> 32u),
+                (g_vliSolidBitmaskAddress != 0ull) ? g_vliPageCapacity : 0u,
+                0u};
             vkCmdPushConstants(cmd, s_k2iCompactPipelineLayout,
                                VK_SHADER_STAGE_COMPUTE_BIT, 0u,
                                sizeof(sunBPush), sunBPush);
@@ -7036,9 +7425,16 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
               vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                       s_k2iCompactPipelineLayout, 0u, 1u,
                                       &g_rayTracingDescriptorSet, 0u, nullptr);
-              const uint32_t neePush[4] = {
+              const uint32_t neePush[8] = {
                   static_cast<uint32_t>(s_neeInputAddress & 0xFFFFFFFFull),
-                  static_cast<uint32_t>(s_neeInputAddress >> 32u), 0u, 0u};
+                  static_cast<uint32_t>(s_neeInputAddress >> 32u),
+                  0u,
+                  0u,
+                  static_cast<uint32_t>(g_vliSolidBitmaskAddress &
+                                        0xFFFFFFFFull),
+                  static_cast<uint32_t>(g_vliSolidBitmaskAddress >> 32u),
+                  (g_vliSolidBitmaskAddress != 0ull) ? g_vliPageCapacity : 0u,
+                  0u};
               vkCmdPushConstants(cmd, s_k2iCompactPipelineLayout,
                                  VK_SHADER_STAGE_COMPUTE_BIT, 0u,
                                  sizeof(neePush), neePush);
@@ -7199,9 +7595,15 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
               vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                       s_k2iCompactPipelineLayout, 0u, 1u,
                                       &g_rayTracingDescriptorSet, 0u, nullptr);
-              const uint32_t sunBPush[4] = {
+              const uint32_t sunBPush[8] = {
                   static_cast<uint32_t>(s_sunBInputAddress & 0xFFFFFFFFull),
-                  static_cast<uint32_t>(s_sunBInputAddress >> 32u), 0u, 0u};
+                  static_cast<uint32_t>(s_sunBInputAddress >> 32u),
+                  0u,
+                  0u,
+                  static_cast<uint32_t>(g_vliSolidBitmaskAddress & 0xFFFFFFFFull),
+                  static_cast<uint32_t>(g_vliSolidBitmaskAddress >> 32u),
+                  (g_vliSolidBitmaskAddress != 0ull) ? g_vliPageCapacity : 0u,
+                  0u};
               vkCmdPushConstants(cmd, s_k2iCompactPipelineLayout,
                                  VK_SHADER_STAGE_COMPUTE_BIT, 0u,
                                  sizeof(sunBPush), sunBPush);
@@ -7312,9 +7714,16 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
                                         s_k2iCompactPipelineLayout, 0u, 1u,
                                         &g_rayTracingDescriptorSet, 0u,
                                         nullptr);
-                const uint32_t neePush[4] = {
+                const uint32_t neePush[8] = {
                     static_cast<uint32_t>(s_neeInputAddress & 0xFFFFFFFFull),
-                    static_cast<uint32_t>(s_neeInputAddress >> 32u), 0u, 0u};
+                    static_cast<uint32_t>(s_neeInputAddress >> 32u),
+                    0u,
+                    0u,
+                    static_cast<uint32_t>(g_vliSolidBitmaskAddress &
+                                          0xFFFFFFFFull),
+                    static_cast<uint32_t>(g_vliSolidBitmaskAddress >> 32u),
+                    (g_vliSolidBitmaskAddress != 0ull) ? g_vliPageCapacity : 0u,
+                    0u};
                 vkCmdPushConstants(cmd, s_k2iCompactPipelineLayout,
                                    VK_SHADER_STAGE_COMPUTE_BIT, 0u,
                                    sizeof(neePush), neePush);
@@ -7467,9 +7876,16 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
                               4ull * sizeof(CompactSlotHeaderHost));
           }
           recordVoxelSharcGi();
-          recordVPTRestirSpatialPass(cmd, width, height,
-                                     /*skipLeadingBarrier=*/true,
-                                     /*skipTrailingBarrier=*/true);
+          recordVPTRestirSpatialPass(
+              cmd, width, height,
+              /*skipLeadingBarrier=*/true,
+              /*skipTrailingBarrier=*/true,
+              (neeInlineComputeActive && !zeroSceneLights) ? s_neeInputBuffer
+                                                           : VK_NULL_HANDLE,
+              (neeInlineComputeActive && !zeroSceneLights) ? s_neeInputAddress
+                                                           : 0ull,
+              g_vliSolidBitmaskAddress, g_vliPageCapacity,
+              restirActiveSnapNoCarry);
           if (tcWave.active) {
             VkMemoryBarrier spatialToCaustic{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             spatialToCaustic.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -7566,6 +7982,162 @@ bool traceK1K2(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
           vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u,
                                &stgiToCompose, 0u, nullptr, 0u, nullptr);
+        } else if (restirPtActive) {
+          ScopedVkDebugLabel rptLabel(cmd, "K2I-ReSTIR-PT-Enhanced");
+          const uint64_t prevBda = s_restirPtResAddresses[restirPrevSlot];
+          const uint64_t currBda = s_restirPtResAddresses[restirCurrSlot];
+          const uint64_t dupBda = s_restirPtDupAddress;
+          const bool hasPrev = (s_restirPtConsecutiveFrames > 0u) &&
+                               (g_cameraUboHost.historyValid != 0u);
+          const float fovFactor =
+              2.0f * std::fabs(g_cameraUboHost.projInverse[5]) /
+              std::max(1.0f, static_cast<float>(height));
+          const uint32_t fc = g_cameraUboHost.frameCount;
+
+          RestirPtPushHost rptPush{};
+          rptPush.resPrevBda[0] = static_cast<uint32_t>(prevBda & 0xFFFFFFFFull);
+          rptPush.resPrevBda[1] = static_cast<uint32_t>(prevBda >> 32u);
+          rptPush.resCurrBda[0] = static_cast<uint32_t>(currBda & 0xFFFFFFFFull);
+          rptPush.resCurrBda[1] = static_cast<uint32_t>(currBda >> 32u);
+          rptPush.dupBufBda[0] = static_cast<uint32_t>(dupBda & 0xFFFFFFFFull);
+          rptPush.dupBufBda[1] = static_cast<uint32_t>(dupBda >> 32u);
+          rptPush.dimsAndFlags[0] = width;
+          rptPush.dimsAndFlags[1] = height;
+          rptPush.dimsAndFlags[2] = hasPrev ? 1u : 0u;
+          rptPush.dimsAndFlags[3] = fc;
+          rptPush.deltaCamAndFov[0] = g_restirPtDeltaCamPos[0];
+          rptPush.deltaCamAndFov[1] = g_restirPtDeltaCamPos[1];
+          rptPush.deltaCamAndFov[2] = g_restirPtDeltaCamPos[2];
+          rptPush.deltaCamAndFov[3] = fovFactor;
+          rptPush.extraParams[0] = 0.0f;
+          rptPush.extraParams[1] = 24.0f;
+          rptPush.extraParams[2] = 256.0f;
+          rptPush.extraParams[3] = 0.0f;
+
+          VkMemoryBarrier c2c{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+          c2c.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+          c2c.dstAccessMask =
+              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+
+          // Pass 2a: Shared-memory 5x5 Duplication Map on ResPrev
+          if (hasPrev) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              s_restirPtDupMapPipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    s_restirPtPipelineLayout, 0u, 1u,
+                                    &g_rayTracingDescriptorSet, 0u, nullptr);
+            vkCmdPushConstants(cmd, s_restirPtPipelineLayout,
+                               VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(rptPush),
+                               &rptPush);
+            vkCmdDispatch(cmd, (width + 7u) / 8u, (height + 7u) / 8u, 1u);
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u,
+                                 &c2c, 0u, nullptr, 0u, nullptr);
+          }
+
+          // Pass 2b: Temporal Reconnection + DupMap M_cap throttling
+          vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            s_restirPtTemporalPipeline);
+          vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                  s_restirPtPipelineLayout, 0u, 1u,
+                                  &g_rayTracingDescriptorSet, 0u, nullptr);
+          vkCmdPushConstants(cmd, s_restirPtPipelineLayout,
+                             VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(rptPush),
+                             &rptPush);
+          vkCmdDispatch(cmd, (width + 7u) / 8u, (height + 7u) / 8u, 1u);
+          vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u,
+                               &c2c, 0u, nullptr, 0u, nullptr);
+
+          // Helper for 1-Thread-Per-Pair bijective involution spatial pass
+          auto dispatchReciprocalSpatial = [&](float angleRad, float radiusPx,
+                                               bool forceOddParity,
+                                               uint32_t phaseSalt,
+                                               bool isFinalShade) {
+            int32_t dx = static_cast<int32_t>(
+                std::lround(std::cos(angleRad) * radiusPx));
+            int32_t dy = static_cast<int32_t>(
+                std::lround(std::sin(angleRad) * radiusPx));
+            if (dx == 0 && dy == 0) {
+              dx = 1;
+            }
+            if (forceOddParity && (((std::abs(dx) + std::abs(dy)) & 1) == 0)) {
+              if (std::abs(dx) >= std::abs(dy)) {
+                dy += (dy >= 0) ? 1 : -1;
+              } else {
+                dx += (dx >= 0) ? 1 : -1;
+              }
+            }
+            bool swapXY = (std::abs(dy) > std::abs(dx));
+            int32_t sx = swapXY ? dy : dx;
+            int32_t sy = swapXY ? dx : dy;
+            if (sx < 0) {
+              sx = -sx;
+              sy = -sy;
+            }
+            if (sx <= 0) {
+              sx = 1;
+            }
+            uint32_t h = (fc * 747796405u + phaseSalt) ^ 0x9E3779B9u;
+            h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+            h = (h >> 22u) ^ h;
+            const int32_t ox = static_cast<int32_t>(h % static_cast<uint32_t>(2 * sx));
+            const int32_t yStart = (sy > 0) ? -sy : 0;
+            const int32_t wEff =
+                static_cast<int32_t>(swapXY ? height : width);
+            const int32_t hEff =
+                static_cast<int32_t>(swapXY ? width : height);
+            const int32_t numBlocks =
+                (wEff + ox + 2 * sx - 1) / (2 * sx);
+            const uint32_t totalTx =
+                static_cast<uint32_t>(std::max(1, numBlocks * sx));
+            const uint32_t totalTy =
+                static_cast<uint32_t>(std::max(1, hEff + std::abs(sy)));
+
+            rptPush.pairParams[0] = sx;
+            rptPush.pairParams[1] = sy;
+            rptPush.pairParams[2] = ox;
+            rptPush.pairParams[3] = yStart;
+            rptPush.extraParams[0] = swapXY ? 1.0f : 0.0f;
+            rptPush.extraParams[1] = 10.0f;
+            rptPush.extraParams[2] = 256.0f;
+            rptPush.extraParams[3] = isFinalShade ? 1.0f : 0.0f;
+
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              s_restirPtSpatialPipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    s_restirPtPipelineLayout, 0u, 1u,
+                                    &g_rayTracingDescriptorSet, 0u, nullptr);
+            vkCmdPushConstants(cmd, s_restirPtPipelineLayout,
+                               VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(rptPush),
+                               &rptPush);
+            vkCmdDispatch(cmd, (totalTx + 7u) / 8u, (totalTy + 7u) / 8u, 1u);
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u,
+                                 &c2c, 0u, nullptr, 0u, nullptr);
+          };
+
+          const float fPhase = static_cast<float>(fc & 1023u);
+          const float fracA = std::fmod(fPhase * 0.61803398875f, 1.0f);
+          const float fracR1 = std::fmod(fPhase * 0.75487766625f, 1.0f);
+          const float theta1 = fracA * 6.2831853f;
+          const float r1 = 4.0f + 7.5f * fracR1; // [4.0, 11.5] px
+
+          // 2026-12-29 Perf & Anti-Ghosting Opt:
+          // Balanced uses 1-pass odd-parity reciprocal spatial (1.0 ray/px total,
+          // -66% rays vs 3.0 rays/px, ~+0.6ms at 1231x696, eliminates 2-hop smear).
+          // Ultra uses 2 orthogonal reciprocal passes for maximum dark-room reach.
+          if (restirPtModeReq == RESTIR_PT_GI_BALANCED) {
+            dispatchReciprocalSpatial(theta1, r1, true, 0x13579BDFu, true);
+          } else {
+            const float fracR2 = std::fmod(fPhase * 0.56984029099f, 1.0f);
+            const float theta2 = theta1 + 1.5707963f;
+            const float r2 = 9.0f + 7.0f * fracR2;
+            dispatchReciprocalSpatial(theta1, r1, true, 0x13579BDFu, false);
+            dispatchReciprocalSpatial(theta2, r2, false, 0x2468ACE1u, true);
+          }
+
+          ++s_restirPtConsecutiveFrames;
         }
         writePerfL10GpuBoundary(cmd, PERF_L10_GPU_B_K2IT);
         if (cloudFogWaveActive && kCLOUD_FOG_SHIFT_WAVE2_TO_WAVE3_OPT) {

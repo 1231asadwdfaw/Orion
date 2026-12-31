@@ -638,6 +638,12 @@ void main()
             hitData.materialDemodulation = max(nextAlbedo, vec3(0.05));
             hitData.emissive = nextEmissive;
 
+// 2026-12-30 Batch 5: ORCA-inspired 1.0*voxelSize tangential-neighbor SHaRC miss
+// recovery on the exact same wall/floor plane before falling back to normal shift / skyFill.
+// Rollback: set ORION_SHARC_TANGENT_FALLBACK_OPT 0.
+#ifndef ORION_SHARC_TANGENT_FALLBACK_OPT
+#define ORION_SHARC_TANGENT_FALLBACK_OPT 1
+#endif
             // Primary SHaRC query with tangential jitter matching K2-I-Trace.
             const vec3 up = abs(nextNormal.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
             const vec3 T = normalize(cross(up, nextNormal));
@@ -647,7 +653,19 @@ void main()
             hitData.positionWorld = nextHitPos + (T * j0 + B * j1) * (voxelSize * 0.5);
             sharcHit = SharcGetCachedRadiance(sharcParams, hitData, sharcRad, false);
 
-            // Level-1 fallback (advisor P0-1): shift along nextNormal * 0.5 * voxelSize.
+#if ORION_SHARC_TANGENT_FALLBACK_OPT
+            // Level-1a fallback: step 1.0 * voxelSize along the surface tangent plane into
+            // a guaranteed adjacent co-planar voxel (same normal) before leaving the plane.
+            if(!sharcHit)
+            {
+                const bool pickB = abs(j1) > abs(j0);
+                const float tSign = ((pickB ? j1 : j0) >= 0.0) ? 1.0 : -1.0;
+                hitData.positionWorld = nextHitPos + (pickB ? B : T) * (tSign * voxelSize);
+                sharcHit = SharcGetCachedRadiance(sharcParams, hitData, sharcRad, false);
+            }
+#endif
+
+            // Level-1b fallback (advisor P0-1): shift along nextNormal * 0.5 * voxelSize.
             if(!sharcHit)
             {
                 hitData.positionWorld = nextHitPos + nextNormal * (voxelSize * 0.5);

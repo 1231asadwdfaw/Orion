@@ -136,17 +136,17 @@ static_assert(sizeof(FarVoxelTracePush) == 64u, "FarVoxelTracePush must be 64 by
 // ============================================================================
 // Far-Field True Night RT (M2 + M3):
 //   - M2: BrickPreFilterGpu (2x2x2 RGB9E5 emissive + discrete aux4 stabilizer)
-//   - M3: Collision-Proof Light Grid (L0 24m + L1 96m, 4-step linear probe)
+//   - M3: Compressed 8-Wide Light BVH (128K lights, 128B CWBVH-8 quantized nodes)
 //         + World-Space Brick Surface Radiance Cache (2x2x2 x 6 faces RGB9E5)
 //         + Async Compute Updater (2048..4096 tasks/frame)
 // ============================================================================
-static constexpr uint32_t kMaxFarNightLights = 32768u;
+static constexpr uint32_t kMaxFarNightLights = 131072u;
 static constexpr uint32_t kLightGridL0Buckets = 32768u;
 static constexpr uint32_t kLightGridL0Mask = kLightGridL0Buckets - 1u;
 static constexpr uint32_t kLightGridL1Buckets = 16384u;
 static constexpr uint32_t kLightGridL1Mask = kLightGridL1Buckets - 1u;
 static constexpr uint32_t kLightGridSlots = 8u;
-static constexpr uint32_t kMaxLightsPerRegion = 192u;
+static constexpr uint32_t kMaxLightsPerRegion = 2048u;
 static constexpr uint32_t kBrickRadCacheUintsPerBrick = 48u; // 8 sub-cells x 6 faces RGB9E5
 static constexpr uint32_t kMaxBrickCacheTasks = 4096u;
 static constexpr uint32_t kSteadyBrickCacheTasks = 2048u;
@@ -218,7 +218,7 @@ struct FarNightRtPush {
   float jitterX;
   float jitterY;
   uint32_t numUpdateTasks;
-  uint32_t pad0;
+  uint32_t bvhNodeCount;
 };
 static_assert(sizeof(FarNightRtPush) == 80u, "FarNightRtPush must be 80 bytes");
 
@@ -256,6 +256,7 @@ inline uint32_t farLightCellHash(int32_t cx, int32_t cy, int32_t cz, uint32_t ma
 }
 
 #include "NightLightBudget.h"
+#include "FarLightBvh.h"
 
 inline void farLightFamilyRgb(uint32_t fam, float &r, float &g, float &b) {
   r = 1.00f; g = 0.64f; b = 0.27f;
@@ -632,6 +633,7 @@ static float g_lastTlasVanillaBlocks = -1.0f;
 static std::vector<RegionKey> g_activeTlasRegionKeys;
 static bool g_farNightLightsDirty = true;
 static uint32_t g_farNightLightCount = 0u;
+static uint32_t g_farLightBvhNodeCount = 0u;
 static uint32_t g_farNightEmissiveCount = 0u;
 static uint32_t g_farNightFacadeCount = 0u;
 static uint64_t g_lastLightGridBuildFrame = 0u;
@@ -678,6 +680,9 @@ static VkImageView g_farNightBoundAtlas = VK_NULL_HANDLE;
 static VkImageView g_farNightBoundAerial = VK_NULL_HANDLE;
 
 static std::vector<FarNightLightGpu> g_cpuNightLights;
+static std::vector<FarNightLightGpu> g_cpuOrderedNightLights;
+static std::vector<far_light_bvh::FarLightBvhNode8Gpu> g_cpuLightBvhNodes;
+static far_light_bvh::Builder g_farLightBvhBuilder;
 static std::mutex g_cityMutex;
 static cloud_city::Field g_cityMap;
 static uint32_t g_cityFrame = 0;
@@ -686,10 +691,6 @@ static void clearCityMap() {
   std::lock_guard<std::mutex> lock(g_cityMutex);
   g_cityMap = {};
 }
-static std::vector<FarLightGridBucketGpu> g_cpuGridL0;
-static std::vector<FarLightGridBucketGpu> g_cpuGridL1;
-static std::vector<float> g_cpuGridL0Flux;
-static std::vector<float> g_cpuGridL1Flux;
 static int32_t g_lastTlasQuality = -1;
 static std::vector<VkAccelerationStructureInstanceKHR> g_cachedTlasInstances;
 static int32_t g_cachedTlasAnchorX = 0;
@@ -3017,6 +3018,7 @@ void clearFarVoxelRtState() {
   g_farNightLightsDirty = true;
   clearCityMap();
   g_farNightLightCount = 0u;
+  g_farLightBvhNodeCount = 0u;
   g_lastLightGridBuildFrame = 0u;
   g_brickCacheNearRegionCursor = 0u;
   g_brickCacheFarRegionCursor = 0u;
@@ -3152,6 +3154,7 @@ static void destroyFarNightRtResources() {
   g_farNightLightsDirty = true;
   clearCityMap();
   g_farNightLightCount = 0u;
+  g_farLightBvhNodeCount = 0u;
   g_lastLightGridBuildFrame = 0u;
   g_brickCacheNearRegionCursor = 0u;
   g_brickCacheFarRegionCursor = 0u;
@@ -3524,8 +3527,8 @@ bool recordFarVoxelRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
     if (traceFogTerrain) {
       shadow.flags = 128u;
       vkCmdPushConstants(cmd,g_farPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(shadow),&shadow);
-      // Two world-aligned 160^2 grids at 32 and 64 blocks per cell.
-      vkCmdDispatch(cmd,20,20,2);
+      // Two 160^2 grids and one 80^2 outer ring. Inactive groups exit before tracing.
+      vkCmdDispatch(cmd,20,20,3);
       VkMemoryBarrier probes{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
       probes.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
       probes.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -3533,7 +3536,7 @@ bool recordFarVoxelRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
                            0,1,&probes,0,nullptr,0,nullptr);
       shadow.flags = 256u;
       vkCmdPushConstants(cmd,g_farPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(shadow),&shadow);
-      vkCmdDispatch(cmd,20,20,2);
+      vkCmdDispatch(cmd,20,20,3);
     }
     VkBufferMemoryBarrier ready{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -3739,22 +3742,22 @@ static bool ensureFarNightRtResources() {
 
   const VkDeviceSize lightPoolBytes =
       VkDeviceSize(kMaxFarNightLights) * sizeof(FarNightLightGpu);
-  const VkDeviceSize gridL0Bytes =
-      VkDeviceSize(kLightGridL0Buckets) * sizeof(FarLightGridBucketGpu);
-  const VkDeviceSize gridL1Bytes =
-      VkDeviceSize(kLightGridL1Buckets) * sizeof(FarLightGridBucketGpu);
-  const VkDeviceSize uploadTotalBytes = lightPoolBytes + gridL0Bytes + gridL1Bytes;
+  const VkDeviceSize bvhNodeBytes =
+      VkDeviceSize(far_light_bvh::kMaxLightBvhNodes) *
+      sizeof(far_light_bvh::FarLightBvhNode8Gpu);
+  const VkDeviceSize dummyL1Bytes = 64u;
+  const VkDeviceSize uploadTotalBytes = lightPoolBytes + bvhNodeBytes;
   const VkDeviceSize taskBufBytes = kTaskEnd + sizeof(NightAuditBin) * kNightBins;
 
   const VkBufferUsageFlags devSsbo =
       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   if (!createFarBuffer(lightPoolBytes, devSsbo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                        false, g_farNightLightBuf, g_farNightLightMem) ||
-      !createFarBuffer(gridL0Bytes, devSsbo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      !createFarBuffer(bvhNodeBytes, devSsbo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                        false, g_farLightGridL0Buf, g_farLightGridL0Mem) ||
-      !createFarBuffer(gridL1Bytes, devSsbo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      !createFarBuffer(dummyL1Bytes, devSsbo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                        false, g_farLightGridL1Buf, g_farLightGridL1Mem)) {
-    RTLog("[FAR-BRICK-CACHE] failed to allocate GPU light/grid buffers");
+    RTLog("[FAR-BRICK-CACHE] failed to allocate GPU light/bvh buffers");
     g_farNightInitFailed = true;
     return false;
   }
@@ -3897,7 +3900,7 @@ static bool ensureFarNightRtResources() {
 
   g_farNightInitialized = true;
   g_farNightLightsDirty = true;
-  RTLog("[FAR-BRICK-CACHE] M2+M3 initialized: BrickPreFilter(24MB) + BrickRadCache(96MB) + VerifiedGrid(L0=32k/L1=16k)");
+  RTLog("[FAR-BRICK-CACHE] M2+M3 initialized: BrickPreFilter(24MB) + BrickRadCache(96MB) + CWBVH8LightTree(128kLights/48kNodes)");
   return true;
 }
 
@@ -3909,8 +3912,8 @@ void populateCloudCityLights(cloud_city::Field &out, uint32_t frame) {
 static void rebuildAndUploadNightLightGrid(VkCommandBuffer cmd, double camX,
                                            double camZ) {
   g_cpuNightLights.clear();
-  uint32_t rawLights = 0;
-  double regionalLoss = 0, regionalFolded = 0;
+  uint32_t rawLights = 0u;
+  double regionalLoss = 0.0, regionalFolded = 0.0;
   for (const RegionKey &rk : g_activeTlasRegionKeys) {
     auto it = g_farRegions.find(rk);
     if (it == g_farRegions.end() || it->second.lights.empty()) {
@@ -3928,192 +3931,125 @@ static void rebuildAndUploadNightLightGrid(VkCommandBuffer cmd, double camX,
     std::lock_guard<std::mutex> lock(g_cityMutex);
     g_cityMap = field;
   }
+
   const auto beforeGlobal = g_cpuNightLights.size();
   auto countRanges = [&](uint32_t *bins, size_t count) {
-    for (size_t i=0;i<count;++i) {
-      const auto &lt=g_cpuNightLights[i];
-      const double x=lt.posX-camX, z=lt.posZ-camZ;
-      ++bins[night_budget::band(x*x+z*z)];
+    for (size_t i = 0u; i < count; ++i) {
+      const auto &lt = g_cpuNightLights[i];
+      const double x = lt.posX - camX, z = lt.posZ - camZ;
+      ++bins[night_budget::band(x * x + z * z)];
     }
   };
   uint32_t before[kNightBins]{}, after[kNightBins]{};
-  countRanges(before,beforeGlobal);
-  static night_budget::Planner plan;
-  const auto cpuStart=std::chrono::steady_clock::now();
-  g_farNightLightCount=plan.select(g_cpuNightLights,camX,camZ);
-  const auto cpuGrid=std::chrono::steady_clock::now();
-  countRanges(after,g_farNightLightCount);
-  char summary[384];
-  std::snprintf(summary,sizeof(summary),
-      "[LOD-NIGHT-LIGHTS] raw=%u regionDropped=%u globalInput=%u globalDropped=%u kept=%u "
-      "xzBeforeAfter=0-900:%u/%u,900-1800:%u/%u,1800-2600:%u/%u,2600-4096:%u/%u,4096-8192:%u/%u,8192+:%u/%u",
-      rawLights,rawLights-uint32_t(beforeGlobal),uint32_t(beforeGlobal),
-      uint32_t(beforeGlobal)-g_farNightLightCount,g_farNightLightCount,
-      before[0],after[0],before[1],after[1],before[2],after[2],
-      before[3],after[3],before[4],after[4],before[5],after[5]);
+  countRanges(before, beforeGlobal);
 
-  if (g_cpuGridL0.size() != kLightGridL0Buckets) {
-    g_cpuGridL0.resize(kLightGridL0Buckets);
-  }
-  std::memset(g_cpuGridL0.data(), 0,
-              g_cpuGridL0.size() * sizeof(FarLightGridBucketGpu));
-  if (g_cpuGridL1.size() != kLightGridL1Buckets) {
-    g_cpuGridL1.resize(kLightGridL1Buckets);
-  }
-  std::memset(g_cpuGridL1.data(), 0,
-              g_cpuGridL1.size() * sizeof(FarLightGridBucketGpu));
-  g_cpuGridL0Flux.assign(size_t(kLightGridL0Buckets) * kLightGridSlots, -1.0f);
-  g_cpuGridL1Flux.assign(size_t(kLightGridL1Buckets) * kLightGridSlots, -1.0f);
-
-  // Collision-proof 4-step open-addressing linear probe storing exact (cx, cy, cz)
-  auto insertVerifiedCell = [](std::vector<FarLightGridBucketGpu> &grid,
-                               std::vector<float> &fluxArr, uint32_t mask,
-                               int32_t cx, int32_t cy, int32_t cz,
-                               uint32_t lightIdx, float luma) {
-    const uint32_t h = farLightCellHash(cx, cy, cz, mask);
-    for (uint32_t p = 0u; p < 4u; ++p) {
-      const uint32_t bIdx = (h + p) & mask;
-      FarLightGridBucketGpu &b = grid[bIdx];
-      const size_t fBase = size_t(bIdx) * kLightGridSlots;
-      if (b.count == 0u) {
-        b.cellX = cx;
-        b.cellY = cy;
-        b.cellZ = cz;
-        b.count = 1u;
-        b.lights[0] = lightIdx;
-        fluxArr[fBase] = luma;
-        return;
-      }
-      if (b.cellX == cx && b.cellY == cy && b.cellZ == cz) {
-        for (uint32_t s = 0u; s < b.count; ++s) {
-          if (b.lights[s] == lightIdx) {
-            return;
-          }
-        }
-        if (b.count < kLightGridSlots) {
-          const uint32_t s = b.count++;
-          b.lights[s] = lightIdx;
-          fluxArr[fBase + s] = luma;
-          return;
-        }
-        uint32_t worstSlot = 0u;
-        float worstFlux = fluxArr[fBase];
-        for (uint32_t s = 1u; s < kLightGridSlots; ++s) {
-          if (fluxArr[fBase + s] < worstFlux) {
-            worstFlux = fluxArr[fBase + s];
-            worstSlot = s;
-          }
-        }
-        if (luma > worstFlux) {
-          b.lights[worstSlot] = lightIdx;
-          fluxArr[fBase + worstSlot] = luma;
-        }
-        return;
-      }
+  const auto cpuStart = std::chrono::steady_clock::now();
+  double rawFluxTotal = regionalLoss;
+  double keptFluxTotal = 0.0;
+  uint32_t selectedCount = static_cast<uint32_t>(beforeGlobal);
+  if (beforeGlobal > kMaxFarNightLights) {
+    static night_budget::Planner plan;
+    selectedCount = plan.select(g_cpuNightLights, camX, camZ);
+    for (uint32_t i = 0u; i < selectedCount; ++i) plan.mark(i);
+    plan.fold(g_cpuNightLights);
+    for (unsigned b = 0u; b < kNightBins; ++b) {
+      rawFluxTotal += plan.energy[b].input;
+      keptFluxTotal += plan.energy[b].reachable + plan.energy[b].folded;
     }
-  };
+  } else {
+    for (uint32_t i = 0u; i < selectedCount; ++i) {
+      const double y = night_budget::power(g_cpuNightLights[i]);
+      rawFluxTotal += y;
+      keptFluxTotal += y;
+    }
+  }
+  const auto cpuBvhStart = std::chrono::steady_clock::now();
 
-  // Disjoint assignment by construction (ZERO double-counting between L0 and L1):
-  //   Grid L0 (24m x 32m x 24m)  : local emissives (lod <= 1 && kind == 0)
-  //   Grid L1 (96m x 128m x 96m) : skyline facades & L2-L4 clusters (lod >= 2 || kind >= 1)
-  // Register into both cy and cy-1 so elevated streetlamps & skyscrapers illuminate roads beneath!
+  uint32_t bvhLeafCount = 0u;
+  uint32_t bvhMaxDepth = 0u;
+  g_farLightBvhNodeCount = g_farLightBvhBuilder.build(
+      g_cpuNightLights, selectedCount, g_cpuLightBvhNodes,
+      g_cpuOrderedNightLights, bvhLeafCount, bvhMaxDepth);
+  g_farNightLightCount = static_cast<uint32_t>(g_cpuOrderedNightLights.size());
+
   g_farNightEmissiveCount = 0u;
   g_farNightFacadeCount = 0u;
   for (uint32_t i = 0u; i < g_farNightLightCount; ++i) {
-    const FarNightLightGpu &lt = g_cpuNightLights[i];
-    const uint32_t kind = (lt.packedMeta >> 11u) & 7u;
-    const uint32_t lod = (lt.packedMeta >> 14u) & 7u;
-    const float luma = lt.fluxR * 0.2126f + lt.fluxG * 0.7152f + lt.fluxB * 0.0722f;
-    if (lod <= 1u && kind == 0u) {
-      ++g_farNightEmissiveCount;
-      const int32_t cx = static_cast<int32_t>(std::floor(lt.posX / 24.0f));
-      const int32_t cy = static_cast<int32_t>(std::floor(lt.posY / 32.0f));
-      const int32_t cz = static_cast<int32_t>(std::floor(lt.posZ / 24.0f));
-      insertVerifiedCell(g_cpuGridL0, g_cpuGridL0Flux, kLightGridL0Mask, cx, cy, cz, i, luma);
-      insertVerifiedCell(g_cpuGridL0, g_cpuGridL0Flux, kLightGridL0Mask, cx, cy - 1, cz, i, luma);
-    } else {
-      ++g_farNightFacadeCount;
-      const int32_t cx = static_cast<int32_t>(std::floor(lt.posX / 96.0f));
-      const int32_t cy = static_cast<int32_t>(std::floor(lt.posY / 128.0f));
-      const int32_t cz = static_cast<int32_t>(std::floor(lt.posZ / 96.0f));
-      insertVerifiedCell(g_cpuGridL1, g_cpuGridL1Flux, kLightGridL1Mask, cx, cy, cz, i, luma);
-      insertVerifiedCell(g_cpuGridL1, g_cpuGridL1Flux, kLightGridL1Mask, cx, cy - 1, cz, i, luma);
-    }
+    const uint32_t packed = g_cpuOrderedNightLights[i].packedMeta;
+    const uint32_t kind = (packed >> 11u) & 7u;
+    const uint32_t lod = (packed >> 14u) & 7u;
+    if (lod <= 1u && kind == 0u) ++g_farNightEmissiveCount;
+    else ++g_farNightFacadeCount;
   }
+  const auto cpuEnd = std::chrono::steady_clock::now();
+  countRanges(after, selectedCount);
 
-  const auto cpuMerge=std::chrono::steady_clock::now();
-  for (const auto *grid : {&g_cpuGridL0,&g_cpuGridL1})
-    for (const auto &bucket : *grid)
-      for (unsigned j=0;j<bucket.count;++j) plan.mark(bucket.lights[j]);
-  plan.fold(g_cpuNightLights);
-  const auto cpuEnd=std::chrono::steady_clock::now();
-  auto elapsed=[](auto start,auto end) {
-    return std::chrono::duration<double,std::milli>(end-start).count();
+  auto elapsed = [](auto start, auto end) {
+    return std::chrono::duration<double, std::milli>(end - start).count();
   };
+  auto pct = [](double n, double d) { return d > 0. ? 100. * n / d : -1.; };
+
+  char summary[384];
+  std::snprintf(summary, sizeof(summary),
+      "[LOD-NIGHT-LIGHTS] raw=%u regionDropped=%u globalInput=%u globalDropped=%u kept=%u "
+      "xzBeforeAfter=0-900:%u/%u,900-1800:%u/%u,1800-2600:%u/%u,2600-4096:%u/%u,4096-8192:%u/%u,8192+:%u/%u",
+      rawLights, rawLights - uint32_t(beforeGlobal), uint32_t(beforeGlobal),
+      uint32_t(beforeGlobal) - g_farNightLightCount, g_farNightLightCount,
+      before[0], after[0], before[1], after[1], before[2], after[2],
+      before[3], after[3], before[4], after[4], before[5], after[5]);
   RTLog(summary);
-  double input=regionalLoss, output=0;
-  auto pct=[](double n,double d){ return d>0. ? 100.*n/d : -1.; };
-  for(unsigned b=0;b<kNightBins;++b) {
-    const auto &e=plan.energy[b];
-    input+=e.input;
-    output+=e.reachable+e.folded;
-    char line[448];
-    std::snprintf(line,sizeof(line),
-        "[LOD-NIGHT-ENERGY] frame=%llu range=%s input=%u kept=%u grid=%u cells=%u/%u "
-        "flux=%.3f selectedPct=%.3f gridPct=%.3f merged=%u limited=%u unmatched=%u "
-        "recoveredFlux=%.3f finalPct=%.3f",
-        (unsigned long long)g_farFrame,kNightRanges[b],before[b],after[b],e.live,e.covered,e.cells,
-        e.input,pct(e.selected,e.input),pct(e.reachable,e.input),e.merged,e.limited,e.unmatched,
-        e.folded,pct(e.reachable+e.folded,e.input));
-    RTLog(line);
-  }
-  char line[320];
-  std::snprintf(line,sizeof(line),
+
+  char line[384];
+  std::snprintf(line, sizeof(line),
       "[LOD-NIGHT-BUDGET] frame=%llu rawFlux=%.3f regionFolded=%.3f regionLoss=%.3f "
-      "gridFlux=%.3f totalPct=%.3f selectCpuMs=%.3f gridCpuMs=%.3f mergeCpuMs=%.3f",
-      (unsigned long long)g_farFrame,input,regionalFolded,regionalLoss,output,pct(output,input),
-      elapsed(cpuStart,cpuGrid),elapsed(cpuGrid,cpuMerge),elapsed(cpuMerge,cpuEnd));
+      "bvhFlux=%.3f totalPct=%.3f bvhNodes=%u bvhLeaves=%u bvhDepth=%u "
+      "selectCpuMs=%.3f bvhCpuMs=%.3f",
+      (unsigned long long)g_farFrame, rawFluxTotal, regionalFolded, regionalLoss,
+      keptFluxTotal, pct(keptFluxTotal, rawFluxTotal),
+      g_farLightBvhNodeCount, bvhLeafCount, bvhMaxDepth,
+      elapsed(cpuStart, cpuBvhStart), elapsed(cpuBvhStart, cpuEnd));
   RTLog(line);
 
   const VkDeviceSize lightPoolBytes =
       VkDeviceSize(kMaxFarNightLights) * sizeof(FarNightLightGpu);
-  const VkDeviceSize gridL0Bytes =
-      VkDeviceSize(kLightGridL0Buckets) * sizeof(FarLightGridBucketGpu);
-  const VkDeviceSize gridL1Bytes =
-      VkDeviceSize(kLightGridL1Buckets) * sizeof(FarLightGridBucketGpu);
+  const VkDeviceSize uploadLightBytes =
+      VkDeviceSize(g_farNightLightCount) * sizeof(FarNightLightGpu);
+  const VkDeviceSize uploadBvhBytes =
+      VkDeviceSize(g_farLightBvhNodeCount) *
+      sizeof(far_light_bvh::FarLightBvhNode8Gpu);
   auto *dst = static_cast<uint8_t *>(g_farLightUploadMapped);
 
-  if (g_farNightLightCount > 0u) {
-    std::memcpy(dst, g_cpuNightLights.data(),
-                VkDeviceSize(g_farNightLightCount) * sizeof(FarNightLightGpu));
+  if (uploadLightBytes > 0u) {
+    std::memcpy(dst, g_cpuOrderedNightLights.data(), uploadLightBytes);
   }
-  std::memcpy(dst + lightPoolBytes, g_cpuGridL0.data(), gridL0Bytes);
-  std::memcpy(dst + lightPoolBytes + gridL0Bytes, g_cpuGridL1.data(), gridL1Bytes);
-
-  VkMemoryBarrier preCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  preCopy.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  preCopy.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 1u, &preCopy, 0u,
-                       nullptr, 0u, nullptr);
-
-  if (g_farNightLightCount > 0u) {
-    VkBufferCopy cpLights{0u, 0u,
-                          VkDeviceSize(g_farNightLightCount) *
-                              sizeof(FarNightLightGpu)};
-    vkCmdCopyBuffer(cmd, g_farLightUploadBuf, g_farNightLightBuf, 1u, &cpLights);
+  if (uploadBvhBytes > 0u) {
+    std::memcpy(dst + lightPoolBytes, g_cpuLightBvhNodes.data(), uploadBvhBytes);
   }
-  VkBufferCopy cpL0{lightPoolBytes, 0u, gridL0Bytes};
-  vkCmdCopyBuffer(cmd, g_farLightUploadBuf, g_farLightGridL0Buf, 1u, &cpL0);
-  VkBufferCopy cpL1{lightPoolBytes + gridL0Bytes, 0u, gridL1Bytes};
-  vkCmdCopyBuffer(cmd, g_farLightUploadBuf, g_farLightGridL1Buf, 1u, &cpL1);
 
-  VkMemoryBarrier postCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  postCopy.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-  postCopy.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &postCopy,
-                       0u, nullptr, 0u, nullptr);
+  if (uploadLightBytes > 0u || uploadBvhBytes > 0u) {
+    VkMemoryBarrier preCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    preCopy.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    preCopy.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 1u, &preCopy, 0u,
+                         nullptr, 0u, nullptr);
+
+    if (uploadLightBytes > 0u) {
+      VkBufferCopy cpLights{0u, 0u, uploadLightBytes};
+      vkCmdCopyBuffer(cmd, g_farLightUploadBuf, g_farNightLightBuf, 1u, &cpLights);
+    }
+    if (uploadBvhBytes > 0u) {
+      VkBufferCopy cpBvh{lightPoolBytes, 0u, uploadBvhBytes};
+      vkCmdCopyBuffer(cmd, g_farLightUploadBuf, g_farLightGridL0Buf, 1u, &cpBvh);
+    }
+
+    VkMemoryBarrier postCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    postCopy.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    postCopy.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &postCopy,
+                         0u, nullptr, 0u, nullptr);
+  }
 
   g_lastLightGridBuildFrame = g_farFrame;
   g_farNightLightsDirty = false;
@@ -4433,15 +4369,25 @@ bool recordFarVoxelNightRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
   if (boundAtlas == VK_NULL_HANDLE || atlasSampler == VK_NULL_HANDLE) {
     return false;
   }
-  // Rescore a static grid as the camera moves across distance bands.
-  static double lastX=0, lastZ=0;
-  const double dx=effCamX-lastX, dz=effCamZ-lastZ;
-  const bool rebuild=(g_farNightLightsDirty || dx*dx+dz*dz>=64.*64.) &&
-      (g_farNightLightCount==0u || g_farFrame-g_lastLightGridBuildFrame>=kNightLightGridRebuildIntervalFrames);
-  const bool timed=g_nightTimer.begin(cmd,rebuild,ubo->frameCount);
-  if(rebuild) {
-    rebuildAndUploadNightLightGrid(cmd,effCamX,effCamZ);
-    lastX=effCamX; lastZ=effCamZ;
+  // World-space CWBVH-8 Light BVH is camera-independent: rebuild ONLY when
+  // active region light sets actually change (zero rebuilds while flying!).
+  // Refresh the coarse 512m/2048m cloud city glow field independently on 256m motion.
+  static double lastCityX = 0.0, lastCityZ = 0.0;
+  const double dx = effCamX - lastCityX, dz = effCamZ - lastCityZ;
+  const bool rebuild = g_farNightLightsDirty &&
+      (g_farNightLightCount == 0u ||
+       g_farFrame - g_lastLightGridBuildFrame >= kNightLightGridRebuildIntervalFrames);
+  const bool timed = g_nightTimer.begin(cmd, rebuild, ubo->frameCount);
+  if (rebuild) {
+    rebuildAndUploadNightLightGrid(cmd, effCamX, effCamZ);
+    lastCityX = effCamX;
+    lastCityZ = effCamZ;
+  } else if (!g_cpuOrderedNightLights.empty() && dx * dx + dz * dz >= 256.0 * 256.0) {
+    auto field = cloud_city::build(g_cpuOrderedNightLights, effCamX, effCamZ);
+    std::lock_guard<std::mutex> lock(g_cityMutex);
+    g_cityMap = field;
+    lastCityX = effCamX;
+    lastCityZ = effCamZ;
   }
   if(timed) g_nightTimer.stamp(cmd,1);
   const bool effAerial =
@@ -4492,6 +4438,7 @@ bool recordFarVoxelNightRtPass(VkCommandBuffer cmd, uint32_t renderWidth,
   pc.jitterX = ubo->cloudLightParams[0];
   pc.jitterY = ubo->cloudLightParams[1];
   pc.numUpdateTasks = numTasks;
+  pc.bvhNodeCount = g_farLightBvhNodeCount;
 
   // One sparse capture at a time. The task prefix remains available to
   // the cache updater. Read the coherent tail only after device completion.

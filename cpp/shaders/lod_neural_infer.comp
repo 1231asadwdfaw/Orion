@@ -1561,31 +1561,9 @@ void main()
             }
         }
 
-        // 实时云穹动态投影（Cloud Shadows）：强化头顶大片积云在远山与草原上投下的明暗光影节奏
-        if((pc.flags & 256u) != 0u && cam.cloudParams1.w >= 0.5 && sunDir0.y > 0.08)
-        {
-            float cloudMidY = max(cam.cloudParams0.x, 96.0) + max(cam.cloudParams0.y, 256.0) * 0.25;
-            if(worldPos.y < cloudMidY - 10.0)
-            {
-                float tCloud = (cloudMidY - worldPos.y) / max(sunDir0.y, 0.14);
-                vec3 cloudPos = worldPos + sunDir0 * min(tCloud, 4500.0);
-                vec3 camToCloud = normalize(cloudPos - camPos);
-                float elevW = smoothstep(0.03, 0.16, camToCloud.y)
-                            * (1.0 - smoothstep(2600.0, 3800.0, lodDist));
-                if(elevW > 0.005)
-                {
-                    float domeT = clamp(textureLod(cloudReflDome, lodDirToOctUv(camToCloud), 0.0).a, 0.0, 1.0);
-                    float cloudShad = mix(0.24, 1.0, smoothstep(0.14, 0.82, domeT));
-                    if(sunNdotL > 0.01)
-                    {
-                        L_direct_cur *= mix(1.0, cloudShad, elevW * daytimeWeight);
-                    }
-                    float cloudOcc = (1.0 - cloudShad) * elevW * sunLitFactor;
-                    L_indirect_cur *= mix(vec3(1.0), vec3(0.80, 0.84, 0.92), cloudOcc * 0.65);
-                }
-            }
-        }
-
+        // Rgen already projected the world-space solar atlas into L_direct_est.
+        // A second camera-to-cloud dome lookup double-counts occlusion and
+        // makes the shadow depend on view altitude and radial LOD distance.
         float sunVisFinal = (sunNdotL > 0.01)
             ? clamp(dot(max(L_direct_cur, vec3(0.0)), lumaW) / max(dot(max(directUnocc, vec3(0.0)), lumaW), 0.012), 0.0, 1.0)
             : 0.0;

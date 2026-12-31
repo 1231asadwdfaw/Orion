@@ -39,6 +39,8 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private int pendingCustomUpscalePercent;
         // 2026-12-05：降噪器选择（0 = DLSS RR / 1 = NRD 实验 / 2 = 关闭未降噪）。
         private int pendingDenoiserMode;
+        // 2026-12-29：ReSTIR PT Enhanced 近中场 GI（0 = 关 / 1 = 标准 / 2 = 极致）。
+        private int pendingRestirPtGiMode;
 
         private int pendingGiBounces;
         private int pendingAoNearSamples;
@@ -436,6 +438,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         private float pendingCirrusBrightness;
         private float[] pendingYunjing = RTXSettingsConfig.getYunjing();
         private float[] lastYunjing = RTXSettingsConfig.yunjingPreset(4);
+        private transient float[] beforeCloudLayout;
         private int pendingCloudMorphMode;
         private int pendingDynamicSkyCloudMode;
         private int pendingSkyWeatherPreset;
@@ -510,6 +513,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                 this.pendingRRMode = RTXSettingsConfig.getRRMode();
                 this.pendingCustomUpscalePercent = RTXSettingsConfig.getCustomUpscalePercent();
                 this.pendingDenoiserMode = RTXSettingsConfig.getDenoiserMode();
+                this.pendingRestirPtGiMode = RTXSettingsConfig.getRestirPtGiMode();
 
                 this.pendingGiBounces = RTXSettingsConfig.getPerformanceSettings().giBounces();
                 RTXSettingsConfig.PerformanceSettings performance = RTXSettingsConfig.getPerformanceSettings();
@@ -1242,6 +1246,24 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
 
                 this.addOptionRow(rtGlossyButton);
 
+                CycleButton<Integer> restirPtGiButton = CycleButton.builder(
+                                mode -> Component.literal(
+                                                mode == RTXSettingsConfig.RESTIR_PT_GI_OFF
+                                                                ? "关（默认 STGI）"
+                                                                : (mode == RTXSettingsConfig.RESTIR_PT_GI_BALANCED
+                                                                                ? "开（标准 Balanced）"
+                                                                                : "开（极致 Ultra）")),
+                                this.pendingRestirPtGiMode)
+                                .withValues(
+                                                RTXSettingsConfig.RESTIR_PT_GI_OFF,
+                                                RTXSettingsConfig.RESTIR_PT_GI_BALANCED,
+                                                RTXSettingsConfig.RESTIR_PT_GI_ULTRA)
+                                .create(
+                                                Component.literal("ReSTIR PT 间接光"),
+                                                (button, mode) -> this.pendingRestirPtGiMode = mode);
+
+                this.addOptionRow(restirPtGiButton);
+
                 if (this.page == PAGE_ADV_UPSCALER) {
                         this.section = this.page;
                         this.group("采样与更新");
@@ -1397,10 +1419,48 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 pendingCirrusBrightness, "%.2f 倍", value -> pendingCirrusBrightness = (float) value));
         }
 
+        private Button cloudStyleButton(String label, Runnable edit) {
+                // Ordinary buttons do not pass through the CycleButton staging hook.
+                return Button.builder(Component.literal(label), button -> {
+                        var before = captureTrackedFields();
+                        edit.run();
+                        recordButtonFieldDiff(before);
+                        updateConfirmButtonState();
+                        scheduleRebuild();
+                }).width(150).build();
+        }
+
+        private void addCloudLayout(String label, float largeKm, int largeCount, float smallKm, int smallCount) {
+                this.addOptionRow(cloudStyleButton(label, () -> {
+                        // Save the user's manual distribution once across successive comparisons.
+                        if (beforeCloudLayout == null) beforeCloudLayout = pendingYunjing.clone();
+                        pendingYunjing[1] = largeKm;
+                        pendingYunjing[2] = smallKm;
+                        pendingYunjing[3] = largeCount;
+                        pendingYunjing[4] = smallCount;
+                }));
+        }
+
+        // The deployment tool publishes the version with the shader resources.
+        // Cache once per client so a disk update doesn't relabel a running pipeline.
+        private static final String YUNJING_MODEL_LABEL = yunjingModelLabel();
+
+        private static String yunjingModelLabel() {
+                try (var input = RTXSettingsScreen.class.getResourceAsStream("/shaders/cloud-version.txt")) {
+                        if (input != null) {
+                                String version = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.US_ASCII).trim();
+                                if (version.matches("19|20|21|22|23[B-C]|24|31")) return "云境 V" + version;
+                        }
+                } catch (java.io.IOException ignored) {
+                        // Older resource packs may omit the version marker.
+                }
+                return "云境";
+        }
+
         private void addYunjingOptions() {
                 this.group("体积云模型");
                 this.addOptionRow(CycleButton.builder(
-                                on -> Component.literal(on ? "云境 V17" : "原版动态云"), pendingYunjing[0] != 0)
+                                on -> Component.literal(on ? YUNJING_MODEL_LABEL : "原版动态云"), pendingYunjing[0] != 0)
                                 .withValues(false, true)
                                 .create(Component.literal("模型"), (button, on) -> {
                                         if (!on) lastYunjing = pendingYunjing;
@@ -1417,15 +1477,37 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 .withValues(1, 2, 3, 4, 5, 6)
                                 .create(Component.literal("云形"), (button, mode) -> {
                                         pendingYunjing = RTXSettingsConfig.yunjingPreset(mode);
+                                        beforeCloudLayout = null;
                                         pendingCloudEnabled = true;
                                         scheduleRebuild();
                                 }));
+                this.group("快速分布 · 只改直径和数量");
+                addCloudLayout("大云疏布", 7.6f, 12, 1.1f, 0);
+                addCloudLayout("小云密布", 3.2f, 0, 1.15f, 1850);
+                addCloudLayout("大云间点缀小云", 6.4f, 30, 1.25f, 245);
+                addCloudLayout("连片云海", 6.9f, 235, 1.50f, 380);
+                Button undoLayout = cloudStyleButton("还原切换前的分布", () -> {
+                        if (beforeCloudLayout == null) return;
+                        System.arraycopy(beforeCloudLayout, 1, pendingYunjing, 1, 4);
+                        beforeCloudLayout = null;
+                });
+                undoLayout.active = beforeCloudLayout != null;
+                this.addOptionRow(undoLayout);
+                this.group("云团大小与疏密");
                 this.addOptionRow(cloudSlider("大云直径", 1, 10, .05, pendingYunjing[1], "%.2f km", v -> pendingYunjing[1] = (float)v));
                 this.addOptionRow(cloudSlider("大云数量", 0, 300, 1, pendingYunjing[3], "%.0f", v -> pendingYunjing[3] = (float)v));
                 this.addOptionRow(cloudSlider("小云直径", .35, 3, .01, pendingYunjing[2], "%.2f km", v -> pendingYunjing[2] = (float)v));
                 this.addOptionRow(cloudSlider("小云数量", 0, 2500, 1, pendingYunjing[4], "%.0f", v -> pendingYunjing[4] = (float)v));
                 this.addOptionRow(cloudSlider("小云厚度上限", .2, 2, .01, pendingYunjing[6], "%.2f km", v -> pendingYunjing[6] = (float)v));
                 this.addOptionRow(cloudSlider("云团连贯度", 0, 1, .01, pendingYunjing[5], "%.2f", v -> pendingYunjing[5] = (float)v));
+                this.group("云境轮廓");
+                this.addOptionRow(cloudSlider("云缘延展", 0, 1, .05, wispyReach, "%.2f", v -> wispyReach = (float)v));
+                this.addOptionRow(cloudSlider("云顶饱满度", .05, 1, .05, wispyTopHeight, "%.2f", v -> wispyTopHeight = (float)v));
+                this.addOptionRow(cloudStyleButton("恢复原始轮廓", () -> {
+                        wispyReach = 1f;
+                        wispyTopHeight = 1f;
+                }));
+                this.group("云量与密度");
         }
 
         private void addCloudOptions() {
@@ -2899,6 +2981,17 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                         this.pendingDenoiserMode);
                 } else {
                         this.pendingDenoiserMode = NativeVulkan.getDenoiserMode();
+                        allApplied = false;
+                }
+
+                // 2026-12-29：ReSTIR PT Enhanced 近中场 GI 开关（0=关 / 1=标准 / 2=极致）。
+                if (!NativeVulkan.isLoaded() ||
+                                NativeVulkan.setRestirPtGiMode(
+                                                this.pendingRestirPtGiMode)) {
+                        RTXSettingsConfig.setRestirPtGiMode(
+                                        this.pendingRestirPtGiMode);
+                } else {
+                        this.pendingRestirPtGiMode = NativeVulkan.getRestirPtGiMode();
                         allApplied = false;
                 }
 
@@ -5685,6 +5778,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
         }
 
         private void copyPageDefaults(RTXSettingsScreen defaults, int targetPage) {
+                if (targetPage == PAGE_CLOUD) beforeCloudLayout = null;
                 for (Field field : RTXSettingsScreen.class.getDeclaredFields()) {
                         final int modifiers = field.getModifiers();
                         final String name = field.getName();
@@ -5796,6 +5890,7 @@ public final class RTXSettingsScreen extends OptionsSubScreen {
                                 return name.startsWith("pendingCirrus");
                         case PAGE_CLOUD:
                                 return name.startsWith("pendingCloud")
+                                                || name.equals("pendingYunjing")
                                                 || name.startsWith("pendingDynamic")
                                                 || name.startsWith("pendingPowder")
                                                 || name.equals("pendingUeCloud")

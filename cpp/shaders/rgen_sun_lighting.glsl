@@ -44,6 +44,16 @@ vec3 g_capturedDirectSunTrans = vec3(0.0);
 // 2026-11-29 (Batch AV): Blue-noise finite sun-disk soft shadow sampling for
 // transmitted water/glass opaque receivers (disabled for reflections).
 bool g_useSoftSunDiskShadow = false;
+// 2026-12-30 Batch 9: 100% lossless waterbed cloud-shadow deduplication (reuses
+// exact waterSurfaceCloudShadow computed 1-8m directly above at the water surface;
+// zero distance cutoff, zero shadow assumption). Rollback: set WATER_CLOUD_SHADOW_DEDUP_OPT 0.
+#ifndef WATER_CLOUD_SHADOW_DEDUP_OPT
+#define WATER_CLOUD_SHADOW_DEDUP_OPT 1
+#endif
+#if WATER_CLOUD_SHADOW_DEDUP_OPT
+bool g_waterReuseCloudShadow = false;
+float g_waterCachedCloudShadow = 1.0;
+#endif
 
 vec3 evaluateDirectSunLightingInMedium(
     vec3 hitPos,
@@ -154,7 +164,13 @@ vec3 evaluateDirectSunLightingInMedium(
     vec3 sunLightColor =
         baseSunRadiance *
         sunTransmittance *
+#if WATER_CLOUD_SHADOW_DEDUP_OPT
+        (g_waterReuseCloudShadow
+            ? g_waterCachedCloudShadow
+            : c3CloudSunTransmittance(sunRayOrigin, L));
+#else
         c3CloudSunTransmittance(sunRayOrigin, L);
+#endif
 
 
     int f0MetalCode =

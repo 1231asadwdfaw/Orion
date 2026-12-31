@@ -12,16 +12,20 @@ layout(set = 0, binding = 0) uniform CameraProperties
     #include "camera_ubo.glsl"
 } cam;
 
-#include "fog_density_common.glsl"
+#include "fog_froxel_common.glsl"
 
 layout(set = 0, binding = 1) uniform sampler2D sceneDepth;
 layout(set = 0, binding = 2) uniform sampler3D froxelRadiance;
 layout(rgba16f, set = 0, binding = 3) uniform writeonly image2D volCompositeOut;
 
+layout(set = 0, binding = 4) uniform sampler3D fogDensity;
+layout(set = 0, binding = 5) uniform sampler3D fogIntegrated;
+
 layout(push_constant) uniform VolRestirCompositePush
 {
     vec4 params;
     ivec4 grid;
+    float fogMaxDistance;
 } pc;
 
 const float WATER_GODRAY_MAX_DISTANCE = 48.0;
@@ -71,18 +75,6 @@ float sceneDistanceForDepth(vec2 ndc, float depthValue)
     return length(sceneViewPosition.xyz / sceneViewPosition.w);
 }
 
-// 2026-11-09 P3：步进抖动用的 interleaved gradient noise（[0,1)）。
-// 32 步的等距采样会在屏幕上留下同心层状 banding；每像素 + 每帧偏移一次步进相位，
-// 层状被打散成高频噪点，由 DLSS-RR / TAA 在时域收敛。成本 3 次乘加。
-float volStepJitter(ivec2 pixel, uint frame)
-{
-    const float ign = fract(52.9829189 * fract(
-        dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
-    // 帧间再叠一个黄金比序列，保证任意 3~5 帧内相位铺满。
-    const float temporal = fract(float(frame) * 0.61803398875);
-    return fract(ign + temporal);
-}
-
 void main()
 {
     // 2026-11-09 P1：半分辨率（2×2 共享一次 march）。
@@ -103,10 +95,9 @@ void main()
         return;
     }
 
-    // fogDensityAt includes a height term even with zero base density.
-    // Write the neutral composite to every covered texel, including after
-    // a dimension change. Water still has its own extinction.
-    if(abs(cam.weatherParams.z - 3.0) < 0.25 && cam.waterSimState.w == 0u)
+    // The end dimension has no local volume. Never leave stale light.
+    if(cam.waterSimState.w == 0u && (abs(cam.weatherParams.z-3.0)<0.25 ||
+       cam.cloudParams7.x<0.5 || pc.fogMaxDistance<=0.0))
     {
         for(int y = 0; y < downscale && pixel.y + y < size.y; ++y)
             for(int x = 0; x < downscale && pixel.x + x < size.x; ++x)
@@ -166,19 +157,13 @@ void main()
         sigmaUniform = vec3(0.0);
     }
 
-    // 2026-11-01：介质口径与 volumetric_fog.glsl:evaluateAnalyticFog 逐项对齐。
-    // 旧版给 fogDensityAt 传的是 (baseDensity = 0, 高度带 = 硬编码 96..0)，而解析雾
-    // 用的是 (用户密度 -> baseDensity, 用户高度带 cloudParams7.z/.w, 雨强时间因子)。
-    // 两套介质 ⇒ 局部光散射会出现在"没有雾的空气里"，表现为光从雾边界/墙外渗出来；
-    // 同时它的透射率也和解析雾对不上。这里只统一密度剖面，不引入地面锚定/wisp
-    // （那两件在解析雾里要读地形高度，代价高，且与穿墙无关）。
-    const float fogRain = clamp(cam.weatherParams.x, 0.0, 1.0);
-    const float fogBaseDensity =
-        clamp(cam.cloudParams7.y, 0.0, 4.0) * (fogRain * 0.15 + 0.08) /
-        max(cam.cameraParams.y, 100.0);
-    const float fogTimeFactor = mix(1.0, max(cam.cloudParams9.y, 0.0), fogRain);
-    const float fogHeightMax = max(cam.cloudParams7.z, cam.cloudParams7.w);
-    const float fogHeightMin = min(cam.cloudParams7.z, cam.cloudParams7.w);
+    // Main fog uses radial log slices, independent of the ReSTIR view-Z grid.
+    // Density's last slice is tile metadata and must not be interpolated.
+    int layers=textureSize(fogDensity,0).z;
+    float invLayers=1.0/float(layers);
+    float segments=float(layers-1);
+    float airT=1.0;
+    float lastBoundary=0.0;
 
     float marchDistance = min(sceneDistance, maxViewZ / cosAngle);
 
@@ -210,48 +195,70 @@ void main()
     vec3 transmittance = vec3(1.0);
     float previousViewZ = nearPlane;
 
-    // 2026-11-09 P3：逐像素 + 逐帧的步进相位偏移（见 volStepJitter 注释）。
-    const float stepJitter = underwater
-        ? waterMarchJitter(pixel / downscale, cam.frameCount)
-        : volStepJitter(blockCenter, cam.frameCount);
+    // Air uses fixed froxel boundaries. For a 64-slice grid each full
+    // interval samples the two adjacent centers in one linear fetch.
+    // Only the final interval is clipped, so geometry cannot move the
+    // sampling pattern of the air in front of it.
+    const float stepJitter = underwater ? waterMarchJitter(pixel / downscale, cam.frameCount) : 0.0;
+    const float endT = underwater ? 1.0 :
+        pow(clamp((marchViewZ-nearPlane)/maxViewZ,0.0,1.0),1.0/depthExponent);
 
     for(int step = 1; step <= stepCount; ++step)
     {
         float sliceT = clamp((float(step) - stepJitter) / float(stepCount),
             1.0e-4, 1.0);
         float viewZ = nearPlane + pow(sliceT, depthExponent) * maxViewZ;
-
-        if(viewZ > marchViewZ)
+        float froxelW;
+        if(underwater)
         {
-            break;
+            if(viewZ > marchViewZ) break;
+            froxelW = sliceT + 0.5 / depthSlices;
         }
-
+        else
+        {
+            if(previousViewZ >= marchViewZ) break;
+            viewZ = min(viewZ,marchViewZ);
+            float lo=float(step-1)/float(stepCount);
+            float hi=min(sliceT,endT);
+            // The texture center of slice k is already (k+0.5)/N.
+            // For quadratic depth weight the pair by each half's length.
+            float mid=0.5*(lo+hi);
+            float width=hi-lo;
+            froxelW=mid+width*width/(16.0*max(mid,1e-6));
+        }
         float rayStep = (viewZ - previousViewZ) / cosAngle;
         previousViewZ = viewZ;
 
-        // 2026-11-06：恒等式化简（省 2 次 pow + 1 次 clamp + 1 次除法/步）。
-        //   (viewZ - nearPlane) / maxViewZ == pow(sliceT, depthExponent)  ← 上两行定义
-        //   clamp(..., 0, 1) 对 sliceT ∈ (0,1] 是恒等
-        //   pow(pow(t, e), 1/e) == t
-        //   ⇒ froxelW == sliceT + 0.5 / depthSlices   （depthSlices >= 1，无除零）
-        float froxelW = sliceT + 0.5 / depthSlices;
-
-        vec3 radiance = textureLod(froxelRadiance, vec3(uv, froxelW), 0.0).rgb;
-
-        vec3 sigma = sigmaUniform;
         if(!underwater)
         {
-            const vec3 worldPosition =
-                cameraPosition + worldDirection * (viewZ / cosAngle);
-            sigma = vec3(fogDensityAt(worldPosition, fogBaseDensity,
-                fogTimeFactor, fogRain, fogHeightMax, fogHeightMin));
+            float distanceAlongRay=viewZ/cosAngle;
+            float boundary=fogDistanceToSegmentU(distanceAlongRay,pc.fogMaxDistance)*segments;
+            float densityW=clamp(0.5*(lastBoundary+boundary),0.5,segments-0.5)*invLayers;
+            lastBoundary=boundary;
+            // Reuse the main pass's front-to-back transmittance, including
+            // room shelter and opaque depth. No second exponential march.
+            float nextT=clamp(textureLod(fogIntegrated,vec3(uv,(boundary+0.5)*invLayers),0.0).a,0.0,airT);
+            float loss=airT-nextT;
+            float incident=airT;
+            airT=nextT;
+            if(loss<=0.0) continue;
+            vec2 medium=textureLod(fogDensity,vec3(uv,densityW),0.0).rg;
+            // R stores total extinction, G the actual weather fraction.
+            // Thin sun-shaft aerosol alone must never light a street lamp.
+            float clump=clamp(medium.g,0.0,1.0);
+            float tau=max(medium.r,0.0)*rayStep;
+            float carrierLoss=incident*tau*(1.0-clump);
+            float scatter=min(incident*tau*clump,max(loss-carrierLoss,0.0));
+            if(scatter<=1.0e-7) continue;
+            accumulated+=textureLod(froxelRadiance,vec3(uv,froxelW),0.0).rgb*scatter;
+            continue;
         }
 
-        sigma = max(sigma * extinctionScale, vec3(0.0));
-        vec3 stepTransmittance = exp(-sigma * rayStep);
-
-        accumulated += transmittance * radiance * (vec3(1.0) - stepTransmittance);
-        transmittance *= stepTransmittance;
+        vec3 radiance=textureLod(froxelRadiance,vec3(uv,froxelW),0.0).rgb;
+        vec3 sigma=max(sigmaUniform*extinctionScale,vec3(0.0));
+        vec3 stepTransmittance=exp(-sigma*rayStep);
+        accumulated+=transmittance*radiance*(vec3(1.0)-stepTransmittance);
+        transmittance*=stepTransmittance;
     }
 
     // 2026-11-01：alpha 恒 1，只做加法混入（不再二次衰减场景）。

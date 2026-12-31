@@ -1,0 +1,97 @@
+#version 460
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// ============================================================================
+// 2026-12-29 ReSTIR PT Enhanced: Zero-Atomic Shared-Memory 5x5 Duplication Map
+//
+// Reads previous frame's post-spatial GiPathReservoir pathId into a 12x12
+// workgroup shared tile (ZERO function-scope local arrays: fnArr=0, prArr=0)
+// and outputs per-pixel local duplication density rho_dup in [0, 1] (<0.04 ms).
+// ============================================================================
+
+#include "restir_pt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform RestirPtPush
+{
+    uvec2 resPrevBda;
+    uvec2 resCurrBda;
+    uvec2 dupBufBda;
+    uvec4 dimsAndFlags;    // x=width, y=height, z=flags, w=frameSeed
+    vec4  deltaCamAndFov;  // xyz=deltaCamPos, w=2*tan(fovY/2)/H
+    ivec4 pairParams;
+    vec4  extraParams;
+} pc;
+
+shared uint s_pid[12u * 12u];
+
+void main()
+{
+    const int width = int(pc.dimsAndFlags.x);
+    const int height = int(pc.dimsAndFlags.y);
+    const uint64_t prevBda = uint64_t(pc.resPrevBda.x) | (uint64_t(pc.resPrevBda.y) << 32u);
+    const uint64_t dupBda  = uint64_t(pc.dupBufBda.x)  | (uint64_t(pc.dupBufBda.y)  << 32u);
+    if(prevBda == 0ul || dupBda == 0ul)
+    {
+        return;
+    }
+
+    GiPathReservoirBuf prevBuf = GiPathReservoirBuf(prevBda);
+    RestirPtDupBuf dupBuf = RestirPtDupBuf(dupBda);
+
+    const ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2);
+    const uint lid = gl_LocalInvocationIndex;
+
+    // Cooperative load of 12x12 = 144 pathIds (2-3 loads per thread).
+    for(uint i = lid; i < 144u; i += 64u)
+    {
+        const ivec2 p = clamp(
+            wgOrigin + ivec2(int(i % 12u), int(i / 12u)),
+            ivec2(0),
+            ivec2(width - 1, height - 1)
+        );
+        const uint idx = uint(p.y) * pc.dimsAndFlags.x + uint(p.x);
+        const uvec4 d2 = prevBuf.items[idx].d2;
+        const bool isValid = ((d2.w & RESTIR_PT_FLAG_VALID) != 0u) && (uintBitsToFloat(d2.z) > 0.0);
+        s_pid[i] = isValid ? d2.x : 0u;
+    }
+    barrier();
+
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if(px.x >= width || px.y >= height)
+    {
+        return;
+    }
+    const uint outIdx = uint(px.y) * pc.dimsAndFlags.x + uint(px.x);
+    const uint cx = gl_LocalInvocationID.x + 2u;
+    const uint cy = gl_LocalInvocationID.y + 2u;
+    const uint myPid = s_pid[cy * 12u + cx];
+    if(myPid == 0u)
+    {
+        dupBuf.vals[outIdx] = 0.0;
+        return;
+    }
+
+    uint sameCnt = 0u;
+    uint validCnt = 0u;
+    for(int dy = -2; dy <= 2; ++dy)
+    {
+        const uint row = (cy + uint(dy)) * 12u;
+        for(int dx = -2; dx <= 2; ++dx)
+        {
+            if(dx == 0 && dy == 0) continue;
+            const uint npid = s_pid[row + (cx + uint(dx))];
+            if(npid != 0u)
+            {
+                validCnt++;
+                sameCnt += uint(npid == myPid);
+            }
+        }
+    }
+    dupBuf.vals[outIdx] = (validCnt > 0u) ? (float(sameCnt) / float(validCnt)) : 0.0;
+}

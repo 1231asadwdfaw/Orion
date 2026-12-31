@@ -440,13 +440,15 @@ layout(std430, set = 0, binding = 17) buffer FogLodShadowOut {
 // Raw surface samples are integer-valued floats. Filtered cells use the bit layout below.
 const int FOG_RAW = 65537;
 const int FOG_CELLS = 160*160;
-const int FOG_FIELD = FOG_RAW + 2*FOG_CELLS;
+const int FOG_FIELD = FOG_RAW + 2*FOG_CELLS + 80*80;
+int fogWidth() { return gl_GlobalInvocationID.z==2u ? 80 : 160; }
+int fogPitch() { return gl_GlobalInvocationID.z==2u ? 256 : (32 << int(gl_GlobalInvocationID.z)); }
 int fogGridOffset() { return int(gl_GlobalInvocationID.z)*FOG_CELLS; }
 void probeFogSurface(ivec2 pixel)
 {
-    int pitch = 32 << int(gl_GlobalInvocationID.z);
+    int pitch = fogPitch();
     ivec2 grid = ivec2(floor((vec2(pc.camOriginInt.xz)+pc.camOriginFrac.xz)/float(pitch)));
-    ivec2 xz = (grid + pixel - 80)*pitch + pitch/2;
+    ivec2 xz = (grid + pixel - fogWidth()/2)*pitch + pitch/2;
     ivec3 origin = ivec3(xz.x,352,xz.y);
     vec3 frac = vec3(0.5,0.0,0.5);
     vec3 start = vec3(origin - pc.tlasAnchorInt) + frac;
@@ -470,13 +472,13 @@ void probeFogSurface(ivec2 pixel)
             rayQueryGenerateIntersectionEXT(q,hit);
         }
     }
-    fogLodOut.depth[FOG_RAW+fogGridOffset()+pixel.y*160+pixel.x] = code;
+    fogLodOut.depth[FOG_RAW+fogGridOffset()+pixel.y*fogWidth()+pixel.x] = code;
 }
 
 vec2 fogSurface(ivec2 p, float fallback)
 {
-    if(any(lessThan(p,ivec2(0))) || any(greaterThanEqual(p,ivec2(160)))) return vec2(fallback,-1);
-    float code = fogLodOut.depth[FOG_RAW+fogGridOffset()+p.y*160+p.x];
+    if(any(lessThan(p,ivec2(0))) || any(greaterThanEqual(p,ivec2(fogWidth())))) return vec2(fallback,-1);
+    float code = fogLodOut.depth[FOG_RAW+fogGridOffset()+p.y*fogWidth()+p.x];
     if(code == 0.0) return vec2(fallback,-1);
     float kind = mod(code,8.0);
     return vec2(floor(code/8.0)-128.0,kind==1.0 ? 1.0 : (kind==2.0 ? 0.38 : 0.0));
@@ -492,7 +494,7 @@ float fogSunCeiling(ivec2 cell, float ground)
     if(L.y<=0.0 || !skyDirectIsSun(L.y)) return 0.0;
     float major=max(abs(L.x),abs(L.z));
     if(major<1e-4) return 0.0;
-    float pitch=gl_GlobalInvocationID.z==0u ? 32.0 : 64.0;
+    float pitch=float(fogPitch());
     float rise=pitch*L.y/major;
     bool alongX=abs(L.x)>=abs(L.z);
     ivec2 across=alongX ? ivec2(0,1) : ivec2(1,0);
@@ -505,7 +507,7 @@ float fogSunCeiling(ivec2 cell, float ground)
         float heightGain=k*rise;
         if(top+heightGain>=352.0) break;
         vec2 uv=vec2(cell)+k*stepXZ;
-        float border=min(min(uv.x,uv.y),159.0-max(uv.x,uv.y));
+        float border=min(min(uv.x,uv.y),float(fogWidth()-1)-max(uv.x,uv.y));
         if(border<=0.0) break;
         ivec2 p=ivec2(floor(uv));
         float f=fract(alongX ? uv.y : uv.x);
@@ -522,13 +524,16 @@ float fogSunCeiling(ivec2 cell, float ground)
 void filterFogSurface(ivec2 p)
 {
     if(gl_GlobalInvocationID.z==0u && all(equal(p,ivec2(0)))) fogLodOut.depth[65536] = 1.0;
-    int dst = FOG_FIELD+fogGridOffset()+p.y*160+p.x;
+    int dst = FOG_FIELD+fogGridOffset()+p.y*fogWidth()+p.x;
     vec2 center = fogSurface(p,-512.0);
     if(center.x < -400.0) { fogLodOut.depth[dst]=0.0; return; }
     float basin=0.0, foot=0.0, crest=0.0, wet=center.y;
+    // Count independent directions, not repeated hits on one wall at three radii.
+    float basinSupport=0.0, footSupport=0.0, shallow=0.0;
     for(int j=0;j<4;++j) {
         ivec2 axis = j==0 ? ivec2(1,0) : j==1 ? ivec2(0,1) :
                      j==2 ? ivec2(1,1) : ivec2(1,-1);
+        float axisBasin=0.0, axisFoot=0.0;
         for(int radius=1;radius<=4;radius*=2) {
             vec2 a=fogSurface(p+axis*radius,center.x);
             vec2 b=fogSurface(p-axis*radius,center.x);
@@ -539,15 +544,27 @@ void filterFogSurface(ivec2 p)
             float drop=center.x-min(a.x,b.x);
             if(a.y>=0.0 && b.y>=0.0) {
                 float apron=1.0-smoothstep(3.0,15.0,drop);
-                foot=max(foot,gain*smoothstep(10.0,38.0,rise)*apron);
+                axisFoot=max(axisFoot,gain*smoothstep(10.0,38.0,rise)*apron);
+                float rim=min(a.x,b.x)-center.x;
+                axisBasin=max(axisBasin,gain*smoothstep(4.0,24.0,rim));
             }
             basin=max(basin,gain*smoothstep(5.0,36.0,min(a.x,b.x)-center.x));
             crest=max(crest,gain*smoothstep(6.0,32.0,center.x-max(a.x,b.x)));
             if(radius==1) wet=max(wet,0.55*max(a.y,b.y));
         }
+        basinSupport+=axisBasin;
+        footSupport+=axisFoot;
+        shallow=max(shallow,axisBasin);
+        foot=max(foot,axisFoot);
     }
-    // Max 1.90 leaves headroom below the 2.0 packed-height carry.
-    float strength=(0.12+max(1.42*basin,1.14*foot)+0.36*wet)*(1.0-0.90*crest);
+    // Retain a narrow two-sided ravine even when only one axis crosses it.
+    // A shallow depression needs corroboration from a different direction.
+    float enclosed=smoothstep(0.12,1.15,basinSupport-shallow);
+    basin=max(basin,0.84*shallow*enclosed);
+    float apronSupport=smoothstep(0.10,1.20,footSupport-foot);
+    float foothill=foot*mix(0.62,1.02,apronSupport);
+    // Upper bound remains 1.90. Flat water alone stays below the bank threshold.
+    float strength=(0.12+max(1.42*basin,foothill)+0.36*wet)*(1.0-0.90*crest);
     // Keep the original height/density in bits 0..18. Bits 19..28
     // hold shadow height above ground in half-blocks. Bit 30 keeps all
     // valid words normal finite floats, while missing columns stay zero.
@@ -600,6 +617,7 @@ void buildFogLodShadow(ivec2 pixel)
 void main()
 {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if ((pc.flags & (128u|256u)) != 0u && any(greaterThanEqual(pixel,ivec2(fogWidth())))) return;
     if ((pc.flags & 128u) != 0u) { probeFogSurface(pixel); return; }
     if ((pc.flags & 256u) != 0u) { filterFogSurface(pixel); return; }
     if ((pc.flags & 64u) != 0u) {

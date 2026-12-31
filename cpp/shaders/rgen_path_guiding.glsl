@@ -57,6 +57,94 @@ uint guideCountLimit()
     return cam.rtSampleParams.z == 3.0 ? 1024u : 65536u;
 }
 
+// 2026-12-29 Batch 2: 2-Lobe Parallax-Aware Path Guiding (0 extra VRAM, 0 C++ resize, 0 local arrays).
+// Partitions the under-utilized 4096-slot 4x4 sharedTile bank into two zero-self-collision
+// horizontal half-space lobes (key and key^0x40000800u), enabling true 2-lobe energy-weighted
+// guiding in two-window/corridor rooms + 3-tier concentration (8/16/32) on fine 1m parallax cells.
+// Strictly unbiased 3-component folded mixture PDF with >=30% defensive cosine floor.
+// Rollback: set ORION_PATH_GUIDE_2LOBE_OPT 0.
+#ifndef ORION_PATH_GUIDE_2LOBE_OPT
+#define ORION_PATH_GUIDE_2LOBE_OPT 1
+#endif
+
+#if ORION_PATH_GUIDE_2LOBE_OPT
+uint guideSplitAxis(vec3 geomN)
+{
+    uint face = guideBin(geomN);
+    // Split walls along their horizontal tangent (Z for +-X walls, X for +-Z walls),
+    // and floors/ceilings along X. Zero dynamic vector indexing.
+    return (face / 2u == 0u) ? 2u : 0u;
+}
+
+uint guideTileAltKey(uint tileKey)
+{
+    // Preserves bit 31 (nonzero tag), flips bit 30 (distinct key) and bit 11 (+2048 mod 4096 slot)
+    // so Lobe 0 and Lobe 1 of the same tile are mathematically guaranteed never to collide.
+    return tileKey ^ 0x40000800u;
+}
+
+uint guideTileLobeKey(uint tileKey, vec3 dir, uint splitAxis)
+{
+    bool posHalf = (splitAxis == 2u) ? (dir.z >= 0.0) : (dir.x >= 0.0);
+    return posHalf ? tileKey : guideTileAltKey(tileKey);
+}
+
+float guidePowerTier(float x, uint tier)
+{
+    float a = max(x, 0.0);
+    a *= a; // ^2
+    a *= a; // ^4
+    a *= a; // ^8
+    if(tier == 0u) return a;
+    a *= a; // ^16
+    return (tier >= 2u) ? (a * a) : a;
+}
+
+float guideDensityTier(vec3 axis, uint tier, vec3 dir, vec3 mirrored)
+{
+    float norm = (tier >= 2u) ? 16.5 : ((tier == 1u) ? 8.5 : 4.5);
+    return norm * (guidePowerTier(dot(axis, dir), tier)
+                 + guidePowerTier(dot(axis, mirrored), tier));
+}
+
+float guideProposalEx(uint key, bool sharedTile, vec3 n, out vec3 axis, out uint tier, out float meanEnergy)
+{
+    axis = n;
+    tier = 0u;
+    meanEnergy = 0.0;
+    uint base = guideOffset(key, cam.frameCount ^ 1u, sharedTile);
+    if(k2iSparseCompact.activeCoords[base] != key) return 0.0;
+    uint count = min(k2iSparseCompact.activeCoords[base+1u], guideCountLimit());
+    if(count < 8u) return 0.0;
+    float total = float(k2iSparseCompact.activeCoords[base+2u]);
+    if(total < 2.0*float(count)) return 0.0;
+    vec3 m = vec3(k2iSparseCompact.activeCoords[base+3u],
+                  k2iSparseCompact.activeCoords[base+4u],
+                  k2iSparseCompact.activeCoords[base+5u]) * (2.0/total) - 1.0;
+    float r = length(m);
+    if(r < 0.45) return 0.0;
+    axis = m/r;
+    float facing = dot(axis, n);
+    if(facing <= 0.0) return 0.0;
+
+    float side = length(m - n*dot(n, m));
+    // Half-space tile lobes naturally carry a small sideways mean under uniform light;
+    // require a stronger sideways threshold on sharedTile so uniform rooms stay cosine-dominated.
+    float sideSignal = sharedTile ? smoothstep(0.28, 0.62, side) : smoothstep(0.12, 0.52, side);
+    float signal = max(smoothstep(0.70, 0.94, r), sideSignal);
+    float peak = float(k2iSparseCompact.activeCoords[base+6u]);
+    float confidence = smoothstep(7.0, 32.0, float(count))
+                     * (1.0 - smoothstep(0.35, 0.9, peak/total));
+    if(!sharedTile)
+    {
+        tier = (r > 0.93 && confidence > 0.70) ? 2u
+             : ((r > 0.85 && confidence > 0.55) ? 1u : 0u);
+    }
+    meanEnergy = total / float(count);
+    return 0.6 * signal * confidence;
+}
+#endif
+
 float guidePower(float x, bool narrow)
 {
     float a = max(x, 0.0);
@@ -145,6 +233,132 @@ float guideSample(uvec3 keys, vec3 n, uvec2 pixel, uint sampleId, vec2 u,
                   inout vec3 dir, inout float weight, out bool borrowed,
                   float distanceToHit, out float keep)
 {
+#if ORION_PATH_GUIDE_2LOBE_OPT
+    vec3 localAxis = n;
+    uint localTier = 0u;
+    float localE = 0.0;
+    float localP = guideProposalEx(keys.x, false, n, localAxis, localTier, localE);
+    borrowed = false;
+    keep = 1.0;
+    if(cam.rtSampleParams.z == 3.0)
+    {
+        keep = guideKeepProbability(keys.x, localP, distanceToHit);
+        uint h = vliHash32(ivec3(pixel, (cam.frameCount*5u+sampleId)^0xd1b54a35u));
+        if(float(h >> 8u)*(1.0/16777216.0) >= keep)
+        {
+            keep = 0.0;
+            return 0.0;
+        }
+    }
+
+    vec3 axis1 = localAxis;
+    uint tier1 = localTier;
+    float p1 = localP;
+    vec3 axis2 = n;
+    uint tier2 = 0u;
+    float p2 = 0.0;
+
+    // Query both complementary 4x4 tile lobes (near-zero hash collision, broad exp=8 for parallax safety).
+    vec3 t0Axis = n, t1Axis = n;
+    uint t0Tier = 0u, t1Tier = 0u;
+    float t0E = 0.0, t1E = 0.0;
+    float t0P = guideProposalEx(keys.y, true, n, t0Axis, t0Tier, t0E);
+    float t1P = guideProposalEx(guideTileAltKey(keys.y), true, n, t1Axis, t1Tier, t1E);
+
+    if(localP >= 0.20)
+    {
+        // Strong fine 1m lobe provides exact local parallax as Lobe 1;
+        // add an angularly distinct (>41 deg) complementary tile lobe as Lobe 2 if present.
+        float sep0 = (t0P >= 0.08) ? dot(localAxis, t0Axis) : 1.0;
+        float sep1 = (t1P >= 0.08) ? dot(localAxis, t1Axis) : 1.0;
+        float bestCandP = 0.0;
+        float bestSep = 1.0;
+        vec3 bestCandAxis = n;
+        if(sep0 < 0.75 && t0P >= t1P)
+        {
+            bestCandP = t0P; bestSep = sep0; bestCandAxis = t0Axis;
+        }
+        else if(sep1 < 0.75)
+        {
+            bestCandP = t1P; bestSep = sep1; bestCandAxis = t1Axis;
+        }
+        else if(sep0 < 0.75)
+        {
+            bestCandP = t0P; bestSep = sep0; bestCandAxis = t0Axis;
+        }
+        if(bestCandP > 0.0)
+        {
+            p2 = min(min(0.25, 0.70 - p1), bestCandP * 0.55)
+               * (1.0 - smoothstep(0.45, 0.75, bestSep));
+            if(p2 >= 0.03)
+            {
+                axis2 = bestCandAxis;
+                tier2 = 0u;
+                borrowed = true;
+            }
+            else
+            {
+                p2 = 0.0;
+            }
+        }
+    }
+    else if(t0P >= 0.06 && t1P >= 0.06 && dot(t0Axis, t1Axis) < 0.85)
+    {
+        // Bimodal corridor / two-window case where single-lobe local mean cancelled out:
+        // guide with an energy-weighted 2-lobe mixture from both half-space tile lobes.
+        float w0 = clamp(t0E / max(t0E + t1E, 1e-4), 0.20, 0.80);
+        float w1 = 1.0 - w0;
+        float totalTileP = min(0.55, max(t0P, t1P) * 0.85);
+        axis1 = t0Axis; tier1 = 0u; p1 = totalTileP * w0;
+        axis2 = t1Axis; tier2 = 0u; p2 = totalTileP * w1;
+        borrowed = true;
+    }
+    else
+    {
+        // Single-lobe fallback: pick stronger tile lobe or tight 1m edge peer (keys.z) for doorway parallax.
+        vec3 otherAxis = (t0P >= t1P) ? t0Axis : t1Axis;
+        float pooled = max(t0P, t1P);
+        if(pooled < 0.05 && localP < 0.10)
+        {
+            uint nbrTier = 0u;
+            float nbrE = 0.0;
+            pooled = guideProposalEx(keys.z, false, n, otherAxis, nbrTier, nbrE);
+        }
+        p2 = min(min(0.35, 0.65 - localP), pooled * 0.70) * (1.0 - smoothstep(0.10, 0.45, localP));
+        if(p2 >= 0.025)
+        {
+            axis2 = otherAxis;
+            tier2 = 0u;
+            borrowed = true;
+        }
+        else
+        {
+            p2 = 0.0;
+        }
+    }
+
+    float p = p1 + p2;
+    if(p < 0.025) return 0.0;
+
+    uint coin = vliHash32(ivec3(pixel, cam.frameCount * 5u + sampleId)) >> 8u;
+    float pick = float(coin) * (1.0 / 16777216.0);
+    if(pick < p)
+    {
+        bool pick1 = pick < p1;
+        uint chosenTier = pick1 ? tier1 : tier2;
+        float exponent = (chosenTier >= 2u) ? 32.0 : ((chosenTier == 1u) ? 16.0 : 8.0);
+        dir = sampleHemisphereCosine2D(pick1 ? axis1 : axis2,
+            vec2(u.x, 1.0 - pow(1.0 - u.y, 2.0 / (exponent + 1.0))));
+        if(dot(dir, n) < 0.0) dir = reflect(dir, n);
+    }
+    float cosine = max(dot(n, dir), 0.0);
+    vec3 mirrored = reflect(dir, n);
+    float pdf = (1.0 - p) * cosine;
+    if(p1 > 0.0) pdf += p1 * guideDensityTier(axis1, tier1, dir, mirrored);
+    if(p2 > 0.0) pdf += p2 * guideDensityTier(axis2, tier2, dir, mirrored);
+    weight = cosine / max(pdf, 1e-8);
+    return p;
+#else
     vec3 localAxis, otherAxis = n;
     bool sharp, unused;
     float localP = guideProposal(keys.x,false,n,localAxis,sharp);
@@ -195,10 +409,11 @@ float guideSample(uvec3 keys, vec3 n, uvec2 pixel, uint sampleId, vec2 u,
     if(borrowed) pdf += sharedP*guideDensity(otherAxis,false,dir,mirrored);
     weight = cosine / max(pdf,1e-8);
     return p;
+#endif
 }
 
 void guideLearn(uvec2 keys, uvec2 pixel, uint sampleId, vec3 dir, vec3 contribution,
-                float distanceToHit, float probability)
+                float distanceToHit, float probability, vec3 geomN)
 {
     // Disjoint training subsets: one path updates at most one cell.
     // Keep the fine update rate and sample the pooled tile at 1/16 or 1/8.
@@ -209,7 +424,11 @@ void guideLearn(uvec2 keys, uvec2 pixel, uint sampleId, vec3 dir, vec3 contribut
     uint randomBits = vliHash32(ivec3(pixel,cam.frameCount*5u+sampleId));
     bool sharedTile = (randomBits & (distanceToHit < 10.0 ? 15u : 7u)) == 1u;
     if(!sharedTile && (randomBits & mask) != 0u) return;
+#if ORION_PATH_GUIDE_2LOBE_OPT
+    uint key = sharedTile ? guideTileLobeKey(keys.y, dir, guideSplitAxis(geomN)) : keys.x;
+#else
     uint key = sharedTile ? keys.y : keys.x;
+#endif
     float y = dot(contribution,vec3(0.2126,0.7152,0.0722));
     if(isnan(y) || isinf(y)) return;
     uint base = guideOffset(key,cam.frameCount,sharedTile);

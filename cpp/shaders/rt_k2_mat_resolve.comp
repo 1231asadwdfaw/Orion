@@ -117,14 +117,33 @@ vec2 getDLSSFrameJitter(uint frameIndex)
     return (frameIndex == cam.frameCount) ? cam.cloudLightParams.xy : cam.historyParams.xy;
 }
 
+// 2026-12-29 Batch 4: 100% lossless in-workgroup 4-bucket coherence compaction for K2-Water
+// (distance <32m exact-receiver vs >=32m fast x horizontal surface vs vertical waterfall/side).
+// Zero extra passes, zero local arrays. Rollback: set K2_WATER_COHERENCE_SORT_OPT 0.
+#ifndef K2_WATER_COHERENCE_SORT_OPT
+#define K2_WATER_COHERENCE_SORT_OPT 1
+#endif
+
 shared uint s_wgWaterCount;
 shared uint s_wgWaterBase;
+#if K2_WATER_COHERENCE_SORT_OPT
+shared uint s_wB0;
+shared uint s_wB1;
+shared uint s_wB2;
+shared uint s_wB3;
+#endif
 
 void main()
 {
     if(gl_LocalInvocationIndex == 0u)
     {
         s_wgWaterCount = 0u;
+#if K2_WATER_COHERENCE_SORT_OPT
+        s_wB0 = 0u;
+        s_wB1 = 0u;
+        s_wB2 = 0u;
+        s_wB3 = 0u;
+#endif
     }
     barrier();
 
@@ -133,6 +152,9 @@ void main()
     const bool inBounds = (pixelCoord.x < size.x && pixelCoord.y < size.y);
 
     bool isWater = false;
+#if K2_WATER_COHERENCE_SORT_OPT
+    uint waterBucket = 0u;
+#endif
 
     if(inBounds)
     {
@@ -194,6 +216,11 @@ void main()
                 if(hitClass == RT_HIT_WATER)
                 {
                     isWater = true;
+#if K2_WATER_COHERENCE_SORT_OPT
+                    waterBucket =
+                        uint(payload.hitDistance >= 32.0) |
+                        (uint(abs(payload.normal.y) <= 0.5) << 1u);
+#endif
                 }
                 else
                 {
@@ -218,11 +245,34 @@ void main()
     const uvec4 ballot = subgroupBallot(isWater);
     uint wgSgOff = 0u;
     const uint sgCount = subgroupBallotBitCount(ballot);
+#if K2_WATER_COHERENCE_SORT_OPT
+    const uvec4 ballot0 = subgroupBallot(isWater && (waterBucket == 0u));
+    const uvec4 ballot1 = subgroupBallot(isWater && (waterBucket == 1u));
+    const uvec4 ballot2 = subgroupBallot(isWater && (waterBucket == 2u));
+    const uvec4 ballot3 = subgroupBallot(isWater && (waterBucket == 3u));
+    const uint sg0 = subgroupBallotBitCount(ballot0);
+    const uint sg1 = subgroupBallotBitCount(ballot1);
+    const uint sg2 = subgroupBallotBitCount(ballot2);
+    const uint sg3 = subgroupBallotBitCount(ballot3);
+    uint wgSgOff0 = 0u, wgSgOff1 = 0u, wgSgOff2 = 0u, wgSgOff3 = 0u;
+#endif
     if(subgroupElect() && sgCount > 0u)
     {
         wgSgOff = atomicAdd(s_wgWaterCount, sgCount);
+#if K2_WATER_COHERENCE_SORT_OPT
+        if(sg0 > 0u) wgSgOff0 = atomicAdd(s_wB0, sg0);
+        if(sg1 > 0u) wgSgOff1 = atomicAdd(s_wB1, sg1);
+        if(sg2 > 0u) wgSgOff2 = atomicAdd(s_wB2, sg2);
+        if(sg3 > 0u) wgSgOff3 = atomicAdd(s_wB3, sg3);
+#endif
     }
     wgSgOff = subgroupBroadcastFirst(wgSgOff);
+#if K2_WATER_COHERENCE_SORT_OPT
+    wgSgOff0 = subgroupBroadcastFirst(wgSgOff0);
+    wgSgOff1 = subgroupBroadcastFirst(wgSgOff1);
+    wgSgOff2 = subgroupBroadcastFirst(wgSgOff2);
+    wgSgOff3 = subgroupBroadcastFirst(wgSgOff3);
+#endif
     barrier();
 
     // Uniform after the count barrier. All material writes are complete.
@@ -239,7 +289,20 @@ void main()
 
     if(isWater)
     {
+#if K2_WATER_COHERENCE_SORT_OPT
+        uint localSlot = 0u;
+        if(waterBucket == 0u)
+            localSlot = wgSgOff0 + subgroupBallotExclusiveBitCount(ballot0);
+        else if(waterBucket == 1u)
+            localSlot = s_wB0 + wgSgOff1 + subgroupBallotExclusiveBitCount(ballot1);
+        else if(waterBucket == 2u)
+            localSlot = s_wB0 + s_wB1 + wgSgOff2 + subgroupBallotExclusiveBitCount(ballot2);
+        else
+            localSlot = s_wB0 + s_wB1 + s_wB2 + wgSgOff3 + subgroupBallotExclusiveBitCount(ballot3);
+        const uint slot = k2iCompact.headers[0].baseElemOffset + s_wgWaterBase + localSlot;
+#else
         const uint slot = k2iCompact.headers[0].baseElemOffset + s_wgWaterBase + wgSgOff + subgroupBallotExclusiveBitCount(ballot);
+#endif
         const uint packedCoord = (uint(pixelCoord.x) & 0xFFFFu) | ((uint(pixelCoord.y) & 0xFFFFu) << 16u);
         k2iCompact.activeCoords[slot] = packedCoord;
     }

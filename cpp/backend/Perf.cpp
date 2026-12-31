@@ -124,11 +124,30 @@ bool sunShadowFarAbEnabled()
     return s_enabled;
 }
 
+// 2026-12-30（借鉴 EngineHook enginehook-telemetry/src/ab.rs）：
+// 用 8 窗口 ABBA / BAAB 对称超周期替代简单 0,1,0,1 交替，
+// 数学抵消热降频与昼夜/云层演化带来的线性与二次趋势漂移。
+// 回退：置 kPERF_AB_ABBA_BAAB = false。
+static constexpr bool kPERF_AB_ABBA_BAAB = true;
+
+static inline uint32_t perfAbBalancedArm(uint64_t windowIndex)
+{
+    if(!kPERF_AB_ABBA_BAAB)
+    {
+        return static_cast<uint32_t>(windowIndex & 1ull);
+    }
+    static constexpr uint8_t kAbbaBaab[8] = {
+        0u, 1u, 1u, 0u,
+        1u, 0u, 0u, 1u
+    };
+    return static_cast<uint32_t>(kAbbaBaab[windowIndex & 7ull]);
+}
+
 // 0 = 关臂，1 = 开臂。窗口索引与 [PERF L10 GPU] 完全同源。
 uint32_t sunShadowFarAbArm()
 {
-    return static_cast<uint32_t>(
-        (g_perfL10FrameSerial / PERF_L10_GPU_WINDOW_FRAMES) & 1u);
+    return perfAbBalancedArm(
+        g_perfL10FrameSerial / PERF_L10_GPU_WINDOW_FRAMES);
 }
 
 
@@ -973,7 +992,9 @@ float giRayMaxDistanceEffective()
         return configured;
     }
 
-    return ((g_perfL10GpuWindowsLogged & 1u) == 0u) ? 0.0f : configured;
+    return (perfAbBalancedArm(g_perfL10GpuWindowsLogged) == 0u)
+        ? 0.0f
+        : configured;
 }
 void logPerfL10GpuPassWindow(
     uint64_t frameSerial,

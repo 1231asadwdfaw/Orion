@@ -14,10 +14,13 @@ VkDeviceAddress cloudLodAuditFrame(VkCommandBuffer);
 // Both JNI calls execute consecutively on the render thread. Consume once,
 // so a clear-weather frame cannot inherit a stale flash.
 static thread_local cloud_storm::Event pendingCloudStorm;
-extern "C" JNIEXPORT void JNICALL Java_com_example_vulkan_NativeVulkan_setCloudStorm(
+extern "C" JNIEXPORT jfloat JNICALL Java_com_example_vulkan_NativeVulkan_setCloudStorm(
     JNIEnv*, jclass, jint kind, jint seed, jfloat age, jfloat x, jfloat y, jfloat z,
     jfloat fx, jfloat fz) {
   pendingCloudStorm={kind,seed,age,x,y,z,fx,fz};
+  float preview[4][4];
+  cloud_storm::pack(preview,pendingCloudStorm,0,0,g_cloudLightningStrength.load(),1,1,1);
+  return std::min(1.f,preview[2][0]);
 }
 
 #include <filesystem>
@@ -159,8 +162,10 @@ Java_com_example_vulkan_NativeVulkan_updateCameraWithWeather(
   // 2026-11-14：GPU 卡死看门狗心跳（见 OrionInternal.h 的探针说明）。
   rtHangHeartbeatTick();
 
-  if (!g_cameraUboMapped)
+  if (!g_cameraUboMapped) {
+    pendingCloudStorm={};
     return;
+  }
   sharcProbeTick();
 
   sharcStatsTick();
@@ -231,6 +236,30 @@ Java_com_example_vulkan_NativeVulkan_updateCameraWithWeather(
   std::memcpy(ubo->viewInverse, nextViewInverse, sizeof(ubo->viewInverse));
 
   std::memcpy(ubo->projInverse, nextProjInverse, sizeof(ubo->projInverse));
+
+  // 2026-12-29 ReSTIR PT Enhanced: CPU FP64 camera position delta (curr - prev)
+  // so Temporal Pass shifts camera-relative x2PosRel cleanly without FP32 drift.
+  {
+    const double curCamX = static_cast<double>(ubo->viewInverse[12]);
+    const double curCamY = static_cast<double>(ubo->viewInverse[13]);
+    const double curCamZ = static_cast<double>(ubo->viewInverse[14]);
+    const double prevCamX = static_cast<double>(ubo->prevViewInverse[12]);
+    const double prevCamY = static_cast<double>(ubo->prevViewInverse[13]);
+    const double prevCamZ = static_cast<double>(ubo->prevViewInverse[14]);
+    if (g_hasPrevCameraInverse) {
+      g_restirPtDeltaCamPos[0] = static_cast<float>(curCamX - prevCamX);
+      g_restirPtDeltaCamPos[1] = static_cast<float>(curCamY - prevCamY);
+      g_restirPtDeltaCamPos[2] = static_cast<float>(curCamZ - prevCamZ);
+    } else {
+      g_restirPtDeltaCamPos[0] = 0.0f;
+      g_restirPtDeltaCamPos[1] = 0.0f;
+      g_restirPtDeltaCamPos[2] = 0.0f;
+    }
+    g_restirPtPrevCamPos[0] = curCamX;
+    g_restirPtPrevCamPos[1] = curCamY;
+    g_restirPtPrevCamPos[2] = curCamZ;
+    g_restirPtPrevCamValid = true;
+  }
 
   // ★★★ 2026-09-29：把"本帧收到的矩阵"存为快照，供下一次调用当 prev 使用。
   //     注意顺序：必须在 prevViewInverse / prevProjInverse
@@ -1877,6 +1906,7 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
   perfL10CpuPhaseBeginFrame();
   RTXMarkPhase("frame:phaseCpu");
 
+  const bool rtBootReady = pollRtBootUploadOnRenderThread();
   maybePersistSharedPipelineCache();
   RTXMarkPhase("frame:persist");
 
@@ -2362,10 +2392,8 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
     return;
   }
 
-  // 2026-11-09：boot 巨型管线后台编译期间整帧跳过（口径同 notInWorld）。
-  // 冷编一条 8~20 分钟，期间 vanilla/菜单照常出图；编完 rtBootPipelinesReady
-  // 置位自动放行。热缓存时线程亚秒完成，此处只是第一二帧的空窗。
-  if (!rtBootPipelinesReady()) {
+  // Keep the entire frame behind the same upload-completion snapshot.
+  if (!rtBootReady) {
     logFrameSkip("pipelinesCompiling", "");
     return;
   }
@@ -4484,15 +4512,9 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
 
   recordSSHybridHistoryCopy(cmd);
 
-  // 2026-11-01：ReSTIR 屏幕积分必须在本帧 recordVolumetricClouds 里的
-  // god_ray_composite **之前**写 g_godRayTargetImage。原来它排在 RR evaluate
-  // 之前（帧尾），而消费者在 recordVolumetricClouds 内部 ⇒ 局部光整体滞后一帧：
-  // 贴墙、转头时重投影/遮挡都是上一帧的，看起来就像光从墙后拖出来。
-  // 这里同时满足两个前提：vol_restir 链已在 recordVolumeRestir() 跑完，
-  // 且本帧深度已由 RT pass 写好（composite 要用它算 march 距离）。
   rtCheckpoint(cmd, "frame:post-ssh-copy");
 
-  const bool volumeWritten = recordVolumeRestirScreenComposite(cmd);
+  const bool volumeWritten = recordVolumetricClouds(cmd);
   // Report actual recorded work separately from the underwater god-ray gate.
   const unsigned volumeState = (volRestirEnabled() ? 1u : 0u) |
       (g_localLightGpuCount ? 2u : 0u) | (volumeWritten ? 4u : 0u);
@@ -4504,10 +4526,6 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
           " gridCells=" + std::to_string(g_localLightGridCellCount) +
           " compositeRecorded=" + std::to_string(volumeWritten ? 1 : 0));
   }
-
-  rtCheckpoint(cmd, "frame:post-volrestir");
-
-  recordVolumetricClouds(cmd, volumeWritten);
 
   rtCheckpoint(cmd, "frame:post-clouds");
 
@@ -5798,18 +5816,19 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       rr42RestorePrinted = true;
     }
 
+    const bool outOfVram = dlssResult == sl::Result::eWarnOutOfVRAM;
+    const bool dlssEvaluated = (dlssResult == sl::Result::eOk || outOfVram);
+
     if (dlssResult != sl::Result::eOk) {
       static bool oomWarnPrinted = false;
-
-      const bool outOfVram = dlssResult == sl::Result::eWarnOutOfVRAM;
 
       if (outOfVram) {
         if (!oomWarnPrinted) {
           oomWarnPrinted = true;
 
           fprintf(stderr,
-                  "[DLSS] out of VRAM (eWarnOutOfVRAM): keeping the last good "
-                  "output instead of dropping the frame\n");
+                  "[DLSS] VRAM tight (eWarnOutOfVRAM): evaluation completed, "
+                  "preserving temporal history\n");
 
           fflush(stderr);
         }
@@ -5825,18 +5844,17 @@ Java_com_example_vulkan_NativeVulkan_recordFrameCommand(
       }
     }
 
-    if (dlssResult == sl::Result::eOk) {
+    if (dlssEvaluated) {
       g_slOutputFreshThisFrame.store(true, std::memory_order_relaxed);
       g_prevCameraViewToWorld = currentCameraViewToWorld;
       g_prevCameraViewToClip = currentCameraViewToClip;
       g_hasPrevCameraMatrices = true;
     } else {
-      // eWarnOutOfVRAM：沿用上一帧输出，不标记本帧为新鲜 SL 输出，且下一帧强制 reset 历史
       g_slOutputFreshThisFrame.store(false, std::memory_order_relaxed);
       g_hasPrevCameraMatrices = false;
     }
 
-    denoiserOutputFresh = (dlssResult == sl::Result::eOk);
+    denoiserOutputFresh = dlssEvaluated;
     denoiserDispatched = true;
     rtCheckpoint(cmd, "frame:post-rr");
   }

@@ -30,6 +30,8 @@ layout(push_constant) uniform FogFroxelPush
     vec4 params; // x = layers, y = maxDistance, z = one-based rain bank or 0
 } pc;
 
+#include "fog_lod_shadow.glsl"
+#include "fog_lod_terrain.glsl"
 #include "fog_froxel_common.glsl"
 #include "sky_model_common.glsl"
 #include "sky_sun_common.glsl"
@@ -41,7 +43,7 @@ layout(push_constant) uniform FogFroxelPush
 const float FOG_CLUMP_EXTINCTION_UNIT   = 0.0040;
 const float FOG_RAIN_MIST_UNIT          = 0.0048;
 const float FOG_AEROSOL_UNIT           = 0.00024;
-const float FOG_SHAFT_SCALE_HEIGHT      = 56.0;
+
 const float FOG_SIGMA_CLAMP             = 0.25;
 
 shared float sTileMaxDist[4][4];
@@ -284,16 +286,12 @@ void main()
         const float wSpd0 = max(rawWindSpd0, 0.25);
         s_densWDir = wDir0;
         s_densWSpd = wSpd0;
-        s_densWindDrift = vec3(wDir0.x * timeSec0 * 1.10 * wSpd0, timeSec0 * 0.04, wDir0.y * timeSec0 * 1.10 * wSpd0);
+        s_densWindDrift = fogWorldDrift(wDir0,wSpd0,timeSec0);
         s_densWTile = 40000.0 * mix(0.65, 1.85, clamp(cam.cloudParams1.y, 0.0, 1.0));
         const float driftMul0 = clamp(cam.cloudShape2Params.w, 0.0, 3.0);
         s_densCloudDrift = wDir0 * (12.0 * driftMul0 * rawWindSpd0 * timeSec0);
         const float sunElev0 = sunDirection().y;
-        const float goldenW0 = skySunGoldenHourWeight(sunElev0);
-        const float twilightB0 = smoothstep(-0.06, 0.04, sunElev0) * (1.0 - smoothstep(0.18, 0.40, sunElev0));
-        const float dawnBoost0 = clamp(cam.fogMoodParams.y, 1.0, 3.0);
-        s_densDawnFactor = mix(1.0, dawnBoost0,
-            clamp(max(goldenW0, twilightB0 * mix(0.85, 1.0, 1.0 - twilightEveningWeight())), 0.0, 1.0));
+        s_densDawnFactor = fogDawnFactor(sunElev0, cam.historyParams.w, cam.fogMoodParams.y);
     }
 
     {
@@ -425,7 +423,9 @@ void main()
     const float stableRain = fogRainStability(d0,cam.weatherParams.xyz);
     const bool allowJitter = useJitter && !silhouetteSlice && !surfaceClippedSlice && stableRain < 1.0;
     const vec3 offset = fogCellOffset(coord, cam.frameCount, d0, d1,
-        allowJitter ? cam.fogExtrasParams.w * (1.0 - stableRain) : 0.0);
+        allowJitter ? cam.fogExtrasParams.w * (1.0 - stableRain) *
+            fogStableJitter(cam.viewInverse[3].xyz-cam.prevViewInverse[3].xyz,
+                            cam.viewInverse[2].xyz-cam.prevViewInverse[2].xyz) : 0.0);
     const vec2 xyOffset = offset.xy;
     const float zOffset = offset.z;
 
@@ -450,7 +450,7 @@ void main()
     const bool isEnd       = abs(cam.weatherParams.z - 3.0) < 0.25;
 
     const float rawBaseDensity = max(cam.cloudParams7.y, 0.0);
-    const float effectiveDensity = rawBaseDensity / (1.0 + rawBaseDensity * 0.04);
+    const float effectiveDensity = fogAirDensity(rawBaseDensity);
     const float startDistance = clamp(cam.cloudParams9.x, 0.0, maxDistance);
 
     const float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
@@ -535,7 +535,7 @@ void main()
         const float heightProfile = outerDecay * mix(1.0, innerThinning, 0.85) *
             mix(1.0, 1.0 + 0.50 * valleyPool, groundAnchor * groundValidWeight);
 
-        const float farHandoff = 1.0 - smoothstep(maxDistance * 0.76, maxDistance * 0.99, dist);
+        const float farHandoff = 1.0 - fogFarWeight(dist,maxDistance);
         const float cloudFogCoupling = (cam.cloudParams1.w >= 0.5)
             ? clamp(cam.cloudProfileParams.w, 0.0, 2.0) : 0.0;
         float localCloudCov = 0.0;
@@ -550,40 +550,28 @@ void main()
         // 1) Unified Near/Mid 3D Clump Fog (团雾) — clear air outside pockets!
         if(shapeStrength > 0.01 && effectiveDensity > 0.001)
         {
-#if FOG_DENSITY_LOSSLESS_OPT
-            const float clumpNearGate = smoothstep(max(startDistance, 6.0), max(startDistance, 6.0) + 18.0, dist);
-            const float clumpHeight = mix(heightProfile, valleyPool, 0.60 * groundValidWeight);
-            if(clumpNearGate > 0.0 && farHandoff > 0.0 && clumpHeight > 1.0e-5)
-            {
-                const vec3 pMacro = (fogPos + windDrift * 0.5) * vec3(1.0 / 155.0, 1.0 / 64.0, 1.0 / 155.0);
-                const float macroPocket = smoothstep(mix(0.46, 0.34, rain), mix(0.78, 0.74, rain), fogValueNoise3D(pMacro));
-                if(macroPocket > 0.002)
-                {
-                    const vec3 pClump = (fogPos + windDrift) * vec3(1.0 / 46.0, 1.0 / 20.0, 1.0 / 46.0);
-                    const float warp = (fogValueNoise3D(pClump * 0.85 + vec3(7.3, 1.9, -5.1)) - 0.5) * (0.45 * curlStrength + 0.25);
-                    const float clumpRaw = fogFbm3D(pClump + vec3(warp, warp * 0.25, -warp));
-                    const float clumpPuff = smoothstep(0.36, 0.76, clumpRaw);
-                    clumpAndRainSigmaT += effectiveDensity * FOG_CLUMP_EXTINCTION_UNIT *
-                        shapeStrength * rainBoostEff * dawnFactor * cloudHumid *
-                        clumpHeight * macroPocket * clumpPuff * clumpNearGate * farHandoff;
+            // Respect an explicit UI start only. No camera-relative clear
+            // bubble at the default zero start, even in the first slice.
+            float gate=startDistance>0.0 ? smoothstep(startDistance,startDistance+1.0,dist) : 1.0;
+            if(gate*farHandoff>0.0 && fogPos.y<512.0) {
+                vec4 land=vec4(0.0);
+                if(fogLod.depth[65536]>0.5)
+                    land=fogLand(cameraPos.xz,worldDir.xz,dist);
+                vec4 profile=fogBankProfile(fogPos,land,rain);
+                float body=profile.x>0.001 ? fogBankBody(profile,fogPos,windDrift,rain) : 0.0;
+                float sigma=fogBankScale(effectiveDensity,shapeStrength,rain,rainBoost,dawnFactor)*body;
+                // Fine wisps ride on the persistent bank, never replace it.
+                float height=mix(heightProfile,valleyPool,0.60*groundValidWeight);
+                float detail=1.0-smoothstep(0.58*maxDistance,0.94*maxDistance,dist);
+                if(height*detail>1e-5) {
+                    float pocket=fogWorldPocket(fogPos,windDrift,rain);
+                    if(pocket>0.0)
+                        sigma+=effectiveDensity*FOG_CLUMP_EXTINCTION_UNIT*
+                            shapeStrength*rainBoostEff*dawnFactor*cloudHumid*height*pocket*
+                            fogNearPuff(fogPos,windDrift,curlStrength)*detail;
                 }
+                clumpAndRainSigmaT+=sigma*gate*farHandoff;
             }
-#else
-            const vec3 pMacro = (fogPos + windDrift * 0.5) * vec3(1.0 / 155.0, 1.0 / 64.0, 1.0 / 155.0);
-            const float macroPocket = smoothstep(mix(0.46, 0.34, rain), mix(0.78, 0.74, rain), fogValueNoise3D(pMacro));
-            if(macroPocket > 0.002)
-            {
-                const vec3 pClump = (fogPos + windDrift) * vec3(1.0 / 46.0, 1.0 / 20.0, 1.0 / 46.0);
-                const float warp = (fogValueNoise3D(pClump * 0.85 + vec3(7.3, 1.9, -5.1)) - 0.5) * (0.45 * curlStrength + 0.25);
-                const float clumpRaw = fogFbm3D(pClump + vec3(warp, warp * 0.25, -warp));
-                const float clumpPuff = smoothstep(0.36, 0.76, clumpRaw);
-                const float clumpHeight = mix(heightProfile, valleyPool, 0.60 * groundValidWeight);
-                const float clumpNearGate = smoothstep(max(startDistance, 6.0), max(startDistance, 6.0) + 18.0, dist);
-                clumpAndRainSigmaT += effectiveDensity * FOG_CLUMP_EXTINCTION_UNIT *
-                    shapeStrength * rainBoostEff * dawnFactor * cloudHumid *
-                    clumpHeight * macroPocket * clumpPuff * clumpNearGate * farHandoff;
-            }
-#endif
         }
 
         // Cloud-base mist merging when fog approaches cloudBottom
@@ -647,7 +635,7 @@ void main()
             {
                 float flow = fogFbm3D((fogPos + windDrift * 0.65) / 96.0);
                 carrierSigmaT = FOG_AEROSOL_UNIT * min(effectiveDensity,2.2) *
-                    exp(-above / FOG_SHAFT_SCALE_HEIGHT) * envelope *
+                    fogLowAir(above) * envelope *
                     mix(0.65,1.35,flow) * mix(1.0,min(dawnFactor,1.45),0.65) *
                     (1.0 - 0.72*rain);
             }

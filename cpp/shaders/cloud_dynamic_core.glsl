@@ -332,10 +332,25 @@ float dynamicSampleDensity(
                 if(!simpleMode)
                 {
                     float texelFootprint = (p.rayFootprint * distToCam) / max(noiseScale3D.x * (1.0 / 128.0), 1.0);
+#if ORION_CLOUD_V24
+                    cellsMip = max(cellsMip, clamp(log2(max(texelFootprint, 1.0)) * (yjEnabled()?.65:.55), 0.0, yjEnabled()?1.72:1.25));
+#else
                     cellsMip = max(cellsMip, clamp(log2(max(texelFootprint, 1.0)) * 0.55, 0.0, 1.25));
+#endif
                 }
 #endif
+#ifdef YJ_RIM_CAPTURE
+                vec4 cell20 = textureLod(cellsTex, noisePos, cellsMip);
+                vec3 mainSample = cell20.rgb;
+                if (!simpleMode && cam.ueCloudA.x == 2.) {
+                    float crown20 = smoothstep(.075,.42,hMain);
+                    float edge20 = 1.-smoothstep(.04,.38,consR);
+                    yjFold20 = clamp((.48*(cell20.a-.28)+.30*(mainSample.b-mainSample.g)+.32*edge20)
+                                      *(.48+.52*crown20),-.21,.21);
+                }
+#else
                 vec3 mainSample = textureLod(cellsTex, noisePos, cellsMip).rgb;
+#endif
 #else
                 vec3 mainSample = textureLod(cellsTex, noisePos, simpleMode ? 0.6 : clamp(detailMip * 0.45, 0.0, 1.5)).rgb;
 #endif
@@ -344,6 +359,14 @@ float dynamicSampleDensity(
                 float erosionPow = clamp(2.2 * p.profileCurve, 1.0, 4.5);
                 float minErosion = max(prof.b, 0.14);
                 float baseShape = consR - pow(max(mainSample.r, 0.0), erosionPow) * (erosion3D * minErosion);
+#if ORION_CLOUD_V31
+                if(yjEnabled()){
+                    float mid30=clamp(.56*(form.b-form.g)+.44*(mainSample.b-mainSample.r),-.31,.31);
+                    float far30=smoothstep(4900.,13100.,distToCam);
+                    float edge30=smoothstep(.035,.22,baseShape)*(1.-smoothstep(.39,.79,baseShape));
+                    baseShape+=.22*far30*edge30*mid30;
+                }
+#endif
 
 #ifdef NC_MARCH_DENSITY_PRECOMPUTE
 #if CLOUD_FAR_DETAIL_RELIEF_OPT
@@ -356,7 +379,14 @@ float dynamicSampleDensity(
                     float band = 1.0 - smoothstep(0.06, 0.24, footprint / noiseScale3D.x);
                     float relief = (mainSample.g - mainSample.r) * 0.58 + (form.g - form.r) * 0.42;
                     float gate = smoothstep(0.012, 0.18, consR) * (1.0 - smoothstep(0.32, 0.72, baseShape));
+#if ORION_CLOUD_V24
+                    baseShape += clamp(relief, -0.42, 0.42) * ((yjEnabled()?.28:.24)*p.detailContrast)*far*band*gate;
+                    // Lift resolvable shoulders instead of sharpening single noise texels.
+                    float middle24=clamp(.65*(form.b-form.g)+.35*(mainSample.b-mainSample.r),-.26,.26);
+                    if(yjEnabled()) baseShape+=.118*middle24*far*gate*(.55+.45*band);
+#else
                     baseShape += clamp(relief, -0.42, 0.42) * (0.24 * p.detailContrast) * far * band * gate;
+#endif
                 }
 #else
                 // Yunjing: smoothly transfer relief from the retiring fine

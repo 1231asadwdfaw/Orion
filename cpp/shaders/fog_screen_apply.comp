@@ -28,6 +28,11 @@ layout(set = 0, binding = 0) uniform CameraProperties
     #include "camera_ubo.glsl"
 } cam;
 
+// Existing K1 records, sample zero matches the primary depth convention.
+struct FogLanding { vec4 a; uvec4 b; uvec4 c; vec4 d; };
+struct FogGlass { vec4 a; vec4 b; vec4 c; vec4 d; };
+layout(std430, set=0, binding=48) readonly buffer FogLandings { FogLanding landings[]; };
+layout(std430, set=0, binding=49) readonly buffer FogGlassPaths { FogGlass paths[]; };
 layout(set = 0, binding = 5) uniform sampler2D sceneDepth;
 layout(set = 0, binding = 7) uniform sampler2D terrainHeightMap;
 layout(set = 0, binding = 11) uniform sampler2D cloudAtlas;
@@ -84,9 +89,8 @@ shared float s_farBandBottom;
 shared float s_farBandTop;
 shared float s_farRain;
 shared float s_farRainBoost;
-shared float s_farDawnBoost;
+shared float s_farDawnFactor;
 shared float s_farShapeStrength;
-shared float s_farCurlStrength;
 shared float s_farCloudCoupling;
 shared float s_farNnBlend;
 shared float s_farNnTintW;
@@ -134,10 +138,8 @@ void main()
         const float farStartDist0 = clamp(cam.cloudParams9.x, 0.0, farMaxDist0);
         const float farLodStart0 = (pc.params.w > 1.0) ? pc.params.w : max(farMaxDist0 * 0.85, 112.0);
         const float farRain0 = clamp(cam.weatherParams.x, 0.0, 1.0);
-        const float clearFarStart0 = max(farStartDist0, farLodStart0);
-        const float rainFarStart0 = min(clearFarStart0, 88.0);
-        const float effFarStart0 = max(farStartDist0, mix(clearFarStart0, rainFarStart0, farRain0 * 0.72));
-        s_farLodMinDist = effFarStart0 * 0.85;
+        const float hazeStart = fogHazeStart(farStartDist0, farLodStart0, farMaxDist0, farRain0);
+        s_farLodMinDist = min(hazeStart, fogBankStart(farStartDist0, hazeStart, farMaxDist0));
         if(fogOn0 && abs(cam.weatherParams.z - 1.0) < 0.25)
         {
             const vec3 fSunDir = sunDirection();
@@ -225,9 +227,8 @@ void main()
             s_farBandTop = max(cam.cloudParams7.z, cam.cloudParams7.w);
             s_farRain = farRain0;
             s_farRainBoost = max(cam.cloudParams9.z, 0.0);
-            s_farDawnBoost = clamp(cam.fogMoodParams.y, 1.0, 3.0);
+            s_farDawnFactor = fogDawnFactor(fSunElev, cam.historyParams.w, cam.fogMoodParams.y);
             s_farShapeStrength = clamp(cam.fogMoodParams.x, 0.0, 2.0);
-            s_farCurlStrength = clamp(cam.fogOpticsParams.x, 0.0, 2.0);
             const float fCfc = (cam.cloudParams1.w >= 0.5) ? clamp(cam.cloudProfileParams.w, 0.0, 2.0) : 0.0;
             s_farCloudCoupling = fCfc;
             const float fNnStr = clamp(cam.fogExtrasParams.z, 0.0, 1.5);
@@ -327,13 +328,64 @@ void main()
         float lodT = cloudLodDistance(pixel,rawDepth);
         if(lodT < 1.0e29) sceneDistance = lodT;
     }
+    // Only change fog's local integration distance. RR depth and motion
+    // remain the dominant-lobe guides selected by K1.
+    bool throughPane = false;
+    bool paneSky = false;
+    float frontT = 0.0;
+    vec3 reflected = vec3(0.0), transmission = vec3(1.0);
+    vec3 fogEye = cam.viewInverse[3].xyz;
+    vec3 exitDir = vec3(0.0);
+    vec2 fogUv = uv;
+    if(pc.params2.z >= 1.0 && depthSize == size && abs(cam.weatherParams.z-1.0)<0.25)
+    {
+        uint idx = (uint(pixel.y)*uint(size.x)+uint(pixel.x))*uint(pc.params2.z);
+        float tag = landings[idx].a.x;
+        bool miss = tag == 0.25 && landings[idx].b.w == 0x464F4701u;
+        if(miss || tag == 2.0)
+        {
+            vec4 exitRay = paths[idx].a;
+            vec4 travel = paths[idx].b;
+            uint profile = (floatBitsToUint(exitRay.w) >> 1u) & 7u;
+            if((miss || profile <= 1u) && abs(dot(travel.xyz,travel.xyz)-1.0)<0.01)
+            {
+                float behind = miss ? exitRay.w : landings[idx].a.y;
+                float lead = length(exitRay.xyz - fogEye);
+                frontT = miss ? travel.w : min(lead, max(travel.w-behind, 0.0));
+                paneSky = miss && behind == 0.0;
+                throughPane = frontT > 0.0 && behind >= 0.0;
+                if(throughPane)
+                {
+                    reflected = max(paths[idx].c.rgb, vec3(0.0));
+                    transmission = clamp(paths[idx].d.rgb, vec3(0.0), vec3(1.0));
+                    exitDir = travel.xyz;
+                    sceneDistance = paneSky ? FOG_NO_GEOMETRY_DISTANCE : lead + behind;
+                    // Continue into the world-space banks from the last exit.
+                    fogEye = exitRay.xyz - exitDir * lead;
+                    // The integrated volume is camera-aligned. Approximate the
+                    // rear segment with its projected endpoint inside the frustum.
+                    float endT = min(sceneDistance, maxDistance);
+                    if(endT > lead)
+                    {
+                        vec4 clip = cam.viewProj * vec4(fogEye + exitDir*endT, 1.0);
+                        if(clip.w > 0.001)
+                        {
+                            vec2 projected = 0.5 + vec2(0.5,-0.5)*clip.xy/clip.w;
+                            float edge = min(min(projected.x,projected.y),min(1.0-projected.x,1.0-projected.y));
+                            fogUv = mix(uv, projected, smoothstep(0.0,0.03,edge));
+                        }
+                    }
+                }
+            }
+        }
+    }
     const float evalDistance = min(sceneDistance, maxDistance);
     if(evalDistance <= startDistance + 1.0e-3)
     {
         return;
     }
 
-    const bool isSolidGeometry = (rawDepth > 1.0e-5);
+    const bool isSolidGeometry = throughPane ? !paneSky : (rawDepth > 1.0e-5);
     const bool isFroxelSolid = isSolidGeometry && (sceneDistance < maxDistance * 0.96);
     const float lookupDistance = isFroxelSolid
         ? max(startDistance, evalDistance - 0.14)
@@ -354,7 +406,7 @@ void main()
     {
         const ivec3 fogSize = textureSize(fogIntegrated, 0);
         const int metaZ = clamp(layers - 1, 0, max(fogSize.z - 1, 0));
-        const vec2 fCoord = uv * vec2(fogSize.xy) - 0.5;
+        const vec2 fCoord = fogUv * vec2(fogSize.xy) - 0.5;
         const ivec2 baseXy = ivec2(floor(fCoord));
         const vec2 fracXy = clamp(fCoord - vec2(baseXy), 0.0, 1.0);
         const vec2 invFogXy = 1.0 / vec2(max(fogSize.xy, ivec2(1)));
@@ -383,7 +435,7 @@ void main()
         // 100% lossless 1-tap hardware trilinear fast-path when all 2x2 depthValid weights match
         if(dv00 > 1.0e-4 && abs(dv00 - dv10) <= 1.0e-5 && abs(dv00 - dv01) <= 1.0e-5 && abs(dv00 - dv11) <= 1.0e-5)
         {
-            fog = textureLod(fogIntegrated, vec3(uv, w), 0.0);
+            fog = textureLod(fogIntegrated, vec3(fogUv, w), 0.0);
         }
         else
         {
@@ -613,34 +665,36 @@ void main()
     const bool doFarLod = isSolidGeometry && isOverworld && (sceneDistance > s_farLodMinDist);
 #if FOG_SHARED_FAR_PARAMS && FOG_APPLY_S150_OPT
     const bool doRainMist = (s_rainMistBank >= 0);
-    const bool needWorldDir = doFarLod || doRainMist;
     vec3 sharedWorldDir = vec3(0.0, 1.0, 0.0);
-    if(needWorldDir)
+    if(doRainMist || (doFarLod && depthSize != size))
     {
         const vec4 vPos1 = pXY + cam.projInverse[2];
         const vec3 vTgt1 = abs(vPos1.w) > 1.0e-6 ? (vPos1.xyz / vPos1.w) : vPos1.xyz;
         sharedWorldDir = normalize((cam.viewInverse * vec4(normalize(vTgt1), 0.0)).xyz);
     }
 #else
-    const bool needWorldDir = doFarLod;
-    const vec3 sharedWorldDir = needWorldDir
+    const vec3 sharedWorldDir = (doFarLod && depthSize != size)
         ? fogWorldRayDirection(uv, cam.projInverse, cam.viewInverse)
         : vec3(0.0, 1.0, 0.0);
 #endif
 
     if(doFarLod)
     {
-        const vec3 worldDir = sharedWorldDir;
-        const vec3 cameraPos = cam.viewInverse[3].xyz;
+        // Match the jittered primary/LOD ray that produced sceneDistance/orionLodDepth.
+        const vec3 worldDir = throughPane ? exitDir : (depthSize == size)
+            ? fogWorldRayDirection(
+                (vec2(pixel) + vec2(0.5) + cam.cloudLightParams.xy) / vec2(size),
+                cam.projInverse, cam.viewInverse)
+            : sharedWorldDir;
+        const vec3 cameraPos = fogEye;
 #if FOG_SHARED_FAR_PARAMS && FOG_APPLY_S150_OPT
         const float effectiveDensity = s_farEffectiveDensity;
         const float bandBottom = s_farBandBottom;
         const float bandTop = s_farBandTop;
         const float rain = s_farRain;
         const float rainBoost = s_farRainBoost;
-        const float dawnBoost = s_farDawnBoost;
+        const float dawnFactor = s_farDawnFactor;
         const float shapeStrength = s_farShapeStrength;
-        const float curlStrength = s_farCurlStrength;
         const float cloudFogCoupling = s_farCloudCoupling;
 #else
         const float rawBaseDensity = max(cam.cloudParams7.y, 0.0);
@@ -649,9 +703,8 @@ void main()
         const float bandTop = max(cam.cloudParams7.z, cam.cloudParams7.w);
         const float rain = clamp(cam.weatherParams.x, 0.0, 1.0);
         const float rainBoost = max(cam.cloudParams9.z, 0.0);
-        const float dawnBoost = clamp(cam.fogMoodParams.y, 1.0, 3.0);
+        const float dawnFactor = fogDawnFactor(s_farSunDir.y, cam.historyParams.w, cam.fogMoodParams.y);
         const float shapeStrength = clamp(cam.fogMoodParams.x, 0.0, 2.0);
-        const float curlStrength = clamp(cam.fogOpticsParams.x, 0.0, 2.0);
         const float cloudFogCoupling = (cam.cloudParams1.w >= 0.5)
             ? clamp(cam.cloudProfileParams.w, 0.0, 2.0) : 0.0;
 #endif
@@ -677,10 +730,9 @@ void main()
         float farClumpDist = sceneDistance;
         vec2 valleySun;
         fogEvalFarLodMedium(
-            cameraPos, worldDir, sceneDistance, startDistance, lodStartDist,
+            cameraPos, worldDir, sceneDistance, startDistance, lodStartDist, maxDistance,
             farVisScale, effectiveDensity, bandBottom, bandTop,
-            rain, rainBoost, dawnBoost, sunElev, shapeStrength, curlStrength,
-            farCloudCov, cloudFogCoupling, wDir, wSpd, timeSec,
+            rain, rainBoost, dawnFactor, shapeStrength, wDir, wSpd, timeSec,
             farDistTau, farClumpTau, farClumpDist, valleySun);
 
         const float totalFarTau = farDistTau + farClumpTau;
@@ -817,6 +869,10 @@ void main()
             // Live UI strength controls contrast, with no additive glow
             // in unoccluded air. Preserve cloud attenuation and sky fill.
             float shaftWeight = clamp(cam.godRayParams0.w,0.0,1.0)*smoothstep(0.0,0.04,sunElev);
+            // Above unity, deepen partial shadows without amplifying clear
+            // sky or allowing negative transmission in fully blocked cells.
+            float contrast=clamp(cam.godRayParams0.w-1.0,0.0,3.0)*0.25;
+            valleySun*=1.0-contrast*(1.0-valleySun);
             valleySun = mix(vec2(1.0),valleySun,shaftWeight);
             // Replace the coarse overhead estimate only for direct sunlight.
             // Keep sky ambient, weather, optical depth and RR guides intact.
@@ -864,7 +920,14 @@ void main()
 #endif
                 const vec3 clumpAmb = max(farSkyColor * (ambientScale * 1.05), rainMistFloor * 1.15) *
                     (1.0 - clumpCloudCov * 0.14) + nightFloor;
-                farClumpColor = (clumpAmb + clumpDirect*valleySun.y) * fogTint;
+                // Use the same clear-day contrast as near banks. Cloud shadows
+                // affect light, not the optical depth shared with RR.
+                float bankContrast = cam.godRayParams0.x >= 0.5
+                    ? smoothstep(0.0, 0.12, sunElev) * (1.0-rain) * clumpLit *
+                      clamp(cam.godRayParams0.w * (1.0-rain*0.78) * 0.5, 0.0, 1.5)
+                    : 0.0;
+                farClumpColor = (clumpAmb * fogShadowFill(bankContrast, valleySun.y) +
+                    clumpDirect * valleySun.y * fogBankSunGain(bankContrast, cosThetaFar)) * fogTint;
             }
 
             farColor = mix(farDistColor, farClumpColor, clamp(farClumpTau / totalFarTau, 0.0, 1.0));
@@ -924,6 +987,20 @@ void main()
 
     vec4 scene = imageLoad(applySceneColor, pixel);
     vec3 baseCol = max(scene.rgb, vec3(0.0));
+    if(throughPane)
+    {
+        // C = R + tint * receiver. Only the latter travels behind the pane.
+        // The integrated difference is already attenuated by the front air.
+        float frontW = fogDistanceToIntegratedW(min(frontT,evalDistance), maxDistance, layers);
+        vec4 front = frontT <= startDistance ? vec4(0,0,0,1) :
+            textureLod(fogIntegrated,vec3(uv,clamp(frontW,wMin,wMax)),0.0);
+        front = clamp(front, vec4(0,0,0,fog.a), vec4(fog.rgb,1.0));
+        vec3 pane = min(baseCol,reflected);
+        vec3 rear = (baseCol-pane)*farT + transmission*farColor*(1.0-farT);
+        scene.rgb = front.rgb + pane*front.a + rear*fog.a + transmission*(fog.rgb-front.rgb);
+        imageStore(applySceneColor,pixel,scene);
+        return;
+    }
     if(farT < 0.9999)
     {
         baseCol = baseCol * farT + farColor * (1.0 - farT);

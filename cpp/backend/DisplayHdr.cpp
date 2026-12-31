@@ -94,7 +94,20 @@ using OrionDisplayConfigAdvancedColorInfo =
 std::atomic<bool> g_winHdrQueryValid{false};
 std::atomic<bool> g_winHdrSupported{false};
 std::atomic<bool> g_winHdrEnabled{false};
+std::atomic<float> g_winHdrSdrWhiteNits{0.0f};
+std::atomic<double> g_winDisplayRefreshHzExact{0.0};
 std::atomic<void*> g_gameHwnd{nullptr};
+
+#if !defined(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL)
+#define DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL 11
+struct OrionDisplayConfigSdrWhiteLevel
+{
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    ULONG SDRWhiteLevel;
+};
+#else
+using OrionDisplayConfigSdrWhiteLevel = DISPLAYCONFIG_SDR_WHITE_LEVEL;
+#endif
 
 
 namespace
@@ -112,6 +125,8 @@ struct OrionHdrQueryResult
     int activeColorMode = -1;
     int infoVersion = 1;
     uint32_t bitsPerColorChannel = 0;
+    float sdrWhiteNits = 0.0f;
+    double refreshHz = 0.0;
     wchar_t device[CCHDEVICENAME] = L"(unknown)";
 };
 
@@ -283,6 +298,43 @@ OrionHdrQueryResult queryWindowsAdvancedColor(void* hwndRaw)
     const UINT32 targetId =
         paths[chosenPath].targetInfo.id;
 
+    // 2026-12-30（借鉴 EngineHook present/screen.rs）：
+    // 顺手读取窗口所在显示器的精确分数刷新率（Numerator/Denominator）与
+    // Windows 系统 SDR 内容亮度滑块（SDRWhiteLevel * 80 / 1000 nits）。
+    const DISPLAYCONFIG_RATIONAL& rr =
+        paths[chosenPath].targetInfo.refreshRate;
+    if(rr.Numerator > 0u && rr.Denominator > 0u)
+    {
+        const double hz =
+            static_cast<double>(rr.Numerator) /
+            static_cast<double>(rr.Denominator);
+        if(hz >= 20.0 && hz <= 1000.0)
+        {
+            result.refreshHz = hz;
+        }
+    }
+
+    {
+        OrionDisplayConfigSdrWhiteLevel sdrWhite{};
+        sdrWhite.header.type =
+            static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(
+                DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL);
+        sdrWhite.header.size = sizeof(sdrWhite);
+        sdrWhite.header.adapterId = targetAdapterId;
+        sdrWhite.header.id = targetId;
+
+        if(DisplayConfigGetDeviceInfo(&sdrWhite.header) == ERROR_SUCCESS &&
+           sdrWhite.SDRWhiteLevel > 0u)
+        {
+            const float nits =
+                static_cast<float>(sdrWhite.SDRWhiteLevel) * (80.0f / 1000.0f);
+            if(nits >= 80.0f && nits <= 1000.0f)
+            {
+                result.sdrWhiteNits = nits;
+            }
+        }
+    }
+
 #if ORION_HAS_ADVANCED_COLOR_INFO_2
     {
         DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 info{};
@@ -389,6 +441,14 @@ void refreshWindowsDisplayHdrState(void* hwnd)
     g_winHdrQueryValid.store(result.valid);
     g_winHdrSupported.store(result.valid && result.supported);
     g_winHdrEnabled.store(result.valid && result.enabled);
+    if(result.sdrWhiteNits > 0.0f)
+    {
+        g_winHdrSdrWhiteNits.store(result.sdrWhiteNits);
+    }
+    if(result.refreshHz > 0.0)
+    {
+        g_winDisplayRefreshHzExact.store(result.refreshHz);
+    }
 
     // 去重键一起包含 requested / surface 两个开关：surface 探测与 HDR 开关
     // 往往在 surface 创建之后才落值，只按显示器状态去重会把「真正生效的那次」
@@ -432,7 +492,8 @@ void refreshWindowsDisplayHdrState(void* hwnd)
         hdrSysLog,
         sizeof(hdrSysLog),
         "[HDR-SYS] query=%s info=v%d device=%s supported=%d enabled=%d"
-        " userEnabled=%d mode=%d wideEnforced=%d forceDisabled=%d bpc=%u gate=%d"
+        " userEnabled=%d mode=%d wideEnforced=%d forceDisabled=%d bpc=%u"
+        " sdrWhite=%.1fnits refresh=%.2fHz gate=%d"
         " requested=%d surfaceHDR10=%d => hdrOutput=%d%s",
         result.valid ? "ok" : "failed",
         result.infoVersion,
@@ -444,6 +505,8 @@ void refreshWindowsDisplayHdrState(void* hwnd)
         result.wideColorEnforced ? 1 : 0,
         result.forceDisabled ? 1 : 0,
         static_cast<unsigned>(result.bitsPerColorChannel),
+        result.sdrWhiteNits,
+        result.refreshHz,
         windowsHdrSystemGateEnabled() ? 1 : 0,
         g_hdrRequested.load() ? 1 : 0,
         g_hdrSurfaceSupported.load() ? 1 : 0,

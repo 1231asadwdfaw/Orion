@@ -424,6 +424,80 @@ int waterTransparentWalkerSteps(float lodDistance)
     return 1;
 }
 
+// 2026-12-30: Cave waterfall & column fixes (each independently toggleable):
+//   WATER_CAVE_SKY_GATE_FIX: gate water-on-water reflection fallback and walker-exhaustion
+//     clear-sky fallback by true opaque sky visibility so cave waterfalls never emit fake blue sky.
+//   WATER_CAVE_SHARC_INDIRECT_FIX: query SHaRC multi-bounce indirect radiance on shadowed/cave
+//     opaque surfaces seen through or reflected by water (zero effect on sunlit surfaces).
+#ifndef WATER_CAVE_SKY_GATE_FIX
+#define WATER_CAVE_SKY_GATE_FIX 1
+#endif
+#ifndef WATER_CAVE_SHARC_INDIRECT_FIX
+// 2026-12-30: Disabled. Direct primary/refracted SHaRC lookup visualizes raw discrete
+// SHaRC hash-grid voxels and camera-centered spherical LOD rings on shadowed waterbeds
+// and water reflections (verified in RTX 2026.12.30 - 22.15.11.10.mp4).
+#define WATER_CAVE_SHARC_INDIRECT_FIX 0
+#endif
+
+#if WATER_CAVE_SKY_GATE_FIX
+float waterCheckSkyOpenRay(vec3 origin, vec3 dir, float knownSunOpen)
+{
+    if(knownSunOpen >= 0.99)
+    {
+        return 1.0;
+    }
+#if ORION_OPAQUE_VIS_FASTPATH && !defined(ORION_K2I_COMPOSE_COMPUTE)
+    const vec3 safeDir = normalize(dir);
+    rayQueryEXT wSkyGateQ;
+    rayQueryInitializeEXT(
+        wSkyGateQ,
+        topLevelAS,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT,
+        0x18u,
+        origin,
+        0.02,
+        safeDir,
+        48.0
+    );
+    while(rayQueryProceedEXT(wSkyGateQ)) {}
+    return (rayQueryGetIntersectionTypeEXT(wSkyGateQ, true) ==
+            gl_RayQueryCommittedIntersectionNoneEXT)
+        ? 1.0
+        : 0.0;
+#else
+    return clamp(knownSunOpen, 0.0, 1.0);
+#endif
+}
+#endif
+
+#if WATER_CAVE_SHARC_INDIRECT_FIX
+vec3 waterQuerySharcShadowedIndirect(
+    vec3 hitPos,
+    vec3 hitNormal,
+    vec3 rayDir,
+    vec3 demodAlbedo,
+    vec3 emissive
+)
+{
+    if(!sharcQueryActive())
+    {
+        return vec3(0.0);
+    }
+    SharcParameters wSharcParams = sharcBuildParameters();
+    SharcHitData wSharcHit;
+    wSharcHit.positionWorld = hitPos;
+    wSharcHit.normalWorld = dot(hitNormal, rayDir) > 0.0 ? -hitNormal : hitNormal;
+    wSharcHit.materialDemodulation = max(demodAlbedo, vec3(0.05));
+    wSharcHit.emissive = emissive;
+    vec3 wSharcRad = vec3(0.0);
+    if(SharcGetCachedRadiance(wSharcParams, wSharcHit, wSharcRad, false))
+    {
+        return max(wSharcRad, vec3(0.0));
+    }
+    return vec3(0.0);
+}
+#endif
+
 // 2026-12-25 (§147): Lean dedicated single-ray above-water reflection lobe
 // (zero multi-step loop, zero 28-float WaterTransmissionInfo, zero underwater/caustic state,
 // lazy waterScatterColorAt only on water-on-water hits). 100% bit-for-bit identical to
@@ -438,6 +512,7 @@ vec3 traceWaterReflectionLobe(
     vec3 sunDirection,
     float waterGILodDistance,
     bool suppressSkySun,
+    float waterEntrySunOpen,
     out float outReflHitDist
 )
 {
@@ -507,13 +582,22 @@ vec3 traceWaterReflectionLobe(
     {
         const vec3 unifiedHitEmission =
             hitEmission + evaluateVLIEmitterRadianceAtHit(hitPos, hitNormal, hitAlbedo);
+        const vec3 reflDirectSun = evaluateDirectSunLightingDiffuseInMedium(
+            hitPos, hitNormal, hitAlbedo, hitF0Metal, hitPOMSelfShadow, sunDirection, false);
         vec3 reflSurfaceRadiance =
             unifiedHitEmission +
-            evaluateDirectSunLightingDiffuseInMedium(
-                hitPos, hitNormal, hitAlbedo, hitF0Metal, hitPOMSelfShadow, sunDirection, false) +
+            reflDirectSun +
             evaluateVPTExactFaceDirectLighting(hitPos, hitNormal, hitAlbedo) +
             evaluateDynamicLightDeterministicDirect(hitPos, hitNormal, hitAlbedo, waterGILodDistance) +
             hitAlbedo * evaluateDeterministicIndirectAmbient(hitNormal, 0.0);
+#if WATER_CAVE_SHARC_INDIRECT_FIX
+        if(max(reflDirectSun.r, max(reflDirectSun.g, reflDirectSun.b)) <= 1.0e-4)
+        {
+            const vec3 reflSharcRad = waterQuerySharcShadowedIndirect(
+                hitPos, hitNormal, rayDir, hitAlbedo, unifiedHitEmission);
+            reflSurfaceRadiance = max(reflSurfaceRadiance, reflSharcRad);
+        }
+#endif
 #ifndef WATER_REFLECTION_AERIAL
 #define WATER_REFLECTION_AERIAL 1
 #endif
@@ -552,6 +636,18 @@ vec3 traceWaterReflectionLobe(
     }
     const vec3 mirrorReflDir = normalize(rawMirrorReflDir);
     const vec3 waterScatterCol = waterScatterColorAt(startOrigin.xz);
+#if WATER_CAVE_SKY_GATE_FIX
+    const float mirrorSkyGate = waterCheckSkyOpenRay(
+        hitPos + mirrorNormal * 0.02, mirrorReflDir, waterEntrySunOpen);
+    const vec3 mirrorCaveFallback = waterScatterCol * getSurfaceAmbientRadiance() * 0.6;
+    const vec3 mirrorSky = mix(
+        mirrorCaveFallback,
+        samplePhysicalClearSkyForAerialPerspective(mirrorReflDir),
+        smoothstep(-0.05, 0.25, mirrorReflDir.y) * mirrorSkyGate
+    );
+    const vec3 mirrorBase =
+        waterScatterCol * evaluateDeterministicIndirectAmbient(mirrorNormal, 0.85 * mirrorSkyGate) * 0.75;
+#else
     const vec3 mirrorSky = mix(
         waterScatterCol * getSurfaceAmbientRadiance() * 0.6,
         samplePhysicalClearSkyForAerialPerspective(mirrorReflDir),
@@ -559,6 +655,7 @@ vec3 traceWaterReflectionLobe(
     );
     const vec3 mirrorBase =
         waterScatterCol * evaluateDeterministicIndirectAmbient(mirrorNormal, 0.85) * 0.75;
+#endif
     return mix(mirrorBase, mirrorSky, mirrorFresnel);
 }
 #endif
@@ -861,8 +958,17 @@ const vec3 WATER_SCATTER_COLOR = waterScatterColorAt(startOrigin.xz);
 #endif
 
         const float walkerTMax = overworldRayBoundTMax(currentOrigin, currentDirection, 10000.0);
+// 2026-12-29 Batch 4: 100% lossless 5-bit water walker SER coherence hint separating
+// insideWater underwater refraction vs above-water reflection + directional fallback hint.
+// Rollback: set WATER_S170_SER_OPT 0.
+#ifndef WATER_S170_SER_OPT
+#define WATER_S170_SER_OPT 1
+#endif
 #if WATER_S159_OPT
         const uint waterWalkSerHint =
+#if WATER_S170_SER_OPT
+            (uint(insideWater) << 4u) |
+#endif
             (uint(step > 0) << 3u) |
             (currentDirection.x >= 0.0 ? 1u : 0u) |
             (currentDirection.y >= 0.0 ? 2u : 0u) |
@@ -955,6 +1061,16 @@ if(payload.hitDistance < 0.0)
         hit.state = makeTraceState(RT_PURPOSE_WATER_MEDIUM) | RT_STATE_GI_NO_POM_BIT;
         const float fbWaterTMax = overworldRayBoundTMax(currentOrigin, waterEntryDirection, 10000.0);
 
+#if WATER_S170_SER_OPT
+        const uint fbWaterSerHint =
+            (1u << 4u) |
+            (uint(step > 0) << 3u) |
+            (waterEntryDirection.x >= 0.0 ? 1u : 0u) |
+            (waterEntryDirection.y >= 0.0 ? 2u : 0u) |
+            (waterEntryDirection.z >= 0.0 ? 4u : 0u);
+#else
+        const uint fbWaterSerHint = uint(step);
+#endif
 #if defined(RT_ENABLE_SER) && ORION_SER_FUSED_ONLY
         serTraceRay(
             currentOrigin,
@@ -963,7 +1079,7 @@ if(payload.hitDistance < 0.0)
             fbWaterTMax,
             secondaryTraverseFlags(),
             (reflectionLobe ? 0xcfu : 0xcdu),
-            step
+            fbWaterSerHint
         );
 #else
 #ifdef RT_ENABLE_SER
@@ -976,7 +1092,7 @@ if(payload.hitDistance < 0.0)
                 fbWaterTMax,
                 secondaryTraverseFlags(),
                 (reflectionLobe ? 0xcfu : 0xcdu),
-                step
+                fbWaterSerHint
             );
         }
         else
@@ -1065,6 +1181,16 @@ if(payload.hitDistance < 0.0)
                 fallbackLocalDirect +
                 fallbackAlbedo *
                     evaluateDeterministicIndirectAmbient(fallbackHitNormal, waterSunVisibility);
+#if WATER_CAVE_SHARC_INDIRECT_FIX
+            if(waterSunVisibility <= 0.01)
+            {
+                const vec3 fbEm = payload.emission +
+                    evaluateVLIEmitterRadianceAtHit(fallbackHitPos, fallbackHitNormal, fallbackAlbedo);
+                const vec3 fbSharcRad = waterQuerySharcShadowedIndirect(
+                    fallbackHitPos, fallbackHitNormal, waterEntryDirection, fallbackAlbedo, fbEm);
+                fallbackRadiance = max(fallbackRadiance, fbSharcRad);
+            }
+#endif
 
 #if WATER_VOLUME_INSCATTER_V2
             const vec3 fallbackExtinction =
@@ -1369,8 +1495,7 @@ if(hitMaterialId <= 0.5)
         transmissionInfo.waterPathLength = hitDistance;
         // 2026-11-27: 水面反射禁用 SHaRC 短窗有噪缓存查询，统一走 100% 确定性着色，
         // 防止平静水面倒影沸腾闪动。
-        vec3 reflSurfaceRadiance =
-            unifiedHitEmission +
+        const vec3 walkerReflDirectSun =
             evaluateDirectSunLightingDiffuseInMedium(
                 hitPos,
                 hitNormal,
@@ -1379,7 +1504,10 @@ if(hitMaterialId <= 0.5)
                 hitPOMSelfShadow,
                 sunDirection,
                 insideWater
-            ) +
+            );
+        vec3 reflSurfaceRadiance =
+            unifiedHitEmission +
+            walkerReflDirectSun +
             evaluateVPTExactFaceDirectLighting(
                 hitPos,
                 hitNormal,
@@ -1392,6 +1520,14 @@ if(hitMaterialId <= 0.5)
                 waterGILodDistance
             ) +
             hitAlbedo * evaluateDeterministicIndirectAmbient(hitNormal, waterSunVisibility);
+#if WATER_CAVE_SHARC_INDIRECT_FIX
+        if(max(walkerReflDirectSun.r, max(walkerReflDirectSun.g, walkerReflDirectSun.b)) <= 1.0e-4)
+        {
+            const vec3 wReflSharcRad = waterQuerySharcShadowedIndirect(
+                hitPos, hitNormal, currentDirection, hitAlbedo, unifiedHitEmission);
+            reflSurfaceRadiance = max(reflSurfaceRadiance, wReflSharcRad);
+        }
+#endif
 
         // The primary pass handles camera -> water. Only integrate the
         // remaining air segment here. Sky misses already include atmosphere.
@@ -1422,6 +1558,10 @@ if(hitMaterialId <= 0.5)
 
 #if WATER_CAUSTIC_UNIFIED_MODULATION
     g_useSoftSunDiskShadow = true;
+#if WATER_CLOUD_SHADOW_DEDUP_OPT
+    g_waterReuseCloudShadow = entrySunValid && !reflectionLobe && insideWater;
+    g_waterCachedCloudShadow = entryCloudShadow;
+#endif
     vec3 directSunRadiance =
         evaluateDirectSunLightingInMedium(
             hitPos,
@@ -1434,6 +1574,9 @@ if(hitMaterialId <= 0.5)
             sunDirection,
             insideWater
         );
+#if WATER_CLOUD_SHADOW_DEDUP_OPT
+    g_waterReuseCloudShadow = false;
+#endif
     g_useSoftSunDiskShadow = false;
     if(!reflectionLobe &&
        insideWater &&
@@ -1662,6 +1805,36 @@ if(hitMaterialId <= 0.5)
             waterGILodDistance
         ) +
         waterRxIndirect;
+#if WATER_CAVE_SHARC_INDIRECT_FIX
+    {
+#if WATER_CAUSTIC_UNIFIED_MODULATION
+        const float rxDirectSunPeak = max(
+            directSunRadiance.r, max(directSunRadiance.g, directSunRadiance.b));
+#else
+        const float rxDirectSunPeak = max(
+            surfaceRadiance.r - unifiedHitEmission.r,
+            max(surfaceRadiance.g - unifiedHitEmission.g,
+                surfaceRadiance.b - unifiedHitEmission.b));
+#endif
+        if(rxDirectSunPeak <= 1.0e-4)
+        {
+            const vec3 rxDemodAlbedo = insideWater
+                ? (
+#if ORION_SUBMERGED_MATERIAL_PHYSICS
+                    (decodeMetallicFromCode(decodeF0MetalCode(hitF0Metal)) < 0.5)
+                        ? computeSubmergedAlbedo(hitAlbedo, hitRoughness)
+                        : hitAlbedo
+#else
+                    hitAlbedo
+#endif
+                  )
+                : hitAlbedo;
+            const vec3 rxSharcRad = waterQuerySharcShadowedIndirect(
+                hitPos, hitNormal, currentDirection, rxDemodAlbedo, unifiedHitEmission);
+            surfaceRadiance = max(surfaceRadiance, rxSharcRad);
+        }
+    }
+#endif
 #else
     surfaceRadiance +=
         evaluateVPTExactFaceDirectLighting(
@@ -1760,6 +1933,18 @@ if(hitMaterialId >= 2.5)
                 rawMirrorReflDir.y = sqrt(rawMirrorReflDir.y * rawMirrorReflDir.y + 0.02 * 0.02);
             }
             vec3 mirrorReflDir = normalize(rawMirrorReflDir);
+#if WATER_CAVE_SKY_GATE_FIX
+            const float walkerMirrorSkyGate = waterCheckSkyOpenRay(
+                hitPos + mirrorNormal * 0.02, mirrorReflDir,
+                entrySunValid ? entrySunOpen : waterSunVisibility);
+            vec3 mirrorSky = mix(
+                WATER_SCATTER_COLOR * getSurfaceAmbientRadiance() * 0.6,
+                samplePhysicalClearSkyForAerialPerspective(mirrorReflDir),
+                smoothstep(-0.05, 0.25, mirrorReflDir.y) * walkerMirrorSkyGate
+            );
+            vec3 mirrorBase =
+                WATER_SCATTER_COLOR * evaluateDeterministicIndirectAmbient(mirrorNormal, 0.85 * walkerMirrorSkyGate) * 0.75;
+#else
             vec3 mirrorSky = mix(
                 WATER_SCATTER_COLOR * getSurfaceAmbientRadiance() * 0.6,
                 samplePhysicalClearSkyForAerialPerspective(mirrorReflDir),
@@ -1767,13 +1952,15 @@ if(hitMaterialId >= 2.5)
             );
             vec3 mirrorBase =
                 WATER_SCATTER_COLOR * evaluateDeterministicIndirectAmbient(mirrorNormal, 0.85) * 0.75;
+#endif
             transmissionInfo.waterPathLength = hitDistance;
             return accumulatedWaterScattering +
                 throughput * mix(mirrorBase, mirrorSky, mirrorFresnel);
         }
 
-        // 2026-11-27: 流水柱/阶梯水流内部相邻方块正面水片直穿（最多 3 次，不扣 Fresnel、不耗步数）。
-        if(!crossedTranslucent && insideWater && hitMaterialId < 1.5 && hitDistance < 2.5 && internalWaterSkips < 3)
+        // 2026-11-27: 流水柱/阶梯水流内部相邻方块正面水片直穿（不扣 Fresnel、不耗步数）。
+        // 2026-12-30: 3 -> 5，让近距多层阶梯瀑布折射射线更易穿透冗余内壁命中真实后方洞壁。
+        if(!crossedTranslucent && insideWater && hitMaterialId < 1.5 && hitDistance < 2.5 && internalWaterSkips < 5)
         {
             currentOrigin = hitPos + currentDirection * 0.005;
             ++internalWaterSkips;
@@ -2068,12 +2255,27 @@ if(hitMaterialId >= 2.5)
             throughput * WATER_SCATTER_COLOR * getSurfaceAmbientRadiance() * 0.6;
     }
 #if WATER_COLUMN_EXIT_FIX
+#if WATER_CAVE_SKY_GATE_FIX
+    const float exitSkyBlend = smoothstep(-0.08, 0.12, currentDirection.y);
+    const float exitSkyGate = (exitSkyBlend > 0.001)
+        ? waterCheckSkyOpenRay(
+            currentOrigin, currentDirection,
+            entrySunValid ? entrySunOpen : waterSunVisibility)
+        : 0.0;
+    return accumulatedWaterScattering +
+        throughput * mix(
+            getSurfaceAmbientRadiance() * 0.5,
+            samplePhysicalClearSkyForAerialPerspective(currentDirection),
+            exitSkyBlend * exitSkyGate
+        );
+#else
     return accumulatedWaterScattering +
         throughput * mix(
             getSurfaceAmbientRadiance() * 0.5,
             samplePhysicalClearSkyForAerialPerspective(currentDirection),
             smoothstep(-0.08, 0.12, currentDirection.y)
         );
+#endif
 #else
     return accumulatedWaterScattering +
         throughput * getSurfaceAmbientRadiance() * 0.5;

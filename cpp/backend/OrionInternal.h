@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <functional>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -2888,6 +2889,7 @@ struct VolRestirIntegratePushConstants {
 struct VolRestirCompositePushConstants {
   float params[4];
   int32_t grid[4];
+  float fogMaxDistance;
 };
 
 // Water FFT constants follow
@@ -3155,6 +3157,11 @@ bool hdrOutputActive();
 extern std::atomic<bool> g_winHdrQueryValid;
 extern std::atomic<bool> g_winHdrSupported;
 extern std::atomic<bool> g_winHdrEnabled;
+// 2026-12-30（借鉴 EngineHook present/screen.rs）：
+// 从同一条 DisplayConfig 路径读出窗口所在显示器的 Windows SDR 白点亮度（nits）
+// 与精确分数刷新率（Hz，避免 EnumDisplaySettings 丢小数且解决多屏只读主屏问题）。
+extern std::atomic<float> g_winHdrSdrWhiteNits;
+extern std::atomic<double> g_winDisplayRefreshHzExact;
 // slCreateWin32Surface 记下的游戏窗口，用来定位所在显示器的 HDR 状态。
 extern std::atomic<void *> g_gameHwnd;
 bool windowsHdrAllowsHdrOutput();
@@ -3870,7 +3877,12 @@ void resetDeferredVliAndLightGridCompute();
 void recordVPTRestirSpatialPass(VkCommandBuffer cmd, uint32_t width,
                                 uint32_t height,
                                 bool skipLeadingBarrier = false,
-                                bool skipTrailingBarrier = false);
+                                bool skipTrailingBarrier = false,
+                                VkBuffer compactIndirectBuffer = VK_NULL_HANDLE,
+                                VkDeviceAddress compactAddress = 0ull,
+                                VkDeviceAddress solidBitmaskAddress = 0ull,
+                                uint32_t solidPageCapacity = 0u,
+                                bool activeSnapNoCarry = false);
 void recordVPTRestirInactiveCarryPass(VkCommandBuffer cmd, uint32_t width,
                                       uint32_t height);
 void updateSceneVisibilityCullBeforeFrame();
@@ -3951,7 +3963,7 @@ uint64_t cloudSpvStampOf(const char *relative);
 uint64_t cloudSpvStampAll();
 void hotReloadVolumetricCloudPipelines();
 void maybeHotReloadVolumetricCloudShaders();
-void recordVolumetricClouds(VkCommandBuffer cmd, bool volumeWritten);
+bool recordVolumetricClouds(VkCommandBuffer cmd);
 struct CloudFogWaveOverlapContext {
   bool active = false;
   bool cloudOverlapped = false;
@@ -4150,11 +4162,10 @@ bool beginAsyncRtPipelineRebuild(const char *reason);
 bool asyncRtPipelineRebuildActive();
 void pollAsyncRtPipelineRebuild();
 
-// 2026-11-09：boot 巨型管线后台编译。Device.cpp 的 main→SBT→K1/K2 整段挪到
-// 后台线程；Frame.cpp 用 rtBootPipelinesReady() 门控 RT 帧；Cleanup 在编译
-// 未完成时必须跳过原生释放（rtBootCompileInFlight）。
+// Worker publishes CPU data. Frame owns submission. Cleanup joins before release.
 void startRtBootPipelineCompile(VkShaderModule (&mods)[6]);
-bool rtBootPipelinesReady();
+bool pollRtBootUploadOnRenderThread();
+bool isRtBootWorker();
 bool rtBootCompileInFlight();
 void rtBootJoinCompileThread();
 jobjectArray FGMakeJavaStringArray(JNIEnv *env,
@@ -4623,6 +4634,7 @@ extern VkImage g_volShCoCgImage[2];
 extern VkDeviceMemory g_volShCoCgMemory[2];
 extern VkImageView g_volShCoCgView[2];
 extern bool g_volShNeedsInit;
+bool volumeShReadyThisFrame();
 extern VkImage g_volAgeImage[2];
 extern VkDeviceMemory g_volAgeMemory[2];
 extern VkImageView g_volAgeView[2];
@@ -5349,6 +5361,18 @@ constexpr int DENOISER_MODE_OIDN3 = 3;
 extern std::atomic<bool> g_oidn3CoopMatEnabled;
 extern std::atomic<bool> g_oidn3PushDescEnabled;
 extern std::atomic<bool> g_oidn3CoreFeaturesOk;
+// 2026-12-29：ReSTIR PT Enhanced (I3D 2026) 可选近中场 GI 档位。
+//   0 = 关（默认既有 STGI + Voxel-SHaRC，0 显存、0 耗时）
+//   1 = 标准 Balanced（4–24m 1/2 棋盘抽稀 + 互易空间复用 + DupMap）
+//   2 = 极致 Ultra（<=24m 100% 实追 + 互易空间复用 + DupMap）
+extern std::atomic<int> g_restirPtGiMode;
+constexpr int RESTIR_PT_GI_OFF = 0;
+constexpr int RESTIR_PT_GI_BALANCED = 1;
+constexpr int RESTIR_PT_GI_ULTRA = 2;
+extern double g_restirPtPrevCamPos[3];
+extern bool g_restirPtPrevCamValid;
+extern float g_restirPtDeltaCamPos[3];
+void destroyRestirPtResources();
 extern std::atomic<float> g_noDirectLightAmbient;
 extern std::atomic<float> g_pomDepth;
 extern std::atomic<float> g_pomSharp;
@@ -6555,6 +6579,8 @@ extern uint32_t g_glassHandoffWidth;
 extern uint32_t g_glassHandoffHeight;
 extern uint32_t g_glassHandoffSlots;
 
+std::function<void()> prepareK1K2SbtUpload();
+bool finishK1K2SbtUpload(std::function<void()> upload);
 void ensureK1K2Pipelines();
 void destroyK1K2Pipeline();
 void ensureK2iCompactResources(uint32_t width, uint32_t height);

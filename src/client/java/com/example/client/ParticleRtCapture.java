@@ -81,6 +81,8 @@ public final class ParticleRtCapture {
         // Compress highlights before packing RGB so bright rain retains its tint.
         float excess = Math.max(look.brightness() - 0.75F, 0.0F);
         float gain = Math.min(look.brightness(), 0.75F) + excess / (1.0F + 4.0F * excess);
+        // The Java and Rust rain emitters share this tint. Keep user opacity unchanged.
+        gain += gain * (1f-gain) * StormDischarge.rainLight();
         int color = ARGB.colorFromFloat(look.opacity(), RT_RAIN_TINT_RED * gain,
                 RT_RAIN_TINT_GREEN * gain, RT_RAIN_TINT_BLUE * gain);
         return new RainStyle(color, (float)(Math.cos(angle) * tilt), (float)(Math.sin(angle) * tilt));

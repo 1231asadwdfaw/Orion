@@ -134,9 +134,13 @@ SkyAtmoParams dynamicBuildSkyAtmoExact(
 // (strong green/yellow absorption vs low red absorption) during clear sunrise/sunset,
 // eliminating the muddy yellow-green side-horizon band while restricting twilight v4's
 // -20% ozone cut to post-sunset twilight (sunEl < 0.045).
-// Rollback: set SKY_CHAPPUIS_SIDE_HORIZON_OPT 0.
+// 2026-12-29 Fix Sunset Pink Cast (Cause A):
+// Disabled SKY_CHAPPUIS_SIDE_HORIZON_OPT (1 -> 0). Its 78% blend toward green-heavy
+// Chappuis ozone (0.00068, 0.00215, 0.000095) carved out the green channel during
+// low-sun grazing paths and also blocked twilight v4's -20% ozone cut above sunEl 0.045,
+// turning sunset horizons pink/magenta. Rollback: set SKY_CHAPPUIS_SIDE_HORIZON_OPT 1.
 #ifndef SKY_CHAPPUIS_SIDE_HORIZON_OPT
-#define SKY_CHAPPUIS_SIDE_HORIZON_OPT 1
+#define SKY_CHAPPUIS_SIDE_HORIZON_OPT 0
 #endif
 #if SKY_CHAPPUIS_SIDE_HORIZON_OPT
     float clearChappuis = (1.0 - smoothstep(0.08, 0.28, abs(sunEl))) *

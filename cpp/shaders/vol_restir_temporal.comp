@@ -41,21 +41,13 @@ void main()
         restirCoord, restirSize, froxelExtent, restirDownscale,
         pc.temporalParams.x, pc.temporalParams.y);
 
-    mat4 prevViewProj = volRestirPrevViewProj();
-    vec4 prevClip = prevViewProj * vec4(froxelCenter, 1.0);
-
-    bool historyInRange = prevClip.w > 1.0e-6;
-    vec2 prevUV = vec2(-1.0);
-
-    if(historyInRange)
-    {
-        prevUV = (prevClip.xy / prevClip.w) * vec2(0.5, -0.5) + 0.5;
-        historyInRange =
-            all(greaterThanEqual(prevUV, vec2(0.0))) &&
-            all(lessThan(prevUV, vec2(1.0)));
-    }
-
-    uint maxSampleCount = uint(max(pc.temporalParams.z, 1.0));
+    vec3 prevUVW;
+    bool historyInRange = pc.temporalParams.w < 0.5 &&
+        volPreviousUVW(froxelCenter, pc.temporalParams.x, pc.temporalParams.y, prevUVW);
+    // Host limit counts batches, not individual RIS candidates. Reserve one
+    // batch for the current frame. Scale M and sumW by the same factor.
+    const uint batch = uint(VOL_RESTIR_SAMPLE_COUNT);
+    uint historyCap = (uint(max(pc.temporalParams.z, 1.0)) - 1u) * batch;
     uint ageLimit = VOL_RESTIR_AGE_MAX;
 
     VolReservoir merged = current;
@@ -64,24 +56,28 @@ void main()
 
     if(historyInRange)
     {
-        ivec3 prevCoord = ivec3(floor(prevUV * vec2(restirSize.xy)), restirCoord.z);
+        // The last downsampled cell can be partial. Map from full froxels.
+        ivec3 prevCoord = min(ivec3(prevUVW * vec3(froxelExtent / float(restirDownscale),
+                                                  float(restirSize.z))), restirSize - 1);
         VolReservoir history = volRestirUnpack(imageLoad(volReservoirHistory, prevCoord));
 
         const bool historyUsable =
-            history.sampleCount > 0u &&
+            historyCap > 0u && history.sampleCount > 0u &&
             history.age < ageLimit &&
             history.lightIndex != 0u;
 
         if(historyUsable)
         {
             float currentWeight = max(current.weightSum, 0.0);
-            float historyWeight = max(history.weightSum, 0.0);
+            uint retained = min(history.sampleCount, historyCap);
+            float historyWeight = max(history.weightSum, 0.0) *
+                (float(retained) / float(history.sampleCount));
             float totalWeight = currentWeight + historyWeight;
 
             if(totalWeight > 1.0e-6)
             {
                 uint randomState = volRestirSeed(restirCoord,
-                    cam.frameCount + uint(pc.temporalParams.w));
+                    cam.frameCount);
 
                 if(volRestirRand(randomState) * totalWeight > currentWeight)
                 {
@@ -90,14 +86,13 @@ void main()
                     merged.age = history.age;
                 }
 
-                newSampleCount = min(current.sampleCount + history.sampleCount,
-                    maxSampleCount);
+                newSampleCount = current.sampleCount + retained;
                 newWeightSum = totalWeight;
             }
         }
     }
 
-    if(merged.lightIndex == 0u || newSampleCount == 0u)
+    if(merged.lightIndex == 0u || newSampleCount == 0u || !(newWeightSum > 0.0))
     {
         imageStore(volReservoirInOut, restirCoord, uvec4(0u, 0u, 0u, 0u));
         return;

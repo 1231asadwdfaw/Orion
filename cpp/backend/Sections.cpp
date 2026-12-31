@@ -4252,6 +4252,11 @@ void recordSectionBLASBuild(
     buildInfo.type =
         VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 
+    // 2026-12-30（借鉴 EngineHook gpu_build.rs）：NVIDIA 驱动在 MODE_UPDATE 时
+    // 若同时携带 ALLOW_COMPACTION 可能触发 GPU Hang (Xid 109)，防御性剥离。
+    // 回退：置 kSTRIP_COMPACTION_ON_UPDATE = false。
+    static constexpr bool kSTRIP_COMPACTION_ON_UPDATE = true;
+
     buildInfo.flags =
         (section.preferFastBuild
             ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
@@ -4262,7 +4267,8 @@ void recordSectionBLASBuild(
         (section.refitCapable
             ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR
             : 0) |
-        (section.compactCapable
+        ((section.compactCapable &&
+          !(kSTRIP_COMPACTION_ON_UPDATE && effectiveUpdateMode))
             ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR
             : 0);
 
@@ -4548,6 +4554,7 @@ void recordSectionBLASBuildWave(
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR
         };
         buildInfos[i].type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        static constexpr bool kSTRIP_COMPACTION_ON_UPDATE_BATCH = true;
         buildInfos[i].flags =
             (section.preferFastBuild
                 ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
@@ -4558,7 +4565,8 @@ void recordSectionBLASBuildWave(
             (section.refitCapable
                 ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR
                 : 0) |
-            (section.compactCapable
+            ((section.compactCapable &&
+              !(kSTRIP_COMPACTION_ON_UPDATE_BATCH && effectiveUpdateMode))
                 ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR
                 : 0);
         buildInfos[i].mode =

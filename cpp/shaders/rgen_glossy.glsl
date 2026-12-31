@@ -280,6 +280,12 @@ for(
 
 
         hit.state = makeTraceState(RT_PURPOSE_FULL) | packRayConeSpreadState(glossyConeSpread);
+        // The shared secondary hit shader uses diffuse mip filtering unless
+        // explicitly told to fetch mip 0. Keep it exact through the PSR endpoint.
+        if(trackMirror)
+        {
+            hit.state |= RT_STATE_EXACT_RECEIVER_BIT;
+        }
 
         // Preserve primary POM and texel alignment through deterministic mirrors.
         if(!trackMirror && secondaryRayPomSkipEnabled())
@@ -354,8 +360,17 @@ for(
 #else
         const uint glossyRayCullMask = g_secondaryCullMask;
 #endif
+// 2026-12-29 Batch 3: 100% lossless 5-bit SER coherence hint separating 1-bounce rough
+// shading (primarySurfaceRoughness >= 0.35, exits immediately after bounce 0) from 2-bounce
+// smooth/mirror shading in Ada SER hardware. Rollback: set ORION_GLOSSY_S169_LOSSLESS_OPT 0.
+#ifndef ORION_GLOSSY_S169_LOSSLESS_OPT
+#define ORION_GLOSSY_S169_LOSSLESS_OPT 1
+#endif
 #if ORION_GLOSSY_S158_OPT
         const uint glossySerHint =
+#if ORION_GLOSSY_S169_LOSSLESS_OPT
+            (uint(primarySurfaceRoughness >= 0.35) << 4u) |
+#endif
             (uint(pathStep > 0) << 3u) |
             (currentDirection.x >= 0.0 ? 1u : 0u) |
             (currentDirection.y >= 0.0 ? 2u : 0u) |
@@ -759,11 +774,25 @@ if(hitMaterialId <= 0.5)
 #ifndef ORION_GLOSSY_S166_OPT
 #define ORION_GLOSSY_S166_OPT 1
 #endif
+// 2026-12-29 Reflection Anti-Flicker Root Fix:
+// Never paste raw world-space SHaRC voxels directly onto sharp/smooth mirror
+// reflections at bounce 0 (bypassing cone footprint check caused visible voxel
+// shimmer & HIT/MISS strobing under DLSS-RR, which preserves sharp reflections).
+// Sharp reflections evaluate exact direct/emission on bounce 0 and query SHaRC
+// cleanly on bounce 1 (opaqueContinuationCount >= 1) via Site 1 footprint gate.
+// Rollback: -DORION_GLOSSY_SHARP_SHARC_GUARD=0.
+#ifndef ORION_GLOSSY_SHARP_SHARC_GUARD
+#define ORION_GLOSSY_SHARP_SHARC_GUARD 1
+#endif
 #if GLOSSY_SHARC_CONTINUATION && ORION_GLOSSY_S158_OPT
     // Sun-backfacing or nighttime non-mirror diffuse wall: zero direct sunlight on this face
     // (no sharp sun shadow edge to soften), so SHaRC delivers exact per-texel albedo + emission
     // + converged multi-bounce GI + local lamps with 0 second-bounce RT rays.
-#if ORION_GLOSSY_S166_OPT
+#if ORION_GLOSSY_SHARP_SHARC_GUARD
+    if(!trackMirror &&
+       (opaqueContinuationCount >= 1 || primarySurfaceRoughness >= 0.35) &&
+       glossySharcEnabled && hitMetallicFast < 0.5 && hitRoughness >= 0.12)
+#elif ORION_GLOSSY_S166_OPT
     if(glossySharcEnabled && hitMetallicFast < 0.5 && hitRoughness >= 0.12)
 #else
     if(glossySharcEnabled && hitMetallicFast < 0.5 && hitRoughness >= 0.25)
@@ -830,12 +859,16 @@ if(hitMaterialId <= 0.5)
     // via SHaRC (exact per-texel albedo + emission + multi-bounce GI + local lamps) and skip the
     // entire 2nd-bounce RT ray + 2nd rchit + 2nd shadow ray.
     const bool probeShadowedWallSharc =
+#if ORION_GLOSSY_SHARP_SHARC_GUARD
+        false;
+#else
         (opaqueContinuationCount == 0) &&
         !trackMirror &&
         glossySharcEnabled &&
         (hitMetallicFast < 0.5) &&
         (hitRoughness >= 0.25) &&
         (primarySurfaceRoughness < 0.35);
+#endif
     if(probeShadowedWallSharc)
     {
         g_captureDirectSunTrans = true;

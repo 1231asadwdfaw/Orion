@@ -3,8 +3,8 @@
 #pragma once
 // CPU only. Included after the packed GPU light type and grid constants.
 namespace night_budget {
-constexpr uint32_t reserve[] = {16384, 6554, 3277, 3277, 1966, 1310};
-static_assert(16384+6554+3277+3277+1966+1310 == kMaxFarNightLights);
+constexpr uint32_t reserve[] = {65536, 26216, 13108, 13108, 7864, 5240};
+static_assert(65536+26216+13108+13108+7864+5240 == kMaxFarNightLights);
 static_assert(sizeof(reserve)/sizeof(reserve[0]) == kNightBins);
 
 inline float power(const FarNightLightGpu &l) {

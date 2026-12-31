@@ -1,0 +1,427 @@
+#version 460
+// Copyright (c) 2026 yani-neko7 (Orion contributors)
+// SPDX-License-Identifier: Apache-2.0
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// ============================================================================
+// 2026-12-29 ReSTIR PT Enhanced: Pass 3a/3b — 1-Thread-Per-Pair Reciprocal Spatial
+//
+// - Global involution pair scheduler (getPairPixels): every pixel [0..W-1]x[0..H-1]
+//   is visited EXACTLY once, ZERO shared memory, ZERO barriers, ZERO atomics,
+//   in-place read-modify-write on ResCurr.
+// - Two orthogonal passes (Sub-pass 3a small/mid odd stride + Sub-pass 3b mid/large
+//   orthogonal stride): 2.0 rays/px total covering 4 distinct 2D sources with
+//   zero intra-frame cycles.
+// - Exact Pairwise MIS with forward/backward solid-angle Jacobians, same-pathId
+//   M de-inflation (keeps W unbiased!), updateShiftedGeomMeta after adoption.
+// - Sub-pass 3b caps stored history M <= 12.0 (never alters W!) and writes final
+//   unbiased fr * cosTheta1 * Lo_x2 * W directly into k2GiTraceImage (Binding 92).
+// - Strictly zero local arrays (fnArr=0, prArr=0).
+// ============================================================================
+
+#include "diffuse_gi_fresnel.glsl"
+#include "restir_pt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, set = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(binding = 2, set = 0) uniform CameraProperties
+{
+    #include "camera_ubo.glsl"
+} cam;
+
+layout(binding = 92, set = 0, rgba16f) uniform image2D k2GiTraceImage;
+
+struct MatReuseRecord
+{
+    uvec4 a;
+    uvec4 b;
+};
+
+layout(std430, binding = 94, set = 0) readonly buffer MatReuseSSBO
+{
+    MatReuseRecord matReuseRecords[];
+};
+
+layout(push_constant) uniform RestirPtPush
+{
+    uvec2 resPrevBda;
+    uvec2 resCurrBda;
+    uvec2 dupBufBda;
+    uvec4 dimsAndFlags;    // x=width, y=height, z=flags (bit1=passthroughDebug), w=frameSeed
+    vec4  deltaCamAndFov;  // xyz=deltaCamPos, w=2*tan(fovY/2)/H
+    ivec4 pairParams;      // x=sx (>0), y=sy, z=ox, w=yStart
+    vec4  extraParams;     // x=swapXY(>0.5), y=spatialMMax, z=giBounceTMax(256.0), w=isFinalShade(>0.5)
+} pc;
+
+const uint RT_STATE_GLASS_HANDOFF_BIT = 1u << 13u;
+const uint RT_STATE_HAND_BIT          = 1u << 16u;
+const uint RT_STATE_PARTICLE_BIT      = 1u << 20u;
+
+struct RestirMatInfo
+{
+    bool  inRestir;
+    vec3  x1Rel;
+    vec3  x1World;
+    vec3  n1;
+    vec3  diffuseColor;
+    float depth;
+    float fp;
+};
+
+vec3 unpackAlbedoUnorm(uint p)
+{
+    const uint e = p >> 24u;
+    const vec3 rgb = unpackUnorm4x8(p).rgb;
+    if(e == 0u) return rgb;
+    return rgb * exp2(float(int(e) - 128) * 0.125);
+}
+
+vec3 reconstructRayDirWorld(ivec2 pixelCoord, vec2 invSize)
+{
+    const vec2 jitter = cam.cloudLightParams.xy;
+    const vec2 inUV = (vec2(pixelCoord) + vec2(0.5) + jitter) * invSize;
+    vec2 ndc = inUV * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    const vec4 target = cam.projInverse * vec4(ndc.x, ndc.y, 1.0, 1.0);
+    const vec3 viewTarget = abs(target.w) > 1.0e-6 ? (target.xyz / target.w) : target.xyz;
+    const float vtLenSq = dot(viewTarget, viewTarget);
+    const vec3 rayDirView = vtLenSq > 1.0e-12
+        ? viewTarget * inversesqrt(vtLenSq)
+        : vec3(0.0, 0.0, -1.0);
+    return normalize((cam.viewInverse * vec4(rayDirView, 0.0)).xyz);
+}
+
+RestirMatInfo loadReceiverMat(ivec2 px, int width, int height, uint expectedTag, vec2 invSize, vec3 camPosWorld)
+{
+    RestirMatInfo info;
+    info.inRestir = false;
+    info.x1Rel = vec3(0.0);
+    info.x1World = camPosWorld;
+    info.n1 = vec3(0.0, 1.0, 0.0);
+    info.diffuseColor = vec3(0.0);
+    info.depth = 0.0;
+    info.fp = 0.0;
+
+    if(px.x < 0 || px.x >= width || px.y < 0 || px.y >= height)
+    {
+        return info;
+    }
+    const uint idx = uint(px.y) * pc.dimsAndFlags.x + uint(px.x);
+    const MatReuseRecord mr = matReuseRecords[idx];
+    const float primaryHitDist = uintBitsToFloat(mr.a.x);
+    const bool matValid =
+        (cam.matReuseAb.x != 0u) &&
+        ((mr.b.w >> 24u) == expectedTag) &&
+        (primaryHitDist > 0.0);
+    const uint hitClass = (mr.a.y >> 3u) & 0x3u;
+    const bool skipMask = (mr.a.y & (RT_STATE_GLASS_HANDOFF_BIT | RT_STATE_HAND_BIT | RT_STATE_PARTICLE_BIT)) != 0u;
+    if(!matValid || hitClass != 0u || skipMask || !restirPtInBand(px, primaryHitDist, cam.frameCount))
+    {
+        return info;
+    }
+
+    const vec3 rayDirWorld = reconstructRayDirWorld(px, invSize);
+    info.x1Rel = rayDirWorld * primaryHitDist;
+    info.x1World = camPosWorld + info.x1Rel;
+    info.depth = max(-(cam.viewMatrix * vec4(info.x1World, 1.0)).z, 0.01);
+    info.fp = primaryHitDist * pc.deltaCamAndFov.w;
+
+    info.n1 = restirOctDecode(unpackSnorm2x16(mr.b.x));
+    const vec3 albedo = unpackAlbedoUnorm(mr.a.z);
+    const vec2 rf = unpackHalf2x16(mr.a.w);
+    const int f0MetalCode = int(round(clamp(rf.y, 0.0, 1.0) * 255.0));
+    const bool isMetal = (f0MetalCode >= 230);
+    const float metallic = isMetal ? 1.0 : 0.0;
+    const vec3 f0 = isMetal ? albedo : vec3(max(float(f0MetalCode) / 255.0, 0.04));
+    const float NdotV = max(dot(info.n1, -rayDirWorld), 0.0);
+    const vec3 F = primaryDiffuseGiFresnel(f0, rf.x, NdotV);
+    info.diffuseColor = (vec3(1.0) - F) * (1.0 - metallic) * albedo;
+    info.inRestir = true;
+    return info;
+}
+
+bool restirTraceVisibility(vec3 x1World, vec3 x1Rel, vec3 n1, RestirPtSample srcRes, float giBounceTMax)
+{
+    const bool isMiss = (srcRes.flags & RESTIR_PT_FLAG_IS_MISS) != 0u;
+    const vec3 offsetVec = n1 * (0.002 + 0.0005 * length(x1Rel));
+    const vec3 origin = x1World + offsetVec;
+    vec3 dir;
+    float tMax;
+    if(isMiss)
+    {
+        dir = srcRes.x2PosRel;
+        tMax = giBounceTMax;
+    }
+    else
+    {
+        const vec3 toX2 = srcRes.x2PosRel - (x1Rel + offsetVec);
+        const float dist = length(toX2);
+        if(dist <= 0.01) return false;
+        dir = toX2 / dist;
+        tMax = dist * 0.998 - 0.003;
+        if(tMax <= 0.002) return false;
+    }
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq,
+        topLevelAS,
+        gl_RayFlagsTerminateOnFirstHitEXT, // NEVER add gl_RayFlagsOpaqueEXT (breaks OMM leaves!)
+        RESTIR_PT_OPAQUE_CULL_MASK,
+        origin,
+        0.001,
+        dir,
+        tMax
+    );
+    while(rayQueryProceedEXT(rq))
+    {
+        if(rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+        {
+            rayQueryConfirmIntersectionEXT(rq);
+        }
+    }
+    return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT);
+}
+
+// Strict bijective involution pair scheduler: covers every pixel in [0..W-1]x[0..H-1]
+// exactly once as either A or B.
+ivec2 getPairPixels(uvec2 tid, out ivec2 pB)
+{
+    const int sx = pc.pairParams.x;
+    const int sy = pc.pairParams.y;
+    const int ox = pc.pairParams.z;
+    const int yStart = pc.pairParams.w;
+
+    const int tx = int(tid.x);
+    const int ty = int(tid.y);
+    const int block = tx / sx;
+    const int rem   = tx - block * sx;
+
+    ivec2 a = ivec2(block * (2 * sx) + rem - ox, ty + yStart);
+    ivec2 b = a + ivec2(sx, sy);
+
+    if(pc.extraParams.x > 0.5)
+    {
+        a = a.yx;
+        b = b.yx;
+    }
+    pB = b;
+    return a;
+}
+
+void reciprocalMergePair(
+    inout RestirPtSample rA, RestirMatInfo mA,
+    inout RestirPtSample rB, RestirMatInfo mB,
+    float spatialMMax,
+    float giBounceTMax,
+    ivec2 pA,
+    ivec2 pB
+)
+{
+    const bool validA = (rA.M > 0.0) && ((rA.flags & RESTIR_PT_FLAG_VALID) != 0u);
+    const bool validB = (rB.M > 0.0) && ((rB.flags & RESTIR_PT_FLAG_VALID) != 0u);
+    if(!validA && !validB)
+    {
+        return;
+    }
+
+    // Symmetric receiver geometry compatibility gate (prevents cross-wall / corner bloat).
+    const float relDepth = abs(mA.depth - mB.depth) / max(min(mA.depth, mB.depth), 0.25);
+    if(relDepth > 0.15 || dot(mA.n1, mB.n1) < 0.70)
+    {
+        return;
+    }
+
+    const float baseline = length(mA.x1Rel - mB.x1Rel);
+    const float dMin = max(0.18, max(1.5 * baseline, 6.0 * max(mA.fp, mB.fp)));
+
+    // Ray 1: B -> A (1 rayQueryEXT)
+    float J_BA = 0.0;
+    float pHat_A_of_B = 0.0;
+    if(validB && restirCheckGeometryAndFootprint(rB, mA.x1Rel, mA.n1, dMin, J_BA))
+    {
+        if(restirTraceVisibility(mA.x1World, mA.x1Rel, mA.n1, rB, giBounceTMax))
+        {
+            pHat_A_of_B = restirEvalTargetPdf(mA.diffuseColor, mA.n1, mA.x1Rel, rB);
+        }
+        else
+        {
+            J_BA = 0.0;
+        }
+    }
+
+    // Ray 2: A -> B (1 rayQueryEXT)
+    float J_AB = 0.0;
+    float pHat_B_of_A = 0.0;
+    if(validA && restirCheckGeometryAndFootprint(rA, mB.x1Rel, mB.n1, dMin, J_AB))
+    {
+        if(restirTraceVisibility(mB.x1World, mB.x1Rel, mB.n1, rA, giBounceTMax))
+        {
+            pHat_B_of_A = restirEvalTargetPdf(mB.diffuseColor, mB.n1, mB.x1Rel, rA);
+        }
+        else
+        {
+            J_AB = 0.0;
+        }
+    }
+
+    const bool sameId = validA && validB && (rA.pathId == rB.pathId);
+    const RestirPtSample origA = rA;
+    const RestirPtSample origB = rB;
+
+    const uint chan = (pc.extraParams.w > 0.5) ? 19u : 13u;
+
+    // Update A (merge origA with origB -> A)
+    {
+        float wSelf = 0.0;
+        if(validA)
+        {
+            const float num = origA.M * origA.pHatSrc;
+            const float denom = num + origB.M * pHat_B_of_A * J_AB;
+            const float mSelf = (denom > 0.0) ? (num / denom) : 1.0;
+            wSelf = mSelf * origA.pHatSrc * origA.W;
+        }
+        float wNbr = 0.0;
+        if(validB && J_BA > 0.0 && pHat_A_of_B > 0.0 && origB.W > 0.0)
+        {
+            const float num = origB.M * origB.pHatSrc;
+            const float denom = num + origA.M * pHat_A_of_B * J_BA;
+            const float mNbr = (denom > 0.0) ? (num / denom) : 0.0;
+            wNbr = mNbr * pHat_A_of_B * J_BA * origB.W;
+        }
+        const float wSum = wSelf + wNbr;
+        if(wSum > 0.0)
+        {
+            const float uA = restirBlueNoiseIGN(pA, cam.frameCount, chan);
+            if(uA * wSum >= wSelf)
+            {
+                rA = origB;
+                rA.pHatSrc = pHat_A_of_B;
+                restirUpdateShiftedGeomMeta(rA, mA.x1Rel);
+                rA.n1Src = mA.n1;
+                rA.depth1Src = mA.depth;
+                rA.albedo1SrcPacked = origA.albedo1SrcPacked;
+                rA.frameTag = origA.frameTag;
+            }
+            rA.W = (rA.pHatSrc > 1.0e-12) ? min(wSum / rA.pHatSrc, 1.0e5) : 0.0;
+            rA.M = sameId ? max(origA.M, origB.M) : min(origA.M + origB.M, spatialMMax);
+        }
+    }
+
+    // Update B (merge origB with origA -> B)
+    {
+        float wSelf = 0.0;
+        if(validB)
+        {
+            const float num = origB.M * origB.pHatSrc;
+            const float denom = num + origA.M * pHat_A_of_B * J_BA;
+            const float mSelf = (denom > 0.0) ? (num / denom) : 1.0;
+            wSelf = mSelf * origB.pHatSrc * origB.W;
+        }
+        float wNbr = 0.0;
+        if(validA && J_AB > 0.0 && pHat_B_of_A > 0.0 && origA.W > 0.0)
+        {
+            const float num = origA.M * origA.pHatSrc;
+            const float denom = num + origB.M * pHat_B_of_A * J_AB;
+            const float mNbr = (denom > 0.0) ? (num / denom) : 0.0;
+            wNbr = mNbr * pHat_B_of_A * J_AB * origA.W;
+        }
+        const float wSum = wSelf + wNbr;
+        if(wSum > 0.0)
+        {
+            const float uB = restirBlueNoiseIGN(pB, cam.frameCount, chan + 1u);
+            if(uB * wSum >= wSelf)
+            {
+                rB = origA;
+                rB.pHatSrc = pHat_B_of_A;
+                restirUpdateShiftedGeomMeta(rB, mB.x1Rel);
+                rB.n1Src = mB.n1;
+                rB.depth1Src = mB.depth;
+                rB.albedo1SrcPacked = origB.albedo1SrcPacked;
+                rB.frameTag = origB.frameTag;
+            }
+            rB.W = (rB.pHatSrc > 1.0e-12) ? min(wSum / rB.pHatSrc, 1.0e5) : 0.0;
+            rB.M = sameId ? max(origB.M, origA.M) : min(origB.M + origA.M, spatialMMax);
+        }
+    }
+}
+
+void main()
+{
+    const int width = int(pc.dimsAndFlags.x);
+    const int height = int(pc.dimsAndFlags.y);
+    const uint64_t currBda = uint64_t(pc.resCurrBda.x) | (uint64_t(pc.resCurrBda.y) << 32u);
+    if(currBda == 0ul || pc.pairParams.x <= 0)
+    {
+        return;
+    }
+
+    ivec2 pB;
+    const ivec2 pA = getPairPixels(gl_GlobalInvocationID.xy, pB);
+
+    const bool aInBounds = (pA.x >= 0 && pA.x < width && pA.y >= 0 && pA.y < height);
+    const bool bInBounds = (pB.x >= 0 && pB.x < width && pB.y >= 0 && pB.y < height);
+    if(!aInBounds && !bInBounds)
+    {
+        return;
+    }
+
+    GiPathReservoirBuf currBuf = GiPathReservoirBuf(currBda);
+    const uint expectedTag = (cam.frameCount % 255u) + 1u;
+    const vec2 invSize = vec2(1.0 / float(width), 1.0 / float(height));
+    const vec3 camPosWorld = cam.viewInverse[3].xyz;
+
+    RestirMatInfo mA = aInBounds
+        ? loadReceiverMat(pA, width, height, expectedTag, invSize, camPosWorld)
+        : loadReceiverMat(ivec2(-1), width, height, expectedTag, invSize, camPosWorld);
+    RestirMatInfo mB = bInBounds
+        ? loadReceiverMat(pB, width, height, expectedTag, invSize, camPosWorld)
+        : loadReceiverMat(ivec2(-1), width, height, expectedTag, invSize, camPosWorld);
+
+    const uint idxA = aInBounds ? (uint(pA.y) * pc.dimsAndFlags.x + uint(pA.x)) : 0u;
+    const uint idxB = bInBounds ? (uint(pB.y) * pc.dimsAndFlags.x + uint(pB.x)) : 0u;
+
+    RestirPtSample rA = mA.inRestir ? restirUnpackReservoir(currBuf.items[idxA]) : restirEmptySample();
+    RestirPtSample rB = mB.inRestir ? restirUnpackReservoir(currBuf.items[idxB]) : restirEmptySample();
+
+    const bool passthroughDebug = (pc.dimsAndFlags.z & 2u) != 0u;
+    if(mA.inRestir && mB.inRestir && !passthroughDebug)
+    {
+        reciprocalMergePair(
+            rA, mA,
+            rB, mB,
+            pc.extraParams.y,
+            pc.extraParams.z,
+            pA, pB
+        );
+    }
+
+    const bool isFinalShade = (pc.extraParams.w > 0.5);
+    const float histMCap = 4.5;
+    if(mA.inRestir)
+    {
+        if(isFinalShade)
+        {
+            // Shade unbiased indirect radiance into k2GiTraceImage, then cap history M <= 4.5 (DLSS-RR friendly!).
+            const vec3 outGiA = restirShadeSample(mA.diffuseColor, mA.n1, mA.x1Rel, rA);
+            imageStore(k2GiTraceImage, pA, vec4(outGiA, 1.0));
+            rA.M = min(rA.M, histMCap);
+        }
+        currBuf.items[idxA] = restirPackReservoir(rA);
+    }
+    if(mB.inRestir)
+    {
+        if(isFinalShade)
+        {
+            const vec3 outGiB = restirShadeSample(mB.diffuseColor, mB.n1, mB.x1Rel, rB);
+            imageStore(k2GiTraceImage, pB, vec4(outGiB, 1.0));
+            rB.M = min(rB.M, histMCap);
+        }
+        currBuf.items[idxB] = restirPackReservoir(rB);
+    }
+}

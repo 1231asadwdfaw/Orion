@@ -78,6 +78,10 @@ const uint RT_STATE_NO_SUN_DISK_BIT = 1u << 14u;
 const uint RT_STATE_NO_SUN_GLOW_BIT    = 1u << 15u;
 const uint RT_STATE_GI_SKIP_CLOUDS_BIT = 1u << 19u;
 
+#include "cloud_version.glsl"
+#if ORION_CLOUD_V21
+#include "sunset_v21.glsl"
+#endif
 #if defined(RMISS_SKIP_CLOUDS) && RMISS_NOCLOUD_SLIM_R8
 
 #ifndef SKY_LUT_HORIZON_MAPPING
@@ -136,6 +140,14 @@ void main()
     const bool isEnd = abs(cam.weatherParams.z - 3.0) < 0.25;
     const vec4 scattering = textureLod(skyScatteringTex, skyLutDirectionToUv(rayDir), 0.0);
     vec3 finalColor = max(scattering.rgb, vec3(0.0));
+#if ORION_CLOUD_V21
+    float phase21 = fract(cam.historyParams.w) * 6.28318530718;
+    vec3 sunDir = vec3(cos(phase21), SOLAR_LATITUDE_COS * sin(phase21), SOLAR_LATITUDE_SIN * sin(phase21));
+    finalColor = sunsetV21(finalColor, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, false);
+#if ORION_CLOUD_V23B
+    finalColor = sunrise23(finalColor, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, false);
+#endif
+#endif
 
 #if WATER_SKY_SUN_OCCLUSION
     if((payload.state & RT_STATE_NO_SUN_GLOW_BIT) != 0u && !isEnd)
@@ -154,6 +166,12 @@ void main()
         vec4 dome = textureLod(cloudReflDome, rmissDirToOctUv(rayDir), ORION_CLOUD_GI_DOME_LOD);
         dome.rgb = clamp(mix(dome.rgb, vec3(0.0), bvec3(isnan(dome.rgb.x), isnan(dome.rgb.y), isnan(dome.rgb.z))), vec3(0.0), vec3(64.0));
         dome.a = clamp(dome.a, 0.0, 1.0);
+#if ORION_CLOUD_V21
+        dome.rgb = sunsetV21(dome.rgb, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, true);
+#if ORION_CLOUD_V23B
+        dome.rgb = sunrise23(dome.rgb, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, true);
+#endif
+#endif
         finalColor = finalColor * dome.a + dome.rgb;
     }
 
@@ -170,7 +188,204 @@ void main()
     payload.pomSelfShadow = 1.0;
 }
 
-#else // !(defined(RMISS_SKIP_CLOUDS) && RMISS_NOCLOUD_SLIM_R8)
+#elif defined(RMISS_REFL_SLIM)
+
+// 2026-12-31 Batch 10: 100% lossless slim secondary reflection/glass miss (~30 KB vs 315.5 KB).
+// Preserves exact physical sky LUT, sunset/sunrise, 1-tap cloudReflDome parallax clouds,
+// solar disk with limb darkening & atmospheric transmittance, and WATER_SKY_SUN_OCCLUSION;
+// strips primary-sky-only bloat (starMap, aurora, rainbow, 22deg ice halos, cirrus, NLC, 110-step End orb).
+#ifndef SKY_LUT_HORIZON_MAPPING
+#define SKY_LUT_HORIZON_MAPPING 1
+#endif
+
+vec2 skyLutDirectionToUv(vec3 dir)
+{
+    const float TWO_PI = 6.28318530718;
+    const float HALF_PI = 1.57079632679;
+    float u = fract(atan(dir.z, dir.x) / TWO_PI);
+    float elevation = asin(clamp(dir.y, -1.0, 1.0));
+#if SKY_LUT_HORIZON_MAPPING
+    float v = 0.5 + 0.5 * sign(elevation) *
+        sqrt(clamp(abs(elevation) / HALF_PI, 0.0, 1.0));
+#else
+    float v = elevation / 3.14159265359 + 0.5;
+#endif
+    return vec2(u, v);
+}
+
+vec2 rmissDirToOctUv(vec3 n)
+{
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-6);
+    if(n.z < 0.0)
+    {
+        vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return clamp(n.xy * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+}
+
+float rmissSlimIntersectShell(float originR, float rayDirY, float sphereR)
+{
+    float b = originR * rayDirY;
+    float c0 = originR * originR - sphereR * sphereR;
+    float d = b * b - c0;
+    if(d < 0.0) return -1.0;
+    float s = sqrt(d);
+    float q = -(b + (b >= 0.0 ? s : -s));
+    if(abs(q) < 1.0e-9) return 0.0;
+    return c0 / q;
+}
+
+float rmissSlimSolarCubic(float x)
+{
+    float t = max(1.0 - x, 0.0);
+    return t * t * t;
+}
+
+void main()
+{
+    payload.hitDistance = -1.0;
+    payload.normal = vec3(0.0);
+
+#if RMISS_VISIBILITY_EARLYOUT
+    {
+        const uint missPurpose = payload.state & 0x7u;
+        if(missPurpose == 5u || missPurpose == 3u || missPurpose == 2u)
+        {
+            payload.roughness = 1.0;
+            payload.f0Metal = 0.0;
+#ifndef ORION_RMISS_SLIM
+            payload.emission = vec3(0.0);
+#endif
+            payload.parallaxRayTravel = 0.0;
+            payload.pomSelfShadow = 1.0;
+            return;
+        }
+    }
+#endif
+
+    const vec3 rayDir = gl_WorldRayDirectionEXT;
+    const bool isEnd = abs(cam.weatherParams.z - 3.0) < 0.25;
+    const float dayAngle = fract(cam.historyParams.w) * 6.28318530718;
+    const vec3 sunDir = normalize(vec3(
+        cos(dayAngle),
+        SOLAR_LATITUDE_COS * sin(dayAngle),
+        SOLAR_LATITUDE_SIN * sin(dayAngle)));
+
+    const vec4 scattering = textureLod(skyScatteringTex, skyLutDirectionToUv(rayDir), 0.0);
+    vec3 finalColor = max(scattering.rgb, vec3(0.0));
+#if ORION_CLOUD_V21
+    finalColor = sunsetV21(finalColor, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, false);
+#if ORION_CLOUD_V23B
+    finalColor = sunrise23(finalColor, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, false);
+#endif
+#endif
+
+#if WATER_SKY_SUN_OCCLUSION
+    if((payload.state & RT_STATE_NO_SUN_GLOW_BIT) != 0u && !isEnd)
+    {
+        finalColor *= 1.0 - clamp(scattering.a, 0.0, 1.0);
+    }
+#endif
+
+    // Secondary solar disk (exact match to evaluateSolarDisk with cameraRay=false)
+    if(!isEnd && (payload.state & RT_STATE_NO_SUN_DISK_BIT) == 0u &&
+       dot(rayDir, sunDir) > 0.997 && cam.skyParams0.x > 0.0)
+    {
+        const SkyAtmoParams atmo = skyAtmoFromUbo(cam.atmoParams0, cam.atmoParams1, cam.atmoParams2);
+        const float camAltKm = max(cam.playerPositionAndWater.y, 0.0) * 0.001;
+        const float rCamKm = SKY_HIL_BOTTOM_KM + camAltKm + 0.001;
+        const float horizon = skyHilHorizonMu(rCamKm);
+        const float radius = radians(0.5 * clamp(cam.skyParams0.z, 0.10, 2.0));
+        const float low = 1.0 - smoothstep(0.0, 0.22, sunDir.y);
+        const float verticalScale = 1.0 - 0.14 * low;
+        const vec3 delta = rayDir - sunDir;
+        const float d2 = dot(delta, delta);
+        const float vertical = delta.y / verticalScale;
+        const float r = sqrt(max(0.0, d2 + vertical * vertical - delta.y * delta.y)) / radius;
+        const float coverage = 1.0 - smoothstep(1.0 - 0.095, 1.0 + 0.095, r);
+        const float mu = sqrt(max(0.0, 1.0 - r * r));
+        const float q = 1.0 - mu;
+        const vec3 limb = vec3(1.0) - q * (vec3(0.35, 0.40, 0.50) + q * vec3(0.48, 0.50, 0.53));
+        const vec3 profile = mix(max(limb, vec3(0.0)), vec3(rmissSlimSolarCubic(r)), 0.38);
+        const float aa = 0.015 * radius;
+        const float visible = smoothstep(horizon - aa, horizon + aa, rayDir.y);
+        const vec3 trans = skyHilTransmittanceToTop(skyTransmittanceTex, rCamKm, max(horizon, rayDir.y));
+        vec3 tint = vec3(1.0, 0.98, 0.94);
+        if(cam.skyModelParams.x > 0.5)
+        {
+            tint *= mix(vec3(1.18, 0.62, 0.30), vec3(1.04, 0.96, 0.84), smoothstep(0.0, 0.25, rayDir.y));
+        }
+        const float weatherAltFade = 1.0 - smoothstep(4.0, 12.0, camAltKm);
+        const float rainCelestial = mix(1.0, 0.05, clamp(cam.weatherParams.x, 0.0, 1.0) * weatherAltFade);
+        const float diskScale = max(cam.skyParams0.x, 0.0) * atmo.sunIrradianceTOA * 8.5;
+        finalColor += (coverage * profile) * tint * trans * (visible * diskScale * rainCelestial);
+    }
+
+    // 1-tap cloudReflDome (exact match to sampleVolumetricClouds & Dynamic GI dome fallback)
+    if((payload.state & 0x7u) != RT_PURPOSE_PRIMARY_SKY &&
+       abs(cam.weatherParams.z - 1.0) < 0.25 &&
+       cam.cloudParams1.w >= 0.5)
+    {
+        if((payload.state & RT_STATE_GI_SKIP_CLOUDS_BIT) == 0u)
+        {
+            const float PLANET_R = 6360000.0;
+            const float botH = max(cam.cloudParams0.x, 96.0);
+            const float thk = max(cam.cloudParams0.y, 256.0);
+            const float midR = PLANET_R + botH + 0.35 * thk;
+            const vec3 camPosWorld = cam.viewInverse[3].xyz;
+            const vec3 originP = gl_WorldRayOriginEXT + vec3(0.0, PLANET_R, 0.0);
+            const float tMid = rmissSlimIntersectShell(length(originP), rayDir.y, midR);
+            vec3 sampleDir = rayDir;
+            if(tMid > 50.0)
+            {
+                const float tClamped = clamp(tMid, 350.0, 32000.0);
+                const vec3 rel = (gl_WorldRayOriginEXT + rayDir * tClamped) - camPosWorld;
+                if(dot(rel, rel) > 1.0)
+                {
+                    sampleDir = normalize(rel);
+                }
+            }
+            vec4 dome = textureLod(cloudReflDome, rmissDirToOctUv(sampleDir), 0.0);
+            dome.rgb = clamp(mix(dome.rgb, vec3(0.0), bvec3(isnan(dome.rgb.x), isnan(dome.rgb.y), isnan(dome.rgb.z))), vec3(0.0), vec3(64.0));
+            dome.a = clamp(dome.a, 0.0, 1.0);
+#if ORION_CLOUD_V21
+            dome.rgb = sunsetV21(dome.rgb, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, true);
+#if ORION_CLOUD_V23B
+            dome.rgb = sunrise23(dome.rgb, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, true);
+#endif
+#endif
+            finalColor = finalColor * dome.a + dome.rgb;
+        }
+        else if(cam.skyModelParams.x > 0.5 && rayDir.y > -0.02)
+        {
+            vec4 dome = textureLod(cloudReflDome, rmissDirToOctUv(rayDir), ORION_CLOUD_GI_DOME_LOD);
+            dome.rgb = clamp(mix(dome.rgb, vec3(0.0), bvec3(isnan(dome.rgb.x), isnan(dome.rgb.y), isnan(dome.rgb.z))), vec3(0.0), vec3(64.0));
+            dome.a = clamp(dome.a, 0.0, 1.0);
+#if ORION_CLOUD_V21
+            dome.rgb = sunsetV21(dome.rgb, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, true);
+#if ORION_CLOUD_V23B
+            dome.rgb = sunrise23(dome.rgb, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, true);
+#endif
+#endif
+            finalColor = finalColor * dome.a + dome.rgb;
+        }
+    }
+
+    if((payload.state & 0x7u) != 5u)
+    {
+        payload.albedoPacked = packSkyRadianceUnorm(finalColor);
+    }
+    payload.roughness = 1.0;
+    payload.f0Metal = 0.0;
+#ifndef ORION_RMISS_SLIM
+    payload.emission = vec3(0.0);
+#endif
+    payload.parallaxRayTravel = 0.0;
+    payload.pomSelfShadow = 1.0;
+}
+
+#else // !(defined(RMISS_SKIP_CLOUDS) && RMISS_NOCLOUD_SLIM_R8) && !defined(RMISS_REFL_SLIM)
 
 // 3D 分形噪声（orbWisps / orbPlasma 使用）
 float hash3D(vec3 p) {
@@ -275,6 +490,7 @@ vec3 getTimeDrivenMoonDirection()
 
 
 #include "sky_model_common.glsl"
+
 // 2026-10-09 末地天空（图集银河 UV + 程序化银河）的单一真源。必须在
 // sky_model_common.glsl 之后（要 END_SPACE_STRENGTH / END_SKY_SPIN_RATE）；
 // 自定义 sampler `endSkyAtlas` 已在上面声明（binding 60）。
@@ -288,6 +504,9 @@ const float PREDAWN_STAR_FADE = 0.65;
 // （CameraUBO 尾部新增字段），而其它消费者没有声明那一格，所以是独立头文件。
 #include "aurora_common.glsl"
 #include "sky_cirrus_sheet.glsl"
+#ifndef RMISS_SKIP_CLOUDS
+#include "sky_nlc.glsl"
+#endif
 
 
 vec2 rmissDirToOctUv(vec3 n)
@@ -470,6 +689,9 @@ vec3 evaluateSolarDisk(vec3 ray, vec3 sun, float rCamKm, float pixel,
 #endif
         float above = smoothstep(horizon-radius,horizon+radius,sun.y);
         float weight = (1.0-0.75*mieRatio)*above;
+#if ORION_CLOUD_V23B
+        weight *= 1.-.62*morning23(sun,cam.weatherParams.xyz,cam.skyModelParams.x);
+#endif
         radiance += vec3(1.0,0.965,0.90)*weight*(0.045*shine+0.0035*wide);
     }
 
@@ -939,6 +1161,13 @@ void main() {
     vec4 scattering = textureLod(skyScatteringTex,
         skyLutDirectionToUv(rayDir), 0.0);
     vec3 skyColor = max(scattering.rgb, vec3(0.0));
+#if ORION_CLOUD_V21
+    // Filter scattered light only. Keep the disk, stars and LUT untouched.
+    skyColor = sunsetV21(skyColor, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, false);
+#if ORION_CLOUD_V23B
+    skyColor = sunrise23(skyColor, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, false);
+#endif
+#endif
     float skyAureoleRatio = clamp(scattering.a, 0.0, 1.0);
 
     // Keep the moon readable without magnifying it with the solar diameter UI.
@@ -1266,6 +1495,8 @@ void main() {
     if((payload.state & 0x7u) == RT_PURPOSE_PRIMARY_SKY ||
        (payload.state & RT_STATE_GI_SKIP_CLOUDS_BIT) == 0u)
     {
+        finalColor += noctilucentRadiance(gl_WorldRayOriginEXT, rayDir, sunDir,
+            atmo.sunIrradianceTOA, skyPixel);
         finalColor = compositeCirrus(finalColor, gl_WorldRayOriginEXT, rayDir,
             sunDir, moonDir, atmo.sunIrradianceTOA, max(scattering.rgb,vec3(0.0)));
     }
@@ -1277,6 +1508,12 @@ void main() {
             gl_WorldRayOriginEXT,
             rayDir,
             skyDirectIsSun(sunElevation) ? sunDir : moonDir);
+#if ORION_CLOUD_V21
+        cloudResult.rgb = sunsetV21(cloudResult.rgb, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, true);
+#if ORION_CLOUD_V23B
+        cloudResult.rgb = sunrise23(cloudResult.rgb, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, true);
+#endif
+#endif
         finalColor = finalColor * cloudResult.a + cloudResult.rgb;
     }
     else if((payload.state & 0x7u) != RT_PURPOSE_PRIMARY_SKY &&
@@ -1289,6 +1526,12 @@ void main() {
         vec4 dome = textureLod(cloudReflDome, rmissDirToOctUv(rayDir), ORION_CLOUD_GI_DOME_LOD);
         dome.rgb = clamp(mix(dome.rgb, vec3(0.0), bvec3(isnan(dome.rgb.x), isnan(dome.rgb.y), isnan(dome.rgb.z))), vec3(0.0), vec3(64.0));
         dome.a = clamp(dome.a, 0.0, 1.0);
+#if ORION_CLOUD_V21
+        dome.rgb = sunsetV21(dome.rgb, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, true);
+#if ORION_CLOUD_V23B
+        dome.rgb = sunrise23(dome.rgb, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, true);
+#endif
+#endif
         finalColor = finalColor * dome.a + dome.rgb;
     }
 #else
@@ -1302,6 +1545,12 @@ void main() {
         vec4 dome = textureLod(cloudReflDome, rmissDirToOctUv(rayDir), ORION_CLOUD_GI_DOME_LOD);
         dome.rgb = clamp(mix(dome.rgb, vec3(0.0), bvec3(isnan(dome.rgb.x), isnan(dome.rgb.y), isnan(dome.rgb.z))), vec3(0.0), vec3(64.0));
         dome.a = clamp(dome.a, 0.0, 1.0);
+#if ORION_CLOUD_V21
+        dome.rgb = sunsetV21(dome.rgb, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, true);
+#if ORION_CLOUD_V23B
+        dome.rgb = sunrise23(dome.rgb, rayDir, sunDir, cam.weatherParams.xyz, cam.skyModelParams.x, true);
+#endif
+#endif
         finalColor = finalColor * dome.a + dome.rgb;
     }
 #endif

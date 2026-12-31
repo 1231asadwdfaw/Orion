@@ -49,8 +49,8 @@ layout(push_constant) uniform WaterSimulationPush
     uint maskEnabled;
     // 2026-11-21 雨滴涟漪强度倍率（UI「雨滴涟漪」，0 = 关，出厂 1.5）。
     float rainRippleScale;
-    // 2026-11-21 顾问轮1：1/掩码边长（单点真相，替代着色端字面量 48.0）。
-    float invMaskExtent;
+    // 2026-11-21 顾问轮1：复用旧掩码倒数槽，记录距上次模拟的秒数。
+    float rainWindow;
 } pushData;
 
 #ifndef WATER_SIM_SHORE_WAVE_BOUNCE
@@ -60,33 +60,22 @@ layout(push_constant) uniform WaterSimulationPush
 #define WATER_SIM_BOAT_DIPOLE_WAKE 1
 #endif
 
-// 雨点涟漪（sim 大滴点缀）：每子步确定性撒点预算（rain²·BUDGET，≤ 16）。
-// 2026-11-21 顾问轮1 路线定档：细密雨环由消费端解析层
-//（rchit_helpers_water.glsl / rt_test_translucent.rchit 的
-// rainImpactRippleGradient，增益已 3×）承担——sim 网格奈奎斯特 ~0.19m，
-// 结构上长不出 <0.35m 的锐环。本 sim 保留极少量**大滴**当重雨点缀：
-// 墨西哥帽零均值 stamp（水面不可压缩 ⇒ 坑缘挤起一圈隆起，消低频塌陷）。
-#ifndef WATER_SIM_RAIN_DROP_BUDGET
-#define WATER_SIM_RAIN_DROP_BUDGET 6.0
-#endif
-
-uint waterSimPcgHash(uint v)
-{
-    v = v * 747796405u + 2891336453u;
-    uint w = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
-    return (w >> 22u) ^ w;
-}
-
-// 零均值墨西哥帽（LoG）：中心 -1 凹陷，r=√2·σ 处 +0.135 隆起环。
-// 正负体积相平 ⇒ 不留低频洼地，能量全部进扩张环波段。
-float rainMexicanHat(vec2 delta, float radius)
-{
-    float r = length(delta);
-    if(r >= radius) return 0.0;
-    float sigma = radius * 0.32;
-    float u2 = (r * r) / (2.0 * sigma * sigma);
-    float window = 1.0 - smoothstep(radius * 0.75, radius, r);   // 消截断台阶
-    return (1.0 - u2) * exp(-u2) * window;
+#include "water_events.glsl"
+float rainPush(vec2 p,float rain,float strength,float radiusScale,float t,float elapsed){
+ ivec2 base=ivec2(floor(p/rainCell-.5));
+ float sum=0.;
+ for(int j=0;j<4;++j){
+  ivec2 id=base+ivec2(j&1,j>>1);
+  float age;
+  vec4 e=rainEvent(id,t,age);
+  if(age>=elapsed || e.z>=rain || e.w<.958)continue;
+  vec2 d=p-(vec2(id)+e.xy)*rainCell;
+  float r2=dot(d,d),radius=clamp(.206*radiusScale,.188,.213);
+  if(r2>=radius*radius)continue;
+  float u=r2/(radius*radius);
+  sum-=.0054*strength*(.8+.2*e.y)*(1.-4.*u)*(1.-u)*(1.-u);
+ }
+ return sum;
 }
 
 // 2026-11-21 顾问轮1（F3）：单点水体掩码（1 = 水）。2026-11-22 Round 2 升级为 RGBA8 .a。
@@ -155,8 +144,21 @@ float gaussianWaveSource(vec2 delta, float radius)
     return exp(-r * r / max(2.0 * sigma * sigma, 1.0e-6));
 }
 
-// One moving footprint, measured in simulation texels.
-// Entry/exit and motion share this source, even on a transition step.
+
+// Cross-section with a central depression and two displaced shoulders.
+// Lateral flux integrates to zero. The longitudinal term is odd.
+float wakePressure(float x,float z,float stepPhase){
+    float side=sin(stepPhase);
+    float v=(z-.032*side)*(1./.214);
+    float u=(x+.055)*(1./.348);
+    float q=v*v;
+    float flank=.024*(2.*q-1.)+.015*u;
+    // A continuous source underlies the alternating shoulder strokes.
+    float surge=1.+.13*sin(2.*stepPhase+.45);
+    float crossFlow=.012*side*v;
+    float eddy=.012*sin(2.*stepPhase)*(1.-u*u-q);
+    return exp(-u*u-q)*(flank*surge+crossFlow+eddy);
+}
 float playerWave(vec2 worldPosition, float depth)
 {
     bool transition = pushData.layersAndFlags.z != 0u;
@@ -167,28 +169,46 @@ float playerWave(vec2 worldPosition, float depth)
     if(transition)
         return rr < 25.0 ? clamp(pushData.updateAndImpulse.w * 0.12, -0.05, 0.05) * exp(-rr / 8.0) : 0.0;
 
-    // Water.cpp supplies the path midpoint and a signed, distance-paced stroke.
-    // Use horizontal motion (blocks/tick), independent of camera yaw and stroke sign.
-    if(rr >= 225.0) return 0.0;
-    vec2 velocity = cam.playerVelocityAndSpeed.xz;
-    float speed = length(velocity);
-    float motion = clamp((speed * 20.0 - 0.1) / 1.4, 0.0, 1.0);
-    if(motion <= 0.0) return 0.0;
-    vec2 forward = velocity / speed;
-    float along = dot(pixels, forward);
-    float across = dot(pixels, vec2(-forward.y, forward.x));
-    float width = 1.55 + 0.22 * clamp(-along, 0.0, 7.0);
-    float axial = (along + 1.4) / 3.1;
-    float q = (across * across) / (width * width);
-    float r2 = axial * axial + q;
-    // A trough along the path displaces water to both sides. The untruncated
-    // transverse profile integrates to zero at every width.
-    float wake = r2 < 9.0 ? 0.020 * motion * (1.55 / width) *
-        (2.0 * q - 1.0) * exp(-r2) : 0.0;
-    float stroke = rr < 25.0 ? pushData.updateAndImpulse.w * exp(-rr / 4.0) : 0.0;
-    // Preserve slow footsteps. At swimming speed let lateral flow dominate.
-    float strokeWeight = 1.0 - 0.32 * clamp((speed * 20.0 - 2.25) / 1.25, 0.0, 1.0);
-    return depth * (wake + strokeWeight * stroke);
+    vec2 path=intBitsToFloat(pushData.scrollAndPadding.zw);
+    float ds=length(path);
+    if(rr>300. || ds<.0001) return 0.;
+    vec2 axis=path/ds;
+    vec2 diff=worldPosition-center;
+    float x=dot(diff,axis), z=dot(diff,vec2(-axis.y,axis.x));
+    float advect=.28867513*ds;
+    float phase=pushData.updateAndImpulse.w;
+    float disp=.5*(wakePressure(x+advect,z,phase)+wakePressure(x-advect,z,phase));
+    float speed=ds/max(.008,pushData.rainWindow);
+    float gain=smoothstep(.045,1.3,speed)*mix(.65,1.28,smoothstep(.5,4.5,speed));
+    return gain*mix(.55,1.,depth)*disp;
+}
+
+// A face between adjacent waterfall blocks is internal. Only exposed
+// edges transfer pressure, with opposite signs on the two wet sides.
+bool fallCell(ivec2 block){
+    if(any(lessThan(block,ivec2(0)))||any(greaterThanEqual(block,textureSize(waterSimMask,0))))return false;
+    int tag=int(texelFetch(waterSimMask,block,0).a*255.+.5);
+    return (255-tag)/3==9;
+}
+float fallImpact(vec2 world,vec2 local,ivec2 block,bool inside){
+    vec2 side=fract(local)-.5;
+    if(max(abs(side.x),abs(side.y))<.24)return 0.;
+    float force=0.;
+    for(int i=0;i<2;i++){
+        float v=i==0?side.x:side.y;
+        if(abs(v)<.24)continue;
+        ivec2 dir=(i==0?ivec2(1,0):ivec2(0,1))*int(sign(v));
+        if(inside==fallCell(block+dir))continue;
+        float distance=.5-abs(v);
+        vec2 edge=world+vec2(dir)*distance;
+        vec2 w=fallBundle(edge.x+edge.y,0.,uintBitsToFloat(cam.padding));
+        float pressure=.002+.010*w.x+.006*w.y;
+        float h=.5*cam.waterSimSurfaceAndOrigin.w;
+        vec2 offsets=distance+vec2(-h,h);
+        vec2 weights=exp(-85.*offsets*offsets);
+        force+=(inside?-1.:1.)*pressure*(weights.x-weights.y);
+    }
+    return force;
 }
 
 // Explicit source parameters keep the five wind orbits out of local arrays.
@@ -275,8 +295,16 @@ void main()
     // relative to the default deep-water coefficient to avoid piling up height.
     float playerSource = playerWave(worldPosition, depth);
     change += playerSource * spongeRetention * min(1.0, coeff / 0.185);
-    // Only local impacts entrain air. A propagating ring is not a breaker.
-    float aeration = smoothstep(0.012,0.046,abs(playerSource));
+    bool fallSite=(255-code)/3==9;
+    float falling=0.;
+    if((pushData.maskEnabled&1u)!=0u)
+        falling=fallImpact(worldPosition,local,block,fallSite);
+    change+=falling*spongeRetention*min(1.,coeff/.185);
+    // Positive, convex fronts only. Rain enters after this test, with
+    // a higher threshold outside the directly driven waterfall edge.
+    float peak=smoothstep(.001,.006,-lap)*(.34+.66*smoothstep(-.0008,.0028,c.y));
+    float aeration=peak*((fallSite || abs(falling)>.00001)
+        ? smoothstep(.001,.011,current) : smoothstep(.013,.029,current));
     float height = current + change;
     // Other effects are direct height displacements, not sustained acceleration.
     float centerMask = 1.0;
@@ -290,13 +318,6 @@ void main()
                   (0.675 * dt * g) * spongeRetention;
     }
 #endif
-    if((255 - code) / 3 == 9)
-    {
-        float t = float(pushData.simStepIndex % 240u) * (6.2831853 / 240.0);
-        height += 0.075 * sin(19.0*t + dot(floor(worldPosition), vec2(1.0))) *
-                  rainMexicanHat(fract(local) - 0.5, 0.49) * spongeRetention;
-    }
-
     const int entityImpulseCount = min(simEntities.entityCounts.x, 8);
     for(int entityIndex = 0; entityIndex < entityImpulseCount; ++entityIndex)
     {
@@ -318,40 +339,9 @@ void main()
         }
     }
 
-    // 2026-11-21 雨点涟漪（sim 大滴点缀）：每子步确定性撒点（seed = 步计数），
-    // 墨西哥帽零均值 stamp（中心凹陷 + 坑缘隆起）。数量 ∝ rain²·BUDGET，
-    // 旱地由 centerMask 门控。rainRippleScale = 降雨页「雨波纹明显度」
-    //（0~3，与解析细雨环层同一个旋钮，见 rchit_helpers_water.glsl）。
-    const float rainRippleStrength =
-        clamp(pushData.rainStrength, 0.0, 1.0) *
-        max(pushData.rainRippleScale, 0.0);
-    if(rainRippleStrength > 0.01)
-    {
-        uint rainSeed = pushData.simStepIndex * 1977913189u + 0x9E3779B9u;
-        const uint dropCount = min(
-            uint(rainRippleStrength * rainRippleStrength *
-                 WATER_SIM_RAIN_DROP_BUDGET) + 1u,
-            16u);
-        for(uint dropIndex = 0u; dropIndex < dropCount; ++dropIndex)
-        {
-            rainSeed = waterSimPcgHash(rainSeed);
-            const float dropU = float(rainSeed & 0xFFFFu) / 65535.0;
-            rainSeed = waterSimPcgHash(rainSeed);
-            const float dropV = float(rainSeed & 0xFFFFu) / 65535.0;
-            rainSeed = waterSimPcgHash(rainSeed);
-            const float dropAmp = 0.30 + 0.32 * float(rainSeed & 0xFFu) / 255.0;
-            const vec2 dropWorld = cam.waterSimSurfaceAndOrigin.yz +
-                vec2(dropU, dropV) *
-                (float(RESOLUTION.x) * cam.waterSimSurfaceAndOrigin.w);
-            const vec2 dropDelta = worldPosition - dropWorld;
-            if(dot(dropDelta, dropDelta) < 0.1764)   // 0.42 格截断（σ=0.134）
-            {
-                height -= rainRippleStrength * dropAmp * 2.2 *
-                    rainMexicanHat(dropDelta, 0.42) *
-                    centerMask * spongeRetention;
-            }
-        }
-    }
+    if(pushData.rainStrength>.01 && pushData.rainRippleScale>0.)
+        height+=rainPush(worldPosition,clamp(pushData.rainStrength,0.,1.),pushData.rainRippleScale,
+                        waterRainSize(),uintBitsToFloat(cam.padding),pushData.rainWindow)*spongeRetention;
 
     const int entityBoatCount = min(simEntities.entityCounts.y, 8);
     for(int boatIndex = 0; boatIndex < entityBoatCount; ++boatIndex)
@@ -458,7 +448,7 @@ void main()
     }
     float limit = 0.40 * depth;
     if(abs(height) >= limit && height * change > 0.0) change = 0.0;
-    float bubbles = max(aeration, c.z * exp(-7.0*pushData.updateAndImpulse.x));
+    float bubbles = max(aeration, c.z * .69);
     imageStore(waterStateOutput, ivec3(texel, int(pushData.layersAndFlags.y)),
                vec4(clamp(height, -limit, limit), change, bubbles, depth));
 }

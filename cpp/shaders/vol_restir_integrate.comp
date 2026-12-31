@@ -97,7 +97,11 @@ float volRestirDualLobePhase(float cosine, float g)
 float volRestirLightPhase(vec3 toLight, vec3 viewDirection)
 {
     const float distanceToLight = max(length(toLight), 1.0e-4);
-    const float cosine = dot(-toLight / distanceToLight, viewDirection);
+    // Air: incident propagation is light -> froxel and outgoing is froxel -> eye.
+    // Both vectors reverse, so their dot matches fogEvaluateLocalLights.
+    // Keep the existing underwater lobe convention.
+    const vec3 phaseDir = cam.waterSimState.w == 0u ? toLight : -toLight;
+    const float cosine = dot(phaseDir / distanceToLight, viewDirection);
 
     return FOG_LIGHT_PHASE_FLOOR +
         FOG_LIGHT_PHASE_SCALE * volRestirDualLobePhase(cosine, FOG_LIGHT_PHASE_G);
@@ -172,8 +176,9 @@ vec3 fireflyFiltering(vec3 contribution, float fireflyFilterMaxIntensity)
 
 // loadFiltered3D 的等价实现：SH 图是 storage image（没有 sampler），
 // 手写 8-tap 三线性（权重定义与硬件三线性完全相同）。
-SphericalHarmonic volShLoadTrilinear(ivec3 size, vec3 coordinate)
+SphericalHarmonic volShLoadTrilinear(ivec3 size, vec3 coordinate, out float age)
 {
+    age = 0.0;
     const vec3 clamped = clamp(coordinate, vec3(0.0), vec3(size - ivec3(1)));
     const ivec3 base = ivec3(floor(clamped));
     const ivec3 upper = min(base + ivec3(1), size - ivec3(1));
@@ -197,6 +202,7 @@ SphericalHarmonic volShLoadTrilinear(ivec3 size, vec3 coordinate)
                     (dy == 0 ? 1.0 - fraction.y : fraction.y) *
                     (dz == 0 ? 1.0 - fraction.z : fraction.z);
 
+                age += imageLoad(volShAgePrev, p).r * w;
                 result.shY += imageLoad(volShYPrev, p) * w;
                 result.cocg += imageLoad(volShCoCgPrev, p).xy * w;
             }
@@ -423,40 +429,19 @@ void main()
     imageStore(volRadianceOut, froxelCoord, vec4(radiance, hasLight ? 1.0 : 0.0));
 
     SphericalHarmonic oldRadianceSH = shCreate();
-    float newHistoryAge = 0.0;
+    float newHistoryAge = 1.0;
     float historyAgeWeight = 1.0;
-
+    vec3 prevUVW;
+    if(pc.volumeParams.w < 0.5 &&
+       volPreviousUVW(froxelCenter, pc.volumeParams.x, pc.volumeParams.y, prevUVW))
     {
-        vec4 prevClip = volRestirPrevViewProj() * vec4(froxelCenter, 1.0);
-        vec2 prevUV = vec2(-1.0);
-
-        if(prevClip.w > 1.0e-6)
-        {
-            prevUV = (prevClip.xy / prevClip.w) * vec2(0.5, -0.5) + 0.5;
-        }
-
-        const bool reprojectionValid =
-            all(greaterThanEqual(prevUV, vec2(0.0))) &&
-            all(lessThan(prevUV, vec2(1.0)));
-
-        if(reprojectionValid)
-        {
-            vec3 prevFroxelCoordinate = vec3(
-                prevUV * vec2(froxelSize.xy),
-                float(froxelCoord.z) + 0.5);
-
-            oldRadianceSH = volShLoadTrilinear(froxelSize, prevFroxelCoordinate);
-
-            const float oldHistoryAge =
-                imageLoad(volShAgePrev, froxelCoord).r * VOL_SH_MAX_ACCUMULATION_FRAMES;
-
-            newHistoryAge = min(oldHistoryAge + 1.0, VOL_SH_MAX_ACCUMULATION_FRAMES);
-
-            if(newHistoryAge > 1.0)
-            {
-                historyAgeWeight = 1.0 / (newHistoryAge + VOL_SH_HISTORY_AGE_OFFSET);
-            }
-        }
+        float age;
+        oldRadianceSH = volShLoadTrilinear(
+            froxelSize, prevUVW * vec3(froxelSize) - vec3(0.5), age);
+        newHistoryAge = min(age * VOL_SH_MAX_ACCUMULATION_FRAMES + 1.0,
+                            VOL_SH_MAX_ACCUMULATION_FRAMES);
+        if(newHistoryAge > 1.0)
+            historyAgeWeight = 1.0 / (newHistoryAge + VOL_SH_HISTORY_AGE_OFFSET);
     }
 
     SphericalHarmonic radianceSH = shCreate();

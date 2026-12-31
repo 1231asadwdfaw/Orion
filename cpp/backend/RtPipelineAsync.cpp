@@ -516,14 +516,7 @@ void pollAsyncRtPipelineRebuild()
 }
 
 // ============================================================
-// 2026-11-09：boot 巨型管线后台编译（与上面的 deferred-op 分片重建互补）：
-// initDeviceHandlesNative 里 main → SBT → K1/K2 整段挪到后台线程顺序执行，
-// 主线程立刻返回继续 BLAS/TLAS/描述符，窗口/菜单不再被 8~20 分钟/条的
-// 驱动 LLVM 冷编冻死。帧路径用 rtBootPipelinesReady() 门控（Frame.cpp 的
-// "pipelinesCompiling" skip），编译完成自动放行。
-//
-// 顺序编不并行：k2d 的 LLVM OOM（见 [[rgen-split-state]]）表明驱动编译器
-// 对内存极其敏感，多条并行只会互相挤爆。
+// Boot compile is asynchronous. Only the render thread consumes the SBT job.
 // ============================================================
 
 #include <thread>
@@ -531,10 +524,24 @@ void pollAsyncRtPipelineRebuild()
 namespace
 {
 
+// 2026-12-30（借鉴 EngineHook compile_stack.rs）：
+// NVIDIA 驱动编译大型 RT 管线在 Windows 默认 1~2 MiB 线程栈上可能溢出；
+// 用 CreateThread + STACK_SIZE_PARAM_IS_A_RESERVATION 预留 64 MiB 虚拟地址空间
+// （物理页按需提交，空闲零内存开销）。回退：置 kRT_COMPILE_LARGE_STACK = false。
+static constexpr bool kRT_COMPILE_LARGE_STACK = true;
+static constexpr size_t kRT_COMPILE_STACK_RESERVE_BYTES = 64u * 1024u * 1024u;
+
+enum class BootPhase { Compiling, PendingUpload, Uploading, Ready, Failed };
+thread_local bool s_bootWorker = false;
+
 struct RtBootCompileState
 {
     std::thread thread;
-    std::atomic<bool> ready{false};
+#ifdef _WIN32
+    HANDLE winThread = nullptr;
+#endif
+    std::atomic<BootPhase> phase{BootPhase::Compiling};
+    std::function<void()> upload;
     std::atomic<bool> inFlight{false};
     bool started = false;
     // shader module 句柄从调用方栈上拷进来：调用方（initDeviceHandlesNative）
@@ -558,6 +565,7 @@ void destroyBootShaderModules(VkShaderModule* mods)
 
 void rtBootPipelineCompileWorker()
 {
+    s_bootWorker = true;
     g_rtBootCompile.inFlight.store(true, std::memory_order_release);
 
     VkShaderModule (&mods)[6] = g_rtBootCompile.mods;
@@ -574,7 +582,6 @@ void rtBootPipelineCompileWorker()
             g_rtMainPipelineLazy.store(true, std::memory_order_release);
             destroyBootShaderModules(mods);
             // 不建主管线 SBT，但 K1/K2 腿管线要 g_handleSizeAligned/g_sbtBaseAlignment
-            ensureSbtHandleMetrics();
             RTLogFlushed(
                 "[RT BOOT] main pipeline retired (split-only; K1/K2 legs only)"
             );
@@ -708,12 +715,9 @@ void rtBootPipelineCompileWorker()
 
         // SBT 句柄取自 g_rayTracingPipeline；主管线退役后恒跳过。
         // K1/K2 用自己的 g_k1k2SbtBuffer（Sharc.cpp 从腿管线自取句柄），不受影响。
-        if(g_rayTracingPipeline != VK_NULL_HANDLE)
-        {
-            createRayTracingSBT();
-        }
-
-        ensureK1K2Pipelines();
+        auto upload = prepareK1K2SbtUpload();
+        if(!upload)
+            throw std::runtime_error("K1/K2 SBT preparation failed");
 
         const double bootMs =
             std::chrono::duration<double, std::milli>(
@@ -724,14 +728,15 @@ void rtBootPipelineCompileWorker()
         std::snprintf(
             done,
             sizeof(done),
-            "[RT BOOT] pipelines ready in %.0f ms -- frame gate opens",
+            "[RT BOOT] CPU SBT ready in %.0f ms -- pending render upload",
             bootMs
         );
         fprintf(stderr, "%s\n", done);
         fflush(stderr);
         RTLogFlushed(done);
 
-        g_rtBootCompile.ready.store(true, std::memory_order_release);
+        g_rtBootCompile.upload = std::move(upload);
+        g_rtBootCompile.phase.store(BootPhase::PendingUpload, std::memory_order_release);
     }
     catch(const std::exception& error)
     {
@@ -751,8 +756,19 @@ void rtBootPipelineCompileWorker()
             "off this session");
     }
 
+    auto expected = BootPhase::Compiling;
+    g_rtBootCompile.phase.compare_exchange_strong(expected, BootPhase::Failed);
     g_rtBootCompile.inFlight.store(false, std::memory_order_release);
+    s_bootWorker = false;
 }
+
+#ifdef _WIN32
+DWORD WINAPI rtBootPipelineCompileWinThreadEntry(LPVOID)
+{
+    rtBootPipelineCompileWorker();
+    return 0u;
+}
+#endif
 
 } // namespace
 
@@ -763,6 +779,8 @@ void startRtBootPipelineCompile(VkShaderModule (&mods)[6])
         return;
     }
 
+    // Query device properties before SHARC and the worker can read them.
+    ensureSbtHandleMetrics();
     g_rtBootCompile.started = true;
 
     for(uint32_t i = 0u; i < 6u; ++i)
@@ -770,6 +788,27 @@ void startRtBootPipelineCompile(VkShaderModule (&mods)[6])
         g_rtBootCompile.mods[i] = mods[i];
         mods[i] = VK_NULL_HANDLE;
     }
+
+#ifdef _WIN32
+    if(kRT_COMPILE_LARGE_STACK)
+    {
+        HANDLE h = CreateThread(
+            nullptr,
+            kRT_COMPILE_STACK_RESERVE_BYTES,
+            rtBootPipelineCompileWinThreadEntry,
+            nullptr,
+            STACK_SIZE_PARAM_IS_A_RESERVATION,
+            nullptr
+        );
+        if(h != nullptr)
+        {
+            g_rtBootCompile.winThread = h;
+            return;
+        }
+        RTLogFlushed(
+            "[RT BOOT] CreateThread(64MB reserve) failed, falling back to std::thread");
+    }
+#endif
 
     try
     {
@@ -786,9 +825,29 @@ void startRtBootPipelineCompile(VkShaderModule (&mods)[6])
     }
 }
 
-bool rtBootPipelinesReady()
+bool isRtBootWorker()
 {
-    return g_rtBootCompile.ready.load(std::memory_order_acquire);
+    return s_bootWorker;
+}
+
+bool pollRtBootUploadOnRenderThread()
+{
+    auto phase = g_rtBootCompile.phase.load(std::memory_order_acquire);
+    if(phase != BootPhase::PendingUpload)
+        return phase == BootPhase::Ready;
+
+    // Claim once, including in case a driver callback re-enters frame recording.
+    if(!g_rtBootCompile.phase.compare_exchange_strong(
+           phase, BootPhase::Uploading, std::memory_order_acq_rel))
+        return false;
+
+    RTLogFlushed("[RT BOOT] render thread uploading K1/K2 SBT");
+    const bool ok = finishK1K2SbtUpload(std::move(g_rtBootCompile.upload));
+    g_rtBootCompile.phase.store(ok ? BootPhase::Ready : BootPhase::Failed,
+                                std::memory_order_release);
+    RTLogFlushed(ok ? "[RT BOOT] pipelines ready -- frame gate opens"
+                    : "[RT BOOT] SBT upload FAILED -- RT stays off");
+    return ok;
 }
 
 bool rtBootCompileInFlight()
@@ -798,8 +857,20 @@ bool rtBootCompileInFlight()
 
 void rtBootJoinCompileThread()
 {
+#ifdef _WIN32
+    if(g_rtBootCompile.winThread != nullptr)
+    {
+        WaitForSingleObject(g_rtBootCompile.winThread, INFINITE);
+        CloseHandle(g_rtBootCompile.winThread);
+        g_rtBootCompile.winThread = nullptr;
+    }
+#endif
     if(g_rtBootCompile.thread.joinable())
     {
         g_rtBootCompile.thread.join();
     }
+    // Shutdown may precede the first frame. Drop the CPU job without submitting.
+    g_rtBootCompile.upload = {};
+    g_rtBootCompile.phase.store(BootPhase::Compiling, std::memory_order_release);
+    g_rtBootCompile.started = false;
 }

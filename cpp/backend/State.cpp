@@ -2974,3 +2974,7 @@ std::atomic<int> g_denoiserMode{0};
 std::atomic<bool> g_oidn3CoopMatEnabled{false};
 std::atomic<bool> g_oidn3PushDescEnabled{false};
 std::atomic<bool> g_oidn3CoreFeaturesOk{false};
+std::atomic<int> g_restirPtGiMode{0};
+double g_restirPtPrevCamPos[3]{0.0, 0.0, 0.0};
+bool g_restirPtPrevCamValid = false;
+float g_restirPtDeltaCamPos[3]{0.0f, 0.0f, 0.0f};

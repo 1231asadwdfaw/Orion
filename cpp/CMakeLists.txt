@@ -42,11 +42,12 @@ if(NOT EXISTS "${NRD_SHADERMAKE_BLOB_LIB}")
     message(FATAL_ERROR "ShaderMakeBlob.lib not found at ${NRD_SHADERMAKE_BLOB_LIB}. It is produced by the NRD build.")
 endif()
 
-# 2026-12-28：vk_oidn v0.3.1 预编译静态库（含内置 SPIR-V 与 OIDN 3.0 权重，MSVC /MD Release）。
+# 2026-12-28：vk_oidn v0.3.1 自编译静态库（含 S8xS8->S32 Tensor Core 补丁，
+# 兼容 Ada/Ampere/Turing 无 U8xS8 驱动；内置 SPIR-V 与 OIDN 3.0 权重，MSVC /MD Release）。
 set(VK_OIDN_LIB
-    "${CMAKE_CURRENT_SOURCE_DIR}/deps/vk_oidn/vk_oidn-0.3.1-windows-x64/lib/vk_oidn.lib")
+    "${CMAKE_CURRENT_SOURCE_DIR}/deps/vk_oidn/custom_s8s8/vk_oidn.lib")
 if(NOT EXISTS "${VK_OIDN_LIB}")
-    message(FATAL_ERROR "vk_oidn.lib not found at ${VK_OIDN_LIB}. Extract vk_oidn-0.3.1-windows-x64.zip into cpp/deps/vk_oidn/.")
+    message(FATAL_ERROR "vk_oidn.lib not found at ${VK_OIDN_LIB}. Build cpp/deps/vk_oidn_src first.")
 endif()
 
 # 源文件

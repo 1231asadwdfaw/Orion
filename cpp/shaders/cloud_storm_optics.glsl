@@ -1,10 +1,16 @@
 // Copyright (c) 2026 yani-neko7 (Orion contributors)
 // SPDX-License-Identifier: Apache-2.0
-// V14 in-game approximation. Sample the existing rolling shadow cache
-// instead of allocating another 3D field or running the solar net on lightning.
+// The analytic storm remains available outside the neural cloud mode.
 vec3 stormCloud14(vec3 pos,vec3 eye,float rho,float height,NcCloudParams p){
     if(!stormActive14())return vec3(0.);
     vec3 world=pos+vec3(p.anchorXZ.x,0.,p.anchorXZ.y);
+    if(v10Shadow.flags.w>=2.){
+        vec3 uv=(world-.5*(cam.stormA.xyz+cam.stormB.xyz))/vec3(7200.,4800.,7200.)+.5;
+        if(any(greaterThanEqual(abs(uv-.5),vec3(.5))))return vec3(0.);
+        vec2 l=textureLod(stormLight16,uv,0.).rg;
+        return dot(cam.stormPulse.xy,l)*stormTint14(max(l.x,l.y))*
+               (.77+.23*smoothstep(0.,.42,height))*(.75+.25/(1.+80.*rho));
+    }
     vec3 offset=stormOffset14(world);
     float span=cam.stormShape.y;
     float r=length(offset);

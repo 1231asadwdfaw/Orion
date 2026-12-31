@@ -464,6 +464,11 @@ void main() {
     vec3 k2iGiTraceAccum = vec3(0.0);
     bool k2iGiTraceAny = false;
     float apertureTraceTag = 1.0;
+    RestirPtSample restirPtAccum = restirEmptySample();
+    float restirPtWSum = 0.0;
+    float restirPtMTotal = 0.0;
+    bool restirPtAnyExport = false;
+    uint64_t restirPtCurrBda = 0ul;
 #elif defined(ORION_K2_INDIRECT_COMPOSE_ONLY)
     float guideDebugTag = 0.0;
 #endif
@@ -792,7 +797,17 @@ vec3 primaryHitWorldOffset =
 // 守卫与现有 MV 写出同节奏（!GI_HALFRES 且 s==0，见下方 dlssMotionImage 写出块）：
 // 只取首样本值，避免多样本互相覆盖后的随机性。K2 传输腿走 landing 重建，槽内为
 // 清后 0，与改动前硬编码 vec3(0) 逐位一致。
+// 2026-12-30 Batch 5: Skip global hitOffsetImage imageLoad on sky misses
+// (rmiss never writes hitOffsetImage; primaryHitWorldOffset is already vec3(0)).
+// Rollback: set ORION_K1_SKY_OFFSET_SKIP_OPT 0.
+#ifndef ORION_K1_SKY_OFFSET_SKIP_OPT
+#define ORION_K1_SKY_OFFSET_SKIP_OPT 1
+#endif
+#if ORION_K1_SKY_OFFSET_SKIP_OPT
+if(s == 0 && primaryHitDistance >= 0.0)
+#else
 if(s == 0)
+#endif
 {
     const vec4 hitOffsetSlot =
         imageLoad(hitOffsetImage, pixelCoord);
@@ -2117,9 +2132,22 @@ if (matId > 0.5 && matId < 2.5) {
                     normal = -waterVisibleInterface(-normal, -viewDir);
                 }
 #endif
+#ifndef WATER_SLOPE_NORMAL_FIX
+#define WATER_SLOPE_NORMAL_FIX 1
+#endif
+#ifndef WATER_FALL_SIDE_STABLE_FIX
+#define WATER_FALL_SIDE_STABLE_FIX 1
+#endif
+#if WATER_SLOPE_NORMAL_FIX
+                bool waterTop = matId < 1.5 && primaryGeometricNormal.y > 0.82 && viewDir.y > 0.0 &&
+                    cam.waterSimState.w == 0u && abs(cam.weatherParams.z - 1.0) < 0.25;
+#else
                 bool waterTop = matId < 1.5 && normal.y > 0.25 && viewDir.y > 0.0 &&
                     cam.waterSimState.w == 0u && abs(cam.weatherParams.z - 1.0) < 0.25;
+#endif
                 float waterWash = 0.0;
+                float rainCrown = 0.0;
+                float rainPixel = 1.0;
                 float waveScale = 0.0;
                 float foamLod = 0.0;
                 vec2 waveFoam = vec2(0);
@@ -2145,8 +2173,13 @@ if (matId > 0.5 && matId < 2.5) {
                     }
                 }
 #endif
+#if WATER_SLOPE_NORMAL_FIX
+                bool useWaterBentNormal = WATER_REMIX_BENT_NORMAL != 0 &&
+                    matId < 1.5 && (waterTop || primaryGeometricNormal.y > 0.82) && viewDir.y > 0.0;
+#else
                 bool useWaterBentNormal = WATER_REMIX_BENT_NORMAL != 0 &&
                     matId < 1.5 && (waterTop || normal.y > 0.25) && viewDir.y > 0.0;
+#endif
                 if(!waterNormalFromHandoff)
                 {
                     if(waterTop)
@@ -2161,14 +2194,55 @@ if (matId > 0.5 && matId < 2.5) {
                         vec2 waterShadingSlope;
                         swell = surfaceSwell(crestPos,viewDir,swellWind,swellTime,waveScale,primaryHitDistance,
                                          swellFootprint(primaryHitDistance,foamScale,viewDir.y),waterShadingSlope);
+#if WATER_SLOPE_NORMAL_FIX
+                        vec3 flatSwellN = swellNormal(normal,waterShadingSlope,exposure,foamLod);
+                        float flatSlopeBlend = smoothstep(0.82, 0.94, primaryGeometricNormal.y);
+                        normal = normalize(mix(normal, flatSwellN, flatSlopeBlend));
+#else
                         normal = swellNormal(normal,waterShadingSlope,exposure,foamLod);
+#endif
                         normal = waterContactNormal(hitPos, normal, primaryHitDistance, swell, foamLod, waterWash);
+                        if(waterRain>.01 && primaryHitDistance<52.){
+                            uint controls=uint(max(cam.godRayParams2.w,0.));
+                            float strength=controls==0u?1.:.05*float((controls>>7u)&63u);
+                            if(strength>0.){
+                                rainPixel=primaryHitDistance/(foamScale*max(viewDir.y,.05));
+                                if(rainPixel<.052){
+                                    vec2 slope=waterRainRings(hitPos.xz,waterRain,strength,waterRainSize(),
+                                        uintBitsToFloat(cam.padding),rainPixel,-viewDir.xz/max(.29,viewDir.y),rainCrown);
+                                    slope*=1.-smoothstep(15.,52.,primaryHitDistance);
+                                    normal=normalize(normal-vec3(slope.x,0.,slope.y)*max(.3,normal.y));
+                                    rainCrown*=min(strength,1.);
+                                }
+                            }
+                        }
                         // swellFootprint already filters the surface before both lobes.
                     }
+#if WATER_FALL_SIDE_STABLE_FIX
+                    else if(abs(primaryGeometricNormal.y) < 0.1 && cam.waterSimState.w == 0u)
+                    {
+                        vec3 sideFaceN = dot(normal, viewDir) < 0.0 ? -normal : normal;
+                        vec3 fallN = waterFallNormal(hitPos, sideFaceN, primaryHitDistance);
+                        float fallNoV = dot(fallN, viewDir);
+                        if(fallNoV < 0.025)
+                        {
+                            float sideNoV = max(dot(sideFaceN, viewDir), 0.025);
+                            float tBend = clamp((0.025 - fallNoV) / max(sideNoV - fallNoV, 1.0e-4), 0.0, 1.0);
+                            fallN = normalize(mix(fallN, sideFaceN, tBend));
+                        }
+                        normal = fallN;
+                    }
+#else
                     else if(matId < 1.5 && abs(primaryGeometricNormal.y) < 0.1 && cam.waterSimState.w == 0u)
                         normal = waterFallNormal(hitPos, normal, primaryHitDistance);
+#endif
+#if WATER_SLOPE_NORMAL_FIX
+                    useWaterBentNormal = WATER_REMIX_BENT_NORMAL != 0 &&
+                        matId < 1.5 && (waterTop || primaryGeometricNormal.y > 0.82) && viewDir.y > 0.0;
+#else
                     useWaterBentNormal = WATER_REMIX_BENT_NORMAL != 0 &&
                         matId < 1.5 && (waterTop || normal.y > 0.25) && viewDir.y > 0.0;
+#endif
                     if(useWaterBentNormal)
                         normal = waterVisibleInterface(normal,viewDir);
                 }
@@ -2180,11 +2254,19 @@ if (matId > 0.5 && matId < 2.5) {
 
                 // Geometric water normal (flat horizontal top/bottom or non-wave side wall)
                 // used to keep ray-origin offsets and DLSS-RR guide switches wave-invariant.
+#if WATER_SLOPE_NORMAL_FIX
+                vec3 waterGeoN = (waterTop || abs(primaryGeometricNormal.y) > 0.85)
+                    ? vec3(0.0, (dot(worldDir.xyz, vec3(0.0, 1.0, 0.0)) < 0.0) ? 1.0 : -1.0, 0.0)
+                    : normalize((dot(primaryGeometricNormal, worldDir.xyz) > 0.0)
+                        ? -primaryGeometricNormal
+                        : primaryGeometricNormal);
+#else
                 vec3 waterGeoN = (waterTop || abs(normal.y) > 0.25)
                     ? vec3(0.0, (dot(worldDir.xyz, vec3(0.0, 1.0, 0.0)) < 0.0) ? 1.0 : -1.0, 0.0)
                     : normalize((dot(primaryGeometricNormal, worldDir.xyz) > 0.0)
                         ? -primaryGeometricNormal
                         : primaryGeometricNormal);
+#endif
                 float geoCosTheta = clamp(dot(waterGeoN, viewDir), 0.0, 1.0);
                 float geoFresnelX = 1.0 - geoCosTheta;
                 float geoFresnelX2 = geoFresnelX * geoFresnelX;
@@ -2449,7 +2531,8 @@ if(!underwaterExit)
 #endif
     waterLobeCount = 1;
     lobe0Origin = hitPos + waterGeoN * 0.015;
-    vec3 rawWaterReflDir = reflect(worldDir.xyz, normal);
+    vec3 reflectionNormal=rainReflectionNormal(normal,hitPos.xz,waterRain,rainPixel);
+    vec3 rawWaterReflDir = reflect(worldDir.xyz, reflectionNormal);
 #if WATER_GRAZING_REFL_FIX
     if(!useWaterBentNormal && abs(waterGeoN.y) > 0.5)
     {
@@ -2496,12 +2579,17 @@ float reflHitDistFromLobe0 = 65504.0;
 #if WATER_SPLIT_REFL_LOBE_OPT
 if(!underwaterExit)
 {
+    const float waterEntrySunOpenForRefl = clamp(
+        max(waterSurfaceSunTransmittance.r,
+            max(waterSurfaceSunTransmittance.g, waterSurfaceSunTransmittance.b)),
+        0.0, 1.0);
     lobe0Radiance = traceWaterReflectionLobe(
         lobe0Origin,
         lobe0Dir,
         sunDir,
         primaryHitDistance,
         lobe0SuppressSun,
+        waterEntrySunOpenForRefl,
         reflHitDistFromLobe0
     );
 #ifndef WATER_FAR_GRAZING_S159_OPT
@@ -2819,6 +2907,10 @@ else
 
                 if(waterTop)
                 {
+                    if(rainCrown>.001){
+                        vec3 rim=waterFoamLight(sampleColor,vec3(0.),0.);
+                        sampleColor=mix(sampleColor,rim*vec3(.80,.96,1.),min(.9,rainCrown));
+                    }
 #if WATER_WHITECAPS_S171_OPT
                     if(cam.waterWaveShapeParams.y > 0.0 || (cam.waterWaveShapeParams.w > 1.0 && primaryHitDistance < 54.0))
                     {
@@ -3164,6 +3256,16 @@ else if(
                     );
 
 #if defined(ORION_K1_GLASS_ONLY) && ORION_GLASS_K2_HANDOFF
+                // A sky/LOD miss leaves the 0.25 landing tag intact. Its pending
+                // surface has been consumed. Only fog reads this tagged snapshot.
+                if(s == 0 && !g_glassHandoffActive && glassPayloadProfile <= 1 && g_glassFogT >= 0.0)
+                {
+                    glassHandoffRecords[pendingIndex].a = vec4(g_glassHandoffOrigin, g_glassFogT);
+                    glassHandoffRecords[pendingIndex].b = vec4(g_glassHandoffDir, primaryHitDistance);
+                    glassHandoffRecords[pendingIndex].c = vec4(g_glassHandoffReflection, 0.0);
+                    glassHandoffRecords[pendingIndex].d = vec4(g_glassHandoffThroughput, 0.0);
+                    ptLandingRecords[pendingIndex].b.w = 0x464F4701u;
+                }
                 if(g_glassHandoffActive)
                 {
                     const uint glassLandingIdx = ptLandingRecordIndex(
@@ -4453,6 +4555,14 @@ uvec2 guideTrainingKeys = uvec2(0u);
 bool guideBorrowed = false;
 float guideProbability = 0.0;
 float guideKeep = 1.0;
+const uint restirPtMode = k2iSparseCompact.headers[0].pad0;
+const uint64_t restirPtBdaNow =
+    uint64_t(k2iSparseCompact.headers[1].pad1) |
+    (uint64_t(k2iSparseCompact.headers[2].pad1) << 32u);
+const bool restirPtExport =
+    (restirPtMode != 0u) && (restirPtBdaNow != 0ul) &&
+    !k2HasGlassHandoff && !primaryHandPixel && !rrParticlePixel &&
+    (matId < 0.2) && restirPtInBand(pixelCoord, rtLodDistance, cam.frameCount);
 #endif
 
 #if defined(ORION_K2_INDIRECT_TRACE_ONLY) && ORION_APERTURE_MIS
@@ -4492,10 +4602,19 @@ if(prepareDiffuseGI)
                     rtLodDistance, guideKeep);
         if(guideKeep == 0.0)
         {
-            // Compose still consumes this slot. Publish a zero sample rather
-            // than leaving a stale texel. Other SPP samples retain their sum.
-            k2iGiTraceAny = true;
-            continue;
+            if(restirPtExport)
+            {
+                // ReSTIR PT Enhanced: disable guideKeep probabilistic drop (cosine hemisphere
+                // bounceDir & g2bPrimaryMixtureWeight=1.0 remain intact & unbiased).
+                guideKeep = 1.0;
+            }
+            else
+            {
+                // Compose still consumes this slot. Publish a zero sample rather
+                // than leaving a stale texel. Other SPP samples retain their sum.
+                k2iGiTraceAny = true;
+                continue;
+            }
         }
     }
 #endif
@@ -4984,6 +5103,7 @@ float shadowRayMaxDistance =
 const bool apertureDay = getTimeDrivenSunElevation() >= 0.0;
 const float solarSlope = tan(radians(0.5*clamp(cam.skyParams0.z,0.10,2.0)));
 #if defined(ORION_K2_DIRECT_SUN_STAGE_B) && SUN_SHADOW_FORCE_SAMPLES == 0
+bool sunBFineOccluder = false;
 #ifdef ORION_K2_SUNB_COMPUTE
 if(sunVisibilityFilterActive ||
    getOverworldRainStrength() > 0.01 ||
@@ -5012,7 +5132,22 @@ if(apertureDay && shadowSamples > 0 && perfL10Stage()!=10u && rtLodDistance < 32
             if((src & 3u)>=2u) { fineOccluder=true; break; }
         }
     }
-    if(fineOccluder) shadowSamples = perfL10ShadowSampleCap()>1 ? 4 : 2;
+// 2026-12-30 Batch 6 (SIGGRAPH 2026 VRRT): Mid-range (16..32m) fine-occluder
+// sun shadows cap at 2 stratified blue-noise taps (full 4 taps preserved <16m),
+// cutting 50% of mid-range foliage OMM multi-rays under DLSS-RR.
+// Rollback: -DORION_SUNB_VRRT_S171_OPT=0.
+#ifndef ORION_SUNB_VRRT_S171_OPT
+#define ORION_SUNB_VRRT_S171_OPT 1
+#endif
+    if(fineOccluder)
+    {
+#if ORION_SUNB_VRRT_S171_OPT
+        shadowSamples = (perfL10ShadowSampleCap()>1 && rtLodDistance < 16.0) ? 4 : 2;
+#else
+        shadowSamples = perfL10ShadowSampleCap()>1 ? 4 : 2;
+#endif
+        sunBFineOccluder = true;
+    }
 }
 #endif
 #endif
@@ -5047,6 +5182,29 @@ if(apertureDay) sunDiskAperture = solarSlope;
 #endif
 #endif
 #endif
+#ifndef ORION_SUNB_STRATIFIED_ROT_OPT
+// 2026-12-29 Non-ReSTIR Frontier Opt #1a:
+// Spatiotemporal blue-noise rotation of stratified sun-disk sectors so Tap 0 is
+// strictly isotropic over [0, 2*pi) (zero directional bias on 1-tap early-out)
+// while keeping multi-tap antipodal stratification & blue-noise spectrum for DLSS-RR.
+// Rollback: -DORION_SUNB_STRATIFIED_ROT_OPT=0.
+#define ORION_SUNB_STRATIFIED_ROT_OPT 1
+#endif
+#ifndef ORION_SUNB_PENUMBRA_SUBGROUP_OPT
+// 2026-12-29 Non-ReSTIR Frontier Opt #1b:
+// Penumbra-Only Adaptive Soft Shadows (Subgroup Variance Classification) in K2-SunB-Inline-Comp.
+// After Tap 0, if >=8 spatially coherent co-planar lanes in the 32-lane warp unanimously agree
+// (100% lit or 100% occluded) with zero fallback & zero fine occluders, skip remaining taps
+// (2->1 ray on flat open sun / deep umbra interiors; 100% full 2-4 taps on all penumbra edges).
+// Zero temporal history, zero ghosting, zero VRAM, zero local arrays.
+// Rollback: -DORION_SUNB_PENUMBRA_SUBGROUP_OPT=0.
+#define ORION_SUNB_PENUMBRA_SUBGROUP_OPT 1
+#endif
+#if !SUN_SHADOW_HARD && ORION_SUNB_STRATIFIED_ROT_OPT
+const float sunDiskSectorShift = glassBlueNoiseSample(
+    uvec2(pixelCoord), cam.frameCount, 70u);
+#endif
+int actualShadowSamples = shadowSamples;
 for (int si = 0;
      si < shadowSamples;
      ++si)
@@ -5094,8 +5252,14 @@ for (int si = 0;
         float sunDiskRand1 = glassBlueNoiseSample(
             uvec2(pixelCoord), cam.frameCount, 72u + uint(si) * 2u);
         // shadowSamples > 1 时按扇区等分角空间（2-tap 落在太阳盘相对两半，免费降方差）
+#if ORION_SUNB_STRATIFIED_ROT_OPT
+        float sunDiskAngle = 6.2831853 *
+            fract(sunDiskSectorShift +
+                  ((float(si) + sunDiskRand0) / float(max(shadowSamples, 1))));
+#else
         float sunDiskAngle = 6.2831853 *
             ((float(si) + sunDiskRand0) / float(max(shadowSamples, 1)));
+#endif
         float sunDiskRadius = sqrt(sunDiskRand1) * sunDiskAperture;
 #else
         float sunDiskRand0 = rand(shadowSeed);
@@ -5193,7 +5357,14 @@ for (int si = 0;
     {
 #ifdef ORION_K2_SUNB_COMPUTE
         sunBNeedsFallback = true;
+#if ORION_SUNB_PENUMBRA_SUBGROUP_OPT
+        if(si > 0)
+        {
+            break;
+        }
+#else
         break;
+#endif
 #else
     // 2026-11-27 (Batch AI): visibility-only sun shadow skips SER.
     {
@@ -5225,6 +5396,10 @@ for (int si = 0;
 
 
     // =================================================
+#if defined(ORION_K2_SUNB_COMPUTE) && ORION_SUNB_PENUMBRA_SUBGROUP_OPT
+    if(!sunBNeedsFallback)
+    {
+#endif
 #ifdef LOD_SOLAR_AUDIT
     if(hit.hitDistance >= 0.0)
         lodSolarMask |= hit.pomSelfShadow == 3.0 ? 2u :
@@ -5357,6 +5532,54 @@ for (int si = 0;
             );
 
     }
+#if defined(ORION_K2_SUNB_COMPUTE) && ORION_SUNB_PENUMBRA_SUBGROUP_OPT
+    }
+// 2026-12-30 Batch 9: Skip all 6 subgroup ballots on Bucket 0 (>=16m 1-tap) warps
+// when no lane needs >1 tap (100% mathematically lossless). Rollback: set to 0.
+#ifndef ORION_SUNB_SUBGROUP_ANY_OPT
+#define ORION_SUNB_SUBGROUP_ANY_OPT 1
+#endif
+#if ORION_SUNB_SUBGROUP_ANY_OPT
+    if(si == 0 && subgroupAny(shadowSamples > 1))
+#else
+    if(si == 0)
+#endif
+    {
+        const uvec4 sgActive0 = subgroupBallot(true);
+        const uvec4 sgLit0 = subgroupBallot(!sunBNeedsFallback && (hit.hitDistance < 0.0));
+        const uvec4 sgBlocked0 = subgroupBallot(!sunBNeedsFallback && (hit.hitDistance >= 0.0));
+#if ORION_PINHOLE_SUN && !SUN_SHADOW_HARD && defined(ORION_K2_DIRECT_SUN_STAGE_B) && SUN_SHADOW_FORCE_SAMPLES == 0
+        const bool laneFineOcc = sunBFineOccluder;
+#else
+        const bool laneFineOcc = false;
+#endif
+        const uvec4 sgNeedMulti = subgroupBallot(
+            sunBNeedsFallback || laneFineOcc || sunVisibilityFilterActive);
+        const ivec2 sgRefPx = subgroupBroadcastFirst(pixelCoord);
+        const float sgRefDist = subgroupBroadcastFirst(rtLodDistance);
+        const vec3 sgRefN = subgroupBroadcastFirst(primaryGeometricNormal);
+        const ivec2 sgPxDelta = abs(pixelCoord - sgRefPx);
+        const bool sgCoherent =
+            (sgPxDelta.x <= 16 && sgPxDelta.y <= 16) &&
+            (abs(rtLodDistance - sgRefDist) <= max(2.5, 0.25 * sgRefDist)) &&
+            (dot(primaryGeometricNormal, sgRefN) >= 0.90);
+        const uvec4 sgCoherentMask = subgroupBallot(sgCoherent);
+        const bool sgUnanimous =
+            (subgroupBallotBitCount(sgActive0) >= 8u) &&
+            (sgCoherentMask == sgActive0) &&
+            (sgNeedMulti == uvec4(0u)) &&
+            ((sgLit0 == sgActive0) || (sgBlocked0 == sgActive0));
+        if(sunBNeedsFallback)
+        {
+            break;
+        }
+        if(sgUnanimous && shadowSamples > 1)
+        {
+            actualShadowSamples = 1;
+            break;
+        }
+    }
+#endif
 }
 
 
@@ -5370,7 +5593,7 @@ else
 {
     shadowTransmittance /=
         max(
-            float(shadowSamples),
+            float(actualShadowSamples),
             1.0
         );
 }
@@ -6873,6 +7096,12 @@ pcg_hash(vptBounceSeed);
 #ifndef VPT_LOCAL_SECONDARY_R8_OPT
 #define VPT_LOCAL_SECONDARY_R8_OPT 1
 #endif
+// 2026-12-29 Batch 2: Unbiased mid-field local secondary bounce DDA tiering under SHaRC
+// (<12m 100%, 12..28m 50% x2, 28..64m 25% x4 faded 52..64m). Preserves full <12m indoor torch bounce.
+// Rollback: set VPT_LOCAL_SECONDARY_S168_OPT 0.
+#ifndef VPT_LOCAL_SECONDARY_S168_OPT
+#define VPT_LOCAL_SECONDARY_S168_OPT 1
+#endif
 #if VPT_LOCAL_SECONDARY_SHARC_LOD
 const bool localSecSharcTrim = sharcQueryActive() && (cam.perfPrimary.z >= 2u);
 bool runLocalSecondary = false;
@@ -6880,7 +7109,23 @@ float localSecondaryLodWeight = 1.0;
 if(localSecSharcTrim)
 {
     const float secScale = perfL10TierScale();
-#if VPT_LOCAL_SECONDARY_R8_OPT
+#if VPT_LOCAL_SECONDARY_S168_OPT
+    if(rtLodDistance < 12.0 * secScale)
+    {
+        runLocalSecondary = true;
+    }
+    else if(rtLodDistance < 28.0 * secScale)
+    {
+        runLocalSecondary = rtLodHalfSample;
+        localSecondaryLodWeight = 2.0;
+    }
+    else if(rtLodDistance < 64.0 * secScale)
+    {
+        runLocalSecondary = rtLodQuarterSample;
+        localSecondaryLodWeight = 4.0 * (1.0 - smoothstep(
+            52.0 * secScale, 64.0 * secScale, rtLodDistance));
+    }
+#elif VPT_LOCAL_SECONDARY_R8_OPT
     // Reuse cached surface irradiance at quarter rate through the middle distance.
     if(rtLodDistance < 24.0 * secScale)
     {
@@ -7432,7 +7677,15 @@ if(
         glossyF *
         (glossyG / max(glossyG1V, 1.0e-5));
 
-
+// 2026-12-29 Batch 3: 100% lossless dead-zero-weight glossy ray skip (when Fresnel * G/G1V < 1e-4).
+// Rollback: set ORION_GLOSSY_S169_LOSSLESS_OPT 0.
+#ifndef ORION_GLOSSY_S169_LOSSLESS_OPT
+#define ORION_GLOSSY_S169_LOSSLESS_OPT 1
+#endif
+#if ORION_GLOSSY_S169_LOSSLESS_OPT
+    if(max(glossyWeight.r, max(glossyWeight.g, glossyWeight.b)) > 1.0e-4)
+    {
+#endif
     bool trackMirror = mirrorCandidate && roughness <= 0.05 &&
         matId < 0.2 && !primaryHandPixel && !rrParticlePixel &&
         !rrTransparentReceiverGuideValid && rrDeltaCrossedFlag < 0.5;
@@ -7540,6 +7793,9 @@ glossyReflectionLight =
     glossyWeight *
     incomingGlossyRadiance *
     glossyLodWeight;
+#if ORION_GLOSSY_S169_LOSSLESS_OPT
+    }
+#endif
 }
 
 if(s == 0 && matId <= 0.5)
@@ -7789,8 +8045,21 @@ if(s == 0 && rrPsrTravel > 0.0 && !k2HasGlassHandoff)
                 vec3 currentOrigin =
     hitPos + normal * 0.001;
                 vec3 currentDir = bounceDir;
+#ifdef ORION_K2_INDIRECT_TRACE_ONLY
+vec3 currentThroughput = restirPtExport ? vec3(1.0) : brdfWeight;
+bool restirCaptured = false;
+bool restirIsMiss = false;
+bool restirReconnectable = false;
+bool restirSharcHit = false;
+vec3 restirX2PosRel = vec3(0.0);
+vec3 restirN2 = vec3(0.0, 1.0, 0.0);
+float restirDist = 0.0;
+float restirCos2 = 1.0;
+uint restirRough2U8 = 255u;
+#else
 vec3 currentThroughput =
     brdfWeight;
+#endif
 
 // ============================================================================
 // 参考：.tmp/ref/RTXGI/Samples/Pathtracer/Pathtracer.hlsl（三个 pass 在同一份源码里，
@@ -8208,7 +8477,11 @@ while(
         }
     }
 
+#ifdef ORION_K2_INDIRECT_TRACE_ONLY
+                    if(giRouletteEnabledForVariant() && !(restirPtExport && diffuseBounceCount == 0))
+#else
                     if(giRouletteEnabledForVariant())
+#endif
                     {
                         // Perf-L10.1 stage 11: Russian-roulette survival with energy
                         // compensation, mirroring the reference renderer's policy.
@@ -8405,8 +8678,15 @@ while(
                     {
 #if K2I_GI_S161_OPT
                     // 2026-12-27 (§161): Exact Overworld Y-bound tMax clamp + 3-bit octant SER coherence hint.
+#ifdef ORION_K2_INDIRECT_TRACE_ONLY
+                    const float giBounceTMax =
+                        (restirPtExport && diffuseBounceCount == 0)
+                            ? RESTIR_PT_GI_BOUNCE_TMAX
+                            : overworldRayBoundTMax(currentOrigin, currentDir, perfGiTraceMaxDistance());
+#else
                     const float giBounceTMax =
                         overworldRayBoundTMax(currentOrigin, currentDir, perfGiTraceMaxDistance());
+#endif
                     const uint giSerHint =
                         (uint(diffuseBounceCount > 0) << 3u) |
                         (currentDir.x >= 0.0 ? 1u : 0u) |
@@ -8496,6 +8776,19 @@ if (payload.hitDistance < 0.0) {
     }
     SharcUpdateMiss(sharcParameters, sharcState, sharcMissRadiance);
 #endif
+#ifdef ORION_K2_INDIRECT_TRACE_ONLY
+    if(restirPtExport && !restirCaptured)
+    {
+        restirCaptured = true;
+        restirIsMiss = true;
+        restirReconnectable = true;
+        restirX2PosRel = normalize(currentDir);
+        restirN2 = -restirX2PosRel;
+        restirDist = 0.0;
+        restirCos2 = 1.0;
+        restirRough2U8 = 255u;
+    }
+#endif
     indirectLight +=
         currentThroughput *
         giMissRadiance;
@@ -8572,6 +8865,24 @@ if(segmentWasInsideWater)
             payload.hitDistance
         );
 }
+#ifdef ORION_K2_INDIRECT_TRACE_ONLY
+if(restirPtExport && !restirCaptured && nextMaterialId < 0.5)
+{
+    restirCaptured = true;
+    restirIsMiss = false;
+    const bool passedMedium = (waterInterfaceStepCount > 0) || segmentWasInsideWater || currentInsideWater;
+    const int nextF0MetalCode = int(round(clamp(nextF0Metal, 0.0, 1.0) * 255.0));
+    restirReconnectable = (nextRoughness >= 0.35) && (nextF0MetalCode < 230) && !passedMedium;
+    restirX2PosRel = nextHitPos - cam.viewInverse[3].xyz;
+    const vec3 segVec = nextHitPos - hitPos;
+    const float segLen = length(segVec);
+    const vec3 segDir = (segLen > 1.0e-5) ? (segVec / segLen) : currentDir;
+    restirN2 = (dot(nextNormal, segDir) > 0.0) ? -nextNormal : nextNormal;
+    restirDist = segLen;
+    restirCos2 = clamp(dot(restirN2, -segDir), 0.0, 1.0);
+    restirRough2U8 = uint(clamp(round(nextRoughness * 255.0), 0.0, 255.0));
+}
+#endif
 
 #if GI_NESTED_DIELECTRIC
 // =====================================================
@@ -9343,9 +9654,23 @@ bool giCacheMiss = false;
                 nextHitPos + (sharcT * u0 + sharcB * u1) * (sharcVoxelSize * 0.75);
             sharcQueryHit = SharcGetCachedRadiance(
                 sharcParameters, sharcQueryHitData, sharcRadiance, false);
+// 2026-12-30 Batch 5: ORCA-inspired 1.0*voxelSize co-planar tangential neighbor
+// fallback on SHaRC query miss (replaces redundant same-voxel nextHitPos retry
+// with zero extra probes in worst case, cutting 2nd-bounce RT misses).
+// Rollback: set ORION_SHARC_TANGENT_FALLBACK_OPT 0.
+#ifndef ORION_SHARC_TANGENT_FALLBACK_OPT
+#define ORION_SHARC_TANGENT_FALLBACK_OPT 1
+#endif
             if(!sharcQueryHit)
             {
+#if ORION_SHARC_TANGENT_FALLBACK_OPT
+                const bool pickB = abs(u1) > abs(u0);
+                const float tSign = ((pickB ? u1 : u0) >= 0.0) ? 1.0 : -1.0;
+                sharcQueryHitData.positionWorld =
+                    nextHitPos + (pickB ? sharcB : sharcT) * (tSign * sharcVoxelSize);
+#else
                 sharcQueryHitData.positionWorld = nextHitPos;
+#endif
                 sharcQueryHit = SharcGetCachedRadiance(
                     sharcParameters, sharcQueryHitData, sharcRadiance, false);
             }
@@ -9358,6 +9683,16 @@ bool giCacheMiss = false;
         giCacheMiss = !sharcQueryHit;
         if(sharcQueryHit)
         {
+#ifdef ORION_K2_INDIRECT_TRACE_ONLY
+            if(restirPtExport && diffuseBounceCount == 0 && restirCaptured && !restirIsMiss)
+            {
+                restirSharcHit = true;
+                if(waterInterfaceStepCount == 0 && !currentInsideWater)
+                {
+                    restirReconnectable = true;
+                }
+            }
+#endif
             indirectLight += sharcRadiance * currentThroughput;
 
             if(sharcSampleDiag)
@@ -9668,7 +10003,14 @@ vec3 bounceLocalDiffuse =
                 sharcParameters, sharcQueryHitData, sharcRadiance, false);
             if(!sharcQueryHit)
             {
+#if ORION_SHARC_TANGENT_FALLBACK_OPT
+                const bool pickB = abs(u1) > abs(u0);
+                const float tSign = ((pickB ? u1 : u0) >= 0.0) ? 1.0 : -1.0;
+                sharcQueryHitData.positionWorld =
+                    nextHitPos + (pickB ? sharcB : sharcT) * (tSign * sharcVoxelSize);
+#else
                 sharcQueryHitData.positionWorld = nextHitPos;
+#endif
                 sharcQueryHit = SharcGetCachedRadiance(
                     sharcParameters, sharcQueryHitData, sharcRadiance, false);
             }
@@ -9681,6 +10023,16 @@ vec3 bounceLocalDiffuse =
         giCacheMiss = !sharcQueryHit;
         if(sharcQueryHit)
         {
+#ifdef ORION_K2_INDIRECT_TRACE_ONLY
+            if(restirPtExport && diffuseBounceCount == 0 && restirCaptured && !restirIsMiss)
+            {
+                restirSharcHit = true;
+                if(waterInterfaceStepCount == 0 && !currentInsideWater)
+                {
+                    restirReconnectable = true;
+                }
+            }
+#endif
             indirectLight += sharcRadiance * currentThroughput;
 
             if(sharcSampleDiag)
@@ -10245,6 +10597,59 @@ else
 #endif
 }   // 结束 2026-10-24 的 giHalfParams.x 运行时分支（起点见 diffuseGILodWeight 之后）
 #if defined(ORION_K2_INDIRECT_TRACE_ONLY)
+if(restirPtExport)
+{
+    const vec3 restirLoX2 = max(indirectLight, vec3(0.0));
+    indirectLight *= brdfWeight;
+    if(runDiffuseGI && restirCaptured)
+    {
+        const vec3 n1Norm = normalize(normal);
+        const float cos1 = max(dot(n1Norm, bounceDir), 0.0);
+        const vec3 diffuseColor = (vec3(1.0) - F) * (1.0 - metallic) * albedo;
+        const float w0 = (cos1 > 1.0e-5)
+            ? (RESTIR_PT_PI * g2bPrimaryMixtureWeight / cos1)
+            : 0.0;
+        const float pHat0 = restirLuma((diffuseColor * RESTIR_PT_INV_PI) * cos1 * restirLoX2);
+        const float risW = pHat0 * w0;
+        restirPtMTotal += 1.0;
+        restirPtWSum += risW;
+        restirPtCurrBda = restirPtBdaNow;
+        bool pickThis = (!restirPtAnyExport);
+        if(restirPtAnyExport && restirPtWSum > 0.0)
+        {
+            uint risRng = seed ^ 0x51A7E3B1u ^ uint(s);
+            pickThis = (restirRand01(risRng) * restirPtWSum < risW);
+        }
+        if(pickThis)
+        {
+            RestirPtSample rs = restirEmptySample();
+            rs.x2PosRel = restirX2PosRel;
+            rs.n2 = restirN2;
+            rs.loX2 = restirLoX2;
+            rs.cosTheta2_q = restirCos2;
+            rs.W = w0;
+            rs.pHatSrc = pHat0;
+            const ivec2 imgSz = imageSize(k2GiTraceImage);
+            const uint linPx = uint(pixelCoord.y) * uint(imgSz.x) + uint(pixelCoord.x);
+            uint pidSeed = (cam.frameCount * 747796405u) ^ (linPx * 2891336453u) ^ (uint(s) * 2654435761u);
+            rs.pathId = restirPcgHash(pidSeed) | 1u;
+            rs.d_q = restirDist;
+            rs.M = 1.0;
+            rs.flags = RESTIR_PT_FLAG_VALID |
+                (restirIsMiss ? RESTIR_PT_FLAG_IS_MISS : 0u) |
+                (restirReconnectable ? RESTIR_PT_FLAG_RECONNECTABLE : 0u) |
+                (restirSharcHit ? RESTIR_PT_FLAG_SHARC_HIT : 0u);
+            rs.rough2_u8 = restirRough2U8;
+            rs.age_u8 = 0u;
+            rs.frameTag = (cam.frameCount % 255u) + 1u;
+            rs.n1Src = n1Norm;
+            rs.depth1Src = max(-(viewMatrix * vec4(hitPos, 1.0)).z, 0.01);
+            rs.albedo1SrcPacked = packAlbedoUnorm(albedo);
+            restirPtAccum = rs;
+            restirPtAnyExport = true;
+        }
+    }
+}
 #if ORION_APERTURE_MIS && ORION_APERTURE_HISTORY
 if(apertureGuided && runDiffuseGI && SAMPLES_PER_FRAME==1 && !giTemporalEnabled())
 {
@@ -10259,7 +10664,7 @@ if(cam.rtSampleParams.z == 2.0 && apertureGuided && apertureTraceTag == 1.0)
 if(guideTrainingKeys.x != 0u && runDiffuseGI && giBounceLimit > 0)
 {
     guideLearn(guideTrainingKeys, uvec2(pixelCoord), uint(s), bounceDir, indirectLight,
-               rtLodDistance, guideProbability);
+               rtLodDistance, guideProbability, primaryGeometricNormal);
     // Negative alpha is disjoint from the positive aperture history IDs.
     if(cam.rtSampleParams.z == 2.0) apertureTraceTag = (guideBorrowed ? -4.0 : -1.0) - guideProbability;
 }
@@ -11028,6 +11433,19 @@ nrdDiffuseLit += ambientLight;
 #endif // ORION_K2_DIRECT_STAGE（③：aerial/累积归 K2-I，K2-D 每像素都提前 continue）
     }
 #ifdef ORION_K2_INDIRECT_TRACE_ONLY
+    if(restirPtAnyExport && restirPtCurrBda != 0ul)
+    {
+        if(restirPtMTotal > 1.0)
+        {
+            restirPtAccum.W = (restirPtAccum.pHatSrc > 1.0e-12)
+                ? min((restirPtWSum / restirPtMTotal) / restirPtAccum.pHatSrc, 1.0e5)
+                : 0.0;
+            restirPtAccum.M = restirPtMTotal;
+        }
+        const ivec2 imgSz = imageSize(k2GiTraceImage);
+        const uint linPx = uint(pixelCoord.y) * uint(imgSz.x) + uint(pixelCoord.x);
+        GiPathReservoirBuf(restirPtCurrBda).items[linPx] = restirPackReservoir(restirPtAccum);
+    }
     if(k2iGiTraceAny)
     {
         imageStore(

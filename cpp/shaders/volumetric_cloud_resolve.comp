@@ -45,9 +45,12 @@ layout(std140, set = 0, binding = 7) uniform CloudResolveNeuralWeights
 } resNn;
 
 #include "wind_common.glsl"
+#include "cloud_version.glsl"
 #include "cloud_neural_core.glsl"
 #include "cloud_resolve_mlp_common.glsl"
 
+layout(push_constant) uniform ResolveFlash16 {float prevPulse;} flash16;
+float peak16(vec3 v){return max(max(v.r,v.g),v.b);}
 const float CLOUD_DEPTH_EMPTY = 1000000.0;
 #ifndef CLOUD_RESOLVE_R7_OPT
 #define CLOUD_RESOLVE_R7_OPT 1
@@ -708,6 +711,100 @@ void main()
         return;
     }
 
+#if ORION_CLOUD_V22 && CLOUD_RESOLVE_CELL_SIGMA_OPT
+    // Reconstruct a pixel-centred tent from the already loaded Bayer tile.
+    // A missing row/column already has linear interpolation along that axis.
+    // Never give four output pixels the same off-centre 3x3 mean.
+    if(temporalMode == 2 && !lodReceiver && yjEnabled() && !stormActive14()
+        && minNeighborDist < CLOUD_DEPTH_EMPTY && preSigmaA > 0.0005)
+    {
+        ivec2 q22 = (pixel >> 1) - qWgOrigin;
+        int k22 = q22.y * 6 + q22.x;
+        ivec2 off22 = (pixel & ivec2(1)) - bayerOff;
+        vec4 smooth22 = currentCloud;
+        if(tracedThisFrame)
+        {
+            vec4 cross22 = s_qCloud[k22-1] + s_qCloud[k22+1]
+                         + s_qCloud[k22-6] + s_qCloud[k22+6];
+            vec4 mean22 = vec4(yCoCgToRgb(preMeanYcc), preMeanA);
+            smooth22 = (3.0 * currentCloud + cross22 + 9.0 * mean22) * 0.0625;
+        }
+        else if(off22.x == 0 || off22.y == 0)
+        {
+            int side22 = off22.x == 0 ? 1 : 6;
+            int next22 = k22 + off22.x + 6 * off22.y;
+            smooth22 = 0.5 * currentCloud + 0.125 * (s_qCloud[k22-side22] + s_qCloud[k22+side22]
+                      + s_qCloud[next22-side22] + s_qCloud[next22+side22]);
+        }
+        float zoom22 = 1.0 - smoothstep(0.09, 0.46, abs(cam.projInverse[1][1]));
+        float rim22 = smoothstep(0.10, 0.75, preMeanA);
+        float detail22 = 1.0 - smoothstep(0.10, 0.33, preSigmaA);
+        // Empty ray with solid adjacent support: fill the optical signal only.
+        // Keep the original depth for disocclusion tests and never fill across LOD.
+        float weight22 = (0.45 + 0.32 * rim22 + 0.21 * zoom22) * detail22
+                           * smoothstep(0.0005, 0.003, preSigmaA);
+        // Static towers already converge over the blue-noise cycle.
+        // Gradually add spatial support when turning or zooming.
+        if(cam.ueCloudA.x == 4.0 || cam.ueCloudA.x == 5.0)
+        {
+            float rotation22 = 1.0 - dot(cam.viewInverse[2].xyz, cam.prevViewInverse[2].xyz);
+            float pan22 = smoothstep(0.0000005, 0.00004, rotation22);
+#if ORION_CLOUD_V31
+            weight22 *= max(.48,max(zoom22,pan22));
+#else
+            weight22 *= max(zoom22, pan22);
+#endif
+        }
+        if(currentDistance >= CLOUD_DEPTH_EMPTY)
+        {
+            ivec2 scene22 = lodScreenPixel((vec2(pixel)+0.5)/vec2(size));
+            weight22 *= texelFetch(sceneDepth, scene22, 0).r > 0.0 ? 0.0
+                          : smoothstep(0.002, 0.028, 1.0 - preMeanA);
+        }
+#if ORION_CLOUD_V31
+        float rim30=smoothstep(.013,.115,preSigmaA)*(1.-smoothstep(.22,.45,preSigmaA));
+        float outlier30=smoothstep(.045,.24,abs(currentCloud.a-preMeanA));
+        weight22=max(weight22,(.26+.36*outlier30)*rim30);
+#endif
+        currentCloud = mix(currentCloud, smooth22, weight22);
+    }
+#endif
+    // Only traced locations are valid in sparse modes. Sample on the
+    // actual Bayer lattice, never bilinear-filter untraced history holes.
+    float delta16=0.;
+    float cloud16=0.;
+    if(stormActive14() || flash16.prevPulse>.002){
+        float pulse=stormActive14()?cam.stormPulse.x:0.;
+        delta16=clamp(4.*abs(pulse-flash16.prevPulse),0.,1.);
+        float peak=peak16(currentCloud.rgb);
+        cloud16=(1.-smoothstep(.76,.99,currentCloud.a))*(1.-smoothstep(.57,1.65,peak));
+        float transient=cloud16*max(clamp(pulse*4.,0.,1.),delta16);
+        if(transient>.01){
+            vec3 acc=currentCloud.rgb*2.;
+            float norm=2.;
+            for(int j=0;j<8;j++){
+                vec2 off=j<4?vec2((j&1)==0?-1.55:1.55,(j&2)==0?-1.55:1.55):
+                    ((j&1)==0?vec2(2.45,.48):vec2(-.48,2.45))*((j&2)==0?-1.:1.);
+                vec4 v;
+                if(temporalMode==2){
+                    ivec2 q=clamp((pixel>>1)+ivec2(round(off)),ivec2(0),qMax);
+                    v=texelFetch(cloudCurrent,min(q*2+bayerOff,size-1),0);
+                }else if(temporalMode==1){
+                    v=texelFetch(cloudCurrent,snapTracedMode1(pixel+ivec2(round(off)),size,cam.frameCount),0);
+                }else{
+                    vec2 q=clamp(vec2(pixel)+off,vec2(0),vec2(size-1));
+                    v=textureLod(cloudCurrent,(q+.5)/vec2(size),0.);
+                }
+                float brightness=peak16(v.rgb);
+                float weight=(1.-smoothstep(.12,.44,abs(v.a-currentCloud.a)))*
+                    (1.-smoothstep(.36,1.4,brightness))*
+                    (1.-smoothstep(.36,1.15,abs(brightness-peak)/(.018+peak)));
+                acc+=weight*v.rgb;
+                norm+=weight;
+            }
+            currentCloud.rgb=mix(currentCloud.rgb,acc/norm,transient);
+        }
+    }
     bool edgeBorrow = false;
     if(currentDistance >= CLOUD_DEPTH_EMPTY)
     {
@@ -777,6 +874,7 @@ void main()
             ? max(80.0, expectedDistance * 0.10)
             : max(120.0, expectedDistance * 0.14);
 
+        vec4 sample19=currentCloud;
         if(bestPrevDepth < CLOUD_DEPTH_EMPTY && bestDiff <= depthTolerance)
         {
 #if CLOUD_RESOLVE_WG_SHARED_OPT
@@ -940,11 +1038,100 @@ void main()
                 minYcc, maxYcc, m1Ycc, m2Ycc,
                 minA, maxA, sumA, sumSqA, statsCount, gamma, slack, dummySigmaA);
 #endif
-            if(stormActive14()){
+            if(stormActive14() || delta16>.001){
+                float pulse=stormActive14()?cam.stormPulse.x:0.;
+                if(flash16.prevPulse>.032 && pulse>.02 && pulse<flash16.prevPulse &&
+                   peak16(rawHistory.rgb)>peak16(currentCloud.rgb)){
+                    vec3 faded=rawHistory.rgb*max(.35,pulse/flash16.prevPulse);
+                    historyCloud.rgb=mix(historyCloud.rgb,clamp(faded,min(historyCloud.rgb,currentCloud.rgb),
+                        max(historyCloud.rgb,currentCloud.rgb)),cloud16);
+                }
                 float diff=length(rawHistory.rgb-currentCloud.rgb)/max(.006,max(length(rawHistory.rgb),length(currentCloud.rgb)));
-                wHist*=1.-.88*smoothstep(.14,.65,diff);
+                wHist*=1.-delta16*smoothstep(.09,.47,diff)*(1.-smoothstep(10.,22.,peak16(currentCloud.rgb)));
             }
+#if ORION_CLOUD_V22 && CLOUD_RESOLVE_CELL_SIGMA_OPT
+            // Reuse the network's depth-validated, variance-clipped history.
+            // An unstable optical sample inside a thin lobe can keep more of it;
+            // rotation, disocclusion and coherent lighting changes reject the boost.
+            if(temporalMode == 2 && !lodReceiver && yjEnabled() && !stormActive14())
+            {
+                float noise22 = smoothstep(0.004, 0.045, preSigmaA) * (1.0 - smoothstep(0.10, 0.28, preSigmaA));
+                float agreement22 = 1.0 - smoothstep(0.015, 0.08 + preSigmaA, abs(preMeanA - rawHistory.a));
+                float light22 = abs(preMeanYcc.x - rgbToYCoCg(rawHistory.rgb).x);
+                agreement22 *= 1.0 - smoothstep(0.02 + preSigmaYcc.x, 0.06 + 2.5 * preSigmaYcc.x, light22);
+                float stable22 = 1.0 - smoothstep(0.4, 4.0, length((historyUV - (vec2(pixel)+0.5)/vec2(size))*vec2(size)));
+#if ORION_CLOUD_V24
+                float far24=smoothstep(6500.,15000.,reprojectDistance);
+                float variance24=preSigmaYcc.x/(.045+abs(preMeanYcc.x));
+                float flat24=(1.-smoothstep(.09,.27,preSigmaA))*(1.-smoothstep(.24,.65,variance24));
+                float support24=flat24*far24*stable22*agreement22*(1.-smoothstep(.001,.01,delta16));
+                wHist+=.41*support24*max(0.,min(speedDamped,.9)-wHist);
+#endif
+                float confidence22 = noise22 * agreement22 * stable22 * smoothstep(0.35, 0.85, preMeanA);
+                wHist += confidence22 * 0.65 * max(0.0, min(speedDamped,0.90) - wHist);
+            }
+#endif
             currentCloud = mix(currentCloud, historyCloud, wHist);
+        }
+        // Low-parallax 2x2 reconstruction. Reuse the continuous radiance
+        // estimate when independent ray samples disagree about cloud depth.
+        if(temporalMode==2 && !lodReceiver && !stormActive14() && delta16<.001 &&
+           bestPrevDepth<CLOUD_DEPTH_EMPTY && cam.playerVelocityAndSpeed.w<3.0){
+            float px19=length(historyUV*vec2(size)-(vec2(pixel)+.5));
+            float conf19=(1.-smoothstep(.06,.82,px19))*(1.-smoothstep(.5,3.,cam.playerVelocityAndSpeed.w));
+            if(conf19>.001){
+                vec4 prev19=textureLod(cloudHistory,historyUV,0.);
+                float gap19=max(0.,max(minA-prev19.a,prev19.a-maxA));
+                float lum19=rgbToYCoCg(prev19.rgb).x;
+                float lumGap19=max(0.,max(minYcc.x-lum19,lum19-maxYcc.x));
+#if ORION_CLOUD_V20
+                // The layer preset has narrow holes alternating between Bayer
+                // positions. Accept modest variation only on low-parallax rays.
+                bool yj20=yjEnabled();
+                bool layer20=yj20 && cam.ueCloudA.x==2.;
+                vec2 alphaRange20=layer20 ? vec2(.10,.45) : (yj20 ? vec2(.073,.36) : vec2(.045,.26));
+                vec2 lumaRange20=layer20 ? vec2(.105,.44) : (yj20 ? vec2(.075,.32) : vec2(.05,.26));
+                vec2 depthRange20=yj20 ? vec2(.42,1.08) : vec2(.34,.86);
+                conf19*=1.-smoothstep(alphaRange20.x,alphaRange20.y,gap19);
+                conf19*=1.-smoothstep(lumaRange20.x,lumaRange20.y,lumGap19/(.03+max(maxYcc.x,lum19)));
+                conf19*=1.-smoothstep(depthRange20.x,depthRange20.y,bestDiff/max(1.,expectedDistance));
+                conf19*=1.-smoothstep(.001,.01,delta16);
+                float calm20=yj20 ? (1.-smoothstep(.012,.17,px19))*(1.-smoothstep(.05,.24,gap19)) : 0.;
+                float keep20=tracedThisFrame ? .922+.021*calm20 : .965+.011*calm20;
+#if ORION_CLOUD_V22
+                if(yj20 && (cam.ueCloudA.x==4. || cam.ueCloudA.x==5.))
+                    keep20 += (tracedThisFrame ? .015 : .006) * calm20;
+#endif
+#if ORION_CLOUD_V24
+                float distant24=smoothstep(4300.,10500.,reprojectDistance);
+                float still24=distant24*calm20*(1.-smoothstep(.015,.12,lumGap19));
+                float valid24=(1.-smoothstep(.17,.63,bestDiff/max(1.,expectedDistance)));
+                conf19=mix(conf19,1.,.56*still24*valid24*conf19);
+                keep20+=still24*(tracedThisFrame?.007:.003);
+#endif
+                vec4 obs20=mix(sample19,currentCloud,.22);
+                if(layer20){
+                    vec4 radius20=.025+abs(prev19)*.38;
+                    vec4 mild20=clamp(obs20,prev19-radius20,prev19+radius20);
+                    obs20=mix(obs20,mild20,.54*calm20);
+                }
+                vec4 fused19=mix(obs20,prev19,keep20);
+#else
+                conf19*=1.-smoothstep(.045,.26,gap19);
+                conf19*=1.-smoothstep(.05,.26,lumGap19/(.03+max(maxYcc.x,lum19)));
+                conf19*=1.-smoothstep(.34,.86,bestDiff/max(1.,expectedDistance));
+                conf19*=1.-smoothstep(.001,.01,delta16);
+                float keep19=tracedThisFrame?.922:.965;
+                vec4 fused19=mix(mix(sample19,currentCloud,.22),prev19,keep19);
+#endif
+                currentCloud=mix(currentCloud,fused19,conf19);
+#if ORION_CLOUD_V24
+                float veto24=smoothstep(.021,.17,abs(currentCloud.a-prev19.a));
+                float delta24=abs(rgbToYCoCg(currentCloud.rgb).x-lum19)/(.036+lum19);
+                float quiet24=(1.-veto24)*(1.-smoothstep(.055,.25,delta24));
+                currentCloud=mix(currentCloud,prev19,.59*quiet24*still24*valid24*conf19);
+#endif
+            }
         }
     }
 

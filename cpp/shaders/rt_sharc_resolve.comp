@@ -36,8 +36,63 @@ void main()
         return;
     }
 
+    SharcResolveParameters resolveParams = sharcBuildResolveParameters();
+    // 2026-12-29 Reflection Anti-Flicker Fix:
+    // Old accumulationFrameNum=10 + staleFrameNumMax=128 caused severe voxel shimmer
+    // and frequent eviction HIT/MISS strobing on reflected off-screen geometry.
+    // Rollback: -DSHARC_REFL_STABILITY_FIX=0.
+#ifndef SHARC_REFL_STABILITY_FIX
+#define SHARC_REFL_STABILITY_FIX 1
+#endif
+#if SHARC_REFL_STABILITY_FIX
+    resolveParams.accumulationFrameNum = 64u;
+    resolveParams.staleFrameNumMax = 384u;
+#endif
+
+    // 2026-12-29 Non-ReSTIR Frontier Opt #2 (ORCA-Inspired Adaptive Step-Change SHaRC):
+    // Preserve 64-frame stability under steady lighting (zero reflection shimmer), while
+    // contracting accumulationFrameNum -> 8 when multi-sample fresh radiance detects a
+    // genuine lighting step-change (torch placed/broken, door toggled, sunset).
+    // Zero extra rays, zero extra VRAM, zero RT cold compile.
+    // Rollback: -DORION_SHARC_ORCA_ADAPTIVE=0.
+#ifndef ORION_SHARC_ORCA_ADAPTIVE
+#define ORION_SHARC_ORCA_ADAPTIVE 1
+#endif
+#if ORION_SHARC_ORCA_ADAPTIVE
+    {
+        const HashGridKey hk = BUFFER_AT_OFFSET(sharcParameters.hashGridData.hashEntriesBuffer, entryIndex);
+        if(hk != HASH_GRID_INVALID_HASH_KEY)
+        {
+            const SharcAccumulationData accD = BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, entryIndex);
+            const float curSamples = SharcGetAccumulatedSampleNum(accD);
+            if(curSamples >= 2.0)
+            {
+                const SharcPackedData prevP = BUFFER_AT_OFFSET(sharcParameters.resolvedBuffer, entryIndex);
+                const SharcVoxelData prevV = SharcUnpackVoxelData(prevP);
+                if(prevV.accumulatedSampleNum > 0.0)
+                {
+                    const SharcRadianceData curRad = SharcGetAccumulatedRadianceData(
+                        accD, sharcParameters.radianceScale, curSamples);
+                    const float lumaCur = SharcRadianceLuma(curRad);
+                    const float lumaPrev = SharcRadianceLuma(prevV.accumulatedRadiance);
+                    const float relDiff = abs(lumaCur - lumaPrev) /
+                        max(max(lumaCur, lumaPrev), 0.04);
+                    const float conf = smoothstep(1.5, 4.0, curSamples);
+                    const float adaptW = smoothstep(0.65, 1.85, relDiff) * conf;
+                    if(adaptW > 0.01)
+                    {
+                        const float baseFrames = float(resolveParams.accumulationFrameNum);
+                        const float targetFrames = mix(baseFrames, 8.0, adaptW);
+                        resolveParams.accumulationFrameNum = max(uint(round(targetFrames)), 8u);
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     SharcResolveEntry(
         entryIndex,
         sharcParameters,
-        sharcBuildResolveParameters());
+        resolveParams);
 }

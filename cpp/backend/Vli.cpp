@@ -298,6 +298,11 @@ VLISectionCpuPage *findVLISectionPageByIndexLocked(uint32_t pageIndex) {
   return it == g_vliSections.end() ? nullptr : &it->second;
 }
 
+// 2026-12-30 Batch 5: Lazy 64-byte dummy allocation for VPT direct-history
+// buffers when directLightMode == 0 (LightGrid RIS), reclaiming 105-253 MiB
+// VRAM on 8 GB GPUs and skipping per-frame vkCmdFillBuffer + barriers.
+static bool s_vptDirectHistoryIsDummy = false;
+
 void destroyVPTDirectHistoryBuffers() {
   for (uint32_t i = 0u; i < 2u; ++i) {
     if (g_vptDirectHistoryBuffers[i] != VK_NULL_HANDLE) {
@@ -313,6 +318,7 @@ void destroyVPTDirectHistoryBuffers() {
   g_vptDirectHistoryHeight = 0u;
   g_vptDirectHistoryBytes = 0;
   g_vptDirectHistoryNeedsClear = false;
+  s_vptDirectHistoryIsDummy = false;
   s_vliHistForceClear = true;
   s_vliHistFramesSinceLastClear = UINT32_MAX;
 
@@ -371,10 +377,21 @@ void createVPTDirectHistoryBuffers(uint32_t width, uint32_t height) {
   if (width == 0u || height == 0u) {
     return;
   }
+  const bool needFull = (directLightMode() >= 1) ||
+                        (g_cameraUboHost.sparseParams[0] >= 0.5f) ||
+                        g_vptRestirSpatialActiveFrame;
   if (g_vptDirectHistoryBuffers[0] != VK_NULL_HANDLE &&
-      g_vptDirectHistoryBuffers[1] != VK_NULL_HANDLE &&
-      g_vptDirectHistoryWidth == width && g_vptDirectHistoryHeight == height) {
-    return;
+      g_vptDirectHistoryBuffers[1] != VK_NULL_HANDLE) {
+    if (!needFull && s_vptDirectHistoryIsDummy) {
+      g_vptDirectHistoryWidth = width;
+      g_vptDirectHistoryHeight = height;
+      return;
+    }
+    if (needFull && !s_vptDirectHistoryIsDummy &&
+        g_vptDirectHistoryWidth == width &&
+        g_vptDirectHistoryHeight == height) {
+      return;
+    }
   }
   if (g_vptDirectHistoryBuffers[0] != VK_NULL_HANDLE ||
       g_vptDirectHistoryBuffers[1] != VK_NULL_HANDLE) {
@@ -393,7 +410,9 @@ void createVPTDirectHistoryBuffers(uint32_t width, uint32_t height) {
   }
 
   const VkDeviceSize historyBytes =
-      static_cast<VkDeviceSize>(pixelCount) * sizeof(VPTDirectHistoryGPU);
+      needFull
+          ? (static_cast<VkDeviceSize>(pixelCount) * sizeof(VPTDirectHistoryGPU))
+          : static_cast<VkDeviceSize>(sizeof(VPTDirectHistoryGPU));
   for (uint32_t i = 0u; i < 2u; ++i) {
     createBuffer(g_device, g_physicalDevice, historyBytes,
                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -406,6 +425,7 @@ void createVPTDirectHistoryBuffers(uint32_t width, uint32_t height) {
   g_vptDirectHistoryHeight = height;
   g_vptDirectHistoryBytes = historyBytes;
   g_vptDirectHistoryNeedsClear = true;
+  s_vptDirectHistoryIsDummy = !needFull;
   // 新缓冲内容未定义：下一帧必须强制整幅清，不参与合并窗口。
   s_vliHistForceClear = true;
   s_vliHistFramesSinceLastClear = UINT32_MAX;
@@ -415,17 +435,23 @@ void createVPTDirectHistoryBuffers(uint32_t width, uint32_t height) {
   // 必须在 updateVPTDirectHistoryDescriptors() 之前建好，否则 binding 80
   // 不会被写。
   {
-    const uint32_t bestLightTileSize = 8u;
-    g_vptBestLightTileColumns =
-        (width + bestLightTileSize - 1u) / bestLightTileSize;
-    g_vptBestLightTileRows =
-        (height + bestLightTileSize - 1u) / bestLightTileSize;
-    const uint64_t bestLightTileCount =
-        static_cast<uint64_t>(g_vptBestLightTileColumns) *
-        static_cast<uint64_t>(g_vptBestLightTileRows);
-    g_vptBestLightBytes =
-        static_cast<VkDeviceSize>(bestLightTileCount * 2ull * 4ull);
-    if (g_vptBestLightBytes == 0) {
+    if (needFull) {
+      const uint32_t bestLightTileSize = 8u;
+      g_vptBestLightTileColumns =
+          (width + bestLightTileSize - 1u) / bestLightTileSize;
+      g_vptBestLightTileRows =
+          (height + bestLightTileSize - 1u) / bestLightTileSize;
+      const uint64_t bestLightTileCount =
+          static_cast<uint64_t>(g_vptBestLightTileColumns) *
+          static_cast<uint64_t>(g_vptBestLightTileRows);
+      g_vptBestLightBytes =
+          static_cast<VkDeviceSize>(bestLightTileCount * 2ull * 4ull);
+      if (g_vptBestLightBytes == 0) {
+        g_vptBestLightBytes = 8u;
+      }
+    } else {
+      g_vptBestLightTileColumns = 1u;
+      g_vptBestLightTileRows = 1u;
       g_vptBestLightBytes = 8u;
     }
     createBuffer(g_device, g_physicalDevice, g_vptBestLightBytes,
@@ -438,12 +464,24 @@ void createVPTDirectHistoryBuffers(uint32_t width, uint32_t height) {
   updateVPTDirectHistoryDescriptors();
 
   std::stringstream ss;
-  ss << "[VPT-2.2] primary DDA history created size=" << width << "x" << height
-     << " bytesPerBuffer=" << static_cast<unsigned long long>(historyBytes)
-     << " (48 B/px 单半区；本地光 DI EMA 后半已随 rt_restir_final 删除而回收)"
-     << " bindings=26,27,80(best-light tiles=" << g_vptBestLightTileColumns
-     << "x" << g_vptBestLightTileRows << ", "
-     << static_cast<unsigned long long>(g_vptBestLightBytes) << " B)";
+  if (!needFull) {
+    const uint64_t savedBytes =
+        pixelCount * sizeof(VPTDirectHistoryGPU) * 2ull;
+    ss << "[VPT-2.2] primary DDA history LAZY-DUMMY created size=" << width
+       << "x" << height
+       << " bytesPerBuffer=" << static_cast<unsigned long long>(historyBytes)
+       << " (directLightMode=0, saved="
+       << (savedBytes / (1024ull * 1024ull))
+       << " MiB VRAM) bindings=26,27,80";
+  } else {
+    ss << "[VPT-2.2] primary DDA history created size=" << width << "x"
+       << height
+       << " bytesPerBuffer=" << static_cast<unsigned long long>(historyBytes)
+       << " (48 B/px 单半区；本地光 DI EMA 后半已随 rt_restir_final 删除而回收)"
+       << " bindings=26,27,80(best-light tiles=" << g_vptBestLightTileColumns
+       << "x" << g_vptBestLightTileRows << ", "
+       << static_cast<unsigned long long>(g_vptBestLightBytes) << " B)";
+  }
   RTLog(ss.str());
 }
 
@@ -489,6 +527,9 @@ void prepareVPTDirectHistoryBuffers(VkCommandBuffer cmd) {
   if (cmd == VK_NULL_HANDLE || g_vptDirectHistoryBuffers[0] == VK_NULL_HANDLE ||
       g_vptDirectHistoryBuffers[1] == VK_NULL_HANDLE ||
       g_vptDirectHistoryBytes == 0) {
+    return;
+  }
+  if (s_vptDirectHistoryIsDummy && !g_vptDirectHistoryNeedsClear) {
     return;
   }
 
@@ -4681,7 +4722,8 @@ void createVPTLightGridResources() {
   auto createComputePipe = [](const char *spvPath, const char *tag,
                               VkDescriptorSetLayout setLayout,
                               VkPipelineLayout &outLayout,
-                              VkPipeline &outPipeline) {
+                              VkPipeline &outPipeline,
+                              uint32_t pushSize) {
     if (outPipeline != VK_NULL_HANDLE || setLayout == VK_NULL_HANDLE) {
       return;
     }
@@ -4693,7 +4735,7 @@ void createVPTLightGridResources() {
       VkPushConstantRange pushRange{};
       pushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
       pushRange.offset = 0u;
-      pushRange.size = sizeof(uint32_t) * 4u;
+      pushRange.size = pushSize;
 
       VkPipelineLayoutCreateInfo layoutInfo{
           VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -4736,15 +4778,15 @@ void createVPTLightGridResources() {
 
   createComputePipe("shaders/vpt_light_grid_build.comp.spv", "[VPT-M3]",
                     s_vptLightGridBuildSetLayout, g_vptLightGridPipelineLayout,
-                    g_vptLightGridPipeline);
+                    g_vptLightGridPipeline, sizeof(uint32_t) * 4u);
   createComputePipe("shaders/vpt_restir_spatial.comp.spv", "[VPT-M4B]",
                     g_rayTracingDescriptorSetLayout,
                     g_vptRestirSpatialPipelineLayout,
-                    g_vptRestirSpatialPipeline);
+                    g_vptRestirSpatialPipeline, sizeof(uint32_t) * 8u);
   createComputePipe("shaders/vpt_restir_inactive_carry.comp.spv", "[VPT-M4C]",
                     g_rayTracingDescriptorSetLayout,
                     g_vptRestirInactiveCarryPipelineLayout,
-                    g_vptRestirInactiveCarryPipeline);
+                    g_vptRestirInactiveCarryPipeline, sizeof(uint32_t) * 4u);
 }
 
 void recordVPTLightGridBuild(VkCommandBuffer cmd, bool deferComputeBuild) {
@@ -5086,7 +5128,12 @@ void recordVPTLightGridBuild(VkCommandBuffer cmd, bool deferComputeBuild) {
 
 void recordVPTRestirSpatialPass(VkCommandBuffer cmd, uint32_t width,
                                 uint32_t height, bool skipLeadingBarrier,
-                                bool skipTrailingBarrier) {
+                                bool skipTrailingBarrier,
+                                VkBuffer compactIndirectBuffer,
+                                VkDeviceAddress compactAddress,
+                                VkDeviceAddress solidBitmaskAddress,
+                                uint32_t solidPageCapacity,
+                                bool activeSnapNoCarry) {
   if (!g_vptRestirSpatialActiveFrame ||
       g_vptRestirSpatialPipeline == VK_NULL_HANDLE ||
       g_vptRestirSpatialPipelineLayout == VK_NULL_HANDLE ||
@@ -5111,10 +5158,26 @@ void recordVPTRestirSpatialPass(VkCommandBuffer cmd, uint32_t width,
                           g_vptRestirSpatialPipelineLayout, 0u, 1u,
                           &g_rayTracingDescriptorSet, 0u, nullptr);
 
-  const uint32_t push[4] = {width, height, 0u, 0u};
+  const bool useIndirectCompact =
+      (compactIndirectBuffer != VK_NULL_HANDLE) && (compactAddress != 0ull);
+  const uint32_t flags =
+      (useIndirectCompact ? 1u : 0u) | (activeSnapNoCarry ? 2u : 0u);
+  const uint32_t push[8] = {
+      width,
+      height,
+      static_cast<uint32_t>(solidBitmaskAddress & 0xFFFFFFFFull),
+      static_cast<uint32_t>(solidBitmaskAddress >> 32u),
+      (solidBitmaskAddress != 0ull) ? solidPageCapacity : 0u,
+      static_cast<uint32_t>(compactAddress & 0xFFFFFFFFull),
+      static_cast<uint32_t>(compactAddress >> 32u),
+      flags};
   vkCmdPushConstants(cmd, g_vptRestirSpatialPipelineLayout,
                      VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), push);
-  vkCmdDispatch(cmd, (width + 7u) / 8u, (height + 7u) / 8u, 1u);
+  if (useIndirectCompact) {
+    vkCmdDispatchIndirect(cmd, compactIndirectBuffer, 0ull);
+  } else {
+    vkCmdDispatch(cmd, (width + 7u) / 8u, (height + 7u) / 8u, 1u);
+  }
 
   if (!skipTrailingBarrier) {
     VkMemoryBarrier computeToRt{VK_STRUCTURE_TYPE_MEMORY_BARRIER};

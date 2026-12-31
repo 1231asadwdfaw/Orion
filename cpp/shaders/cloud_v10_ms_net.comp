@@ -3,23 +3,21 @@
 // SPDX-License-Identifier: Apache-2.0
 #extension GL_GOOGLE_include_directive : require
 
-// Orion V10 2-Stage Neural Multiple-Scattering Grid (2.53 MiB VRAM, 96 x 24 x 96 toroidal Cascade 0):
-//   Mode 0 (Pass A): Per-voxel feature extraction -> RGBA16F (t, k_km, tauUp, tauDown), empty air t = -1.
-//                    Uses V10 2-Tier R8 Shadow Cache for O(1) optical depth probing along sun / +Y / -Y.
-//   Mode 1 (Pass B): 26-neighbor illuminated-material assembly (6 axial + 18 |dx|+|dy|+|dz|==2 diagonals)
-//                    + 4 specialized 28->32->16->1 ReLU MLPs from cloud_lab/twilight/{v10,v8,v7}:
-//                      Slot 0: V10 Cumulus Congestus (kind==4, 461,424 4096-spp MC samples, -15.27% RMSE)
-//                      Slot 1: V8  Stratocumulus & Altocumulus (kind==2,3, 1,176,072 samples)
-//                      Slot 2: V8  Cloud Streets (kind==6)
-//                      Slot 3: V7  Sparse Cumulus & Anvil/Storm (kind==1,5, 20->24->16->1 zero-padded)
-//                    Outputs RG16F (prediction [sr^-1], validMask [0/1]) for coverage-weighted trilinear read.
-// ZERO local arrays (`funcArr=0`), ZERO camera-rotation sliding.
-
+// Solar and V16 flash inference on the existing rolling grid.
+// Modes 0/1 extract features and infer sunlight. Modes 2/3 bake a local
+// two-channel field per lightning event. All network weights are literals.
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
+#define ORION_CLOUD_SELECTORS_ONLY
+#include "cloud_version.glsl"
+#undef ORION_CLOUD_SELECTORS_ONLY
 layout(set = 0, binding = 0) uniform CameraProperties
 {
     #include "camera_ubo.glsl"
+#if ORION_CLOUD_V31
+    uvec4 lodFactorAddress;vec4 cityOrigins;uvec4 cityRGB[320];
+#endif
+    #include "cloud_storm_ubo.glsl"
 } cam;
 
 layout(set = 0, binding = 1) uniform sampler2D cloudMapTex;
@@ -37,11 +35,6 @@ layout(std140, set = 0, binding = 7) uniform CloudShadowCacheParams
     vec4 basisB1; // xy = fRightB, zw = ringCenter (m)
     vec4 flags;   // x = cacheActive, y = ringReady, z = tier1D (64.0), w = v10MsReady
 } v10Shadow;
-
-layout(std430, set = 0, binding = 8) readonly buffer CloudV10MsWeights
-{
-    vec4 w[];
-} nnW;
 
 layout(rgba16f, set = 0, binding = 9) writeonly uniform image3D msFeatImg;
 layout(set = 0, binding = 10) uniform sampler3D msFeatTex;
@@ -62,7 +55,7 @@ layout(push_constant) uniform CloudV10MsPush
 #include "wind_common.glsl"
 #include "cloud_neural_core.glsl"
 
-const uint V10_MS_STRIDE = 369u;
+
 
 #include "cloud_shadow_stream.glsl"
 
@@ -98,41 +91,50 @@ float v11Lit(vec2 pair, float dsKm)
     return max(pair.x,0.0) * (1.0 - exp(-pair.y * dsKm));
 }
 
-vec4 v10Mat4Mul(uint off, vec4 v)
+#include "cloud_storm_path.glsl"
+#include "cloud_version.glsl"
+#include "cloud_v16_weights.glsl"
+#if ORION_CLOUD_V24
+#if ORION_CLOUD_V31
+#include "cloud_v31_weights.glsl"
+#else
+#include "cloud_v24_weights.glsl"
+#endif
+#define cloudSunLow sunLow24
+#define cloudSunDay sunDay24
+#elif ORION_CLOUD_V20
+#include "cloud_v20_weights.glsl"
+#define cloudSunLow sunLow20
+#define cloudSunDay sunDay20
+#else
+#define cloudSunLow sunLow16
+#define cloudSunDay sunDay16
+#endif
+#include "cloud_v16_light.glsl"
+
+#if ORION_CLOUD_V31
+vec3 cityNode(int index)
 {
-    return nnW.w[off] * v.x
-         + nnW.w[off + 1u] * v.y
-         + nnW.w[off + 2u] * v.z
-         + nnW.w[off + 3u] * v.w;
+    vec3 encoded = unpackUnorm4x8(cam.cityRGB[index >> 2][index & 3]).rgb;
+    return encoded * encoded;
 }
 
-vec4 v10EvalL0(uint base, vec4 x0, vec4 x1, vec4 x2, vec4 x3, vec4 x4, vec4 x5, vec4 x6)
+vec3 cityLayer(vec2 uv, int size, int base)
 {
-    vec4 acc = nnW.w[base];
-    acc += v10Mat4Mul(base +  1u, x0);
-    acc += v10Mat4Mul(base +  5u, x1);
-    acc += v10Mat4Mul(base +  9u, x2);
-    acc += v10Mat4Mul(base + 13u, x3);
-    acc += v10Mat4Mul(base + 17u, x4);
-    acc += v10Mat4Mul(base + 21u, x5);
-    acc += v10Mat4Mul(base + 25u, x6);
-    return max(vec4(0.0), acc);
+    uv = clamp(uv, vec2(0), vec2(size - 1));
+    ivec2 ij = min(ivec2(uv), ivec2(size - 2));
+    vec2 t = uv - vec2(ij);
+    int i = base + ij.y * size + ij.x;
+    return mix(mix(cityNode(i), cityNode(i+1), t.x),
+               mix(cityNode(i+size), cityNode(i+size+1), t.x), t.y);
 }
 
-vec4 v10EvalL1(uint base, vec4 h0, vec4 h1, vec4 h2, vec4 h3, vec4 h4, vec4 h5, vec4 h6, vec4 h7)
-{
-    vec4 acc = nnW.w[base];
-    acc += v10Mat4Mul(base +  1u, h0);
-    acc += v10Mat4Mul(base +  5u, h1);
-    acc += v10Mat4Mul(base +  9u, h2);
-    acc += v10Mat4Mul(base + 13u, h3);
-    acc += v10Mat4Mul(base + 17u, h4);
-    acc += v10Mat4Mul(base + 21u, h5);
-    acc += v10Mat4Mul(base + 25u, h6);
-    acc += v10Mat4Mul(base + 29u, h7);
-    return max(vec4(0.0), acc);
-}
 
+float district29(vec2 p){
+    vec3 l=cityLayer(p/.512-cam.cityOrigins.xy,32,0)+.65*cityLayer(p/2.048-cam.cityOrigins.zw,16,1024);
+    return dot(l,vec3(.2126,.7152,.0722));
+}
+#endif
 void main()
 {
     ivec3 gid = ivec3(gl_GlobalInvocationID);
@@ -146,6 +148,7 @@ void main()
     vec3 cameraPos = cam.viewInverse[3].xyz;
     vec3 camAlt = vec3(cameraPos.x - p.anchorXZ.x, cameraPos.y, cameraPos.z - p.anchorXZ.y);
 
+    if(pc.mode>=2u){bake16(gid,camAlt,p);return;}
     ivec2 snapXZ = ivec2(floor(camAlt.xz / NC_CLIP_V0));
     ivec2 worldCellXZ = snapXZ + ivec2(gid.x - (NC_CLIP_XZ / 2), zIdx - (NC_CLIP_XZ / 2));
     ivec2 texXZ = ivec2(
@@ -154,7 +157,12 @@ void main()
     ivec3 storeCoord = ivec3(texXZ.x, gid.y, texXZ.y);
 
     float h01 = float(gid.y) / float(NC_CLIP_Y - 1);
+#if ORION_CLOUD_V31
+    vec2 cell31=vec2(worldCellXZ-snapXZ)+.5;
+    vec2 posXZ=(vec2(worldCellXZ)+.5+3.*sign(cell31)*max(abs(cell31)-28.,vec2(0.)))*NC_CLIP_V0;
+#else
     vec2 posXZ = (vec2(worldCellXZ) + 0.5) * NC_CLIP_V0;
+#endif
     vec2 dXZ = posXZ - camAlt.xz;
     float posY = p.bottomHeight + h01 * p.thickness - dot(dXZ, dXZ) / (2.0 * p.cloudCurvatureRadius);
     vec3 posAlt = vec3(posXZ.x, posY, posXZ.y);
@@ -240,7 +248,7 @@ void main()
     vec3 viewVec = posAlt - camAlt;
     float viewLen = length(viewVec);
     float mu = (viewLen > 1.0) ? dot(viewVec / viewLen, sunDir) : 0.0;
-    float elevDeg = clamp(degrees(asin(clamp(sunDir.y, -1.0, 1.0))), -1.0, 6.0);
+    float elevDeg=degrees(asin(clamp(sunDir.y,-1.,1.)));
     float stepY_km = clamp((p.thickness / float(NC_CLIP_Y - 1)) * 0.001, 0.03, 0.20);
 
     vec4 x0 = vec4(log(1.0 + k_km) * 0.25, h01, t, sqrt(t));
@@ -282,42 +290,45 @@ void main()
     vec4 x5 = vec4(v11Lit(xm,0.2), v11Lit(xp,0.2), v11Lit(ym,stepY_km), v11Lit(yp,stepY_km));
     vec4 x6 = vec4(v11Lit(zm,0.2), v11Lit(zp,0.2), stepY_km*8.0, exp(-tauDown));
 
-    // Route cloud type to specialized trained network:
-    //   Slot 0: V10 Cumulus Congestus (kind==4)
-    //   Slot 1: V8  Stratocumulus & Altocumulus (kind==2,3)
-    //   Slot 2: V8  Cloud Streets (kind==6)
-    //   Slot 3: V7  Sparse Cumulus & Anvil/Storm (kind==1,5)
-    float kind = cam.ueCloudA.x;
-    uint slot = (kind > 3.5 && kind < 4.5) ? 0u
-              : ((kind > 1.5 && kind < 3.5) ? 1u
-              : ((kind > 5.5 && kind < 6.5) ? 2u : 3u));
-    uint base = slot * V10_MS_STRIDE;
-
-    // Layer 0: 28 -> 32 ReLU (8 explicit vec4 registers, ZERO local arrays)
-    vec4 h0_0 = v10EvalL0(base +   0u, x0, x1, x2, x3, x4, x5, x6);
-    vec4 h0_1 = v10EvalL0(base +  29u, x0, x1, x2, x3, x4, x5, x6);
-    vec4 h0_2 = v10EvalL0(base +  58u, x0, x1, x2, x3, x4, x5, x6);
-    vec4 h0_3 = v10EvalL0(base +  87u, x0, x1, x2, x3, x4, x5, x6);
-    vec4 h0_4 = v10EvalL0(base + 116u, x0, x1, x2, x3, x4, x5, x6);
-    vec4 h0_5 = v10EvalL0(base + 145u, x0, x1, x2, x3, x4, x5, x6);
-    vec4 h0_6 = v10EvalL0(base + 174u, x0, x1, x2, x3, x4, x5, x6);
-    vec4 h0_7 = v10EvalL0(base + 203u, x0, x1, x2, x3, x4, x5, x6);
-
-    // Layer 1: 32 -> 16 ReLU (4 explicit vec4 registers)
-    vec4 h1_0 = v10EvalL1(base + 232u, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5, h0_6, h0_7);
-    vec4 h1_1 = v10EvalL1(base + 265u, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5, h0_6, h0_7);
-    vec4 h1_2 = v10EvalL1(base + 298u, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5, h0_6, h0_7);
-    vec4 h1_3 = v10EvalL1(base + 331u, h0_0, h0_1, h0_2, h0_3, h0_4, h0_5, h0_6, h0_7);
-
-    // Layer 2: 16 -> 1 ReLU / 32.0
-    uint outBase = base + 364u;
-    float h2_0 = max(0.0,
-        nnW.w[outBase + 4u].x
-        + dot(nnW.w[outBase + 0u], h1_0)
-        + dot(nnW.w[outBase + 1u], h1_1)
-        + dot(nnW.w[outBase + 2u], h1_2)
-        + dot(nnW.w[outBase + 3u], h1_3));
-    float pred = clamp(h2_0 * (1.0 / 32.0), 0.0, 2.5);
+    // Extra inputs derived from lit density, view direction and transmittance.
+    vec4 x7=vec4(sqrt(max(0.,(dot(x5,vec4(1.))+x6.x+x6.y)/6.)),
+                 exp(18.*(mu-1.)),x5.x+x6.y-x5.y-x6.x,x0.w*x1.y);
+#if ORION_CLOUD_V31
+    range31=smoothstep(6000.,12000.,viewLen);
+#endif
+    float pred;
+#if ORION_CLOUD_V31
+    if(sunDir.y<-.045){
+        vec2 p29=posAlt.xz*.001+p.anchorXZ*.001;
+        x0.z=district29(p29);x0.w=sqrt(x0.z);
+        x1.xy=vec2(viewVec.y/max(.001,viewLen),posAlt.y*.0002);
+        x2.x=exp(-.00035*viewLen);
+        x2.zw=exp(-2.*max(vec2(0),x2.zw));x3=exp(-2.*max(vec4(0),x3));
+        x7=vec4(district29(.55*p29),district29(1.5*p29),exp(-.00015*viewLen),0.);
+        x7.w=x6.w*x7.x;
+        pred=city29(x0,x1,x2,x3,x4,x5,x6,x7);
+    }else{
+#endif
+#if ORION_CLOUD_V23B
+    float handoff23=morningClear23(sunDir,cam.weatherParams.xyz,cam.skyModelParams.x);
+    if(handoff23>0. && elevDeg>5.4 && elevDeg<6.6) {
+        vec4 day23=x2, low23=x2;
+        day23.x=max(6.,elevDeg)/35.;
+        low23.x=min(x2.x,1.);
+        float lo=cloudSunLow(x0,x1,low23,x3,x4,x5,x6,x7);
+        float hi=cloudSunDay(x0,x1,day23,x3,x4,x5,x6,x7);
+        pred=mix(elevDeg<=6.?lo:hi,mix(lo,hi,smoothstep(5.4,6.6,elevDeg)),handoff23);
+    } else
+#endif
+    if(elevDeg<=6.) pred=cloudSunLow(x0,x1,x2,x3,x4,x5,x6,x7);
+    else {
+        x2.x=elevDeg/35.;
+        pred=cloudSunDay(x0,x1,x2,x3,x4,x5,x6,x7);
+    }
+#if ORION_CLOUD_V31
+    }
+#endif
+    pred=clamp(pred,0.,2.5);
 
     if(pc.resetFlag == 0u)
     {

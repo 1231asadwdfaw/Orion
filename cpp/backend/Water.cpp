@@ -14,7 +14,7 @@ constexpr uint32_t kWaterSurfaceLayers = 3u; // slopes, moments, foam
 VkImageView s_waterFftRayView = VK_NULL_HANDLE;
 std::vector<uint8_t> s_waterSimMaskHostStaging;
 struct PlayerWakeState {
-  float x = 0, z = 0, stride = 0, phase = 0;
+  float x = 0, z = 0, phase = 0;
   bool valid = false;
 };
 PlayerWakeState s_playerWake;
@@ -34,24 +34,20 @@ void updatePlayerWake(const CameraUBO &cam, float elapsed, WaterSimPushConstants
   wake.valid = true;
   if (push.hasImpulse) return;
 
-  const float motion = std::clamp((cam.playerHorizontalSpeed * 20.0f - 0.1f) / 1.4f, 0.0f, 1.0f);
-  if (!(motion > 0.0f)) {
-    wake.stride = 0.0f;
+  // Two-point quadrature along the actual path. Phase advances only
+  // with distance, so a stationary player cannot pump the water.
+  if (!contiguous || distSq < 1.e-8f) {
     push.playerInWater = 0u;
     return;
   }
-  // Smooth 20 Hz position ticks. Limit the cycle to 6-9 simulation steps.
-  wake.stride += 0.35f * ((contiguous ? std::sqrt(distSq) : 0.0f) - wake.stride);
-  const float rate = std::clamp(wake.stride / 0.58f, 1.0f / 9.0f, 1.0f / 6.0f);
-  const float next = wake.phase + rate;
-  const float wrapped = next >= 1.0f ? next - 1.0f : next;
-  // Average the signed stroke across partial half-cycle crossings.
-  const float stroke = (std::fabs(wake.phase - 0.5f) - std::fabs(wrapped - 0.5f)) / rate;
-  wake.phase = wrapped;
-  const float gain = 0.026f + 0.010f * (rate - 1.0f / 9.0f) * 18.0f;
-  push.impulseX = cam.playerX - (contiguous ? 0.5f * dx : 0.0f);
-  push.impulseZ = cam.playerZ - (contiguous ? 0.5f * dz : 0.0f);
-  push.impulseStrength = gain * motion * stroke;
+  const float distance = std::sqrt(distSq);
+  const float phaseStep = distance * 3.05f;
+  push.impulseX = cam.playerX - 0.5f * dx;
+  push.impulseZ = cam.playerZ - 0.5f * dz;
+  push.impulseStrength = wake.phase + 0.5f * phaseStep;
+  wake.phase = std::fmod(wake.phase + phaseStep, 6.28318530718f);
+  std::memcpy(&push.padding0, &dx, sizeof(dx));
+  std::memcpy(&push.padding1, &dz, sizeof(dz));
 }
 VkBuffer g_waterCausticNeuralWeightsBuffer = VK_NULL_HANDLE;
 VkDeviceMemory g_waterCausticNeuralWeightsMemory = VK_NULL_HANDLE;
@@ -3875,7 +3871,12 @@ void recordWaterSimulation(VkCommandBuffer cmd) {
   }
   const float elapsed =
       std::chrono::duration<float>(now - g_waterSimLastUpdate).count();
-  if (elapsed < waterSimUpdateSeconds()) {
+  // waterSimState.z is unused by the old pending-impulse reader.
+  // Publish the remaining fraction for h(t) - fraction * dh(t).
+  const float period = waterSimUpdateSeconds();
+  ubo->waterSimImpulsePending = static_cast<uint32_t>(
+      65535.0f * (elapsed < period ? 1.0f - elapsed / period : 1.0f));
+  if (elapsed < period) {
     return;
   }
   g_waterSimLastUpdate = now;
@@ -3995,7 +3996,8 @@ void recordWaterSimulation(VkCommandBuffer cmd) {
   push.waveSpeed = g_waterSimPropagationSpeed.load();
   push.rainStrength = g_waterWeatherRain.load();
   push.rainRippleScale = g_rainRippleStrength.load();
-  push.invMaskExtent = 1.0f / static_cast<float>(WATER_SIM_MASK_EXTENT);
+  // Reuse the obsolete inverse extent lane for the rain event window.
+  push.invMaskExtent = std::min(elapsed, 0.1f);
   push.maskOriginX = maskOriginXSnapshot;
   push.maskOriginZ = maskOriginZSnapshot;
   const bool fftReady = g_waterFftLayoutReady && g_waterFftAvailable.load() &&
@@ -4060,7 +4062,7 @@ void recordWaterSimulation(VkCommandBuffer cmd) {
       }
     }
 
-    push.padding0 = 0u;
+
     vkCmdPushConstants(cmd, g_waterSimPipelineLayout,
                        VK_SHADER_STAGE_COMPUTE_BIT, 0u,
                        sizeof(WaterSimPushConstants), &push);

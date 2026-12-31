@@ -16,6 +16,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform CameraProperties
 {
     #include "camera_ubo.glsl"
+    #include "cloud_storm_ubo.glsl"
 } cam;
 
 layout(set = 0, binding = 1) uniform sampler2D cloudMapTex;
@@ -49,6 +50,8 @@ float encodeV10ShadowDensity(float rhoPerM)
     return clamp(log2(1.0 + 350.0 * d) * V10_SHADOW_INV_LOG2, 0.0, 1.0);
 }
 
+#include "cloud_storm_anchor.glsl"
+
 void main()
 {
     ivec3 gid = ivec3(gl_GlobalInvocationID);
@@ -56,6 +59,10 @@ void main()
     vec3 cameraPos = cam.viewInverse[3].xyz;
     vec3 camAlt = vec3(cameraPos.x - p.anchorXZ.x, cameraPos.y, cameraPos.z - p.anchorXZ.y);
 
+    if(pc.rightAndParams.w > 1.5){
+        pickStorm14(camAlt,p);
+        return;
+    }
     if(pc.rightAndParams.w < 0.5)
     {
         // Mode 0: Tier-1 Rolling-Z-Slice Frustum (512 x 640 x 64)

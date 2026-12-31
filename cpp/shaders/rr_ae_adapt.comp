@@ -53,6 +53,7 @@ layout(std140, binding = 3) uniform CameraUBO
 {
 #include "camera_ubo.glsl"
 } cam;
+#include "cloud_version.glsl"
 
 layout(std140, binding = 4) uniform AeNeuralWeights
 {
@@ -343,6 +344,15 @@ void main()
     float exitLight = smoothstep(-4.0, -1.5, avgLogLum);
     float roomRate = delta < 0.0 ? mix(2.0, 4.0, exitLight) : 2.0;
     rate = mix(rate, roomRate, roomAdapt);
+#if ORION_CLOUD_V23B
+    float dawn23 = morning23(sunRaw,cam.weatherParams.xyz,cam.skyModelParams.x);
+    if (dawn23 > 0. && cam.historyValid != 0u) {
+        float turn23 = (1.-clamp(dot(cam.viewInverse[2].xyz,cam.prevViewInverse[2].xyz),-1.,1.))
+                     / max(0.001,900.*dt*dt);
+        float hold23 = smoothstep(.000008,.00075,turn23)*(1.-smoothstep(.6,1.8,abs(delta)));
+        rate *= 1.-.72*dawn23*hold23;
+    }
+#endif
     float step = max(rate, 0.0) * dt;
     float transition = max(ae.transitionDistance, 0.05);
 

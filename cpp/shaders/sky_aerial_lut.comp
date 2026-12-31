@@ -17,6 +17,7 @@ layout(set = 0, binding = 0) uniform CameraProperties
 {
     #include "camera_ubo.glsl"
 } cam;
+#include "cloud_version.glsl"
 
 layout(rgba16f, set = 0, binding = 1) uniform writeonly image3D aerialOut;
 layout(set = 0, binding = 2) uniform sampler2D skyHilTransmittanceLut;
@@ -192,6 +193,12 @@ void main()
         vec3 finalScatter = mix(tintedScatter, vec3(lumaS), rainDesat) * weatherPostMul;
         float scalarT = clamp(dot(throughput, vec3(1.0 / 3.0)), 0.0, 1.0);
         finalScatter = dryOvercastLight(finalScatter, sunDir.y);
+#if ORION_CLOUD_V23B
+        float clear23 = morning23(sunDir,cam.weatherParams.xyz,cam.skyModelParams.x);
+        float thin23 = .36*clear23*(1.-smoothstep(1.4,4.,d1));
+        finalScatter *= 1.-thin23;
+        scalarT += (1.-scalarT)*thin23;
+#endif
         imageStore(aerialOut, ivec3(pixel, z),
             vec4(clamp(finalScatter, vec3(0.0), vec3(65000.0)), scalarT));
     }

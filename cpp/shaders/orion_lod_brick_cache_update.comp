@@ -10,7 +10,7 @@
 // Dispatches 2,048 threads (32 workgroups x 64) per night frame (~0.10 ms).
 // Each thread updates 1 active (brickId, subCellIdx 2x2x2, faceIdx 0..5):
 //   - 3 hardware shadow rays against farLodTlas (+ nearVanillaTlas < 320m)
-//     sampling collision-proof cell-verified Light Grids (L0 24m + L1 96m);
+//     sampling Compressed 8-Wide Light BVH (128K lights, 0% drop, 4-walk RIS);
 //   - 1 cosine-weighted hemisphere ray against farLodTlas (max 96m) reading
 //     neighbor Brick Surface Cache + BrickPreFilterGpu for real 1-bounce GI;
 //   - Smooth EMA accumulation (0.38 for fresh bricks, 0.08 steady-state)
@@ -46,11 +46,18 @@ struct FarNightLight
     vec4 fluxAndPacked;
 };
 
-struct FarLightGridBucket
+// 128-byte Compressed 8-Wide Light BVH node (CWBVH-8 local 8-bit AABB quantization
+// + float32 fluxSum + conservative uint16 max cutoff radius in 0.25m units).
+struct FarLightBvhNode8
 {
-    ivec4 cellAndCount; // xyz = cellCoord, w = count (0..8)
-    uvec4 l0;           // lights 0..3
-    uvec4 l1;           // lights 4..7
+    uvec4 hdr0;       // xyz = floatBitsToUint(origin), w = ex|(ey<<8)|(ez<<16)|(imask<<24)
+    uvec4 hdr1;       // x = childBaseIdx, y = lightBaseIdx, z = meta0(0..3), w = meta1(4..7)
+    uvec4 qX;         // x = lo0..3, y = lo4..7, z = hi0..3, w = hi4..7
+    uvec4 qY;
+    uvec4 qZ;
+    vec4 flux0;       // children 0..3 luminance flux sum
+    vec4 flux1;       // children 4..7 luminance flux sum
+    uvec4 maxRPacked; // 8x uint16 conservative max radius (0.25m units)
 };
 
 struct BrickPreFilterGpu
@@ -91,14 +98,14 @@ layout(std430, set = 0, binding = 6) readonly buffer FarNightLightPool
     FarNightLight g_lights[];
 };
 
-layout(std430, set = 0, binding = 7) readonly buffer FarLightGridL0
+layout(std430, set = 0, binding = 7) readonly buffer FarLightBvhPool
 {
-    FarLightGridBucket g_gridL0[]; // 32768 buckets
+    FarLightBvhNode8 g_lightBvh[];
 };
 
-layout(std430, set = 0, binding = 8) readonly buffer FarLightGridL1
+layout(std430, set = 0, binding = 8) readonly buffer FarLightAuxUnused
 {
-    FarLightGridBucket g_gridL1[]; // 16384 buckets
+    uvec4 g_lightAuxUnused[];
 };
 
 layout(std430, set = 0, binding = 9) readonly buffer FarBrickPreFilterPool
@@ -134,11 +141,9 @@ layout(push_constant) uniform FarNightRtPush
     float jitterX;
     float jitterY;
     uint numUpdateTasks;
-    uint pad0;
+    uint bvhNodeCount;
 } pc;
 
-const uint LIGHT_GRID_L0_MASK = 32767u;
-const uint LIGHT_GRID_L1_MASK = 16383u;
 const uint LIGHT_INVALID_IDX = 0xFFFFFFFFu;
 
 uint pcgNext(inout uint state)
@@ -151,15 +156,6 @@ uint pcgNext(inout uint state)
 float rand01(inout uint state)
 {
     return float(pcgNext(state) & 0x00FFFFFFu) * (1.0 / 16777216.0);
-}
-
-uint lightCellHash(ivec3 c, uint mask)
-{
-    uint h = (uint(c.x) * 73856093u) ^ (uint(c.y) * 19349663u) ^ (uint(c.z) * 83492791u);
-    h ^= h >> 16u;
-    h *= 0x7feb352du;
-    h ^= h >> 15u;
-    return h & mask;
 }
 
 uint packRgb9e5(vec3 rgb)
@@ -251,71 +247,57 @@ vec3 resolveLightFlux(FarNightLight lt, out uint outKind, out uint outLod)
     return flux;
 }
 
-uint fetchBucketLightL0(uint bIdx, uint slot)
+uint unpackByte8(uvec2 pair, uint slot)
+{
+    uint w = (slot < 4u) ? pair.x : pair.y;
+    return (w >> ((slot & 3u) * 8u)) & 0xFFu;
+}
+
+float unpackFlux8(vec4 f0, vec4 f1, uint slot)
 {
     if (slot < 4u)
     {
-        if (slot == 0u) return g_gridL0[bIdx].l0.x;
-        if (slot == 1u) return g_gridL0[bIdx].l0.y;
-        if (slot == 2u) return g_gridL0[bIdx].l0.z;
-        return g_gridL0[bIdx].l0.w;
+        if (slot == 0u) return f0.x;
+        if (slot == 1u) return f0.y;
+        if (slot == 2u) return f0.z;
+        return f0.w;
     }
-    if (slot == 4u) return g_gridL0[bIdx].l1.x;
-    if (slot == 5u) return g_gridL0[bIdx].l1.y;
-    if (slot == 6u) return g_gridL0[bIdx].l1.z;
-    return g_gridL0[bIdx].l1.w;
+    if (slot == 4u) return f1.x;
+    if (slot == 5u) return f1.y;
+    if (slot == 6u) return f1.z;
+    return f1.w;
 }
 
-uint fetchBucketLightL1(uint bIdx, uint slot)
+float unpackMaxR8(uvec4 mr, uint slot)
 {
-    if (slot < 4u)
-    {
-        if (slot == 0u) return g_gridL1[bIdx].l0.x;
-        if (slot == 1u) return g_gridL1[bIdx].l0.y;
-        if (slot == 2u) return g_gridL1[bIdx].l0.z;
-        return g_gridL1[bIdx].l0.w;
-    }
-    if (slot == 4u) return g_gridL1[bIdx].l1.x;
-    if (slot == 5u) return g_gridL1[bIdx].l1.y;
-    if (slot == 6u) return g_gridL1[bIdx].l1.z;
-    return g_gridL1[bIdx].l1.w;
+    uint w = (slot < 4u)
+        ? ((slot < 2u) ? mr.x : mr.y)
+        : ((slot < 6u) ? mr.z : mr.w);
+    uint q = (w >> ((slot & 1u) * 16u)) & 0xFFFFu;
+    return float(q) * 0.25;
 }
 
-// Strict cell-coordinate verified lookup (4-step linear probe => 0.000% hash collisions!)
-bool findBucketL0(ivec3 cell, out uint outBucket, out uint outCount)
+// Conservative zero-bias importance weight for a quantized CWBVH-8 light subtree.
+// Strictly returns > 0 whenever ANY light inside [bMin, bMax] can contribute at (pOrig, nFace).
+float evalLightBvhChildWeight(vec3 bMin, vec3 bMax, float flux, float maxR, vec3 pOrig, vec3 nFace)
 {
-    uint h = lightCellHash(cell, LIGHT_GRID_L0_MASK);
-    for (uint p = 0u; p < 4u; ++p)
-    {
-        uint idx = (h + p) & LIGHT_GRID_L0_MASK;
-        ivec4 cc = g_gridL0[idx].cellAndCount;
-        if (cc.w == 0) return false;
-        if (cc.xyz == cell)
-        {
-            outBucket = idx;
-            outCount = uint(min(cc.w, 8));
-            return true;
-        }
-    }
-    return false;
-}
-
-bool findBucketL1(ivec3 cell, out uint outBucket, out uint outCount)
-{
-    uint h = lightCellHash(cell, LIGHT_GRID_L1_MASK);
-    for (uint p = 0u; p < 4u; ++p)
-    {
-        uint idx = (h + p) & LIGHT_GRID_L1_MASK;
-        ivec4 cc = g_gridL1[idx].cellAndCount;
-        if (cc.w == 0) return false;
-        if (cc.xyz == cell)
-        {
-            outBucket = idx;
-            outCount = uint(min(cc.w, 8));
-            return true;
-        }
-    }
-    return false;
+    if (flux <= 0.0 || maxR <= 0.0) return 0.0;
+    vec3 qNear = clamp(pOrig, bMin, bMax);
+    vec3 dVec = qNear - pOrig;
+    float dMin2 = dot(dVec, dVec);
+    if (dMin2 >= maxR * maxR) return 0.0;
+    vec3 farCorner = vec3(
+        nFace.x >= 0.0 ? bMax.x : bMin.x,
+        nFace.y >= 0.0 ? bMax.y : bMin.y,
+        nFace.z >= 0.0 ? bMax.z : bMin.z);
+    float maxDotN = dot(nFace, farCorner - pOrig);
+    if (maxDotN <= 0.0) return 0.0;
+    float dMin = sqrt(dMin2);
+    float ratio = clamp(dMin / maxR, 0.0, 1.0);
+    float win = 1.0 - ratio * ratio;
+    win *= win;
+    float cosEst = clamp(maxDotN / max(dMin, 2.0), 0.15, 1.0);
+    return flux * win * cosEst / (dMin2 + 16.0);
 }
 
 uint fetchBrickVoxelMat(uint brickId, uint voxelBaseOffset, uint subIdx, uint bitIdx)
@@ -574,6 +556,113 @@ vec3 evalLightIrradiance(FarNightLight lt, vec3 pOrig, vec3 nFace, float userInt
     return E;
 }
 
+// Zero-stack top-down stochastic Light BVH walk (funcArr=0, O(log8 N) ~ 5-6 hops).
+// Evaluates all 1..4 lights in the reached leaf and picks one proportional to exact pHat.
+bool sampleLightBvhLeaf(
+    vec3 pOrig, vec3 nFace, float userInt, inout uint rng,
+    out uint outWinIdx, out vec3 outWinE, out float outWinPHat,
+    out float outLeafWSum, out float outTreePdf)
+{
+    outWinIdx = LIGHT_INVALID_IDX;
+    outWinE = vec3(0.0);
+    outWinPHat = 0.0;
+    outLeafWSum = 0.0;
+    outTreePdf = 1.0;
+
+    uint nodeIdx = 0u;
+    float treePdf = 1.0;
+    for (int depth = 0; depth < 16; ++depth)
+    {
+        if (nodeIdx >= pc.bvhNodeCount) return false;
+        FarLightBvhNode8 nd = g_lightBvh[nodeIdx];
+        vec3 origin = uintBitsToFloat(nd.hdr0.xyz);
+        uint expImask = nd.hdr0.w;
+        vec3 scale = vec3(
+            uintBitsToFloat((expImask & 0xFFu) << 23u),
+            uintBitsToFloat(((expImask >> 8u) & 0xFFu) << 23u),
+            uintBitsToFloat(((expImask >> 16u) & 0xFFu) << 23u));
+        uint imask = expImask >> 24u;
+
+        // Streaming weighted reservoir over the 8 children: zero local arrays, exact pdf = chosenW / wSum.
+        float wSum = 0.0;
+        uint chosenSlot = 8u;
+        float chosenW = 0.0;
+        uint chosenMeta = 0u;
+
+        for (uint c = 0u; c < 8u; ++c)
+        {
+            uint meta = unpackByte8(nd.hdr1.zw, c);
+            if (meta == 0u) continue;
+            float fl = unpackFlux8(nd.flux0, nd.flux1, c);
+            float mr = unpackMaxR8(nd.maxRPacked, c);
+            vec3 bMin = origin + vec3(
+                float(unpackByte8(nd.qX.xy, c)),
+                float(unpackByte8(nd.qY.xy, c)),
+                float(unpackByte8(nd.qZ.xy, c))) * scale;
+            vec3 bMax = origin + vec3(
+                float(unpackByte8(nd.qX.zw, c)),
+                float(unpackByte8(nd.qY.zw, c)),
+                float(unpackByte8(nd.qZ.zw, c))) * scale;
+            float w = evalLightBvhChildWeight(bMin, bMax, fl, mr, pOrig, nFace);
+            if (w > 0.0)
+            {
+                wSum += w;
+                if (rand01(rng) * wSum < w)
+                {
+                    chosenSlot = c;
+                    chosenW = w;
+                    chosenMeta = meta;
+                }
+            }
+        }
+
+        if (wSum <= 0.0 || chosenSlot >= 8u) return false;
+        treePdf *= (chosenW / wSum);
+
+        if ((imask & (1u << chosenSlot)) != 0u)
+        {
+            nodeIdx = nd.hdr1.x + (chosenMeta - 1u);
+            continue;
+        }
+
+        // Leaf reached: evaluate all 1..4 lights in this leaf for exact local RIS
+        uint leafCount = chosenMeta >> 5u;
+        uint leafFirst = nd.hdr1.y + (chosenMeta & 31u);
+        float lWSum = 0.0;
+        uint lWinIdx = LIGHT_INVALID_IDX;
+        float lWinPHat = 0.0;
+        vec3 lWinE = vec3(0.0);
+        for (uint k = 0u; k < leafCount; ++k)
+        {
+            uint li = leafFirst + k;
+            if (li >= pc.lightCount) break;
+            float pHat = 0.0;
+            vec3 candE = evalLightIrradiance(g_lights[li], pOrig, nFace, userInt, pHat);
+            if (pHat > 1.0e-5)
+            {
+                lWSum += pHat;
+                if (rand01(rng) * lWSum < pHat)
+                {
+                    lWinIdx = li;
+                    lWinPHat = pHat;
+                    lWinE = candE;
+                }
+            }
+        }
+        if (lWSum > 1.0e-5 && lWinIdx < pc.lightCount)
+        {
+            outWinIdx = lWinIdx;
+            outWinE = lWinE;
+            outWinPHat = lWinPHat;
+            outLeafWSum = lWSum;
+            outTreePdf = treePdf;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 void main()
 {
     uint taskIdx = gl_GlobalInvocationID.x;
@@ -621,94 +710,60 @@ void main()
     float userInt = evalLocalLightUserIntensity();
 
     // =========================================================================
-    // 1) Direct Illumination: 3 Stratified Hardware Shadow Rays over Verified Light Grid
+    // 1) Direct Illumination: 3 Stratified Hardware Shadow Rays over CWBVH-8 Light BVH
     // =========================================================================
     vec3 E_direct = vec3(0.0);
-    if (pc.lightCount > 0u)
+    if (pc.lightCount > 0u && pc.bvhNodeCount > 0u)
     {
-        // Locate 4 verified buckets: exact cell + nearest horizontal neighbor in L0 (24m) & L1 (96m)
-        vec3 pL0 = pOrig * vec3(1.0 / 24.0, 1.0 / 32.0, 1.0 / 24.0);
-        ivec3 cL0a = ivec3(floor(pL0));
-        vec3 fL0 = fract(pL0) - vec3(0.5);
-        ivec3 cL0b = cL0a + ((abs(fL0.x) >= abs(fL0.z))
-            ? ivec3((fL0.x >= 0.0) ? 1 : -1, 0, 0)
-            : ivec3(0, 0, (fL0.z >= 0.0) ? 1 : -1));
-
-        vec3 pL1 = pOrig * vec3(1.0 / 96.0, 1.0 / 128.0, 1.0 / 96.0);
-        ivec3 cL1a = ivec3(floor(pL1));
-        vec3 fL1 = fract(pL1) - vec3(0.5);
-        ivec3 cL1b = cL1a + ((abs(fL1.x) >= abs(fL1.z))
-            ? ivec3((fL1.x >= 0.0) ? 1 : -1, 0, 0)
-            : ivec3(0, 0, (fL1.z >= 0.0) ? 1 : -1));
-
-        uint b0a = 0u, n0a = 0u; bool ok0a = findBucketL0(cL0a, b0a, n0a);
-        uint b0b = 0u, n0b = 0u; bool ok0b = findBucketL0(cL0b, b0b, n0b);
-        uint b1a = 0u, n1a = 0u; bool ok1a = findBucketL1(cL1a, b1a, n1a);
-        uint b1b = 0u, n1b = 0u; bool ok1b = findBucketL1(cL1b, b1b, n1b);
-
-        uint totalCand = n0a + n0b + n1a + n1b;
-        if (totalCand > 0u)
+        // 3 independent RIS-selected hardware shadow rays across 100% of world night lights.
+        // Each ray draws M=4 top-down Light BVH leaf samples and combines them via unbiased RIS:
+        //   risW_m = leafWSum_m / treePdf_m,  invPdf = risWSum / (M * winPHat).
+        const int M_RIS_WALKS = 4;
+        for (int s = 0; s < 3; ++s)
         {
-            // 3 independent RIS-selected hardware shadow rays across all verified candidate lights
-            for (int s = 0; s < 3; ++s)
+            uint winIdx = LIGHT_INVALID_IDX;
+            float risWSum = 0.0;
+            float winPHat = 0.0;
+            vec3 winE = vec3(0.0);
+
+            for (int m = 0; m < M_RIS_WALKS; ++m)
             {
-                uint winIdx = LIGHT_INVALID_IDX;
-                float wSum = 0.0;
-                float winPdf = 0.0;
-                vec3 winE = vec3(0.0);
-
-                // Inspect up to 12 candidates from the verified buckets (each candidate has exact weight)
-                uint stride = max(1u, (totalCand + 11u) / 12u);
-                uint start = pcgNext(rng) % stride;
-                uint evalCount = 0u;
-                for (uint k = start; k < totalCand && evalCount < 12u; k += stride)
+                uint cIdx;
+                vec3 cE;
+                float cPHat, cLeafWSum, cTreePdf;
+                if (sampleLightBvhLeaf(pOrig, nFace, userInt, rng,
+                                       cIdx, cE, cPHat, cLeafWSum, cTreePdf))
                 {
-                    ++evalCount;
-                    uint li = LIGHT_INVALID_IDX;
-                    if (k < n0a)
-                        li = fetchBucketLightL0(b0a, k);
-                    else if (k < n0a + n0b)
-                        li = fetchBucketLightL0(b0b, k - n0a);
-                    else if (k < n0a + n0b + n1a)
-                        li = fetchBucketLightL1(b1a, k - n0a - n0b);
-                    else
-                        li = fetchBucketLightL1(b1b, k - n0a - n0b - n1a);
-
-                    if (li < pc.lightCount)
+                    float risW = cLeafWSum / max(cTreePdf, 1.0e-8);
+                    if (risW > 0.0)
                     {
-                        float pHat = 0.0;
-                        vec3 candE = evalLightIrradiance(g_lights[li], pOrig, nFace, userInt, pHat);
-                        if (pHat > 1.0e-5)
+                        risWSum += risW;
+                        if (rand01(rng) * risWSum < risW)
                         {
-                            wSum += pHat;
-                            if (rand01(rng) * wSum < pHat)
-                            {
-                                winIdx = li;
-                                winPdf = pHat;
-                                winE = candE;
-                            }
+                            winIdx = cIdx;
+                            winPHat = cPHat;
+                            winE = cE;
                         }
                     }
                 }
+            }
 
-                if (winIdx < pc.lightCount && winPdf > 1.0e-5 && evalCount > 0u)
+            if (winIdx < pc.lightCount && winPHat > 1.0e-5 && risWSum > 0.0)
+            {
+                FarNightLight lt = g_lights[winIdx];
+                vec3 toL = lt.posAndRadius.xyz - pOrig;
+                float dist = length(toL);
+                uint meta = floatBitsToUint(lt.fluxAndPacked.w);
+                if (dist <= 0.25 || traceShadowVisible(pOrig, pOrigTlas, toL / dist, dist, meta, camDist))
                 {
-                    FarNightLight lt = g_lights[winIdx];
-                    vec3 toL = lt.posAndRadius.xyz - pOrig;
-                    float dist = length(toL);
-                    uint meta = floatBitsToUint(lt.fluxAndPacked.w);
-                    if (dist <= 0.25 || traceShadowVisible(pOrig, pOrigTlas, toL / dist, dist, meta, camDist))
-                    {
-                        // Exact unbiased RIS weight = (totalCand / evalCount) * (wSum / winPdf)
-                        float invPdf = (float(totalCand) / float(evalCount)) * (wSum / winPdf);
-                        vec3 contrib = winE * invPdf;
-                        // Physical per-sample clamp prevents single-frame firefly spikes & whiteout
-                        E_direct += min(contrib, vec3(3.2));
-                    }
+                    float invPdf = risWSum / (float(M_RIS_WALKS) * winPHat);
+                    vec3 contrib = winE * invPdf;
+                    // Physical per-sample clamp prevents single-frame firefly spikes & whiteout
+                    E_direct += min(contrib, vec3(3.2));
                 }
             }
-            E_direct *= (1.0 / 3.0);
         }
+        E_direct *= (1.0 / 3.0);
     }
 
     // =========================================================================

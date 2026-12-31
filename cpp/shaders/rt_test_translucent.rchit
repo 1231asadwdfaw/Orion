@@ -199,17 +199,7 @@ struct WaterWaveSurface {
 // One short-lived impact per deterministic world-space cell.  This is the
 // same analytic field as the opaque/water closest-hit path: it adds no
 // particle instances, textures, compute dispatches, or hardware rays.
-#include "rain_impacts.glsl"
-vec2 rainImpactRippleGradient(vec2 worldXZ, float cameraDistance)
-{
-    if(getRayPurpose(payload.state) != RT_PURPOSE_PRIMARY_SKY ||
-       abs(cam.weatherParams.z-1.0) >= 0.25 || cam.surfacePrecipitation.x <= 0.01 ||
-       cameraDistance >= 52.0) return vec2(0.0);
-    return rainWavePacket(worldXZ,clamp(cam.surfacePrecipitation.x,0.0,1.0),
-        cam.godRayParams2.w,uintBitsToFloat(cam.padding))
-        * (0.21 * (1.0-smoothstep(15.0,52.0,cameraDistance)));
-}
-
+// Primary rain is applied once, after swell and contact in raygen.
 WaterWaveSurface evaluateWaterWaveSurface(vec2 worldXZ, float waterY)
 {
     const float TAU = 6.28318530718;
@@ -300,22 +290,23 @@ WaterWaveSurface evaluateWaterWaveSurface(vec2 worldXZ, float waterY)
     {
         float stateLayer = float(cam.waterSimState.x);
         vec2 uvStep = vec2(1.0 / 512.0);
-        float heightLeft = texture(
+        vec2 history=vec2(1.,-float(cam.waterSimState.z)/65535.);
+    float heightLeft = dot(texture(
             waterSimulationState,
             vec3(simulationUV - vec2(uvStep.x, 0.0), stateLayer)
-        ).r;
-        float heightRight = texture(
+        ).rg,history);
+        float heightRight = dot(texture(
             waterSimulationState,
             vec3(simulationUV + vec2(uvStep.x, 0.0), stateLayer)
-        ).r;
-        float heightDown = texture(
+        ).rg,history);
+        float heightDown = dot(texture(
             waterSimulationState,
             vec3(simulationUV - vec2(0.0, uvStep.y), stateLayer)
-        ).r;
-        float heightUp = texture(
+        ).rg,history);
+        float heightUp = dot(texture(
             waterSimulationState,
             vec3(simulationUV + vec2(0.0, uvStep.y), stateLayer)
-        ).r;
+        ).rg,history);
 
         // The simulation stores height in abstract pressure units.  This
         // conversion affects only the optical slope and was chosen to keep
@@ -332,7 +323,7 @@ WaterWaveSurface evaluateWaterWaveSurface(vec2 worldXZ, float waterY)
 
     // Rain reaches every visible water elevation while the persistent RGBA16F
     // simulation remains reserved for the player's entry, exit, and wake.
-    gradient += rainImpactRippleGradient(worldXZ, cameraDistance);
+
 
     result.normal = normalize(vec3(-gradient.x, 1.0, -gradient.y));
     return result;

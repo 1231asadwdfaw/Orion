@@ -443,9 +443,6 @@ void main()
                     const float rainBoost = max(cam.cloudParams9.z, 0.0);
                     const float dawnBoost = clamp(cam.fogMoodParams.y, 1.0, 3.0);
                     const float shapeStrength = clamp(cam.fogMoodParams.x, 0.0, 2.0);
-                    const float curlStrength = clamp(cam.fogOpticsParams.x, 0.0, 2.0);
-                    const float cloudFogCoupling = (cam.cloudParams1.w >= 0.5)
-                        ? clamp(cam.cloudProfileParams.w, 0.0, 2.0) : 0.0;
                     const float windRad = radians(cam.windParams.x);
                     const vec2 wDir = (cam.windParams.w > 0.5)
                         ? vec2(cos(windRad), sin(windRad))
@@ -459,11 +456,16 @@ void main()
                     float farDistTau = 0.0;
                     float farClumpTau = 0.0;
                     float farClumpDist = evalDistRaw;
+                    // Match the jittered primary/LOD ray used in fog_screen_apply.comp so
+                    // Color and DLSS-RR guides evaluate identical far-LOD transmittance.
+                    const vec3 farFogWorldDir = fogWorldRayDirection(
+                        (vec2(pixel) + vec2(0.5) + cam.cloudLightParams.xy) / vec2(extent),
+                        cam.projInverse, cam.viewInverse);
                     fogEvalFarLodMedium(
-                        camPos, worldDirection, evalDistRaw, startDistance, lodStartDist,
+                        camPos, farFogWorldDir, evalDistRaw, startDistance, lodStartDist, maxDistance,
                         farVisScale, effectiveDensity, bandBottom, bandTop,
-                        rain, rainBoost, dawnBoost, sunElevEst, shapeStrength, curlStrength,
-                        0.0, cloudFogCoupling, wDir, wSpd, timeSec,
+                        rain, rainBoost, fogDawnFactor(sunElevEst, cam.historyParams.w, dawnBoost),
+                        shapeStrength, wDir, wSpd, timeSec,
                         farDistTau, farClumpTau, farClumpDist);
                     farT = exp(-clamp(farDistTau + farClumpTau, 0.0, 12.0));
                 }

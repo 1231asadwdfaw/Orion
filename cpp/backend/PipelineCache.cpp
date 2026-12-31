@@ -8,8 +8,121 @@
 #include "TrackingHooks.h"
 
 #include <atomic>
+#include <cstring>
 #include <mutex>
 #include <thread>
+#ifdef _WIN32
+#include <io.h>
+#endif
+
+// 2026-12-30（借鉴 EngineHook sealed.rs + durable.rs）：
+// 给磁盘 VkPipelineCache 加上 40B 封印头（magic + version + keyTag + payloadLen + 64-bit 校验）
+// 与 PID 临时文件 + _commit(FlushFileBuffers) 落盘顺序，防强杀/TDR 写坏 10 分钟冷编缓存。
+// 完全向下兼容既有裸 .bin 缓存（非 ORIONPC1 魔数按旧裸格式读取，不触发冷编）。
+// 回退：置 kPIPELINE_CACHE_SEALED_ENVELOPE = false。
+static constexpr bool kPIPELINE_CACHE_SEALED_ENVELOPE = true;
+static constexpr char kSealedCacheMagic[8] = {
+    'O', 'R', 'I', 'O', 'N', 'P', 'C', '1'
+};
+static constexpr uint32_t kSealedCacheVersion = 1u;
+
+struct SealedPipelineCacheHeader
+{
+    char magic[8];
+    uint32_t version;
+    uint32_t reserved;
+    uint64_t tag;
+    uint64_t payloadLen;
+    uint64_t checksum;
+};
+static_assert(sizeof(SealedPipelineCacheHeader) == 40u,
+              "SealedPipelineCacheHeader must be 40 bytes");
+
+static uint64_t rotl64(uint64_t v, int shift)
+{
+    return (v << shift) | (v >> (64 - shift));
+}
+
+// 4-lane 64-bit 字级高速校验（~10+ GB/s，100 MB 缓存仅 ~10 ms），避免逐字节哈希卡落盘。
+static uint64_t computeSealedChecksum64(const uint8_t* data, size_t len)
+{
+    constexpr uint64_t kP1 = 0x9E3779B185EBCA87ull;
+    constexpr uint64_t kP2 = 0xC2B2AE3D27D4EB4Full;
+    constexpr uint64_t kP3 = 0x165667B19E3779F9ull;
+    constexpr uint64_t kP4 = 0x85EBCA77C2B2AE63ull;
+    constexpr uint64_t kP5 = 0x27D4EB2F165667C5ull;
+
+    uint64_t h = 0u;
+    size_t pos = 0u;
+
+    if(len >= 32u)
+    {
+        uint64_t v1 = kP1 + kP2;
+        uint64_t v2 = kP2;
+        uint64_t v3 = 0u;
+        uint64_t v4 = 0u - kP1;
+
+        const size_t limit = len - 32u;
+        while(pos <= limit)
+        {
+            uint64_t w0, w1, w2, w3;
+            std::memcpy(&w0, data + pos + 0u, 8u);
+            std::memcpy(&w1, data + pos + 8u, 8u);
+            std::memcpy(&w2, data + pos + 16u, 8u);
+            std::memcpy(&w3, data + pos + 24u, 8u);
+
+            v1 = rotl64(v1 + w0 * kP2, 31) * kP1;
+            v2 = rotl64(v2 + w1 * kP2, 31) * kP1;
+            v3 = rotl64(v3 + w2 * kP2, 31) * kP1;
+            v4 = rotl64(v4 + w3 * kP2, 31) * kP1;
+            pos += 32u;
+        }
+
+        h = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
+        auto mergeLane = [&](uint64_t v)
+        {
+            v = rotl64(v * kP2, 31) * kP1;
+            h ^= v;
+            h = h * kP1 + kP4;
+        };
+        mergeLane(v1);
+        mergeLane(v2);
+        mergeLane(v3);
+        mergeLane(v4);
+    }
+    else
+    {
+        h = kP5;
+    }
+
+    h += static_cast<uint64_t>(len);
+
+    while(pos + 8u <= len)
+    {
+        uint64_t w = 0u;
+        std::memcpy(&w, data + pos, 8u);
+        w = rotl64(w * kP2, 31) * kP1;
+        h ^= w;
+        h = rotl64(h, 27) * kP1 + kP4;
+        pos += 8u;
+    }
+
+    while(pos < len)
+    {
+        h ^= static_cast<uint64_t>(data[pos]) * kP5;
+        h = rotl64(h, 11) * kP1;
+        ++pos;
+    }
+
+    h ^= h >> 33;
+    h *= kP2;
+    h ^= h >> 29;
+    h *= kP3;
+    h ^= h >> 32;
+    return h;
+}
+
+static std::atomic<uint32_t> g_pipelineCacheTmpSeq{0u};
 
 // 2026-11-09：boot 管线编译搬到后台线程后，"每管线成功即落盘"（wrapper 内
 // PersistSharedPipelineCacheNow，跑在编译线程）与主线程的帧内 maybePersist /
@@ -42,7 +155,14 @@ static bool writePipelineCacheBlobToDisk(
     const auto cacheSaveStart =
         std::chrono::steady_clock::now();
 
-    const std::string tmpPath = path + ".tmp";
+    const uint32_t tmpSeq = g_pipelineCacheTmpSeq.fetch_add(1u, std::memory_order_relaxed);
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const unsigned long pid = 0ul;
+#endif
+    const std::string tmpPath =
+        path + "." + std::to_string(pid) + "." + std::to_string(tmpSeq) + ".tmp";
     FILE* file = fopen(tmpPath.c_str(), "wb");
     bool usedTempFile = (file != nullptr);
     if(!usedTempFile)
@@ -54,14 +174,45 @@ static bool writePipelineCacheBlobToDisk(
     bool writeOk = false;
     if(file)
     {
-        written = fwrite(
-            blob.data(),
-            1,
-            blob.size(),
-            file
-        );
+        bool headerOk = true;
+        size_t expectedBytes = blob.size();
+        if(kPIPELINE_CACHE_SEALED_ENVELOPE)
+        {
+            SealedPipelineCacheHeader hdr{};
+            std::memcpy(hdr.magic, kSealedCacheMagic, sizeof(kSealedCacheMagic));
+            hdr.version = kSealedCacheVersion;
+            hdr.reserved = 0u;
+            hdr.tag = computeSealedChecksum64(
+                reinterpret_cast<const uint8_t*>(path.data()),
+                path.size()
+            );
+            hdr.payloadLen = static_cast<uint64_t>(blob.size());
+            hdr.checksum = computeSealedChecksum64(blob.data(), blob.size());
+            const size_t hdrWritten = fwrite(&hdr, 1, sizeof(hdr), file);
+            headerOk = (hdrWritten == sizeof(hdr));
+            written += hdrWritten;
+            expectedBytes += sizeof(hdr);
+        }
+
+        if(headerOk)
+        {
+            written += fwrite(
+                blob.data(),
+                1,
+                blob.size(),
+                file
+            );
+        }
+
+        const int flushRc = fflush(file);
+#ifdef _WIN32
+        const int commitRc = (flushRc == 0) ? _commit(_fileno(file)) : -1;
+#else
+        const int commitRc = 0;
+#endif
         const int closeRc = fclose(file);
-        writeOk = (written == blob.size() && closeRc == 0);
+        writeOk = (headerOk && written == expectedBytes &&
+                   flushRc == 0 && commitRc == 0 && closeRc == 0);
         if(usedTempFile)
         {
             if(writeOk)
@@ -396,6 +547,45 @@ bool LoadPipelineCacheFile(
     }
 
     fclose(file);
+
+    if(outData.empty())
+    {
+        return false;
+    }
+
+    // 封印头校验（仅识别 ORIONPC1 魔数；历史裸 Vulkan 缓存无缝放行，不触发冷编）。
+    if(kPIPELINE_CACHE_SEALED_ENVELOPE &&
+       outData.size() >= sizeof(SealedPipelineCacheHeader) &&
+       std::memcmp(outData.data(), kSealedCacheMagic, sizeof(kSealedCacheMagic)) == 0)
+    {
+        SealedPipelineCacheHeader hdr{};
+        std::memcpy(&hdr, outData.data(), sizeof(hdr));
+        const size_t actualPayload = outData.size() - sizeof(hdr);
+        const uint8_t* payloadPtr = outData.data() + sizeof(hdr);
+
+        const bool validVersion = (hdr.version == kSealedCacheVersion);
+        const bool validLen = (hdr.payloadLen == static_cast<uint64_t>(actualPayload));
+        const bool validHash =
+            validVersion && validLen && actualPayload > 0u &&
+            (computeSealedChecksum64(payloadPtr, actualPayload) == hdr.checksum);
+
+        if(!validHash)
+        {
+            RTLogFlushed(
+                "[PERF PC.1] corrupt sealed pipeline cache rejected & removed path=" +
+                path +
+                " ver=" + std::to_string(hdr.version) +
+                " expectLen=" + std::to_string(hdr.payloadLen) +
+                " actualLen=" + std::to_string(actualPayload)
+            );
+            outData.clear();
+            std::remove(path.c_str());
+            return false;
+        }
+
+        std::memmove(outData.data(), payloadPtr, actualPayload);
+        outData.resize(actualPayload);
+    }
 
     return !outData.empty();
 }
